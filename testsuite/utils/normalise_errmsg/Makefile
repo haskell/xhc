@@ -1,14 +1,6 @@
+TOP=../..
+include $(TOP)/mk/boilerplate.mk
 
-NEMS_SRCS= Makefile
+HS_PROG = normalise_errmsg
 
-all: normalise_errmsg
-
-boot:
-	@echo "Make boot is not needed here"
-
-normalise_errmsg: $(NEMS_SRCS)
-	ghc-5.00.2 --make Main -o normalise_errmsg
-
-clean:
-	/bin/rm -f normalise_errmsg *.o *.hi
-
+include $(TOP)/mk/target.mk
