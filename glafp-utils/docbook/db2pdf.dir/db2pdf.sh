@@ -1,5 +1,3 @@
-#! /bin/sh
-
 TMPFN=`echo $1 | sed 's/\.sgml//'`
 
 # Dave Mason's option to specify a different stylesheet
@@ -30,9 +28,9 @@ then
   fi
 fi
 
-jade -t tex -d ${DB_STYLESHEET}\#print -o ${TMPFN}.tex $1
+$JADE -t tex -d ${DB_STYLESHEET}\#print -o ${TMPFN}.tex $1
 
-pdfjadetex $TMPFN
+pdf$JADEtex $TMPFN
 
 if egrep '^LaTeX Warning: There were undefined references.$' ${TMPFN}.log >/dev/null 2>&1
 then

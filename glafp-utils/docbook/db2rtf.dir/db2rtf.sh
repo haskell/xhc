@@ -1,4 +1,4 @@
-#! /bin/sh
+output=db2rtf.rtf
 
 # Dave Mason's option to specify a different stylesheet
 case $1 in
@@ -24,23 +24,17 @@ then
   fi
   if echo $1 | egrep -i '\.sgml$|\.sgm$' >/dev/null 2>&1
   then
-    output="`echo $1 | sed 's,\.sgml$,.dvi,;s,\.sgm$,.dvi,'`"
+    output="`echo $1 | sed 's,\.sgml$,.rtf,;s,\.sgm$,.rtf,'`"
   fi
 fi
 
-echo OUTPUT FILE NAME IS $output
+cat $* | $JADE -t rtf -d ${DB_STYLESHEET}\#print
 
-TMPFN=`echo $1 | sed 's/\.sgml//'`
-
-jade -t tex -d ${DB_STYLESHEET}\#print -o ${TMPFN}.tex $1
-
-jadetex ${TMPFN}.tex
-
-# if there are unresolved references, re-run jadetex, twice 
-if egrep '^LaTeX Warning: There were undefined references.$' ${TMPFN}.log >/dev/null 2>&1
+if [ $# -eq 1 ]
 then
-    jadetex ${TMPFN}.tex
-    jadetex ${TMPFN}.tex
+  mv $JADE-out.rtf $output
+else
+  cat $JADE-out.rtf
 fi
 
 exit 0
