@@ -1,4 +1,8 @@
-module Int10 where
+{-# OPTIONS -fglasgow-exts #-}
+
+module Imp500Aux where
+import Imp500
+
 data T1 a 
 data T2 a b 
 data T3 a b c 
