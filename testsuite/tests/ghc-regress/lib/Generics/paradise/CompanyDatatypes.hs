@@ -4,6 +4,8 @@ module CompanyDatatypes where
 
 import Data.Generics hiding (Unit)
 
+-- The organisational structure of a company
+
 data Company  = C [Dept]               deriving (Eq, Show, Typeable, Data)
 data Dept     = D Name Manager [Unit]  deriving (Eq, Show, Typeable, Data)
 data Unit     = PU Employee | DU Dept  deriving (Eq, Show, Typeable, Data)
