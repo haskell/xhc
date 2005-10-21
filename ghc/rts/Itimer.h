@@ -1,12 +1,13 @@
 /* -----------------------------------------------------------------------------
  *
- * (c) The GHC Team 1998-2001
+ * (c) The GHC Team 1998-2005
  *
  * Interval timer for profiling and pre-emptive scheduling.
  *
  * ---------------------------------------------------------------------------*/
-#ifndef __ITIMER_H__
-#define __ITIMER_H__
+
+#ifndef ITIMER_H
+#define ITIMER_H
 
 extern int startTicker( nat ms, TickProc handle_tick);
 extern int stopTicker ( void );
@@ -17,4 +18,5 @@ extern lnat getourtimeofday   ( void );
 extern void block_vtalrm_signal       ( void );
 extern void unblock_vtalrm_signal     ( void );
 #endif
-#endif /* __ITIMER_H__ */
+
+#endif /* ITIMER_H */
