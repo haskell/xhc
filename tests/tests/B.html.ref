@@ -4,7 +4,7 @@
 ><HEAD
 ><META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8"
 ><TITLE
->Bug2</TITLE
+>B</TITLE
 ><LINK HREF="haddock.css" REL="stylesheet" TYPE="text/css"
 ><SCRIPT SRC="haddock-util.js" TYPE="text/javascript"
 ></SCRIPT
@@ -38,7 +38,7 @@
 ><TR
 ><TD
 ><FONT SIZE="6"
->Bug2</FONT
+>B</FONT
 ></TD
 ></TR
 ></TABLE
@@ -66,11 +66,7 @@
 ></TR
 ><TR
 ><TD CLASS="decl"
-><A NAME="v%3Ax"
-></A
-><B
->x</B
-> :: <A HREF="A.html#t%3AA"
+>module <A HREF="A.html"
 >A</A
 ></TD
 ></TR
@@ -82,7 +78,7 @@
 ><TD CLASS="botbar"
 >Produced by <A HREF="http://www.haskell.org/haddock/"
 >Haddock</A
-> version 2.0.0.0</TD
+> version 2.1.0</TD
 ></TR
 ></TABLE
 ></BODY
