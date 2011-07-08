@@ -1,8 +1,9 @@
-module Check02 where
+{-# LANGUAGE SafeImports #-}
+module Check02 ( main' ) where
 
-import CheckB
+import safe Check02_B
 
-mainN = do
+main' = do
     let n = mainM 1
     print $ n
 
