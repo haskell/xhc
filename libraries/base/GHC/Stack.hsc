@@ -47,7 +47,6 @@ import GHC.Base
 import GHC.Ptr
 import GHC.Foreign as GHC
 import GHC.IO.Encoding
-import GHC.Exception
 import GHC.List ( concatMap, null, reverse )
 
 #define PROFILING
