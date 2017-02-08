@@ -8,6 +8,4 @@ type family Length (as :: [k]) :: Peano where
   Length (a : as) = Succ (Length as)
   Length '[]      = Zero
 
-type family Length' (as :: [k]) :: Peano where
-  Length' ((:) a as) = Succ (Length' as)
-  Length' '[]        = Zero
+main = putStrLn "hello"
