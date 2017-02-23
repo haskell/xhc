@@ -9,8 +9,7 @@ import Data.Array
 import Data.Array.ST
 import qualified Data.Array.Unboxed as U
 
-import Data.Compact
-import Data.Compact.Internal
+import GHC.Compact
 
 assertFail :: String -> IO ()
 assertFail msg = throwIO $ AssertionFailed msg
@@ -31,7 +30,7 @@ arrTest = do
 -- test :: (Word -> a -> IO (Maybe (Compact a))) -> IO ()
 test func = do
   let fromList :: Array Int Int
-      fromList = listArray (1, 300000) [1..]
+      fromList = listArray (1, 10) [1..]
       frozen :: Array Int Int
       frozen = runST $ do
         arr <- arrTest :: ST s (STArray s Int Int)
