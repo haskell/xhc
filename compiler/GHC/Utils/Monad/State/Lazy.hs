@@ -2,12 +2,25 @@
 {-# LANGUAGE UnboxedTuples #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module GHC.Utils.Monad.State where
+-- | A lazy state monad.
+module GHC.Utils.Monad.State.Lazy
+  ( -- * The State monda
+    State(pattern State)
+  , evalState
+  , execState
+  , runState
+    -- * Operations
+  , get
+  , gets
+  , put
+  , modify
+  ) where
 
 import GHC.Prelude
 
 import GHC.Exts (oneShot)
 
+-- | A state monad which is lazy in the state.
 newtype State s a = State' { runState' :: s -> (# a, s #) }
     deriving (Functor)
 
