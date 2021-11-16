@@ -1,0 +1,3 @@
+
+when making flags consistent: warning:
+    Optimization flags conflict with --interactive; optimization flags ignored.
