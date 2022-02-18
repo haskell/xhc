@@ -10,9 +10,8 @@
 #
 # -----------------------------------------------------------------------------
 
-utils/notes-util_USES_CABAL                   = YES
-utils/notes-util_PACKAGE                      = notes-util
-utils/notes-util_dist-install_PROGNAME        = notes-util
-utils/notes-util_dist-install_INSTALL         = NO
-utils/notes-util_dist-install_INSTALL_INPLACE = YES
-$(eval $(call build-prog,utils/notes-util,dist-install,1))
+dir = linters/lint-notes
+TOP = ../..
+include $(TOP)/mk/sub-makefile.mk
+
+FAST_MAKE_OPTS += stage=none
