@@ -99,6 +99,14 @@ utf8UnconsByteString (BS.PS fptr offset len)
 utf8CompareShortByteString :: ShortByteString -> ShortByteString -> Ordering
 utf8CompareShortByteString (SBS a1) (SBS a2) = utf8CompareByteArray# a1 a2
 
+---------------------------------------------------------
+-- Everything below was moved into base in GHC 9.6
+--
+-- These can be dropped in GHC 9.6 + 2 major releases.
+---------------------------------------------------------
+
+#if !MIN_VERSION_base(4,18,0)
+
 -- We can't write the decoder as efficiently as we'd like without
 -- resorting to unboxed extensions, unfortunately.  I tried to write
 -- an IO version of this function, but GHC can't eliminate boxed
@@ -342,3 +350,4 @@ utf8EncodedLength str = go 0 str
           | ord c <= 0xffff = go (n+3) cs
           | otherwise       = go (n+4) cs
 
+#endif /* MIN_VERSION_base(4,18,0) */
