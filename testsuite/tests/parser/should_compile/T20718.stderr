@@ -55,7 +55,22 @@
         (EpaLineComment
          "-- before 2")
         { T20718.hs:5:1-11 }))]
-     []))
+     [(L
+       (Anchor
+        { T20718.hs:10:1-8 }
+        (UnchangedAnchor))
+       (EpaComment
+        (EpaLineComment
+         "-- end 1")
+        { T20718.hs:8:5 }))
+     ,(L
+       (Anchor
+        { T20718.hs:11:1-8 }
+        (UnchangedAnchor))
+       (EpaComment
+        (EpaLineComment
+         "-- end 2")
+        { T20718.hs:10:1-8 }))]))
    (VirtualBraces
     (1))
    (Nothing)
@@ -74,22 +89,7 @@
                  (AnnListItem
                   [])
                  (EpaComments
-                  [(L
-                    (Anchor
-                     { T20718.hs:10:1-8 }
-                     (UnchangedAnchor))
-                    (EpaComment
-                     (EpaLineComment
-                      "-- end 1")
-                     { T20718.hs:8:5 }))
-                  ,(L
-                    (Anchor
-                     { T20718.hs:11:1-8 }
-                     (UnchangedAnchor))
-                    (EpaComment
-                     (EpaLineComment
-                      "-- end 2")
-                     { T20718.hs:10:1-8 }))])) { T20718.hs:8:1-5 })
+                  [])) { T20718.hs:8:1-5 })
     (ValD
      (NoExtField)
      (FunBind
