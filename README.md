@@ -23,6 +23,12 @@ If an experiment works well, we may propose it to
 [upstream GHC](https://gitlab.haskell.org/ghc/ghc/-/wikis/working-conventions/fixing-bugs)
 through the project's usual review process.
 
+## Inspiration
+
+[aihc](https://github.com/ai-haskell-compiler/aihc) is a new Haskell compiler
+built as a series of reusable libraries. It implements many great ideas that
+inspire xhc.
+
 ## Git history
 
 This repository includes GHC's history through
