@@ -23,14 +23,17 @@ If an experiment works well, we may propose it to
 [upstream GHC](https://gitlab.haskell.org/ghc/ghc/-/wikis/working-conventions/fixing-bugs)
 through the project's usual review process.
 
-## Where the history starts
+## Git history
 
-xhc starts from a [snapshot of GHC at `b4971ccc88`](https://gitlab.haskell.org/ghc/ghc/-/commit/b4971ccc88775996254da67c9f28c00e2decaaf4).
-GHC uses Git's SHA-1 object format and this repository uses SHA-256, so
-we started a new history here. For earlier commits and blame, see
-[GHC's history on GitLab](https://gitlab.haskell.org/ghc/ghc/-/commits/b4971ccc88775996254da67c9f28c00e2decaaf4).
-The [first xhc commit](https://github.com/haskell/xhc/commit/540bb39a2524b259ac15197b6b1b81d59e3f511125238b2af951e18fe489a9a6)
-lists the upstream source and revision of each included submodule.
+This repository includes GHC's history through
+[`b4971ccc88`](https://gitlab.haskell.org/ghc/ghc/-/commit/b4971ccc88775996254da67c9f28c00e2decaaf4).
+We replayed those commits in Git's SHA-256 format. You can use `git log` and
+`git blame` across the fork. For original SHA-1 commit IDs and signatures,
+see [GHC on GitLab](https://gitlab.haskell.org/ghc/ghc/-/commits/b4971ccc88775996254da67c9f28c00e2decaaf4).
+
+In the replayed history, each submodule path records its upstream commit
+as a text file. The [first xhc commit](https://github.com/haskell/xhc/commit/44cbf195f72263c5412b267357e784cd6aa9abaa68a258f648970d68a842ae8f)
+includes the pinned dependency sources directly and lists their revisions.
 
 ## Trying an experiment
 
