@@ -6,7 +6,8 @@ In a world where the amount of code is growing exponentially, we need to compile
 
 # Inspiration
 
-[aihc](https://github.com/ai-haskell-compiler/aihc) is a new Haskell compiler that implements many great ideas.
+- [aihc](https://github.com/ai-haskell-compiler/aihc) is a new Haskell compiler that implements many great ideas.
+- [Dependent Haskell in GHC](https://plfh.tharkun.se/overview/) by Matthías Páll Gissurarson is an experimental [fork of GHC](https://github.com/TharkunAB/dependent-ghc) that adds `-XDependentTypes` ([announcement](https://discourse.haskell.org/t/ann-experimental-dependent-types-in-haskell-fork/15214)).
 
 # Ideas
 
