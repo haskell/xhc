@@ -23,6 +23,18 @@ If an experiment works well, we may propose it to
 [upstream GHC](https://gitlab.haskell.org/ghc/ghc/-/wikis/working-conventions/fixing-bugs)
 through the project's usual review process.
 
+## Inspiration
+
+These projects inspire xhc:
+
+- [aihc](https://github.com/ai-haskell-compiler/aihc) is a new Haskell compiler
+  built as a series of reusable libraries. It implements many great ideas.
+- [Dependent Haskell in GHC](https://plfh.tharkun.se/overview/) by
+  Matthías Páll Gissurarson is an experimental
+  [fork of GHC](https://github.com/TharkunAB/dependent-ghc) that adds
+  `-XDependentTypes`. See the
+  [announcement](https://discourse.haskell.org/t/ann-experimental-dependent-types-in-haskell-fork/15214).
+
 ## Git history
 
 This repository includes GHC's history through
