@@ -1,0 +1,67 @@
+name: xhc CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xhc-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: xhc smoke
+    # Never allocate a runner against the organization's private allowance.
+    if: github.event.repository.visibility == 'public' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check the merge diff and decide whether to build
+        id: scope
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The first parent of the synthetic merge is the PR base.
+            git diff --check HEAD^1 HEAD
+            if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+                ':(exclude)README.md' ':(exclude)HACKING.md' ':(exclude)INSTALL.md' \
+                ':(exclude).github/*.md' ':(exclude).github/CODEOWNERS' ':(exclude).coderabbit.yaml'; then
+              echo 'Documentation or review metadata only. Compiler build skipped.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo 'build=true' >> "$GITHUB_OUTPUT"
+
+      - name: Install build prerequisites
+        if: steps.scope.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends alex happy autoconf automake \
+            build-essential libffi-dev libgmp-dev libncurses-dev libnuma-dev libzstd-dev python3
+
+      - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        if: steps.scope.outputs.build == 'true'
+        with:
+          ghc-version: '9.12.4'
+          cabal-version: '3.18.1.0'
+
+      - name: Build a stage 1 compiler and base
+        if: steps.scope.outputs.build == 'true'
+        run: |
+          ./boot
+          ./configure
+          hadrian/build -j3 --flavour=quick stage1:exe:ghc-bin stage1:lib:base
+
+      - name: Check runtime output and type errors
+        if: steps.scope.outputs.build == 'true'
+        run: bash .github/smoke.sh

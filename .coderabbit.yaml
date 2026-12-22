@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "compiler/**"
+      instructions: |
+        Prioritize miscompilations, type soundness, coercions, strictness,
+        termination and target portability. Trace changed invariants to their
+        consumers. Give a minimal triggering program or test when possible.
+    - path: "rts/**"
+      instructions: |
+        Check GC roots, object lifetimes, memory ordering and layout assumptions.
+        Identify the concrete interleaving or platform that makes a finding observable.
+    - path: "testsuite/**"
+      instructions: |
+        Look for weakened assertions, broader skips and unexplained output changes.
+        Check whether a regression case distinguishes the base revision from the fix.
+    - path: ".github/**"
+      instructions: |
+        Flag new permissions, privileged triggers, secret exposure, unpinned actions,
+        bypasses of tests or changes that could spend private runner allowances.
