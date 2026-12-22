@@ -1,140 +1,71 @@
-The Glasgow Haskell Compiler
-============================
+# xhc
 
-[![pipeline status](https://gitlab.haskell.org/ghc/ghc/badges/master/pipeline.svg?style=flat)](https://gitlab.haskell.org/ghc/ghc/commits/master)
+xhc is an independent, experimental fork of the
+[Glasgow Haskell Compiler (GHC)](https://gitlab.haskell.org/ghc/ghc).
+The name comes from the discussion on X that sparked the project.
 
-This is the source tree for [GHC][1], a compiler and interactive
-environment for the Haskell functional programming language.
+Hosting under `github.com/haskell` gives xhc no special status and does not
+imply endorsement by the Haskell GitHub organization or the GHC project.
 
-For more information, visit [GHC's web site][1].
+**Do not use xhc in production.** Use a [GHC release](https://www.haskell.org/ghc/)
+for production work.
 
-Information for developers of GHC can be found on the [GHC issue tracker][2], and you can also view [proposals for new GHC features][13].
+## What we're trying
 
+How far can we push GHC if large language models (LLMs) do more of the work?
+We're using xhc to try ambitious changes to the compiler and to experiment
+with how we review them. LLMs can implement changes, review pull requests,
+and evaluate the results.
 
-Getting the Source
-==================
+**Some pull requests may be merged without human review.**
 
-There are two ways to get a source tree:
+If an experiment works well, we may propose it to
+[upstream GHC](https://gitlab.haskell.org/ghc/ghc/-/wikis/working-conventions/fixing-bugs)
+through the project's usual review process.
 
- 1. *Download source tarballs*
+## Trying an experiment
 
-    Download the GHC source distribution:
+Open a pull request here with the idea, what changed, and how you checked it.
+For a compiler fix, a small program that used to fail makes a useful test.
+For an optimization, include the benchmark and the before-and-after numbers.
 
-        ghc-<version>-src.tar.xz
+Please report bugs in the [xhc issue tracker](https://github.com/haskell/xhc/issues).
+If the bug also occurs in upstream GHC, you can report it on the
+[GHC issue tracker](https://gitlab.haskell.org/ghc/ghc/-/issues).
 
-    which contains GHC itself and the "boot" libraries.
+CI must be free to run. Use only standard GitHub-hosted runners on public
+repositories and avoid services that charge for usage.
 
- 2. *Check out the source code from git*
+## Building xhc
 
-        $ git clone --recurse-submodules git@gitlab.haskell.org:ghc/ghc.git
+This snapshot includes the source of GHC's pinned submodules. A regular
+clone is enough.
 
-    Note: cloning GHC from Github requires a special setup. See [Getting a GHC
-    repository from Github][7].
+```sh
+git clone https://github.com/haskell/xhc.git
+cd xhc
+```
 
-  *See the GHC team's working conventions regarding [how to contribute a patch to GHC](https://gitlab.haskell.org/ghc/ghc/wikis/working-conventions/fixing-bugs).* First time contributors are encouraged to get started by just sending a Merge Request.
+You'll need GHC 9.10 or later, cabal-install 3.12 or later, Happy, and Alex.
+See the [GHC build prerequisites](https://gitlab.haskell.org/ghc/ghc/-/wikis/building/preparation)
+for platform-specific instructions.
 
+Build with [Hadrian](hadrian/README.md).
 
-Building & Installing
-=====================
+```sh
+cabal update
+./boot
+./configure
+hadrian/build
+```
 
-For full information on building GHC, see the [GHC Building Guide][3].
-Here follows a summary - if you get into trouble, the Building Guide
-has all the answers.
+On Windows, use `./configure --enable-tarballs-autodownload` to fetch the
+build tools and run `hadrian/build.bat` in place of `hadrian/build`.
 
-Before building GHC you may need to install some other tools and
-libraries.  See, [Setting up your system for building GHC][8].
+See the [GHC Building Guide](https://gitlab.haskell.org/ghc/ghc/-/wikis/building)
+and [HACKING.md](HACKING.md) for more on the compiler and its build system.
 
-*NB.* In particular, you need [GHC][1] installed in order to build GHC,
-because the compiler is itself written in Haskell.  You also need
-[Happy][4], [Alex][5], and [Cabal][9].  For instructions on how
-to port GHC to a new platform, see the [GHC Building Guide][3].
+## Acknowledgements
 
-For building library documentation, you'll need [Haddock][6].  To build
-the compiler documentation, you need [Sphinx](http://www.sphinx-doc.org/)
-and Xelatex (only for PDF output).
-
-**Quick start**: GHC is built using the [Hadrian build system](hadrian/README.md).
-The following gives you a default build:
-
-    $ ./boot
-    $ ./configure
-    $ hadrian/build         # can also say '-jX' for X number of jobs
-
-  On Windows, you need an extra repository containing some build tools.
-  These can be downloaded for you by configure. This only needs to be done once by running:
-
-    $ ./configure --enable-tarballs-autodownload
-
-  Additionally, on Windows, to run Hadrian you should run `hadrian/build.bat`
-  instead of `hadrian/build`.
-
-(NB: **Do you have multiple cores? Be sure to tell that to `hadrian`!** This can
-save you hours of build time depending on your system configuration, and is
-almost always a win regardless of how many cores you have. As a simple rule,
-you should have about N+1 jobs, where `N` is the amount of cores you have.)
-
-The `./boot` step is only necessary if this is a tree checked out
-from git.  For source distributions downloaded from [GHC's web site][1],
-this step has already been performed.
-
-These steps give you the default build, which includes everything
-optimised and built in various ways (eg. profiling libs are built).
-It can take a long time.  To customise the build, see the file `HACKING.md`.
-
-## Nix
-
-If you are looking to use nix to develop on GHC, [check out the wiki for instructions](https://gitlab.haskell.org/ghc/ghc/-/wikis/building/preparation).
-
-Filing bugs and feature requests
-================================
-
-If you've encountered what you believe is a bug in GHC, or you'd like
-to propose a feature request, please let us know! Submit an [issue][10] and we'll be sure to look into it. Remember:
-**Filing a bug is the best way to make sure your issue isn't lost over
-time**, so please feel free.
-
-If you're an active user of GHC, you may also be interested in joining
-the [glasgow-haskell-users][11] mailing list, where developers and
-GHC users discuss various topics and hang out.
-
-Hacking & Developing GHC
-========================
-
-Once you've filed a bug, maybe you'd like to fix it yourself? That
-would be great, and we'd surely love your company! If you're looking
-to hack on GHC, check out the guidelines in the `HACKING.md` file in
-this directory - they'll get you up to speed quickly.
-
-Governance and Acknowledgements
-===============================
-
-GHC is a community project developed by a team of highly-talented
- researchers, individual contributors, and full-time developers. We are indebted to the
-[many people](https://gitlab.haskell.org/ghc/ghc-hq/-/blob/main/team.mkd?plain=0#user-content-the-ghc-team)
-whose work has brought GHC to its current state.
-
-Some larger decisions are made by a smaller group of core contributors,
-as described in our [governance documentation](https://gitlab.haskell.org/ghc/ghc-hq#ghc-governance).
-
-
-[1]:  http://www.haskell.org/ghc/            "www.haskell.org/ghc/"
-[2]:  https://gitlab.haskell.org/ghc/ghc/issues
-        "gitlab.haskell.org/ghc/ghc/issues"
-[3]:  https://gitlab.haskell.org/ghc/ghc/wikis/building
-        "https://gitlab.haskell.org/ghc/ghc/wikis/building"
-[4]:  http://www.haskell.org/happy/          "www.haskell.org/happy/"
-[5]:  http://www.haskell.org/alex/           "www.haskell.org/alex/"
-[6]:  http://www.haskell.org/haddock/        "www.haskell.org/haddock/"
-[7]: https://gitlab.haskell.org/ghc/ghc/wikis/building/getting-the-sources#cloning-from-github
-        "https://gitlab.haskell.org/ghc/ghc/wikis/building/getting-the-sources#cloning-from-github"
-[8]:  https://gitlab.haskell.org/ghc/ghc/wikis/building/preparation
-        "https://gitlab.haskell.org/ghc/ghc/wikis/building/preparation"
-[9]:  http://www.haskell.org/cabal/          "http://www.haskell.org/cabal/"
-[10]: https://gitlab.haskell.org/ghc/ghc/issues
-        "https://gitlab.haskell.org/ghc/ghc/issues"
-[11]: http://www.haskell.org/pipermail/glasgow-haskell-users/
-        "http://www.haskell.org/pipermail/glasgow-haskell-users/"
-[12]: https://gitlab.haskell.org/ghc/ghc/wikis/team-ghc
-        "https://gitlab.haskell.org/ghc/ghc/wikis/team-ghc"
-[13]: https://github.com/ghc-proposals/ghc-proposals
-        "https://github.com/ghc-proposals/ghc-proposals"
+xhc builds on the work of the [GHC team](https://gitlab.haskell.org/ghc/ghc-hq/-/blob/main/team.mkd)
+and the many people who have contributed to GHC over the years. Thank you.
