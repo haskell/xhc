@@ -1,0 +1,5 @@
+:set -XDependentTypes -XNegativeLiterals
+import Data.Proxy
+:type (Proxy :: Proxy (3 :: Int))
+:type (Proxy :: Proxy (-2 :: Int))
+:kind! Maybe (Proxy (7 :: Int))

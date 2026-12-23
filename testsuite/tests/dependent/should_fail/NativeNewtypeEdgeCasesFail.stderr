@@ -1,0 +1,16 @@
+NativeNewtypeEdgeCasesFail.hs:28:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNewtypeEdgeCasesFail.hs:34:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNewtypeEdgeCasesFail.hs:40:12: error: [GHC-83605]
+    The retained argument currently requires a bare variable pattern or a wildcard.
+
+NativeNewtypeEdgeCasesFail.hs:43:14: error: [GHC-83605]
+    The retained argument currently requires a bare variable pattern or a wildcard.
+
+NativeNewtypeEdgeCasesFail.hs:46:17: error: [GHC-83605]
+    The retained argument currently requires a bare variable pattern or a wildcard.

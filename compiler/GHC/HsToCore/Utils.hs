@@ -38,7 +38,7 @@ module GHC.HsToCore.Utils (
         mkSelectorBinds,
 
         selectSimpleMatchVarL, selectMatchVars, selectMatchVar,
-        mkOptTickBox, mkBinaryTickBox, decideBangHood,
+        mkOptTickBox, mkBinaryTickBox, decideBangHood, decideMatchBangHood,
         isTrueLHsExpr,
     ) where
 
@@ -62,12 +62,16 @@ import GHC.Core.Make.Box ( boxTy )
 import GHC.Core.Make.BigTuple
 import GHC.Core.TyCon
 import GHC.Core.DataCon
+import GHC.Types.Var ( setVarTermMode, varTermMode )
+import GHC.Types.Var.Set ( VarSet, elemVarSet )
 import GHC.Core.PatSyn
+import GHC.Core.Predicate (isCoVarType)
 import GHC.Core.Type
 import GHC.Core.Coercion
 import GHC.Core.TyCo.Rep( Scaled(..) )
 import GHC.Core.ConLike
 
+import GHC.Types.Basic (Origin(Generated), GenReason(CodataProducer, DepClauseNewtype))
 import GHC.Types.Id
 import GHC.Types.Id.Info( hasRulesOrInline )
 import GHC.Types.Literal
@@ -93,7 +97,7 @@ import GHC.Builtin.WiredIn.Ids
 
 import Control.Monad    ( zipWithM )
 import Data.List.NonEmpty (NonEmpty(..))
-import Data.Maybe (maybeToList)
+import Data.Maybe (isJust, maybeToList)
 import qualified Data.List.NonEmpty as NEL
 
 {-
@@ -145,11 +149,11 @@ selectMatchVar w pat = go pat
     go (AsPat _ (L _ var) _) = go_leaf var
     go pat                   = new_match_var (hsPatType pat)
 
-    go_leaf var
-      | not (hasRulesOrInline (idInfo var))
-      = return (mkLamBndrFromLetBndr var)
-      | otherwise
-      = new_match_var (idType var)
+    go_leaf var = setVarTermMode (varTermMode var) <$> choose
+      where
+        choose
+          | not (hasRulesOrInline (idInfo var)) = return (mkLamBndrFromLetBndr var)
+          | otherwise = new_match_var (idType var)
 
     new_match_var ty = newSysLocalDs (Scaled w ty)
 
@@ -218,14 +222,14 @@ worthy of a type synonym and a few handy functions.
 
 firstPat :: EquationInfoNE -> Pat GhcTc
 firstPat (EqnMatch { eqn_pat = pat }) = unLoc pat
-firstPat (EqnDone {}) = error "firstPat: no patterns"
+firstPat _ = error "firstPat: expected a match column"
 
 shiftEqns :: Functor f => f EquationInfoNE -> f EquationInfo
 -- Drop the first pattern in each equation
 shiftEqns = fmap shift
   where
     shift (EqnMatch { eqn_rest = rest }) = rest
-    shift eqn@(EqnDone {}) = pprPanic "shiftEqns" (ppr eqn)
+    shift eqn = pprPanic "shiftEqns" (ppr eqn)
 
 combineEqnRhss :: NonEmpty EquationInfo -> DsM (MatchResult CoreExpr)
 combineEqnRhss = pure . foldr1 combineMatchResults . fmap eqnMatchResult
@@ -283,17 +287,59 @@ bindMatchId new (MatchId { matchId = old, matchCo = MRefl }) body
 bindMatchId new mid body
   = Let (NonRec new (matchIdExpr mid)) body
 
--- Used to force variables when desugaring strict binders. It's crucial that the
--- variable is shadowed by the case binder. See Wrinkle 1 in
--- Note [Desugar Strict binds] in GHC.HsToCore.Binds.
---
-seqVar :: Var -> CoreExpr -> CoreExpr
-seqVar var body = mkCaseFromLet var (Var var) body
-    -- mkCaseFromLet: the case binder has the same Name (and hence Unique), type
-    -- and multiplicity as `var`, but not its IdInfo: `var` may have, say, a
-    -- NOINLINE pragma, but a case binder must not; see Note [Core binder IdInfo
-    -- invariants] in GHC.Core, and #27965.  E.g. `res1` in
-    -- GHC.Internal.Control.Monad.ST.Lazy.Imp has a NOINLINE pragma.
+-- | Force a strict binding. See Note [Forcing a runtime index].
+seqVar :: VarSet -> Var -> CoreExpr -> CoreExpr
+seqVar indices var body = mkDefaultCase (Var var) (seqCaseBinder indices var) body
+
+-- | Choose the binder for a case that forces a local variable.
+-- See Note [Forcing a runtime index].
+seqCaseBinder :: VarSet -> Id -> Id
+seqCaseBinder indices var
+  | var `elemVarSet` indices, isManyTy (idMult var)
+  = mkWildValBinder (idMult var) (idType var)
+  | otherwise
+  = mkCaseBndrFromLetBndr var
+    -- mkCaseBndrFromLetBndr: the case binder has the same Name (and hence
+    -- Unique), type and multiplicity as `var`, but not its IdInfo: `var` may
+    -- have, say, a NOINLINE pragma, but a case binder must not; see
+    -- Note [Core binder IdInfo invariants] in GHC.Core, and #27965.
+
+{- Note [Forcing a runtime index]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Consider f :: foreach (n :: Nat) -> Proxy n, with f n = Proxy under Strict.
+The case that forces n returns Proxy n. If its binder shadows n, freshening
+that binder changes the alternative to Proxy @n' while the case result is
+still Proxy n. A captured value can mention n even when the result is Int.
+For example, both arguments in the body f p can depend on n.
+
+Collect the free runtime Ids of the argument and result types once per match
+group. Include the types of pattern-bound variables and constructor evidence.
+Keep the accumulated set in scope for nested matches. When a retained
+constructor binds fields, include their instantiated types. A wildcard field
+can lack a source binder and still need its type in a later cast.
+A strict let group also includes the types of its bindings and result.
+A forcing case uses an unused binder for these indices so that references
+still name the outer Id. Ordinary matches have no such index. This check does not traverse
+nested Core bodies at each strict binder.
+
+Linear variables still need the shadowing case binder. See
+Note [Forcing a linear runtime index].
+-}
+
+{- Note [Forcing a linear runtime index]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The case that forces a linear variable must make the evaluated binder
+available to the body. See Wrinkle 1 in Note [Desugar Strict binds] in
+GHC.HsToCore.Binds. If the variable also occurs in the result type, shadowing
+it changes the type of a retained call in the body. The new binder is not
+in scope in the type of the case. A wildcard binder would leave the body
+using the original linear variable after the case had consumed it.
+
+In matchBangs, reject this combination before emitting the forcing case.
+A force on a separate local binder can still use the original index in
+erased types. Its match variable does not occur in the set of runtime
+indices.
+-}
 
 mkCoLetMatchResult :: HasDebugCallStack => CoreBind -> MatchResult CoreExpr -> MatchResult CoreExpr
 mkCoLetMatchResult bind = fmap (mkCoreLet bind)
@@ -303,8 +349,9 @@ mkCoLetMatchResult bind = fmap (mkCoreLet bind)
 mkViewMatchResult :: HasDebugCallStack => Id -> CoreExpr -> MatchResult CoreExpr -> MatchResult CoreExpr
 mkViewMatchResult var' viewExpr = fmap $ mkCoreLet $ NonRec var' viewExpr
 
-mkEvalMatchResult :: Id -> MatchResult CoreExpr -> MatchResult CoreExpr
-mkEvalMatchResult var = fmap $ \e -> mkCaseFromLet var (Var var) e
+mkEvalMatchResult :: VarSet -> Id -> MatchResult CoreExpr -> MatchResult CoreExpr
+mkEvalMatchResult indices var = fmap $ \e ->
+  mkDefaultCase (Var var) (seqCaseBinder indices var) e
 
 mkGuardedMatchResult :: CoreExpr -> MatchResult CoreExpr -> MatchResult CoreExpr
 mkGuardedMatchResult pred_expr mr = MR_Fallible $ \fail -> do
@@ -363,8 +410,8 @@ mkPatSynCase var ty alt fail = do
     ensure_unstrict cont | needs_void_lam = Lam voidArgId cont
                          | otherwise      = cont
 
-mkDataConCase :: MatchId -> Type -> NonEmpty (CaseAlt DataCon) -> MatchResult CoreExpr
-mkDataConCase var ty alts@(alt1 :| _)
+mkDataConCase :: Bool -> MatchId -> Type -> NonEmpty (CaseAlt DataCon) -> MatchResult CoreExpr
+mkDataConCase check_apartness var ty alts@(alt1 :| _)
     = liftA2 mk_case mk_default mk_alts
     -- The liftA2 combines the failability of all the alternatives and the default
   where
@@ -395,12 +442,20 @@ mkDataConCase var ty alts@(alt1 :| _)
           Nothing -> return (Alt (DataAlt con) args body)
           Just (DCB boxer) -> do
             us <- newUniqueSupply
-            let (rep_ids, binds) = initUs_ us (boxer ty_args args)
-            let rep_ids' = map (scaleVarBy (matchIdMult var)) rep_ids
+            let (real_args, proofs)
+                  | isNativeIndexedDataAlt con args = splitAt (length args - 1) args
+                  | dataConInStrictRetainedRecord con
+                  , let n_witnesses = count isJust (dataConRepArgBinders con)
+                  , n_witnesses > 0
+                  , length args == dataConSourceArity con + n_witnesses
+                  = splitAt (dataConSourceArity con) args
+                  | otherwise = (args, [])
+                (rep_ids, binds) = initUs_ us (boxer ty_args real_args)
+                rep_ids' = map (scaleVarBy (matchIdMult var)) rep_ids
               -- Upholds the invariant that the binders of a case expression
               -- must be scaled by the case multiplicity. See Note [Case
               -- expression invariants] in CoreSyn.
-            return (Alt (DataAlt con) rep_ids' (mkLets binds body))
+            return (Alt (DataAlt con) (rep_ids' ++ proofs) (mkLets binds body))
 
     mk_default :: MatchResult (Maybe CoreAlt)
     mk_default
@@ -410,7 +465,33 @@ mkDataConCase var ty alts@(alt1 :| _)
     mentioned_constructors = mkUniqSet $ map alt_pat sorted_alts
     un_mentioned_constructors
         = mkUniqSet data_cons `minusUniqSet` mentioned_constructors
-    exhaustive_case = isEmptyUniqSet un_mentioned_constructors
+    exhaustive_case = isEmptyUniqSet un_mentioned_constructors || nominally_complete
+
+    nominally_complete
+      | check_apartness
+      , Just (scrut_tc, args) <- splitTyConApp_maybe var_ty
+      , scrut_tc == tycon, tyConArity tycon == length args
+      , isVanillaAlgTyCon tycon, isBoxedDataTyCon tycon
+      , not (isCoinductiveTyCon tycon)
+      , all (null . dataConRepArgBinders) data_cons
+      = all (dataConCannotMatch args) (nonDetEltsUniqSet un_mentioned_constructors)
+      | otherwise = False
+
+{- Note [Nominal coverage for logical cases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The logical declaration checker checks the original Core before the
+simplifier removes inaccessible alternatives. An omitted constructor of a
+GADT can introduce a failure alternative even when its index cannot match.
+Use the same nominal apartness test as the indexed result checker for the
+omitted constructors of the scrutinee's datatype. Use only its actual type.
+An abstract representation or a retained constructor telescope does not
+provide the flat constructor information used here.
+
+Enable this test for a single group in the last column with LogicalTypes. A
+separate group can contain a written fallback. The separate retained row
+path keeps its existing failure handling. Keep the scrutinee case and the
+fallibility of each mentioned alternative, including its guards.
+-}
 
 {-
 ************************************************************************
@@ -918,7 +999,7 @@ mkFailurePair :: CoreExpr       -- Result type of the whole case expression
                       CoreExpr) -- Fail variable applied to (# #)
 -- See Note [Failure thunks and CPR]
 mkFailurePair expr
-  = do { fail_fun_var <- newFailLocalMDs (unboxedUnitTy `mkVisFunTyMany` ty)
+  = do { fail_fun_var <- newFailLocalMDs (unboxedUnitTy `mkVisFunTyManyU` ty)
        ; fail_fun_arg <- newSysLocalMDs unboxedUnitTy
        ; let real_arg = setOneShotLambda fail_fun_arg
        ; return (NonRec fail_fun_var (Lam real_arg expr),
@@ -1048,6 +1129,15 @@ Specifically:
    !pat    => !pat   -- always
    pat     => !pat   -- when -XStrict
    pat     => pat    -- otherwise
+
+Retained pattern matching can generate patterns for primitive equality
+evidence. Coercions have no runtime value to force. Skip the implicit bang
+on these patterns. Boxed equality proofs still have runtime values.
+
+Clause lowering can turn a nested newtype pattern into a separate case.
+Strict adds no bang at that source depth. Use the same rule for Core
+and the pattern-match checker. See Note [Strict and nested newtype patterns]
+in GHC.Tc.Gen.Match.
 -}
 
 
@@ -1067,8 +1157,26 @@ decideBangHood dflags lpat
       = case p of
            ParPat x p -> L l (ParPat x (go p))
            LazyPat _ lp' -> lp'
+           -- Preserve laziness when 'bindRetainedWildcard' wraps a generated
+           -- retained binder outside a source 'LazyPat'.
+           AsPat x v@(L lv _) inner
+             | isGeneratedSrcSpan (locA lv)
+             , Just lp' <- peel_lazy inner
+             -> L l (AsPat x v lp')
            BangPat _ _   -> lp
-           _             -> wrapGenSpan' (locA l) (BangPat noExtField lp)
+           _ | isCoVarType (hsPatType p) -> lp
+             | otherwise -> wrapGenSpan' (locA l) (BangPat noExtField lp)
+
+    peel_lazy (L _ (ParPat _ inner))  = peel_lazy inner
+    peel_lazy (L _ (LazyPat _ inner)) = Just inner
+    peel_lazy _                       = Nothing
+
+-- | Apply Strict to a match at its source pattern depth.
+decideMatchBangHood :: Origin -> DynFlags -> LPat GhcTc -> LPat GhcTc
+decideMatchBangHood (Generated DepClauseNewtype _) _ = id
+-- See Note [Lowering codata observations] in GHC.Rename.Codata.
+decideMatchBangHood (Generated CodataProducer _) _ = id
+decideMatchBangHood _ dflags = decideBangHood dflags
 
 isTrueLHsExpr :: LHsExpr GhcTc -> Maybe (CoreExpr -> DsM CoreExpr)
 

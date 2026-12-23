@@ -1,0 +1,19 @@
+PASS both quantified claim endpoints lint
+PASS neutral claim binds a logical index and remains nonconvertible
+PASS ordinary family reducer stays stuck on open Plus k Zero
+PASS zero
+PASS one
+PASS two
+PASS two families at two
+PASS finite raw InstCo and both nominal Proxy projections lint
+REJECT programmatic step binder | left step: expected specified logical Nat binders
+REJECT representational step | left step: expected nominal coercion
+REJECT step from a different family | left step: unsupported coercion or unlisted family axiom
+REJECT wrong step endpoints | left step: step has the wrong endpoints
+REJECT different bases | base reductions end at different Nat terms
+PASS smart instantiation and re-abstraction preserve the step under a fresh Unique
+PASS same spelling and distinct unique lint under the outer binder
+REJECT escaped predecessor | left step: free variable in certificate
+REJECT programmatic argument | induction needs a closed finite Nat
+REJECT open logical argument | induction needs a closed finite Nat
+REJECT wrong Nat schema | expected one zero constructor and one unary recursive constructor

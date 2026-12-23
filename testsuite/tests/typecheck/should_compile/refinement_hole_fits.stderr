@@ -4,8 +4,8 @@ refinement_hole_fits.hs:4:5: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Relevant bindings include
         f :: [Integer] -> Integer (bound at refinement_hole_fits.hs:4:1)
       Valid hole fits include
-        g :: [Integer] -> Integer (bound at refinement_hole_fits.hs:7:1)
         f :: [Integer] -> Integer (bound at refinement_hole_fits.hs:4:1)
+        g :: [Integer] -> Integer (bound at refinement_hole_fits.hs:7:1)
         head :: forall a. GHC.Internal.Stack.Types.HasCallStack => [a] -> a
           with head @Integer
           (imported from ‘Prelude’
@@ -265,6 +265,7 @@ refinement_hole_fits.hs:10:7: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)
         a :: a (bound at refinement_hole_fits.hs:10:3)
       Valid refinement hole fits include
         j (_ :: a)
-          where j :: a -> a
+          where j :: forall a. a -> a
+          with j @a
           (bound at refinement_hole_fits.hs:10:1)
 

@@ -1,0 +1,9 @@
+NativeOpenZipRowsPatternFail.hs:10:1: error: [GHC-53633] [-Woverlapping-patterns (in -Wdefault), Werror=overlapping-patterns]
+    Pattern match is redundant
+    In an equation for ‘shadowed’: shadowed [] [] = ...
+
+NativeOpenZipRowsPatternFail.hs:18:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘missingPair’:
+        Patterns of type ‘Phase’, ‘Bool’ not matched: Last True
+

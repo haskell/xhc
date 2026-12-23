@@ -1,0 +1,22 @@
+GadtFixedIndexTeleFail.hs:11:12: error: [GHC-83865]
+    • Couldn't match type: mkG Z x
+                     with: MkG Z x
+      Expected: mkG Z x :~: MkG Z x
+        Actual: MkG Z x :~: MkG Z x
+    • In the expression: Refl
+      In an equation for ‘teleFail’: teleFail = Refl
+    • Relevant bindings include
+        teleFail :: mkG Z x :~: MkG Z x
+          (bound at GadtFixedIndexTeleFail.hs:11:1)
+
+GadtFixedIndexTeleFail.hs:14:13: error: [GHC-83865]
+    • Couldn't match type: mkG2 Z x
+                     with: MkG2 Z x
+      Expected: mkG2 Z x :~: MkG2 Z x
+        Actual: MkG2 Z x :~: MkG2 Z x
+    • In the expression: Refl
+      In an equation for ‘teleFail2’: teleFail2 = Refl
+    • Relevant bindings include
+        teleFail2 :: mkG2 Z x :~: MkG2 Z x
+          (bound at GadtFixedIndexTeleFail.hs:14:1)
+

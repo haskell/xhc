@@ -1,0 +1,6 @@
+NativeClosedLazyParcelKind.hs:7:26: error: [GHC-83865]
+    • Expected kind ‘Char’, but ‘P.make 7’ has kind ‘P.Parcel’
+    • In the first argument of ‘C.isSpace’, namely ‘(P.make 7)’
+      In the first argument of ‘Proxy’, namely ‘(C.isSpace (P.make 7))’
+      In the type signature: bad :: Proxy (C.isSpace (P.make 7))
+

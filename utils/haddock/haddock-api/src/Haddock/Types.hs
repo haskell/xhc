@@ -63,8 +63,9 @@ import GHC.Hs.Decls.Overlap (OverlapMode)
 import GHC.Types.ForeignCall (CType)
 import GHC.Types.Name (stableNameCmp)
 import GHC.Types.Name.Occurrence
+import GHC.Types.SourceText (SourceText)
 import GHC.Types.SrcLoc (srcSpanToRealSrcSpan)
-import GHC.Types.Var (Specificity)
+import GHC.Types.Var (ExistsTyFlag, Specificity)
 import GHC.Utils.Outputable hiding ((<>))
 
 import Documentation.Haddock.Types
@@ -848,7 +849,26 @@ type XRecCond a =
   , MapXRec a
   , UnXRec a
   , WrapXRec a (HsType a)
+  , MapHsExists a
   )
+
+-- | Traverse an erased existential while inserting parentheses.
+class MapHsExists a where
+  mapHsExists
+    :: (LHsTyVarBndr Specificity a -> LHsTyVarBndr Specificity a)
+    -> (LHsType a -> LHsType a)
+    -> HsType a
+    -> Maybe (HsType a)
+
+instance MapHsExists GhcRn where
+  mapHsExists mapBinder mapBody (XHsType (HsTypeExistsRn flag binder body)) =
+    Just (XHsType (HsTypeExistsRn flag (mapBinder binder) (mapBody body)))
+  mapHsExists _ _ _ = Nothing
+
+instance MapHsExists DocNameI where
+  mapHsExists mapBinder mapBody (XHsType (HsErasedExists flag binder body)) =
+    Just (XHsType (HsErasedExists flag (mapBinder binder) (mapBody body)))
+  mapHsExists _ _ _ = Nothing
 
 type instance XValArg DocNameI = NoExtField
 type instance XTypeArg DocNameI = NoExtField
@@ -865,6 +885,8 @@ type instance XHsStandardArr DocNameI = NoExtField
 type instance XHsLinearArr DocNameI = NoExtField
 
 type instance XForAllTy DocNameI = EpAnn NoEpAnns
+type instance XForEachTy DocNameI =
+  (EpToken "foreach", Either TokRarrow (EpToken "."), [(Bool, [LHsModifier DocNameI])])
 type instance XQualTy DocNameI = EpAnn NoEpAnns
 type instance XTyVar DocNameI = EpAnn NoEpAnns
 type instance XStarTy DocNameI = EpAnn NoEpAnns
@@ -894,12 +916,32 @@ data HsTypeDocNameIExt
 
   | HsRecTy     [LHsConDeclRecField DocNameI]
 
+  | HsCheckedTypeCase (LHsType DocNameI) [(LHsType DocNameI, LHsType DocNameI)]
+
+  | HsErasedExists ExistsTyFlag (LHsTyVarBndr Specificity DocNameI) (LHsType DocNameI)
+
   | HsRedacted  (HsType DocNameI) -- ^ contains the kind of the redacted type
 
-type instance XHsNatural DocNameI = NoExtField
-type instance XHsString DocNameI = NoExtField
-type instance XHsChar DocNameI = NoExtField
-type instance XXLit DocNameI = DataConCantHappen
+type instance XHsNatural    DocNameI = NoExtField
+type instance XHsString     DocNameI = NoExtField
+type instance XHsStringPrim DocNameI = NoExtField
+type instance XHsChar       DocNameI = NoExtField
+type instance XHsCharPrim   DocNameI = NoExtField
+type instance XHsDouble     DocNameI = NoExtField
+type instance XHsInt        DocNameI = NoExtField
+type instance XHsIntPrim    DocNameI = NoExtField
+type instance XHsWordPrim   DocNameI = NoExtField
+type instance XHsInt8Prim   DocNameI = NoExtField
+type instance XHsInt16Prim  DocNameI = NoExtField
+type instance XHsInt32Prim  DocNameI = NoExtField
+type instance XHsInt64Prim  DocNameI = NoExtField
+type instance XHsWord8Prim  DocNameI = NoExtField
+type instance XHsWord16Prim DocNameI = NoExtField
+type instance XHsWord32Prim DocNameI = NoExtField
+type instance XHsWord64Prim DocNameI = NoExtField
+type instance XHsFloatPrim  DocNameI = NoExtField
+type instance XHsDoublePrim DocNameI = NoExtField
+type instance XXLit         DocNameI = DataConCantHappen
 
 type instance XHsForAllVis DocNameI = NoExtField
 type instance XHsForAllInvis DocNameI = NoExtField
@@ -931,7 +973,7 @@ type instance XXNamespaceSpecifier DocNameI = DataConCantHappen
 type instance XFixitySig DocNameI = NoExtField
 type instance XFixSig DocNameI = NoExtField
 type instance XPatSynSig DocNameI = NoExtField
-type instance XClassOpSig DocNameI = NoExtField
+type instance XClassOpSig DocNameI = Maybe [(Bool, DocName)]
 type instance XTypeSig DocNameI = NoExtField
 type instance XMinimalSig DocNameI = NoExtField
 
@@ -999,10 +1041,12 @@ type instance XSynDecl DocNameI = NoExtField
 type instance XFamDecl DocNameI = NoExtField
 type instance XOverlapMode DocNameI = NoExtField
 type instance XIntegralLit DocNameI = NoExtField
+type instance XFractionalLit DocNameI = SourceText
 type instance XXHsDataDefn DocNameI = DataConCantHappen
 type instance XXFamilyDecl DocNameI = DataConCantHappen
 type instance XXOverlapMode DocNameI = DataConCantHappen
 type instance XXIntegralLit DocNameI = DataConCantHappen
+type instance XXFractionalLit DocNameI = DataConCantHappen
 type instance XXTyClDecl DocNameI = DataConCantHappen
 
 type instance XHsWC DocNameI _ = NoExtField

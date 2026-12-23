@@ -1,0 +1,9 @@
+NativeTotalityRuleFail.hs:11:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘f’ could not be verified as total: calls ‘g’, which is not total (a rewrite rule can replace its calls) at 12:14.
+
+NativeTotalityRuleFail.hs:16:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘g’ could not be verified as total: a rewrite rule can replace its calls.
+
+NativeTotalityRuleFail.hs:23:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘add’ could not be verified as total: a rewrite rule can replace its calls.
+

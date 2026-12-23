@@ -20,7 +20,7 @@ module GHC.HsToCore.Monad (
         newUnique,
         UniqSupply, newUniqueSupply,
         getGhcModeDs, dsGetFamInstEnvs, dsGetGlobalRdrEnv,
-        getCCIndexDsM,
+        getCCIndexDsM, withRuntimeIndexTypes, getRuntimeIndices,
 
         -- Looking up in the environment
         dsLookupGlobal, dsLookupGlobalId, dsLookupTyCon,
@@ -36,6 +36,8 @@ module GHC.HsToCore.Monad (
 
         -- Getting and setting pattern match oracle states
         getPmNablas, updPmNablas,
+        dsAssumeTotalArgs, getDsTotalVars, addDsTotalVars,
+        dsTotalityIncompleteRef, withTotalityIncompleteRef,
 
         -- Tracking evidence variable coherence
         addUnspecables, getUnspecables, zapUnspecables,
@@ -50,7 +52,7 @@ module GHC.HsToCore.Monad (
         -- Data types
         DsMatchContext(..),
         EquationInfo(..), EquationInfoNE, prependPats, mkEqnInfo, eqnMatchResult,
-        MatchId(..), mkMatchId, castMatchId,
+        MatchId(..), mkMatchId, castMatchId, cloneMatchId,
         matchIdExpr, matchIdType, matchIdMult, matchIdScaledType,
         MatchResult (..), runMatchResult, DsWrapper, idDsWrapper,
 
@@ -73,9 +75,10 @@ import GHC.HsToCore.Errors.Types
 import GHC.HsToCore.Pmc.Solver.Types (initNablas)
 
 import GHC.Core.FamInstEnv
+import GHC.Tc.Reuse.State (countedFamInsts)
 import GHC.Core
 import GHC.Core.Coercion ( MCoercionR, MCoercion(..), coercionRKind, mkTransMCo )
-import GHC.Core.Make  ( unitExpr )
+import GHC.Core.Make  ( mkCoreLets, unitExpr )
 import GHC.Core.Utils ( exprType )
 import GHC.Core.DataCon
 import GHC.Core.ConLike
@@ -85,6 +88,7 @@ import GHC.Core.Multiplicity
 
 import GHC.IfaceToCore
 import GHC.Iface.Load
+import qualified GHC.LanguageExtensions as LangExt
 
 import GHC.Tc.Utils.Monad
 
@@ -102,8 +106,8 @@ import GHC.Unit.Module.ModGuts
 import GHC.Types.Name.Reader
 import GHC.Types.SourceFile
 import GHC.Types.Id
-import GHC.Types.Var (EvVar)
-import GHC.Types.Var.Set( VarSet, emptyVarSet, extendVarSetList )
+import GHC.Types.Var (EvVar, isNonCoVarId)
+import GHC.Types.Var.Set( VarSet, emptyVarSet, extendVarSetList, filterVarSet, unionVarSet )
 import GHC.Types.SrcLoc
 import GHC.Types.TypeEnv
 import GHC.Types.Unique.Supply
@@ -128,6 +132,7 @@ import qualified GHC.Data.Strict as Strict
 import GHC.Data.Maybe
 import GHC.Data.OrdList
 
+import Data.Bifunctor (first)
 import Data.IORef
 
 import GHC.IO.Unsafe (unsafeInterleaveIO)
@@ -166,9 +171,13 @@ data EquationInfo
             (MatchResult CoreExpr)
             -- ^ What to do after match
 
+  | EqnScope [CoreBind] EquationInfo
+    -- ^ Evidence in scope after the preceding patterns.
+    -- See Note [Trailing constructor evidence] in GHC.HsToCore.Match.Constructor.
+
 type EquationInfoNE = EquationInfo
 -- An EquationInfo which has at least one pattern
---   i.e. it's an EqnMatch, not EqnDone
+--   The head is an EqnMatch after removing any EqnScope nodes.
 
 prependPats :: [LPat GhcTc] -> EquationInfo -> EquationInfo
 prependPats [] eqn = eqn
@@ -179,11 +188,13 @@ mkEqnInfo pats = prependPats pats . EqnDone
 
 eqnMatchResult :: EquationInfo -> MatchResult CoreExpr
 eqnMatchResult (EqnDone rhs) = rhs
+eqnMatchResult (EqnScope binds rest) = mkCoreLets binds <$> eqnMatchResult rest
 eqnMatchResult (EqnMatch { eqn_rest = eq }) = eqnMatchResult eq
 
 instance Outputable EquationInfo where
     ppr = ppr . allEqnPats where
       allEqnPats (EqnDone {}) = []
+      allEqnPats (EqnScope _ rest) = allEqnPats rest
       allEqnPats (EqnMatch { eqn_pat = pat, eqn_rest = eq }) = unLoc pat : allEqnPats eq
 
 type DsWrapper = CoreExpr -> CoreExpr
@@ -240,6 +251,8 @@ data MatchId
       { matchId :: Id
         -- ^ The match variable.
       , matchCo :: MCoercionR
+      , matchInLinearPackage :: Bool
+        -- ^ Separate retained cases here can recapture a linear field.
       }
 
 instance Outputable MatchId where
@@ -247,22 +260,26 @@ instance Outputable MatchId where
 
 -- | Create a 'MatchId' from a match variable.
 mkMatchId :: Id -> MatchId
-mkMatchId v = MatchId { matchId = v, matchCo = MRefl }
+mkMatchId v = MatchId { matchId = v, matchCo = MRefl, matchInLinearPackage = False }
+
+-- | Use a new scrutinee with the same package matching context.
+cloneMatchId :: MatchId -> Id -> MatchId
+cloneMatchId mid v = (mkMatchId v) { matchInLinearPackage = matchInLinearPackage mid }
 
 -- | Cast a 'MatchId'.
 castMatchId :: MatchId -> MCoercionR -> MatchId
-castMatchId (MatchId v mco) mco' = MatchId v (mco `mkTransMCo` mco')
+castMatchId mid mco = mid { matchCo = matchCo mid `mkTransMCo` mco }
 
 -- | Compute the scrutinee expression corresponding to a 'MatchId': the casted
 -- match varible.
 matchIdExpr :: MatchId -> CoreExpr
-matchIdExpr (MatchId v MRefl)    = Var v
-matchIdExpr (MatchId v (MCo co)) = Var v `Cast` co
+matchIdExpr MatchId{ matchId = v, matchCo = MRefl }    = Var v
+matchIdExpr MatchId{ matchId = v, matchCo = MCo co } = Var v `Cast` co
 
 -- | The type of the scrutinee expression ('matchIdExpr').
 matchIdType :: MatchId -> Type
-matchIdType (MatchId v MRefl)    = idType v
-matchIdType (MatchId _ (MCo co)) = coercionRKind co
+matchIdType MatchId{ matchId = v, matchCo = MRefl }    = idType v
+matchIdType MatchId{ matchCo = MCo co } = coercionRKind co
 
 -- | The multiplicity at which this column of the pattern match was typechecked.
 matchIdMult :: MatchId -> Mult
@@ -408,17 +425,23 @@ mkDsEnvsFromTcGbl hsc_env msg_var tcg_env
            traverse (lookupCompleteMatch type_env hsc_env) =<<
              localAndImportedCompleteMatches tcg_comp_env eps
        ; tcm_plugins <- liftIO $ readIORef (tcg_plugins tcg_env)
+       ; has_dep_imports <- liftIO $ readIORef (tcg_has_dep_imports tcg_env)
+       ; solver_gbl_var <- liftIO $ newIORef Nothing
 
        -- Pass the running 'TcM' plugins to the desugarer, so that the pattern-match
        -- checker can invoke the typechecker without having to re-initialise them.
        --
        -- See Note [Stop TcM plugins after desugaring] in GHC.Driver.Main.
        ; let tcm_plugin_env = tcMPluginsRunActions $ runningTcMPlugins tcm_plugins
-       ; return $ mkDsEnvs unit_env this_mod rdr_env type_env fam_inst_env
+             has_dep = xopt LangExt.DependentTypes (hsc_dflags hsc_env) || has_dep_imports
+       ; return $ first (\gbl -> gbl { ds_reuse = tcg_reuse tcg_env }) $
+                  mkDsEnvs unit_env this_mod rdr_env type_env fam_inst_env
                            tcm_plugin_env ptc msg_var cc_st_var statics_var
                            next_wrapper_num_var
                            (tcg_known_key_maps tcg_env) -- Re-use known-entity maps loaded by typechecker
                            ds_complete_matches
+                           has_dep
+                           solver_gbl_var
        }
 
 -- | We have in hand the `CompleteMatches` for the module, but when
@@ -468,6 +491,7 @@ initDsWithModGuts hsc_env (ModGuts { mg_module = this_mod, mg_binds = binds
        ; msg_var          <- newIORef emptyMessages
        ; statics_var      <- newIORef nilOL
        ; known_key_maps_var <- newIORef Nothing
+       ; solver_gbl_var     <- newIORef Nothing
        ; eps <- liftIO $ hscEPS hsc_env
        ; let unit_env = hsc_unit_env hsc_env
              type_env = typeEnvFromEntities ids tycons patsyns fam_insts
@@ -483,7 +507,7 @@ initDsWithModGuts hsc_env (ModGuts { mg_module = this_mod, mg_binds = binds
                              fam_inst_env tcm_plugins ptc
                              msg_var cc_st_var statics_var
                              next_wrapper_num known_key_maps_var
-                             ds_complete_matches
+                             ds_complete_matches True solver_gbl_var
        ; runDs hsc_env envs thing_inside
        }
 
@@ -506,33 +530,45 @@ initTcDsForSolver thing_inside
          --
          --  - ds_fam_inst_env tells it how to reduce type families,
          --  - ds_gbl_rdr_env  tells it which newtypes it can unwrap.
-       ; let DsGblEnv { ds_mod          = mod
-                      , ds_type_env     = type_env
-                      , ds_fam_inst_env = fam_inst_env
-                      , ds_gbl_rdr_env  = rdr_env
-                      , ds_tcm_plugins  = tcm_plugins
+       ; let DsGblEnv { ds_mod            = mod
+                      , ds_type_env       = type_env
+                      , ds_fam_inst_env   = fam_inst_env
+                      , ds_reuse          = reuse_state
+                      , ds_gbl_rdr_env    = rdr_env
+                      , ds_tcm_plugins    = tcm_plugins
+                      , ds_solver_gbl_env = solver_gbl_ref
                       } = gbl
              DsLclEnv { dsl_loc = loc } = lcl
 
-       ; let
-           -- We specifically stored TcM plugins in the DsGblEnv so that we
-           -- can invoke the typechecker without having to re-initialise them.
-           running_tcm_plugins =
-             TcMPluginsRunning $
-               RunningTcMPlugins
-                 tcm_plugins
-                 emptyTcMPluginsPostTc
-                 emptyTcMPluginsShutdown
+       ; mb_cached <- liftIO $ readIORef solver_gbl_ref
+       ; tc_gbl <- case mb_cached of
+           Just cached -> pure cached
+           Nothing -> liftIO $ do
+             -- We specifically stored TcM plugins in the DsGblEnv so that we
+             -- can invoke the typechecker without having to re-initialise them.
+             let running_tcm_plugins =
+                   TcMPluginsRunning $
+                     RunningTcMPlugins
+                       tcm_plugins
+                       emptyTcMPluginsPostTc
+                       emptyTcMPluginsShutdown
+             tcm_plugins_ref <- newIORef running_tcm_plugins
+             tc_gbl0 <- initTcGblEnv hsc_env HsSrcFile False mod loc
+             -- See Note [Source uses in discarded solver runs] in GHC.Tc.Gen.SourceTable.
+             modifyIORef' (tcg_source_check tc_gbl0) (\s -> s { scs_discarded = True })
+             let tc_gbl1 = tc_gbl0
+                   { tcg_fam_inst_env   = fam_inst_env
+                   , tcg_reuse          = reuse_state
+                   , tcg_rdr_env        = rdr_env
+                   , tcg_type_env       = type_env
+                   , tcg_plugins        = tcm_plugins_ref
+                     -- Re-use known-entity maps
+                   , tcg_known_key_maps = ds_known_key_maps gbl
+                   }
+             writeIORef solver_gbl_ref (Just tc_gbl1)
+             pure tc_gbl1
 
-       ; tcm_plugins_ref <- liftIO $ newIORef running_tcm_plugins
-       ; (msgs, mb_ret) <- liftIO $ initTc UseRunningTcMPlugins hsc_env HsSrcFile False mod loc $
-         updGblEnv (\tc_gbl -> tc_gbl { tcg_fam_inst_env = fam_inst_env
-                                      , tcg_rdr_env      = rdr_env
-                                      , tcg_type_env     = type_env
-                                      , tcg_plugins      = tcm_plugins_ref
-                                        -- Re-use known-entity maps
-                                      , tcg_known_key_maps = ds_known_key_maps gbl }) $
-         thing_inside
+       ; (msgs, mb_ret) <- liftIO $ initTcWithGbl hsc_env tc_gbl loc thing_inside
        ; case mb_ret of
            Just ret -> pure ret
            Nothing  -> panicMessage "initTcDsForSolver" (getErrorMessages msgs) }
@@ -545,12 +581,16 @@ mkDsEnvs :: UnitEnv -> Module -> GlobalRdrEnv -> TypeEnv -> FamInstEnv
          -> IORef (ModuleEnv Int)
          -> IORef (Maybe KnownKeyNameMaps)
          -> DsCompleteMatches
+         -> Bool
+         -> IORef (Maybe TcGblEnv)
          -> (DsGblEnv, DsLclEnv)
 mkDsEnvs unit_env mod rdr_env type_env fam_inst_env tcm_plugins ptc msg_var
          cc_st_var statics_var next_wrapper_num known_key_maps_var
-         complete_matches
-  = let if_genv = IfGblEnv { if_doc       = text "mkDsEnvs"
-                           , if_rec_types = KnotVars [mod] knot_var_fun }
+         complete_matches has_dep_constructs solver_gbl_var
+  = let if_genv = IfGblEnv { if_doc                 = text "mkDsEnvs"
+                           , if_rec_types           = KnotVars [mod] knot_var_fun
+                           , if_has_dep_imports     = Nothing
+                           , if_has_logical_imports = Nothing }
                   -- Failing tests here are `ghci` and `T11985` if you get this wrong.
                   -- This is very very "at a distance" because the reason for this check
                   -- is that the type_env in interactive mode is the smushed together
@@ -568,6 +608,7 @@ mkDsEnvs unit_env mod rdr_env type_env fam_inst_env tcm_plugins ptc msg_var
 
         gbl_env = DsGblEnv { ds_mod          = mod
                            , ds_fam_inst_env = fam_inst_env
+                           , ds_reuse        = Nothing  -- 'mkDsEnvsFromTcGbl' sets it
                            , ds_type_env     = type_env
                            , ds_gbl_rdr_env  = rdr_env
                            , ds_tcm_plugins = tcm_plugins
@@ -579,12 +620,18 @@ mkDsEnvs unit_env mod rdr_env type_env fam_inst_env tcm_plugins ptc msg_var
                            , ds_static_binds = statics_var
                            , ds_next_wrapper_num = next_wrapper_num
                            , ds_known_key_maps = known_key_maps_var
+                           , ds_has_dep_constructs = has_dep_constructs
+                           , ds_solver_gbl_env = solver_gbl_var
+                           , ds_assume_total_args = False
+                           , ds_totality_incomplete = Nothing
                            }
         lcl_env = DsLclEnv { dsl_meta        = emptyNameEnv
                            , dsl_loc         = real_span
                            , dsl_nablas      = Ldi initNablas
+                           , dsl_runtime_indices = emptyVarSet
                            , dsl_unspecables = Just emptyVarSet
                            , dsl_in_generated_code = False
+                           , dsl_total_vars  = []
                            }
     in (gbl_env, lcl_env)
 
@@ -651,6 +698,18 @@ the @SrcSpan@ being carried around.
 getGhcModeDs :: DsM GhcMode
 getGhcModeDs =  getDynFlags >>= return . ghcMode
 
+-- | Add the runtime identities mentioned in the types of this scope.
+-- See Note [Forcing a runtime index] in GHC.HsToCore.Utils.
+withRuntimeIndexTypes :: [Type] -> DsM a -> DsM a
+withRuntimeIndexTypes tys = updLclEnv $ \env ->
+  env { dsl_runtime_indices = dsl_runtime_indices env `unionVarSet` indices }
+  where
+    indices = filterVarSet isNonCoVarId (tyCoVarsOfTypes tys)
+
+-- | Read the runtime identities to keep in scope when forcing a variable.
+getRuntimeIndices :: DsM VarSet
+getRuntimeIndices = dsl_runtime_indices <$> getLclEnv
+
 -- | Get the current pattern match oracle state. See 'dsl_nablas'.
 getPmNablas :: DsM LdiNablas
 getPmNablas = do { env <- getLclEnv; return (dsl_nablas env) }
@@ -659,6 +718,32 @@ getPmNablas = do { env <- getLclEnv; return (dsl_nablas env) }
 -- See 'dsl_nablas'.
 updPmNablas :: LdiNablas -> DsM a -> DsM a
 updPmNablas nablas = updLclEnv (\env -> env { dsl_nablas = nablas })
+
+-- | Whether the current desugaring pass assumes total (non-bottom) arguments
+-- for coverage checking.
+dsAssumeTotalArgs :: DsM Bool
+dsAssumeTotalArgs = ds_assume_total_args <$> getGblEnv
+
+-- | Return the in-scope function and lambda parameter Ids assumed non-bottom
+-- under 'ds_assume_total_args'.
+getDsTotalVars :: DsM [Id]
+getDsTotalVars = dsl_total_vars <$> getLclEnv
+
+-- | Extend the in-scope total-argument Ids within the given action.
+addDsTotalVars :: [Id] -> DsM a -> DsM a
+addDsTotalVars [] action = action
+addDsTotalVars vs action =
+  updLclEnv (\env -> env { dsl_total_vars = vs ++ dsl_total_vars env }) action
+
+-- | Return the totality-incompleteness flag when the shared desugar pass is
+-- tracking coverage of @SkipPmc@ matches.
+dsTotalityIncompleteRef :: DsM (Maybe (IORef Bool))
+dsTotalityIncompleteRef = ds_totality_incomplete <$> getGblEnv
+
+-- | Run an action with the given shared-totality incompleteness reference.
+withTotalityIncompleteRef :: Maybe (IORef Bool) -> DsM a -> DsM a
+withTotalityIncompleteRef mb_ref =
+  updGblEnv (\env -> env { ds_totality_incomplete = mb_ref })
 
 addUnspecables :: [EvVar] -> DsM a -> DsM a
 addUnspecables new_unspecables
@@ -708,7 +793,16 @@ diagnosticDs dsMessage
        ; loc <- getSrcSpanDs
        ; !diag_opts <- initDiagOpts <$> getDynFlags
        ; let msg = mkMsgEnvelope diag_opts loc (ds_name_ppr_ctx env) dsMessage
-       ; updMutVar (ds_msgs env) (\ msgs -> msg `addMessage` msgs) }
+       ; updMutVar (ds_msgs env) (\ msgs -> msg `addMessage` msgs)
+       ; case ds_totality_incomplete env of
+           Just tot_ref | is_totality_incomplete_msg dsMessage ->
+             writeTcRef tot_ref True
+           _ -> pure () }
+  where
+    is_totality_incomplete_msg DsNonExhaustivePatterns {}    = True
+    is_totality_incomplete_msg DsIncompleteRecordSelector {} = True
+    is_totality_incomplete_msg DsMaxPmCheckModelsReached {}  = True
+    is_totality_incomplete_msg _                             = False
 
 -- | Issue an error, but return the expression for (), so that we can continue
 -- reporting errors.
@@ -850,7 +944,9 @@ dsGetFamInstEnvs :: DsM FamInstEnvs
 -- and the home-pkg inst env (includes module being compiled)
 dsGetFamInstEnvs
   = do { eps <- getEps; env <- getGblEnv
-       ; return (eps_fam_inst_env eps, ds_fam_inst_env env) }
+         -- See Note [Family instances that count for a reused definition] in GHC.Tc.Reuse.State.
+       ; pkg_env <- liftIO $ countedFamInsts (ds_reuse env) (eps_fam_inst_env eps)
+       ; return (pkg_env, ds_fam_inst_env env) }
 
 dsGetMetaEnv :: DsM (NameEnv DsMetaVal)
 dsGetMetaEnv = do { env <- getLclEnv; return (dsl_meta env) }

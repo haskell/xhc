@@ -16,7 +16,7 @@
 --
 -- https://gitlab.haskell.org/ghc/ghc/wikis/commentary/compiler/type-checker
 module GHC.Tc.Module (
-        tcRnStmt, tcRnExpr, TcRnExprMode(..),
+        tcRnStmt, tcRnStmtWithAliases, tcRnExpr, TcRnExprMode(..),
         tcRnType, tcRnTypeSkolemising,
         tcRnImportDecls,
         tcRnLookupRdrName,
@@ -65,6 +65,9 @@ import GHC.Tc.Zonk.Type
 import GHC.Tc.Gen.Expr
 import GHC.Tc.Utils.Monad
 import GHC.Tc.Gen.Export
+import GHC.Tc.Reuse.Group (recordSource)
+import GHC.Tc.Reuse.Load (loadDefinitions)
+import GHC.Tc.Reuse.State (setFamInstModules)
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Types.Constraint
 import GHC.Tc.Types.ErrCtxt( ReportRedundantConstraints(..) )
@@ -74,14 +77,38 @@ import GHC.Tc.Gen.Annotation
 import GHC.Tc.Gen.Bind
 import GHC.Tc.Gen.Default
 import GHC.Tc.Utils.Env
-import GHC.Tc.Gen.Sig( tcRules )
+import GHC.Tc.Gen.Sig( TcSigInfo(..), completeSigPolyId_maybe, isCompleteHsSig, tcUserTypeSig, tcRules )
+import {-# SOURCE #-} GHC.HsToCore.Binds (dsHsWrapper, dsTopLHsBinds)
+import GHC.Core (CoreExpr, flattenBinds)
+import qualified GHC.Core as Core
+import GHC.Core.FVs (exprSomeFreeVarsList)
+import GHC.Core.Termination (checkLogicalDomainType, isAlgDataTyCon)
+import GHC.Core.Utils (exprType)
+import GHC.Builtin.WiredIn.Types (unitDataConId)
+import GHC.Data.OrdList (fromOL)
+import GHC.Tc.Gen.SourceClosure
+  ( checkLocalIndexedLookupExports, earlyClosureCandidateType, earlyIndexedLookups
+  , pruneUnusedIndexedLookups, retainedOnlyIndexedType, sourceEarlyClosureTables )
+import {-# SOURCE #-} GHC.Tc.Gen.ClosedEval (checkClosedCallLocalRules)
+import GHC.Tc.Gen.SourceTable (bindingCore, shareBindingCore, hasExprHole, hasPendingTypedSplice, sourceTableTyCons, sourceCaseTables, uninterpEquationTables, sourceMapperType, sourceMapperTable, sourceCharacterTables, sourceRetainedWitnessTables, sourceLocalBooleanCases, checkLocalRetainedWitnessExports, isMonomorphicRetainedWitness,
+                               isStructuralSourceTable, isNominalStructuralSource, isSimpleNominalTable, isLargeElimTable, pruneDeadNonRecLets, rebuildSourceFamilyWith,
+                               isSourceFilterGuard, sourceTableCallees, sourceTableCompanions, isMaybeResultCompanion, isWitnessCompanion, maybeResultSourceSccs, sourceTableFamilyUse,
+                               sourceRuleOwners, sourceRuleOwnersAt, unverifiedLocalRuleOwners, visibleSourceMethodRules, unloadedSourceRuleHeads,
+                               hasSourceMethodRule, hasSourceMethodRuleAt, hasUnverifiedSourceMethodRule, sourceLiteralWorkers, checkSourceMethodUses,
+                               commitOptionalSourceUses, checkOptionalSourceUses, checkAndInstallSourceProofs,
+                               desugarLocalDefsForRuleCheck, initDsTcNoPmCheck,
+                               addSourceMethods, certifyLocalInstanceMethods,
+                               finalCoreMapperOwner, finalCoreRuleConflict, finalCoreRuleConflictM,
+                               sourceMapSelector, sourceTableDependencies, clearCheckedSourceUseCache)
 import GHC.Tc.Gen.Foreign
+import GHC.Tc.Deriv (DerivInfo(..))
 import GHC.Tc.TyCl.Instance
+import GHC.Tc.TyCl.Utils ( addTyConsToGblEnv )
 import GHC.Tc.Utils.TcMType
 import GHC.Tc.Utils.TcType
 import GHC.Tc.Solver
 import GHC.Tc.TyCl
-import GHC.Tc.Instance.Typeable ( mkTypeableBinds )
+import GHC.Tc.Instance.Typeable ( earlyTypeableRepIds, mkTypeableBinds )
 import GHC.Tc.Utils.Backpack
 import GHC.Tc.Zonk.TcType
 
@@ -100,8 +127,11 @@ import GHC.Iface.Decl    ( coAxiomToIfaceDecl )
 import GHC.Iface.Env     ( externaliseName )
 import GHC.Iface.Load
 
-import GHC.Builtin.WiredIn.Types ( mkListTy, anyTypeOfKind )
-import GHC.Builtin.Modules( mAIN_NAME, gHC_PRIM, rOOT_MAIN, isWiredInOnlyModule )
+import GHC.Builtin.WiredIn.Types ( mkListTy, anyTypeOfKind, manyDataConTy, matchableDataConTy, unmatchableDataConTy )
+import GHC.Builtin.Modules( mAIN_NAME, gHC_PRIM, gHC_INTERNAL_DATA_TYPE_EQUALITY
+                           , gHC_INTERNAL_SIZE, rOOT_MAIN, isWiredInOnlyModule )
+import GHC.Builtin.WiredIn.Size( extSizeTy, isCloseCoId )
+import GHC.Core.Size( CloseCoFailure(..), checkCloseCoTarget )
 import GHC.Builtin.KnownKeys
 import GHC.Builtin.KnownOccs
 import GHC.Builtin
@@ -110,20 +140,24 @@ import GHC.Hs hiding ( FunDep(..) )
 import GHC.Hs.Dump
 
 import GHC.Core.PatSyn
-import GHC.Core.Predicate ( classMethodTy )
+import GHC.Core.Predicate ( classMethodTy, classOpHeaderBinders, getClassPredTys_maybe )
 import GHC.Core.InstEnv
 import GHC.Core.TyCon
 import GHC.Core.DataCon
+import GHC.Core.ConLike (ConLike(RealDataCon, PatSynCon))
+import GHC.Core.OpenWhnf (openDataConFieldTypes)
 import GHC.Core.TyCo.Rep
+import GHC.Core.TyCo.Compare ( eqScopedSigmaClosures, eqScopedLambdaClosures )
 import GHC.Core.Type
 import GHC.Core.Class
+import GHC.Core.Coercion (coercionLKind, coercionRKind)
 import GHC.Core.Coercion.Axiom
 import GHC.Core.Reduction ( Reduction(..) )
 import GHC.Core.TyCo.Ppr( debugPprType )
 import GHC.Core.TyCo.Tidy( tidyTopType )
 import GHC.Core.FamInstEnv
-   ( FamInst, pprFamInst, famInstsRepTyCons, orphNamesOfFamInst
-   , famInstEnvElts, extendFamInstEnvList, normaliseType )
+   ( FamInst, FamInstEnvs, pprFamInst, famInstsRepTyCons, orphNamesOfFamInst
+   , famInstEnvElts, extendFamInstEnvList, emptyFamInstEnvs, normaliseType, normaliseTypeWithFuel )
 
 import GHC.Parser.Header       ( mkImplicitImports, mkUnresolvedImport )
 
@@ -143,7 +177,10 @@ import GHC.Types.DefaultEnv
 import GHC.Types.Fixity.Env
 import GHC.Types.Id as Id
 import GHC.Types.Id.Info( IdDetails(..) )
+import GHC.Types.Var (VarBndr(Bndr), cmpForAllTyFlagExactly, isCoVar, setIdDetails)
 import GHC.Types.Var.Env
+import GHC.Types.Unique.FM (isNullUFM)
+import GHC.Types.Unique.Set (emptyUniqSet, nonDetEltsUniqSet, unionUniqSets)
 import GHC.Types.TypeEnv
 import GHC.Types.Name
 import GHC.Types.Name.Env
@@ -174,22 +211,23 @@ import GHC.Data.FastString
 import GHC.Data.Maybe
 import GHC.Data.List.SetOps
 import GHC.Data.Bag
+import GHC.Data.Graph.Directed (Node(..), SCC(..), stronglyConnCompFromEdgedVerticesOrd)
 import qualified GHC.Data.BooleanFormula as BF
 
 import Control.Arrow ( second )
 import Control.DeepSeq
 import Control.Monad
 import Control.Monad.Trans.Writer.CPS
-import Data.Data ( Data )
+import Data.Data (Data, cast, gmapQ)
 import Data.Function (on)
 import Data.Functor.Classes ( liftEq )
-import Data.List ( sort, sortBy )
+import Data.List (partition, sort, sortBy)
 import Data.List.NonEmpty ( NonEmpty (..) )
 import qualified Data.List.NonEmpty as NE
 import Data.Ord
 import qualified Data.Set as S
 import qualified Data.Map as M
-import Data.Foldable ( for_ )
+import Data.Foldable ( for_, traverse_ )
 import Data.Traversable ( for )
 import Data.IORef( newIORef )
 
@@ -231,7 +269,7 @@ tcRnModule hsc_env mod_sum
  = withTiming logger
               (text "Renamer/typechecker"<+>brackets (ppr this_mod))
               (const ()) $
-   initTc tcm_plugin_handling hsc_env hsc_src save_rn_syntax this_mod real_loc $
+   initTc tcm_plugin_handling hsc_env hsc_src keep_syntax this_mod real_loc $
           tcRnModuleTcRnM hsc_env mod_sum parsedModule this_mod
 
   | otherwise
@@ -239,6 +277,8 @@ tcRnModule hsc_env mod_sum
 
   where
     hsc_src = ms_hsc_src mod_sum
+    -- A named proof needs its definition. See Note [Named proofs] in GHC.Tc.Gen.App.
+    keep_syntax = save_rn_syntax || xopt LangExt.LogicalTypes (hsc_dflags hsc_env)
     logger  = hsc_logger hsc_env
     home_unit = hsc_home_unit hsc_env
     err_msg = mkPlainErrorMsgEnvelope loc $
@@ -264,7 +304,7 @@ tcRnModuleTcRnM :: HscEnv
 tcRnModuleTcRnM hsc_env mod_sum
                 (HsParsedModule {
                    hpm_module =
-                      (L loc (HsModule (XModulePs _ _ mod_deprec maybe_doc_hdr)
+                      (L loc (HsModule (XModulePs _ _ mod_deprec mod_trusted maybe_doc_hdr)
                                        maybe_mod export_ies import_decls local_decls)),
                    hpm_src_files = src_files
                 })
@@ -272,13 +312,15 @@ tcRnModuleTcRnM hsc_env mod_sum
  = setSrcSpan loc $
    do { let { explicit_mod_hdr = isJust maybe_mod
             ; hsc_src          = ms_hsc_src mod_sum }
+      ; checkLogicalModuleSource hsc_env hsc_src (isJust mod_trusted) local_decls
       ; -- Load the hi-boot interface for this module, if any
         -- We do this now so that the boot_names can be passed
         -- to tcTyAndClassDecls, because the boot_names are
         -- automatically considered to be loop breakers
         tcg_env <- getGblEnv
       ; boot_info <- tcHiBootIface hsc_src this_mod
-      ; setGblEnv (tcg_env { tcg_self_boot = boot_info })
+      ; setGblEnv (tcg_env { tcg_self_boot = boot_info
+                           , tcg_module_trusted = fmap getLocA mod_trusted })
         $ do
         { -- Deal with imports; first add all the implicit imports.
           dflags <- getDynFlags
@@ -348,7 +390,7 @@ tcRnModuleTcRnM hsc_env mod_sum
                          }
                     HsSrcFile ->
                       {-# SCC "tcRnSrcDecls" #-}
-                        tcRnSrcDecls explicit_mod_hdr export_ies local_decls
+                        tcRnSrcDecls (Just mod_sum) explicit_mod_hdr export_ies local_decls
 
                ; whenM (goptM Opt_DoCoreLinting) $
                  lintGblEnv (hsc_logger hsc_env) (hsc_dflags hsc_env) tcg_env
@@ -516,6 +558,8 @@ tcRnImports hsc_env import_decls
             updateEps_ $ \eps  -> eps { eps_is_boot = imp_boot_mods imports }
          }
 
+        ; liftIO $ setFamInstModules (tcg_reuse gbl_env) (imp_finsts imports)
+
                 -- Update the gbl env
         ; updGblEnv ( \ gbl ->
             gbl {
@@ -572,13 +616,15 @@ tcRnImports hsc_env import_decls
 ************************************************************************
 -}
 
-tcRnSrcDecls :: Bool  -- False => no 'module M(..) where' header at all
+tcRnSrcDecls :: Maybe ModSummary  -- Nothing: declarations at the GHCi prompt
+             -> Bool  -- False => no 'module M(..) where' header at all
              -> Maybe [LIE GhcPs]
              -> [LHsDecl GhcPs]               -- Declarations
              -> TcM TcGblEnv
-tcRnSrcDecls explicit_mod_hdr export_ies decls
+tcRnSrcDecls mod_sum explicit_mod_hdr export_ies decls
  = do { -- Do all the declarations
-      ; (tcg_env, tcl_env, lie) <- tc_rn_src_decls decls
+      ; let renamed group = recordSource explicit_mod_hdr export_ies group >> traverse_ loadDefinitions mod_sum
+      ; (tcg_env, tcl_env, lie) <- tc_rn_src_decls renamed decls
       ; traceTc "tcRnSrcDecls" (ppr (tcg_type_env tcg_env))
 
       ------ Simplify constraints ---------
@@ -595,7 +641,12 @@ tcRnSrcDecls explicit_mod_hdr export_ies decls
                    restoreEnvs (tcg_env, tcl_env) $
                    do { lie_main <- checkMainType tcg_env
                       ; ev_binds <- simplifyTop (lie `andWC` lie_main)
-                      ; return (tcg_env `addEvBinds` ev_binds) }
+                      ; installForgetMTyCons (tcg_env `addEvBinds` ev_binds) }
+
+        -- Commit optional source-let uses before pruning unused speculative tables
+      ; tcg_env <- setGblEnv tcg_env $ do
+          commitOptionalSourceUses tcg_env
+          pruneUnusedIndexedLookups tcg_env
 
         -- Emit Typeable bindings
       ; tcg_env <- restoreEnvs (tcg_env, tcl_env) $
@@ -629,8 +680,7 @@ tcRnSrcDecls explicit_mod_hdr export_ies decls
                                    , tcg_rules     = []
                                    , tcg_fords     = []
                                    , tcg_patsyns   = []
-                                   , tcg_type_env  = tcg_type_env tcg_env
-                                                     `plusTypeEnv` id_env }
+                                   , tcg_type_env  = mergeZonkedTypes (tcg_type_env tcg_env) id_env }
       ; (tcg_env, tcl_env) <- setGblEnv init_tcg_env
                               run_th_modfinalizers
       ; finishTH
@@ -650,7 +700,7 @@ tcRnSrcDecls explicit_mod_hdr export_ies decls
               do { (tcg_env, lie) <- captureTopConstraints $
                                      checkMain explicit_mod_hdr export_ies
                  ; ev_binds <- simplifyTop lie
-                 ; return (tcg_env `addEvBinds` ev_binds) }
+                 ; installForgetMTyCons (tcg_env `addEvBinds` ev_binds) }
 
       ; failIfErrsM    -- Stop now if if there have been errors
                        -- Continuing is a waste of time; and we may get debug
@@ -663,9 +713,11 @@ tcRnSrcDecls explicit_mod_hdr export_ies decls
       ; (id_env_mf, ev_binds_mf, binds_mf, fords_mf, imp_specs_mf, rules_mf, patsyns_mf)
             <- zonkTcGblEnv tcg_env
 
-      ; let { !final_type_env = tcg_type_env tcg_env
-                                `plusTypeEnv` id_env_mf
+      ; let { !final_type_env = mergeZonkedTypes (tcg_type_env tcg_env) id_env_mf
               -- Add the zonked Ids from the value bindings (they were in tcl_env)
+              -- Keep the origin of tables used before final zonking. The same
+              -- family can already occur in a local signature. A provisional
+              -- final-Core check must not replace or remove it.
               -- Force !final_type_env, lest we retain an old reference
               -- to the previous tcg_env
 
@@ -678,7 +730,549 @@ tcRnSrcDecls explicit_mod_hdr export_ies decls
                           , tcg_fords     = fords'     ++ fords_mf
                           , tcg_patsyns   = pat_syns'  ++ patsyns_mf } } ;
 
-      ; return tcg_env' }
+        -- Attach deferred UninterpTableId details now that zonked top-level
+        -- value binders are present in tcg_type_env.
+      ; tcg_env' <- installForgetMTyCons tcg_env'
+
+        -- The interface also carries the equations of eligible source functions.
+        -- See Note [Certifying source equations from Core] in GHC.Tc.Gen.SourceTable.
+      ; tcg_env' <- setGblEnv tcg_env' $ do
+          checkClosedCallLocalRules tcg_env'
+          checkSourceMethodUses tcg_env'
+          checkCloseCoUses tcg_env'
+          checkAndInstallSourceProofs tcg_env'
+      ; failIfErrsM
+      ; setGblEnv tcg_env' checkLogicalDatatypes
+      ; tables_enabled <- xoptM LangExt.DependentTypes
+      ; write_equations <- goptM Opt_WriteSourceEquations
+      ; setGblEnv tcg_env' $ do
+          let binds = tcg_binds tcg_env'
+          local_used_tables <- scs_table_uses <$> readTcRef (tcg_source_check tcg_env')
+          let pre_installed = mkNameSet
+                [ idName v
+                | v <- typeEnvIds (tcg_type_env tcg_env')
+                , Just tbl <- [sourceTableId_maybe v]
+                , tyConName tbl `elemNameSet` local_used_tables ]
+          -- See Note [Desugaring for the final tables] in GHC.Tc.Gen.SourceTable.
+          core_of <- shareBindingCore
+          (tables, final_maybe_sccs, lost_maybe_owners) <-
+            if tables_enabled || write_equations
+              then sourceTableTyCons core_of False True binds
+              else pure ([], emptyNameSet, emptyNameSet)
+          -- Earlier equations can already occur in local proofs. Reject the
+          -- module before the ordinary fallback can keep part of the group.
+          unless (isEmptyNameSet lost_maybe_owners) $ do
+            for_ binds $ \bind ->
+              for_ (collectHsBindBinders CollNoDictBinders (unLoc bind)) $ \owner ->
+                case lookupTypeEnv (tcg_type_env tcg_env') (idName owner) of
+                  Just (AnId fn) | Just table <- sourceTableId_maybe fn
+                                , tyConName table `elemNameSet` lost_maybe_owners ->
+                    setSrcSpan (nameSrcSpan (idName owner)) (addErr (TcRnNoSourceTable (idName owner)))
+                  _ -> pure ()
+            failIfErrsM
+          -- Keep complete single-column source equations and already-staged
+          -- local tables ahead of final-Core equations for the same owner.
+          let is_final_table owner = case idDetails owner of
+                SourceTableId _ _ FinalCoreSourceTable -> True
+                _ -> False
+              keep_ahead (owner, table) =
+                idName owner `elemNameSet` pre_installed ||
+                tyConName table `elemNameSet` final_maybe_sccs ||
+                isSimpleNominalTable owner table
+              complete_owners = mkNameSet
+                [ idName owner
+                | pair@(owner, _) <- tables
+                , not (is_final_table owner)
+                , keep_ahead pair ]
+              nominal_owners = if tables_enabled
+                then mkNameSet [ idName owner | pair@(owner, _) <- tables, keep_ahead pair ]
+                else emptyNameSet
+          -- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable.
+          (cases0, fields) <- if tables_enabled || write_equations
+                              then sourceCaseTables core_of nominal_owners binds
+                              else pure ([], [])
+          -- Keep the existing ordinary certificates when both checkers
+          -- accept the same owner. Enumeration cases retain executable origin,
+          -- while complete source equations stay ahead of final-Core ones.
+          let cases = filter (\(owner, _) ->
+                not (is_final_table owner && idName owner `elemNameSet` complete_owners)) cases0
+              case_owners = mkNameSet (map (idName . fst) cases)
+              new_tables = filter (\(owner, _) -> not (idName owner `elemNameSet` case_owners)) tables
+              all_table_owners = mkNameSet (map (idName . fst) new_tables) `unionNameSet` case_owners
+          with_fields0 <- if null fields then getGblEnv else fst <$> addTyConsToGblEnv fields
+          with_fields <- pruneUnusedIndexedLookups with_fields0
+          let installed = typeEnvIds (tcg_type_env with_fields)
+              dfun_method_targets = mkNameSet
+                [ target | fun <- installed, (_, target) <- Id.sourceMethodAliases fun ]
+              early_closures = earlyIndexedLookups with_fields
+              early_closure_owners = mkNameSet (map (idName . fst) early_closures)
+              early_nominal = early_closures ++
+                [(fun, table) | fun <- installed
+                              , not (idName fun `elemNameSet` early_closure_owners)
+                              , not (idName fun `elemNameSet` all_table_owners)
+                              , Just table <- [case idDetails fun of
+                                                 SourceTableId _ tbl NominalSourceTable -> Just tbl
+                                                 CheckedClosureSourceTableId _ tbl _    -> Just tbl
+                                                 _                                      -> Nothing]
+                              , tyConName table `elemNameSet` local_used_tables
+                                || idName fun `elemNameSet` dfun_method_targets
+                                || isNominalStructuralSource fun
+                                || isLargeElimTable table
+                                || sourceMapperType (idType fun)]
+              early_nominal_owners = mkNameSet (map (idName . fst) early_nominal)
+              -- Strip any early build-dependency table that final_exports
+              -- declined to republish (for example because of a later local
+              -- rule on build) and that no local type used.
+              stale_early_closures =
+                [ setIdDetails fun VanillaId
+                | fun <- installed
+                , not (idName fun `elemNameSet` early_closure_owners)
+                , not (idName fun `elemNameSet` all_table_owners)
+                , not (idName fun `elemNameSet` early_nominal_owners)
+                , CheckedClosureSourceTableId{} <- [idDetails fun] ]
+          setGblEnv with_fields $ do
+            checkLocalRetainedWitnessExports with_fields installed
+            checkLocalIndexedLookupExports with_fields
+            failIfErrsM
+            env_clean <- if null stale_early_closures
+                           then getGblEnv
+                           else tcExtendGlobalValEnv stale_early_closures getGblEnv
+            env0 <- setGblEnv env_clean $ installSourceTables (early_nominal ++ new_tables ++ cases)
+            env_u <- installUninterpEquationTables True env0
+            env <- if (tables_enabled || write_equations) && not (null (tcg_insts env_u))
+              then setGblEnv env_u $ do
+                defer_on <- or <$> sequence
+                  [ goptM Opt_DeferTypeErrors
+                  , goptM Opt_DeferTypedHoles
+                  , goptM Opt_DeferOutOfScopeVariables ]
+                if defer_on
+                  then pure env_u
+                  else do
+                    let inst_binds = instanceRelevantBinds (tcg_insts env_u) (tcg_binds env_u)
+                    (def_map, _) <- tryTcDiscardingErrs (pure (emptyNameEnv, emptyNameEnv))
+                                      (opportunisticOpenDefinitions (tcg_ev_binds env_u) inst_binds)
+                    (m_binds, m_tables, m_dfuns) <- certifyLocalInstanceMethods env_u inst_binds (nonDetNameEnvElts def_map)
+                    if null m_dfuns
+                      then pure env_u
+                      else do
+                        env1 <- installSourceTables m_tables
+                        for_ m_dfuns $ \(_, m_pairs) -> for_ m_pairs $ \(_, target) ->
+                          keepAlive (idName target)
+                        let upd_dfuns =
+                              [ let cur = case lookupTypeEnv (tcg_type_env env1) (idName dfun) of
+                                      Just (AnId existing) -> existing
+                                      _                    -> dfun
+                                in addSourceMethods cur m_pairs
+                              | (dfun, m_pairs) <- m_dfuns ]
+                        env2 <- setGblEnv env1 (tcExtendGlobalValEnv upd_dfuns getGblEnv)
+                        pure (env2 { tcg_binds = tcg_binds env2 ++ m_binds })
+              else pure env_u
+            installSourceMethods (\sel -> tables_enabled || (write_equations && sourceMapSelector sel)) env }
+
+-- | Publish checked equations on @M.U:f@ for functions that lack a @T:f@ table
+-- because an equation calls an uncertified helper. See entry L2 in
+-- docs/dependent-haskell/IMPLEMENTATION-NOTES.md.
+installUninterpEquationTables :: Bool -> TcGblEnv -> TcM TcGblEnv
+installUninterpEquationTables final_exports env = setGblEnv env $ do
+  pairs <- uninterpEquationTables final_exports getOrCreateUninterpretedTyCon (tcg_binds env)
+  env0 <- installForgetMTyCons env
+  if null pairs
+    then pure env0
+    else do
+      let tcs    = map snd pairs
+          owners = map fst pairs
+          tc_nms = mkNameSet (map tyConName tcs)
+          -- Replace any prior equation-less U:f entry in tcg_tcs before adding
+          -- the equation-bearing TyCon so mg_tcs and the interface stay in sync.
+          env0'  = env0 { tcg_tcs = filter (\tc -> not (tyConName tc `elemNameSet` tc_nms))
+                                           (tcg_tcs env0) }
+      env1 <- setGblEnv env0' (fst <$> addTyConsToGblEnv tcs)
+      setGblEnv env1 $ tcExtendGlobalValEnv owners getGblEnv
+
+-- | Publish only checked method aliases that user rules cannot replace.
+-- See Note [Certifying a source method alias] in GHC.Tc.TyCl.Instance.
+installSourceMethods :: (Id -> Bool) -> TcGblEnv -> TcM TcGblEnv
+installSourceMethods wanted env
+  | null (tcg_insts env) = pure env
+  | otherwise = case checkedSourceMethods wanted env of
+      [] -> pure env
+      methods -> setGblEnv env $ do
+        let literals = [() | (_, fields) <- methods, (_, _, SourceLiteralMethod{}) <- fields]
+        -- Load the workers before collecting rules from their interfaces.
+        mb_workers <- if null literals then pure (Just []) else sourceLiteralWorkers
+        rules <- visibleSourceMethodRules env
+        unloaded <- unloadedSourceRuleHeads env
+        let local_rules = sourceRuleOwners (tcg_rules env)
+            plain v = not (idName v `elemNameSet` local_rules
+                           || idName v `elemNameSet` unloaded
+                           || hasSourceMethodRule rules v)
+            workers_ok = maybe False (all plain) mb_workers
+            plain_at (v, first) = not (idName v `elemNameSet` sourceRuleOwnersAt first (tcg_rules env)
+                                       || idName v `elemNameSet` unloaded
+                                       || hasSourceMethodRuleAt rules first v)
+            checked = [(dfun, pairs, literal) | (dfun, fields) <- methods, plain dfun
+                      , let pairs = [(sel, target) | (sel, meth, SourceMethodAlias target) <- fields
+                                                 , all plain [sel, meth, target]]
+                            literal = listToMaybe [(sel, z, s) | (sel, meth, SourceLiteralMethod z s ops) <- fields
+                                      , workers_ok, plain meth, plain_at (sel, Just (tyConName (dataConTyCon z))), all plain_at ops]
+                      , not (null pairs) || isJust literal]
+        for_ checked $ \(_, pairs, _) -> for_ pairs $ \(_, target) ->
+          when (nameIsLocalOrFrom (tcg_semantic_mod env) (idName target)) $
+            keepAlive (idName target)
+        let current_dfun d = case lookupTypeEnv (tcg_type_env env) (idName d) of
+              Just (AnId existing) -> existing
+              _                    -> d
+        tcExtendGlobalValEnv [setSourceLiteralCons (addSourceMethods (current_dfun dfun) pairs) literal
+                             | (dfun, pairs, literal) <- checked] getGblEnv
+
+{- Note [Source table dependency closure]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A source equation can call another certified function. Its family RHS keeps
+that function's family identity. Recover the transitive term owners before
+checking rules. A rule on any owner invalidates the caller's certificate.
+Keep each local callee alive so its Id remains available to importers.
+An unused runtime function needs no certificate and produces no rule error.
+-}
+
+-- | Add the families and their axioms to the module interface. A local use
+-- may already have required the family before we finished checking the module.
+-- See Note [Source table dependency closure].
+installSourceTables :: [(Id, TyCon)] -> TcM TcGblEnv
+installSourceTables [] = getGblEnv
+installSourceTables tables = do
+    env <- getGblEnv
+    let types = tcg_type_env env
+        new_tables = [tc | (_, tc) <- tables, isNothing (lookupTypeEnv types (tyConName tc))]
+        prepare (fun, candidate) =
+          let table = case lookupTypeEnv types (tyConName candidate) of
+                        Just (ATyCon installed) -> installed
+                        _ -> candidate
+              owner = case lookupTypeEnv types (idName fun) of
+                        Just (AnId existing) -> existing
+                        _ -> fun
+              closure_helpers = case idDetails owner of
+                        CheckedClosureSourceTableId _ _ hs -> Just hs
+                        _ -> case idDetails fun of
+                               CheckedClosureSourceTableId _ _ hs -> Just hs
+                               _ -> Nothing
+              ordinary = case idDetails owner of
+                           SourceTableId {} -> setIdDetails owner VanillaId
+                           CheckedClosureSourceTableId {} -> setIdDetails owner VanillaId
+                           _ -> owner
+              origin = case idDetails owner of
+                         SourceTableId _ _ prior -> prior
+                         _ -> case idDetails fun of
+                                SourceTableId _ _ proposed -> proposed
+                                _ -> NominalSourceTable
+              target_details = case closure_helpers of
+                         Just hs -> CheckedClosureSourceTableId (idName fun) table hs
+                         Nothing -> SourceTableId (idName fun) table origin
+          in (ordinary, table, origin, target_details)
+        prepared = map prepare tables
+        candidates = [setIdDetails fun details
+                     | (fun, _, _, details) <- prepared]
+    -- Make all checked owners available while recovering the dependency closure.
+    tcExtendGlobalValEnv candidates $ do
+      dependencies <- mapM (\(_, table, _, _) -> sourceTableDependencies table) prepared
+      -- Dependency lookup can load interfaces that contain rules.
+      rewriting <- goptM Opt_EnableRewriteRules
+      units <- hsc_units <$> getTopEnv
+      visible <- if rewriting then Just <$> visibleSourceMethodRules env else pure Nothing
+      unloaded <- if rewriting then unloadedSourceRuleHeads env else pure emptyNameSet
+      used <- scs_table_uses <$> readTcRef (tcg_source_check env)
+      ruled <- unverifiedLocalRuleOwners env Nothing (tcg_rules env)
+      local_defs_ref <- newTcRef Nothing
+      let get_local_defs = do
+            cached <- readTcRef local_defs_ref
+            case cached of
+              Just defs -> pure defs
+              Nothing   -> do
+                defs <- desugarLocalDefsForRuleCheck env
+                updTcRef local_defs_ref (const (Just defs))
+                pure defs
+          changed fun
+            | finalCoreMapperOwner fun = case visible of
+                Nothing  -> pure False
+                Just vis -> case finalCoreRuleConflict units vis unloaded ruled fun of
+                  Nothing -> pure False
+                  Just _  -> do
+                    local_defs <- get_local_defs
+                    isJust <$> finalCoreRuleConflictM units vis unloaded local_defs ruled fun
+            | idName fun `elemNameSet` ruled || idName fun `elemNameSet` unloaded = pure True
+            | otherwise = case visible of
+                Nothing -> pure False
+                Just vis
+                  | not (hasSourceMethodRule vis fun) -> pure False
+                  | otherwise -> do
+                      local_defs <- get_local_defs
+                      hasUnverifiedSourceMethodRule units vis unloaded local_defs ruled fun
+          find_bad [] = pure Nothing
+          find_bad (v : vs) = do
+            bad <- changed v
+            if bad then pure (Just v) else find_bad vs
+      maybe_continuations <- xoptM LangExt.DependentTypes
+      checked_ids <- forM (zip prepared dependencies) $ \((fun, table, origin, target_details), callees) -> do
+        let name = idName fun
+            reject diagnostic = do
+              when (tyConName table `elemNameSet` used) $
+                setSrcSpan (nameSrcSpan name) (addErr diagnostic)
+              pure fun
+        case callees of
+          Nothing -> reject (TcRnNoSourceTable name)
+          Just deps -> do
+            let check_list = case origin of
+                  FinalCoreSourceTable -> deps
+                  NominalSourceTable | not rewriting, isStructuralSourceTable table -> deps
+                  _ -> fun : deps
+            mb_bad <- find_bad check_list
+            case mb_bad of
+              Just bad -> reject (TcRnRetainedQuantificationError (RetainedSourceRule (idName bad)))
+              Nothing -> do
+                for_ (fun : deps) $ \callee ->
+                  when (nameIsLocalOrFrom (tcg_semantic_mod env) (idName callee)) $
+                    keepAlive (idName callee)
+                pure $ case idDetails fun of
+                  VanillaId -> setIdDetails fun target_details
+                  _ -> fun
+      let candidate_tables = [tbl | (_, tbl, _, _) <- prepared]
+          table_companions = map sourceTableCompanions candidate_tables
+          companions = concat table_companions
+          checked_tables = [tyConName tbl | (tbl, fn) <- zip candidate_tables checked_ids
+                                          , isJust (sourceTableId_maybe fn)]
+          checked_names = mkNameSet (map tyConName companions ++ checked_tables)
+          rejected_maybe_sccs = mkNameSet
+            [ tyConName tc | maybe_continuations
+                           , any isMaybeResultCompanion companions || any isMaybeResultCompanion (tcg_tcs env)
+                           , group <- maybeResultSourceSccs candidate_tables
+                           , any (not . (`elemNameSet` checked_names) . tyConName) group
+                           , tc <- group ]
+      ids <- if isEmptyNameSet rejected_maybe_sccs
+        then pure checked_ids
+        else forM (zip prepared checked_ids) $ \((fun, tbl, _, _), checked_fun) ->
+          if tyConName tbl `elemNameSet` rejected_maybe_sccs
+            then do
+              when (isJust (lookupTypeEnv types (tyConName tbl))) $
+                setSrcSpan (nameSrcSpan (idName fun)) (addErr (TcRnNoSourceTable (idName fun)))
+              pure fun
+            else pure checked_fun
+      let accepted = mkNameSet
+            [ tyConName tbl
+            | ((_, tbl, _, _), fn') <- zip prepared ids
+            , isJust (sourceTableId_maybe fn') ]
+          existing_new_set = mkNameSet (map tyConName new_tables)
+          accepted_guards =
+            [ g
+            | (comps, fn') <- zip table_companions ids
+            , isJust (sourceTableId_maybe fn')
+            , g <- comps
+            , nameIsLocalOrFrom (tcg_semantic_mod env) (tyConName g)
+            , not (tyConName g `elemNameSet` existing_new_set)
+            , isNothing (lookupTypeEnv (tcg_type_env env) (tyConName g)) ]
+          accepted_new_tables = [tc | tc <- new_tables, tyConName tc `elemNameSet` accepted] ++ accepted_guards
+      clearCheckedSourceUseCache env
+      tcExtendGlobalValEnv ids $
+        if null accepted_new_tables then getGblEnv else fst <$> addTyConsToGblEnv accepted_new_tables
+
+-- | Check only the bindings in the declaration group that is now in scope.
+sourceTablesFor :: Bool -> NameSet -> TcGblEnv -> TcM ([(Id, TyCon)], NameSet)
+sourceTablesFor structural names env = do
+    (tables, maybe_members, _) <- sourceTableTyCons bindingCore structural False (filter requested (tcg_binds env))
+    pure (tables, maybe_members)
+  where
+    requested bind = any ((`elemNameSet` names) . idName)
+                         (collectHsBindBinders CollNoDictBinders (unLoc bind))
+
+{- Note [Early constructor mapper equations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A dependent type can need the equations of a local mapper. Schedule
+the signed worker in the ordinary value dependency order. After the
+group's constraints are solved, check its desugared body with the
+existing constructor-case checker. Keep the actual callback binder and
+the checked identities of constructor fields and recursive calls.
+
+An empty declaration splice also makes a solved worker available to
+later declarations. The local observer checks for pending typed
+splices before zonking. The mapper pass checks only the current group's
+mapping signature. It adds no table when the checked body fails.
+
+The table has ordinary nominal source authority. Its uses record the
+same rule dependencies as a table published at module finish. A later
+rule can invalidate an unused early table as well. Pass early mapper
+owners back to installSourceTables before writing the interface, so
+the final rule environment can withdraw that authority.
+-}
+
+{- Note [Ordinary callers of indexed tables]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An early batch checks the ordinary owners first. Then it checks the
+mapper and closure candidates. An ordinary owner can call an owner of
+the same batch that gets a closure table:
+
+  shiftTm :: forall {s :: Sort}. Nat -> Tm s -> Tm s
+  shiftRepl :: Nat -> Repl -> Repl
+  shiftRepl c (Repl a e) = Repl (shiftTm c a) (shiftTm c e)
+
+When the ordinary pass checks shiftRepl, T:shiftTm does not exist yet.
+So shiftRepl gets no table, and a later batch cannot use shiftRepl in
+its own tables.
+
+callerTables therefore repeats two steps until a round adds no table:
+
+  1. Check again each owner of the batch that has no table and that uses
+     an owner with a table of the last round. The DefUses of the renamer
+     give the uses.
+  2. Check again each closure candidate that has no table and that uses
+     an owner with a table of the last round or of step 1.
+
+Each round sees the tables of the earlier rounds in its environment. The
+caller installs all tables once. pruneUnusedIndexedLookups (in
+GHC.Tc.Gen.SourceClosure) keeps an early closure table that a used table
+calls, also when the caller is an ordinary table such as T:shiftRepl.
+
+Each round that continues adds at least one table, and the batch has a
+finite set of owners, so the loop stops.
+The rounds check the owners in the order of the bindings, so the result
+is deterministic.
+
+A round uses the same checks as the first round (Note [Certifying source
+equations from Core] in GHC.Tc.Gen.SourceTable). A U: family comes only
+from installUninterpEquationTables after the batch, and a T: row does not
+mention a U: head. So no published row keeps a U: head.
+-}
+
+-- | Check the requested constructor cases after solving their value group.
+-- See Note [Early constructor mapper equations].
+sourceTablesWithMappers :: Bool -> NameSet -> Bag EvBind -> TcGblEnv
+                        -> TcM ([(Id, TyCon)], [TyCon], [Id])
+sourceTablesWithMappers structural names evidence env = do
+    (ordinary, _) <- sourceTablesFor structural names env
+    let ordinary_owners = mkNameSet (map (idName . fst) ordinary)
+        ordinary_ids = [ case idDetails fn of
+                           VanillaId -> setIdDetails fn (SourceTableId (idName fn) tbl NominalSourceTable)
+                           _         -> fn
+                       | (fn, tbl) <- ordinary ]
+        ord_guards = [g | (_, tc) <- ordinary
+                        , g <- sourceTableCompanions tc
+                        , isNothing (lookupTypeEnv (tcg_type_env env) (tyConName g))]
+        new_ord_tcs = [tc | (_, tc) <- ordinary
+                          , isNothing (lookupTypeEnv (tcg_type_env env) (tyConName tc))] ++ ord_guards
+        in_group = [owner | bind <- tcg_binds env
+                          , owner <- collectHsBindBinders CollNoDictBinders (unLoc bind)
+                          , idName owner `elemNameSet` names
+                          , not (idName owner `elemNameSet` ordinary_owners)]
+    tcExtendGlobalValEnv ordinary_ids $ do
+      env1 <- if null new_ord_tcs then getGblEnv else fst <$> addTyConsToGblEnv new_ord_tcs
+      setGblEnv env1 $ do
+        mapper_cands <- fmap catMaybes $ forM in_group $ \owner -> do
+          ty <- liftZonkM (zonkTcType (idType owner))
+          pure (owner <$ guard (sourceMapperType ty))
+        mappers <- forM mapper_cands $ \owner ->
+          tryTcDiscardingErrs (pure Nothing) $ do
+            let name = idName owner
+            (definitions, _) <- localOpenDefinitions [(name, nameSrcSpan name)]
+                                  (tcg_ev_binds env `unionBags` evidence) (tcg_binds env)
+            case lookupNameEnv definitions name of
+              Just (actual, rhs) | actual == owner -> sourceMapperTable actual rhs
+              _ -> pure Nothing
+        let mapper_done = mkNameSet [idName v | Just (v, _) <- mappers]
+            mapper_ids = [setIdDetails fn (SourceTableId (idName fn) tbl NominalSourceTable)
+                         | Just (fn, tbl) <- mappers]
+            mapper_tcs = [tc | Just (_, tc) <- mappers
+                             , isNothing (lookupTypeEnv (tcg_type_env env1) (tyConName tc))]
+        tcExtendGlobalValEnv mapper_ids $ do
+          env2 <- if null mapper_tcs then getGblEnv else fst <$> addTyConsToGblEnv mapper_tcs
+          setGblEnv env2 $ do
+            closure_cands <- fmap catMaybes $ forM in_group $ \owner ->
+              if idName owner `elemNameSet` mapper_done
+                then pure Nothing
+                else do
+                  ty <- liftZonkM (zonkTcType (idType owner))
+                  pure (owner <$ guard (earlyClosureCandidateType ty))
+            (closures, companions, helpers, definitions) <-
+              if null closure_cands
+                then pure ([], [], [], emptyNameEnv)
+                else tryTcDiscardingErrs (pure ([], [], [], emptyNameEnv)) $ do
+                  let demands = [(idName owner, nameSrcSpan (idName owner)) | owner <- closure_cands]
+                  checkLocalOpenDeferrals demands
+                  (definitions, _) <- localOpenDefinitions demands
+                                        (tcg_ev_binds env `unionBags` evidence) (tcg_binds env)
+                  (cls, comps, hs) <- sourceEarlyClosureTables closure_cands definitions
+                  pure (cls, comps, hs, definitions)
+            let later_tables = catMaybes mappers ++ closures
+            -- See Note [Ordinary callers of indexed tables].
+            callerTables structural (tcg_dus env) in_group closure_cands definitions
+              (mkNameSet (map (idName . fst) later_tables))
+              (ordinary ++ later_tables, ord_guards ++ companions, helpers)
+
+-- | Check again the batch owners that call a table of a later stage.
+-- See Note [Ordinary callers of indexed tables].
+callerTables :: Bool -> DefUses -> [Id] -> [Id] -> NameEnv (Id, CoreExpr) -> NameSet
+             -> ([(Id, TyCon)], [TyCon], [Id]) -> TcM ([(Id, TyCon)], [TyCon], [Id])
+callerTables structural dus owners closure_cands definitions = go
+  where
+    uses_of name = unionNameSets [uses | (Just defs, uses) <- fromOL dus, name `elemNameSet` defs]
+    go new_names acc@(tables, companions, helpers)
+      | isEmptyNameSet new_names = pure acc
+      | otherwise = do
+          env0 <- getGblEnv
+          let done = mkNameSet (map (idName . fst) tables)
+              calls_new owner = not (idName owner `elemNameSet` done) &&
+                                uses_of (idName owner) `intersectsNameSet` new_names
+              new_ids = [ case idDetails fn of
+                            VanillaId -> setIdDetails fn (SourceTableId (idName fn) tc NominalSourceTable)
+                            _         -> fn
+                        | (fn, tc) <- tables, idName fn `elemNameSet` new_names ]
+              new_tcs = [ tc | tc <- [tc | (fn, tc) <- tables, idName fn `elemNameSet` new_names] ++ companions
+                             , isNothing (lookupTypeEnv (tcg_type_env env0) (tyConName tc)) ]
+              -- A helper can own a table of this batch. Its table Id comes
+              -- last, so the environment keeps the table.
+              new_helpers = [ h | h <- helpers, not (idName h `elemNameSet` done)
+                                , isNothing (lookupTypeEnv (tcg_type_env env0) (idName h)) ]
+              ord_names = mkNameSet [idName o | o <- owners, calls_new o]
+          tcExtendGlobalValEnv (new_helpers ++ new_ids) $ do
+            env1 <- if null new_tcs then getGblEnv else fst <$> addTyConsToGblEnv new_tcs
+            setGblEnv env1 $ do
+              (ordinary, _) <- if isEmptyNameSet ord_names then pure ([], emptyNameSet)
+                               else sourceTablesFor structural ord_names env1
+              let ord_new = mkNameSet (map (idName . fst) ordinary)
+                  ord_ids = [ case idDetails fn of
+                                VanillaId -> setIdDetails fn (SourceTableId (idName fn) tbl NominalSourceTable)
+                                _         -> fn
+                            | (fn, tbl) <- ordinary ]
+                  ord_guards = [g | (_, tc) <- ordinary
+                                  , g <- sourceTableCompanions tc
+                                  , isNothing (lookupTypeEnv (tcg_type_env env1) (tyConName g))]
+                  ord_tcs = [tc | (_, tc) <- ordinary
+                                , isNothing (lookupTypeEnv (tcg_type_env env1) (tyConName tc))] ++ ord_guards
+                  done' = done `unionNameSet` ord_new
+                  cands = [ c | c <- closure_cands, not (idName c `elemNameSet` done')
+                              , uses_of (idName c) `intersectsNameSet` (new_names `unionNameSet` ord_new) ]
+              (closures, comps, hs) <- if null cands then pure ([], [], []) else
+                tcExtendGlobalValEnv ord_ids $ do
+                  env2 <- if null ord_tcs then getGblEnv else fst <$> addTyConsToGblEnv ord_tcs
+                  setGblEnv env2 $ tryTcDiscardingErrs (pure ([], [], [])) $
+                    sourceEarlyClosureTables cands definitions
+              let added = ordinary ++ closures
+              go (mkNameSet (map (idName . fst) added))
+                 (tables ++ added, companions ++ ord_guards ++ comps, helpers ++ hs)
+
+installEarlyTables :: ([(Id, TyCon)], [TyCon], [Id]) -> TcM TcGblEnv
+installEarlyTables (tables, companions, helpers) = do
+    env0 <- getGblEnv
+    let missing_helpers = [h | h <- helpers, isNothing (lookupTypeEnv (tcg_type_env env0) (idName h))]
+        missing_companions = [tc | tc <- companions, not (isMaybeResultCompanion tc || isWitnessCompanion tc),
+                                   isNothing (lookupTypeEnv (tcg_type_env env0) (tyConName tc))]
+    tcExtendGlobalValEnv missing_helpers $ do
+      env1 <- if null missing_companions then getGblEnv else fst <$> addTyConsToGblEnv missing_companions
+      setGblEnv env1 (installSourceTables tables)
+
+-- | Merge the finalised types and retain a source table already attached to
+-- its exact owner. A local signature can already use the table's equations.
+mergeZonkedTypes :: TypeEnv -> TypeEnv -> TypeEnv
+mergeZonkedTypes original zonked = original `plusTypeEnv` mapNameEnv restore zonked
+  where
+    restore (AnId fun) = AnId (restoreSourceTableId original fun)
+    restore thing = thing
 
 zonkTcGblEnv :: TcGblEnv
              -> TcM (TypeEnv, Bag EvBind, LHsBinds GhcTc,
@@ -712,7 +1306,7 @@ run_th_modfinalizers = do
 
       -- Finalizers can add top-level declarations with addTopDecls, so
       -- we have to run tc_rn_src_decls to get them
-    (tcg_env, tcl_env, lie_top_decls) <- tc_rn_src_decls []
+    (tcg_env, tcl_env, lie_top_decls) <- tc_rn_src_decls (\_ -> pure ()) []
 
     restoreEnvs (tcg_env, tcl_env) $ do
       -- Subsequent rounds of finalizers run after any new constraints are
@@ -720,23 +1314,162 @@ run_th_modfinalizers = do
       -- (see #12777).
       new_ev_binds <- {-# SCC "simplifyTop2" #-}
                       simplifyTop (lie_th `andWC` lie_top_decls)
-      addTopEvBinds new_ev_binds run_th_modfinalizers
+      tcg_env' <- installForgetMTyCons =<< getGblEnv
+      setGblEnv tcg_env' $ addTopEvBinds new_ev_binds run_th_modfinalizers
         -- addTopDecls can add declarations which add new finalizers.
 
-tc_rn_src_decls :: [LHsDecl GhcPs]
+-- | Check that GHC can check the logical declarations of this module.
+-- See Note [Checking logical module definitions] in GHC.Core.Termination.
+checkLogicalModuleSource :: HscEnv -> HscSource -> Bool -> [LHsDecl GhcPs] -> TcM ()
+checkLogicalModuleSource hsc_env hsc_src trusted decls = do
+  logical <- xoptM LangExt.Logical
+  logical_data <- xoptM LangExt.LogicalData
+  logical_types <- xoptM LangExt.LogicalTypes
+  let marked = logical || any has_logical_mode decls
+  when (logical || logical_data) $
+    unless (logical_types && (not logical || logical_data)) $
+      logicalModuleError (text "Logical requires LogicalData and LogicalData requires LogicalTypes.")
+  when (marked || logical_data) $
+    when (hsc_src /= HsSrcFile || trusted || has_plugins) $
+      logicalModuleError (text "Logical declarations require source definitions. Their module cannot use plugins or TRUSTED.")
+  when marked $ do
+    deferred <- or <$> mapM goptM
+      [Opt_DeferTypeErrors, Opt_DeferTypedHoles, Opt_DeferOutOfScopeVariables]
+    staged <- or <$> mapM xoptM
+      [LangExt.TemplateHaskell, LangExt.TemplateHaskellQuotes, LangExt.QuasiQuotes]
+    when (deferred || staged) $
+      logicalModuleError (text "A module with logical declarations does not support staging or deferred errors.")
+  where
+    has_logical_mode decl = case unLoc decl of
+      SigD _ (TypeSig (_, modes) _ _ _) -> any (is_logical_mode . unLoc) modes
+      _                                 -> False
+    is_logical_mode mode = case mode of
+      HsModifier _ (L _ (HsTyVar _ NotPromoted (L _ (Unqual occ)))) -> occNameFS occ == fsLit "L"
+      _                                                             -> False
+
+    plugins = hsc_plugins hsc_env
+    has_plugins = not (null (loadedPlugins plugins) && null (staticPlugins plugins)
+                       && null (externalPlugins plugins) && null (pluginModNames (hsc_dflags hsc_env)))
+
+-- | Require complete signatures for checked logical definitions.
+checkLogicalSignatures :: HsGroup GhcRn -> TcM ()
+checkLogicalSignatures HsGroup{hs_valds = vals@(XValBindsLR (HsVBG _ sigs))} = do
+  env <- getGblEnv
+  dflags <- getDynFlags
+  is_logical <- liftIO (logicalDeclarations dflags env)
+  let definitions = filter is_logical (collectHsValBinders CollNoDictBinders vals)
+      type_sigs = [(loc, names, sig) | L loc (TypeSig _ _ names sig) <- sigs]
+      typed = mkNameSet [unLoc name | (_, names, _) <- type_sigs, name <- names]
+  for_ (take 1 definitions) $ \name ->
+    when (isInteractiveModule (tcg_mod env)) $ setSrcSpan (nameSrcSpan name) $
+      logicalModuleError (text "Logical declarations require a source module.")
+  for_ definitions $ \name ->
+    unless (name `elemNameSet` typed) $
+      setSrcSpan (nameSrcSpan name) $
+        logicalModuleError (text "A logical declaration requires a complete signature for" <+> quotes (ppr name) <> dot)
+  for_ type_sigs $ \(loc, names, sig) ->
+    when (any (is_logical . unLoc) names) $
+      setSrcSpanA loc $
+        unless (complete_signature sig) $
+          logicalModuleError (text "A logical declaration requires a complete signature. Only leading visible foreach binders are supported here.")
+  where
+    complete_signature (HsWC { hswc_ext = [], hswc_body = L _ sig })
+      | HsSig{sig_bndrs = HsOuterImplicit{}, sig_body = body} <- sig
+      = hsTypeHasNoAnonWildcards body
+        && (pointwise_signature body || proof_signature body || indexed_signature body
+            || not (contains_quantifier body))
+    complete_signature _ = False
+
+    -- Defer this shape to the typed projection check. The binder mode and
+    -- proof application must satisfy Note [Exported pointwise projections]
+    -- in GHC.HsToCore.
+    pointwise_signature body
+      | HsForEachTy (_, Left {}) [_] result <- unLoc (ignoreParens body)
+      = equality_head result
+      | otherwise = False
+
+    -- Admit the surface spine for type checking. The typed proof shape and
+    -- its premises are checked by Note [Logical equality premises]
+    -- in GHC.Core.Termination.
+    proof_signature body
+      | HsForEachTy (_, Left {}) (_ : _) result <- unLoc (ignoreParens body)
+      = proof_arrow result
+      | otherwise = False
+
+    proof_arrow body
+      | HsForEachTy (_, Left {}) (_ : _) result <- unLoc (ignoreParens body)
+      = proof_arrow result
+      | HsFunTy _ _ premise result <- unLoc (ignoreParens body)
+      = equality_head premise && not (contains_quantifier result)
+      | otherwise = False
+
+    -- This only admits syntax for type checking. The mandatory body check
+    -- checks the modes, formations and all value evidence.
+    -- See Note [Checked indexed decisions] in GHC.Core.Termination.
+    indexed_signature body
+      | HsForEachTy (_, Left {}) binders@(_ : _) result <- unLoc (ignoreParens body)
+      = all (not . contains_quantifier) binders
+        && (indexed_signature result || not (contains_quantifier result))
+      | otherwise = False
+
+    equality_head ty
+      | Just (L _ (WithUserRdr _ name)) <- hsTyGetAppHead_maybe ty
+      = nameOccName name == mkTcOcc ":~:"
+        && nameModule_maybe name == Just gHC_INTERNAL_DATA_TYPE_EQUALITY
+      | otherwise = False
+
+    contains_quantifier :: Data a => a -> Bool
+    contains_quantifier x = case cast x :: Maybe (HsType GhcRn) of
+      Just HsForAllTy{}  -> True
+      Just HsForEachTy{} -> True
+      _                 -> or (gmapQ contains_quantifier x)
+checkLogicalSignatures _ =
+  logicalModuleError (text "Cannot identify source declarations for Logical.")
+
+-- | Check datatype formation independently of uses in logical definitions.
+checkLogicalDatatypes :: TcM ()
+checkLogicalDatatypes = do
+  enabled <- xoptM LangExt.LogicalData
+  when enabled $ do
+    env <- getGblEnv
+    programmatic <- readTcRef (tcg_programmatic env)
+    trusted_tcs <- readTcRef (tcg_trusted_tcs env)
+    fam_envs <- tcGetFamInstEnvs
+    for_ (tcg_tcs env) $ \tc ->
+      when (isAlgDataTyCon tc && not (tyConName tc `elemNameSet` programmatic)) $
+        setSrcSpan (nameSrcSpan (tyConName tc)) $
+          checkLogicalDomain fam_envs (trusted_tcs `unionNameSet` programmatic)
+            (mkTyConApp tc (mkTyVarTys (tyConTyVars tc)))
+
+checkLogicalDomain :: FamInstEnvs -> NameSet -> Type -> TcM ()
+checkLogicalDomain fam_envs trusted_tcs ty =
+  case checkLogicalDomainType fam_envs trusted_tcs ty of
+    Right () -> pure ()
+    Left err -> failWithTc (TcRnLogicalArrowRestriction (LogicalArrowSoundness err))
+
+logicalModuleError :: SDoc -> TcM a
+logicalModuleError = failWithTc . TcRnLogicalModuleRestriction
+
+tc_rn_src_decls :: (HsGroup GhcRn -> TcM ())   -- What to do with the renamed declarations
+                -> [LHsDecl GhcPs]
                 -> TcM (TcGblEnv, TcLclEnv, WantedConstraints)
 -- Loops around dealing with each top level inter-splice group
 -- in turn, until it's dealt with the entire module
 -- Never emits constraints; calls captureTopConstraints internally
-tc_rn_src_decls ds
+tc_rn_src_decls renamed ds
  = {-# SCC "tc_rn_src_decls" #-}
    do { (first_group, group_tail) <- findSplice ds
                 -- If ds is [] we get ([], Nothing)
 
         -- Deal with decls up to, but not including, the first splice
-      ; (tcg_env, rn_decls) <- rnTopSrcDecls first_group
+      ; experimental <- xoptM LangExt.DependentTypes
+      ; local_demands <- if experimental then Just <$> newTcRef [] else pure Nothing
+      ; (tcg_env, rn_decls) <- updGblEnv (\env -> env { tcg_local_open_demands = local_demands }) $
+                              rnTopSrcDecls first_group
                 -- rnTopSrcDecls fails if there are any errors
 
+      ; whenXOptM LangExt.LogicalTypes $
+          setGblEnv tcg_env $ checkLogicalSignatures rn_decls
       ; traceRn "tc_rn_src_decls 77" empty
         -- Get TH-generated top-level declarations and make sure they don't
         -- contain any splices since we don't handle that at the moment
@@ -776,9 +1509,15 @@ tc_rn_src_decls ds
       -- get reported w.r.t. the right GlobalRdrEnv. It is for this reason that
       -- the captureTopConstraints must go here, not in tcRnSrcDecls.
       ; traceRn "about to typechecke decls" (ppr rn_decls)
-      ; ((tcg_env, tcl_env), lie1) <- setGblEnv tcg_env $
+      ; setGblEnv tcg_env (renamed rn_decls)
+      ; demands <- maybe (pure []) (fmap reverse . readTcRef) local_demands
+      ; ((tcg_env, tcl_env), lie1) <- setGblEnv (tcg_env { tcg_local_open_demands = Nothing }) $
                                       captureTopConstraints $
-                                      tcTopSrcDecls rn_decls
+                                      tcTopSrcDecls demands rn_decls
+
+      ; restoreEnvs (tcg_env, tcl_env) $ do
+          checkCoinductiveDatatypes (hs_tyclds rn_decls)
+          checkSizedDatatypes (hs_tyclds rn_decls)
 
         -- If there is no splice, we're nearly done
       ; restoreEnvs (tcg_env, tcl_env) $
@@ -792,13 +1531,20 @@ tc_rn_src_decls ds
                  -- group, or else we might reify metavariables, as in #16980.
                ; ev_binds1 <- simplifyTop lie1
 
+                 -- The next group can use a table that this group defines.
+               ; enabled <- xoptM LangExt.DependentTypes
+               ; let names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds rn_decls))
+               ; tcg_env <- if enabled
+                            then sourceTablesWithMappers False names ev_binds1 tcg_env >>= installEarlyTables
+                            else return tcg_env
+
                  -- Rename the splice expression, and get its supporting decls
-               ; (spliced_decls, splice_fvs) <- rnTopSpliceDecls splice
+               ; (spliced_decls, splice_fvs) <- setGblEnv tcg_env (rnTopSpliceDecls splice)
 
                  -- Glue them on the front of the remaining decls and loop
                ; setGblEnv (tcg_env `addTcgDUs` usesOnly splice_fvs) $
                  addTopEvBinds ev_binds1                             $
-                 tc_rn_src_decls (spliced_decls ++ rest_ds)
+                 tc_rn_src_decls renamed (spliced_decls ++ rest_ds)
                }
           }
       }
@@ -840,9 +1586,11 @@ tcRnHsBootDecls boot_or_sig decls
 
                 -- Typecheck type/class/instance decls
         ; traceTc "Tc2 (boot)" empty
-        ; (tcg_env, inst_infos, _deriv_binds, _th_bndrs)
-             <- tcTyClsInstDecls tycl_decls deriv_decls def_decls val_binds
+        ; (tcg_env, inst_infos, _th_bndrs, _deriv_binds, _)
+             <- tcTyClsInstDecls (DeriveAll []) tycl_decls deriv_decls def_decls val_binds
         ; setGblEnv tcg_env     $ do {
+        ; checkCoinductiveDatatypes tycl_decls
+        ; checkSizedDatatypes tycl_decls
 
         -- Emit (signatures for) Typeable bindings
         ; tcg_env <- mkTypeableBinds
@@ -906,13 +1654,22 @@ checkHiBootIface tcg_env boot_info
         -- to (a) the type envt, and (b) the top-level bindings
         ; let boot_impedance_bds = map fst imp_prs
               !type_env'         = extendTypeEnvWithIds local_type_env boot_impedance_bds
-              impedance_binds    =  [ mkVarBind boot_id (nlHsVar id)
-                                    | (boot_id, id) <- imp_prs ]
+              impedance_binds    =  [ mkVarBind boot_id (boot_rhs boot_id impl)
+                                    | (boot_id, impl) <- imp_prs ]
               tcg_env_w_binds
                 = tcg_env { tcg_type_env = type_env'
                           , tcg_binds = binds ++ impedance_binds }
 
         ; return tcg_env_w_binds }
+  where
+    -- See Note [Record field impedance matching].
+    boot_rhs boot_id impl
+      | (ty, Just _) <- recordSelectorTypeAtMany impl
+      , idType boot_id `eqType` ty
+      = let tvs = map snd (fst (splitForAllTyVars ty))
+            wrap = mkWpTyLams tvs <.> mkWpTyApps (mkTyVarTys tvs ++ [ManyTy])
+        in mkLHsWrap wrap (nlHsVar impl)
+      | otherwise = nlHsVar impl
 
 {- Note [DFun impedance matching]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -960,6 +1717,14 @@ To remedy this, we add an impedance-matching binding in M.hs:
 Note that we imperatively need to add a binding for fld{variable} in M.hs, as we
 might have an exact Name reference to it (e.g. in a module that imports M.hs-boot).
 Not doing so would cause Core Lint errors, at the very least.
+
+A selector can now have an inferred multiplicity parameter. For example,
+the implementation of fld can have type forall {m}. A %m -> (), even
+when the boot file declares fld :: A -> (). In that case check the
+unrestricted instance and bind the variable to fld @Many. Abstract over
+any preceding type parameters and pass them to fld before Many. If the
+boot file declares the full selector type, keep the direct binding.
+See Note [Record selector multiplicity in source types] in GHC.Types.Id.
 
 These bindings are returned by the check_export in checkHiBootIface', and
 added to the DFun impedance-matching bindings.
@@ -1099,8 +1864,16 @@ checkHiBootIface'
           [(_,mb_fld_id)] ->
             -- See Note [Record field impedance matching].
             for mb_fld_id $ \ fld_id -> do
-              let local_boot_var =
-                    Id.mkExportedVanillaId missing_name (idType fld_id)
+              let mb_boot = lookupTypeEnv boot_type_env missing_name
+                  fld_ty
+                    | Just (AnId boot_id) <- mb_boot
+                    , (ty, Just _) <- recordSelectorTypeAtMany fld_id
+                    , idType boot_id `eqType` ty
+                    = ty
+                    | otherwise = idType fld_id
+                  local_boot_var = Id.mkExportedVanillaId missing_name fld_ty
+              for_ mb_boot $ \ boot_val ->
+                checkBootDeclM HsBoot boot_val (AnId local_boot_var)
               return (local_boot_var, fld_id)
 
           -- Otherwise: report that the hs file does not export something
@@ -1248,11 +2021,15 @@ wrapErrs f w =
 -- code. Returns @Nothing@ on success or @Just "some helpful info for user"@
 -- failure. If the difference will be apparent to the user, @Just empty@ is
 -- perfectly suitable.
+bootEqType :: Type -> Type -> Bool
+bootEqType t1 t2
+  = eqType t1 t2 || eqScopedSigmaClosures t1 t2 || eqScopedLambdaClosures t1 t2
+
 checkBootDecl :: HsBootOrSig -> TyThing -> TyThing -> BootErrsM BootMismatchWhat
 
 checkBootDecl _ (AnId id1) (AnId id2)
   = assert (id1 == id2) $
-    check (idType id1 `eqType` idType id2)
+    check (idType id1 `bootEqType` idType id2)
           (BootMismatchedIdTypes id1 id2)
 
 checkBootDecl boot_or_sig (ATyCon tc1) (ATyCon tc2)
@@ -1283,8 +2060,16 @@ checkListBy check_fun as bs mk_err = wrapErrs mk_err $ go 1 as bs
 ----------------
 checkBootTyCon :: HsBootOrSig -> TyCon -> TyCon -> BootErrsM BootTyConMismatch
 checkBootTyCon boot_or_sig tc1 tc2
-  | not (eqType (tyConKind tc1) (tyConKind tc2))
-  -- First off, check the kind
+  -- A parameterized synonym never implements abstract data. Report this
+  -- before the kind check. See (SAD1) in Note [Synonyms implement abstract data]
+  | Hsig <- boot_or_sig
+  , isAbstractTyCon tc1
+  , Just (tvs, ty) <- synTyConDefn_maybe tc2
+  , not (null tvs)
+  = checkSynAbsData tc1 tc2 tvs ty
+
+  | not (eqType (boot_tc_kind tc1) (boot_tc_kind tc2))
+  -- First off, check the kind, including standalone constrained family premises
   = bootErr TyConKindMismatch
 
   | Just c1 <- tyConClass_maybe tc1
@@ -1302,7 +2087,7 @@ checkBootTyCon boot_or_sig tc1 tc2
        ; unless (isAbstractTyCon tc1) $
     do { check (liftEq (eqTypeX env) sc_theta1 sc_theta2)
            MismatchedSuperclasses
-       ; checkListBy (compatClassOp env boot_or_sig) op_stuff1 op_stuff2
+       ; checkListBy (compatClassOp env c1 c2 boot_or_sig) op_stuff1 op_stuff2
            MismatchedMethods
        ; checkListBy (compatAT env boot_or_sig) ats1 ats2
            MismatchedATs
@@ -1315,7 +2100,8 @@ checkBootTyCon boot_or_sig tc1 tc2
   , Just env <- eqVarBndrs emptyRnEnv2 (tyConTyVars tc1) (tyConTyVars tc2)
   = assert (tc1 == tc2) $
   do { check_roles
-     ; check (eqTypeX env syn_rhs1 syn_rhs2) $
+     ; let syn_rhs1' = substTyWith (tyConTyVars tc1) (mkTyVarTys (tyConTyVars tc2)) syn_rhs1
+     ; check (eqTypeX env syn_rhs1 syn_rhs2 || bootEqType syn_rhs1' syn_rhs2) $
         TyConSynonymMismatch syn_rhs1 syn_rhs2 }
 
   -- This allows abstract 'data T a' to be implemented using 'type T = ...'
@@ -1323,6 +2109,7 @@ checkBootTyCon boot_or_sig tc1 tc2
   -- See Note [Synonyms implement abstract data]
   | Hsig <- boot_or_sig -- don't support for hs-boot yet
   , isAbstractTyCon tc1
+  , not (isCoinductiveTyCon tc1)
   , Just (tvs, ty) <- synTyConDefn_maybe tc2
   = checkSynAbsData tc1 tc2 tvs ty
 
@@ -1345,7 +2132,11 @@ checkBootTyCon boot_or_sig tc1 tc2
      ; let rhs1 = algTyConRhs tc1
            rhs2 = algTyConRhs tc2
      ; embedErrs (TyConMismatchedData rhs1 rhs2) $
-  do { check (liftEq (eqTypeX env)
+  do { check (tyConFixpoint tc1 == tyConFixpoint tc2)
+             (MismatchedDataFixpoint (tyConFixpoint tc1) (tyConFixpoint tc2))
+     ; check (isAbstractTyCon tc1 || tyConSizeVariances tc1 == tyConSizeVariances tc2)
+             (MismatchedSizeVariances (tyConSizeVariances tc1) (tyConSizeVariances tc2))
+     ; check (liftEq (eqTypeX env)
                      (tyConStupidTheta tc1) (tyConStupidTheta tc2))
                       MismatchedDatatypeContexts
      ; compatAlgRhs rhs1 rhs2 } }
@@ -1354,18 +2145,20 @@ checkBootTyCon boot_or_sig tc1 tc2
                 -- two very different types;
                 -- should be obvious to the user what the problem is
   where
+    boot_tc_kind tc = fromMaybe (tyConKind tc) (standaloneFamilyConstrainedKind_maybe tc)
     check_roles = checkRoles boot_or_sig tc1 (tyConRoles tc2)
 
 
 emptyRnEnv2 :: RnEnv2
 emptyRnEnv2 = mkRnEnv2 emptyInScopeSet
 
--- | Check that two class methods have compatible type signatures.
-compatClassOp :: RnEnv2 -> HsBootOrSig -> ClassOpItem -> ClassOpItem -> BootErrsM BootMethodMismatch
-compatClassOp env boot_or_sig (id1, def_meth1) (id2, def_meth2)
+-- | Check that two class methods have compatible type signatures and headers.
+compatClassOp :: RnEnv2 -> Class -> Class -> HsBootOrSig -> ClassOpItem -> ClassOpItem -> BootErrsM BootMethodMismatch
+compatClassOp env c1 c2 boot_or_sig (id1, def_meth1) (id2, def_meth2)
   = do { check (name1 == name2) $
            MismatchedMethodNames
-       ; check (eqTypeX env op_ty1 op_ty2) $
+       ; check (same_hdr hdr1 hdr2
+                && (eqTypeX env op_ty1 op_ty2 || bootEqType (idType id1) (idType id2))) $
            MismatchedMethodTypes op_ty1 op_ty2
        ; case boot_or_sig of
            HsBoot ->
@@ -1379,6 +2172,10 @@ compatClassOp env boot_or_sig (id1, def_meth1) (id2, def_meth2)
     name2 = idName id2
     op_ty1 = classMethodTy id1
     op_ty2 = classMethodTy id2
+    hdr1 = classOpHeaderBinders c1 id1
+    hdr2 = classOpHeaderBinders c2 id2
+    same_hdr h1 h2 = equalLength h1 h2
+      && and (zipWith (\(i1, f1) (i2, f2) -> i1 == i2 && cmpForAllTyFlagExactly f1 f2 == EQ) h1 h2)
 
     eqDM (_, VanillaDM)    (_, VanillaDM)    = True
     eqDM (_, GenericDM t1) (_, GenericDM t2) = eqTypeX env t1 t2
@@ -1433,12 +2230,15 @@ eqFD env (as1,bs1) (as2,bs2) =
 compatFamFlav :: FamTyConFlav -> FamTyConFlav -> BootErrsM BootTyConMismatch
 compatFamFlav (DataFamilyTyCon {}) (DataFamilyTyCon {}) = checkSuccess
 compatFamFlav OpenTypeFamilyTyCon OpenTypeFamilyTyCon = checkSuccess
+compatFamFlav ConstrainedTypeFamilyTyCon ConstrainedTypeFamilyTyCon = checkSuccess
 compatFamFlav flav1@(ClosedTypeFamilyTyCon ctf1) flav2@(ClosedTypeFamilyTyCon ctf2) =
   case (ctf1, ctf2) of
     (CTF_Abstract, CTF_Abstract) -> checkSuccess -- This case only happens for hsig merging
     (CTF {}, CTF_Abstract) -> checkSuccess
     (CTF_Abstract, CTF {}) -> checkSuccess
     (CTF ax1, CTF ax2) -> eqClosedFamilyAx ax1 ax2
+    (CTF_Scoped owner1 sum1 ax1, CTF_Scoped owner2 sum2 ax2)
+      | owner1 == owner2, sum1 == sum2 -> eqClosedFamilyAx (Just ax1) (Just ax2)
     (CTF_BuiltIn {}, CTF_BuiltIn {}) -> checkSuccess
     _ -> bootErr $ TyConFlavourMismatch flav1 flav2
 compatFamFlav flav1 flav2 = bootErr $ TyConFlavourMismatch flav1 flav2
@@ -1465,7 +2265,7 @@ compatCon c1 c2
            MismatchedDataConBangs
        ; check (map flSelector (dataConFieldLabels c1) == map flSelector (dataConFieldLabels c2))
            MismatchedDataConFieldLabels
-       ; check (eqType (dataConWrapperType c1) (dataConWrapperType c2))
+       ; check (bootEqType (dataConWrapperType c1) (dataConWrapperType c2))
            MismatchedDataConTypes }
 
 eqClosedFamilyAx :: Maybe (CoAxiom br) -> Maybe (CoAxiom br1)
@@ -1582,6 +2382,15 @@ an abstract data declaration @data T@ using a type synonym @type T tvs = rhs@:
      See 'invalidAbsDataSubTypes' which computes a collection of
      invalid subtypes.
 
+(SAD1) checkBootTyCon checks condition 1 before it compares the kinds. The
+  binders of a type synonym are unmatchable, and the binders of abstract
+  data are matchable. Thus the kind of `type T a = [a]` is not equal to the
+  kind of `data T a`, although both kinds print as `Type -> Type`. A kind
+  check first would hide the specific error and its eta-reduction hint.
+  This order does not accept more programs: checkSynAbsData always rejects
+  a parameterized synonym. After eta-reduction, the kind check runs on the
+  nullary synonym.
+
 See also 'HowAbstract' and Note [Skolem abstract data].
 -}
 
@@ -1660,6 +2469,18 @@ invalidAbsDataSubTypes = execWriter . go
     go ty
       | Just ty' <- coreView ty
       = go ty'
+    go ty@(TermAppTy {})
+      = invalid ty
+    go ty@(TermVarTy {})
+      = invalid ty
+    go ty@(DepFunTy {})
+      = invalid ty
+    go ty@(ExistsTy {})
+      = invalid ty
+    go ty@(DepDictTy {})
+      = invalid ty
+    go ty@(ClassAppTy {})
+      = invalid ty
     go TyVarTy{}
       = ok -- We report an error at the binding site of type variables,
            -- e.g. in the TySyn LHS or in the forall.
@@ -1673,9 +2494,9 @@ invalidAbsDataSubTypes = execWriter . go
       = mapM_ go tys
     go ty@(ForAllTy{})
       = invalid ty
-    go ty@(FunTy af w t1 t2)
+    go ty@(FunTy af ma w t1 t2)
       | af == FTF_T_T
-      = do { go w
+      = do { go ma; go w
            ; go (typeKind t1) ; go t1
            ; go (typeKind t2) ; go t2
            }
@@ -1721,8 +2542,2418 @@ rnTopSrcDecls group
         return (tcg_env', rn_decls)
    }
 
-tcTopSrcDecls :: HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
-tcTopSrcDecls (HsGroup { hs_tyclds = tycl_decls,
+tcTopSrcDecls :: [(Name, SrcSpan)] -> HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcDecls demands group = tcTopSrcDeclsThen demands group pure
+
+-- | Finish inside the scopes of all local definitions checked for this group.
+tcTopSrcDeclsThen :: [(Name, SrcSpan)] -> HsGroup GhcRn
+                  -> ((TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv))
+                  -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcDeclsThen = tcTopSrcDeclsThenWith []
+
+-- | Check local definitions for this group and preserve deferred deriving information.
+tcTopSrcDeclsThenWith :: [DerivInfo] -> [(Name, SrcSpan)] -> HsGroup GhcRn
+                      -> ((TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv))
+                      -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcDeclsThenWith prev_deriv [] group finish = tcTopSrcTablesWith prev_deriv group >>= finish
+tcTopSrcDeclsThenWith prev_deriv requests group finish = do
+    experimental <- xoptM LangExt.DependentTypes
+    let selectors = mkNameSet
+          [unLoc name
+          | grp <- hs_tyclds group
+          , L _ ClassDecl{tcdCExt = (HsNestedGroup{ng_sigs = sigs}, _)} <- group_tyclds grp
+          , L _ (ClassOpSig _ _ names _) <- sigs
+          , name <- names]
+        demands | experimental = filter (not . (`elemNameSet` selectors) . fst) requests
+                | otherwise = requests
+    checkLocalOpenDeferrals demands
+    env <- getGblEnv
+    let checked = mkNameSet
+          [ idName owner | bind <- tcg_binds env
+                         , owner <- collectHsBindBinders CollNoDictBinders (unLoc bind) ]
+        (previous, current) = partition ((`elemNameSet` checked) . fst) demands
+        check_current
+          | null current = tcTopSrcTablesWith prev_deriv group >>= finish
+          | otherwise =
+              tcTopSrcTablesCont True prev_deriv []
+                (\derivs methods extra_demands rest_grp ->
+                  let merged_current = current ++
+                        [ d | d@(nm, _) <- extra_demands, not (any ((== nm) . fst) current) ]
+                      checked_early = mkNameSet
+                        [ idName owner
+                        | bind <- tcg_binds env
+                        , owner <- collectHsBindBinders CollNoDictBinders (unLoc bind) ]
+                  in do
+                    env_after <- getGblEnv
+                    let all_checked = checked_early `unionNameSet` mkNameSet
+                          [ idName owner
+                          | bind <- tcg_binds env_after
+                          , owner <- collectHsBindBinders CollNoDictBinders (unLoc bind) ]
+                        (done_early, rem_current) = partition ((`elemNameSet` all_checked) . fst) merged_current
+                        run_rem
+                          | null rem_current = do
+                              (envs, _, _) <- tcTopSrcDeclGroupWithMethods Nothing (DeriveAll derivs) rest_grp
+                              withDeferredMethods methods finish envs
+                          | otherwise = tcIndependentFamilyProducersWith derivs rem_current rest_grp
+                                          (withDeferredMethods methods finish)
+                    if null done_early
+                      then run_rem
+                      else do
+                        failIfErrsM
+                        defs <- localOpenDefinitions done_early (tcg_ev_binds env_after) (tcg_binds env_after)
+                        withLocalCaseTables done_early defs run_rem)
+                group
+    if null previous then check_current else do
+      -- tc_rn_src_decls has solved these bindings before running each splice.
+      failIfErrsM
+      definitions <- localOpenDefinitions previous (tcg_ev_binds env) (tcg_binds env)
+      withLocalCaseTables previous definitions check_current
+
+-- | Do not observe a solved definition whose errors may have been deferred.
+checkLocalOpenDeferrals :: [(Name, SrcSpan)] -> TcM ()
+checkLocalOpenDeferrals [] = pure ()
+checkLocalOpenDeferrals demands = do
+    defer <- goptM Opt_DeferTypeErrors
+    holes <- goptM Opt_DeferTypedHoles
+    not_in_scope <- goptM Opt_DeferOutOfScopeVariables
+    when (defer || holes || not_in_scope) $
+      rejectLocalOpen demands "Disable deferred errors before observing a local definition."
+
+-- | Publish the demanded cases inside the solved binding scope.
+-- See Note [Checked local character cases].
+withLocalCaseTables :: [(Name, SrcSpan)] -> (NameEnv (Id, CoreExpr), NameEnv Id)
+                    -> TcM (TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv)
+withLocalCaseTables demands definitions@(cores, _) check = do
+    let alias_target name = pure $ case lookupNameEnv cores name of
+          Just (_, Core.Var target) -> unitNameSet (idName target)
+          _ -> emptyNameSet
+    demanded <- closeLocalNames alias_target emptyNameSet (map fst demands)
+    let selected (owner, _) = idName owner `elemNameSet` demanded
+        cases = filterNameEnv selected cores
+    tables <- sourceCharacterTables cases
+    witnesses <- sourceRetainedWitnessTables cases
+    (boolean_cases, selectors) <- sourceLocalBooleanCases cases cores
+    with_selectors <- if null selectors then getGblEnv else fst <$> addTyConsToGblEnv selectors
+    checked0 <- setGblEnv with_selectors (installSourceTables (tables ++ witnesses ++ boolean_cases))
+    retained <- setGblEnv checked0 (localRetainedTables demanded cores)
+    checked <- installUninterpEquationTables False retained
+    setGblEnv checked (withLocalOpenDefinitions definitions check)
+
+{- Note [Checked local character cases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Renaming resolves the call to the ordinary term Name. For a same-group
+demand, tcLocalOpenGroup checks its dependency closure in an early batch.
+For an earlier-group demand, the splice path has already solved the
+bindings. localOpenDefinitions checks the resolved bindings and rejects
+pending typed splices before zonking.
+
+Certify only demanded bindings and their exact alias targets. Give the
+type checker the installed family for the same owner. Checking stays
+inside the solved scope and uses the terms already in scope. Record family
+use through the usual rule checks so a later rule can invalidate the proof.
+-}
+
+-- | Check retained-only owners while their consumers are still deferred.
+-- See Note [Staging retained-only local source tables].
+localRetainedTables :: NameSet -> NameEnv (Id, CoreExpr) -> TcM TcGblEnv
+localRetainedTables demanded cores = do
+    env <- getGblEnv
+    let eligible owner =
+          nameModule_maybe (idName owner) == Just (tcg_semantic_mod env) &&
+          retainedOnlyIndexedType (idType owner)
+        roots = [ name | name <- nameSetElemsStable demanded
+                       , Just (owner, _) <- [lookupNameEnv cores name]
+                       , eligible owner ]
+    hsc_env <- getTopEnv
+    hpc <- goptM Opt_Hpc
+    if null roots || hpc || hasNonHoleFitPlugins hsc_env
+      then pure env
+      else do
+        let dependencies name = pure $ case lookupNameEnv cores name of
+              Just (_, rhs) -> mkNameSet
+                [ idName v | v <- exprSomeFreeVarsList isId rhs, idName v `elemNameEnv` cores ]
+              Nothing -> emptyNameSet
+        reachable <- closeLocalNames dependencies emptyNameSet roots
+        owners <- withoutLocalUninterpretedFamilies
+          [ owner | name <- nameSetElemsStable reachable
+                  , Just (owner, _) <- [lookupNameEnv cores name]
+                  , eligible owner
+                  , case lookupTypeEnv (tcg_type_env env) name of
+                      Just (AnId actual) -> isNothing (sourceTableId_maybe actual)
+                      -- The value group can still hold its Id only locally.
+                      -- The solved Core above identifies that exact owner.
+                      Nothing -> True
+                      Just _ -> False ]
+        if null owners
+          then pure env
+          else do
+            let definitions = filterNameEnv (\(v, _) -> idName v `elemNameSet` reachable) cores
+            tryTcDiscardingErrs (pure ([], [], [])) (sourceEarlyClosureTables owners definitions)
+              >>= installEarlyTables
+
+{- Note [Staging retained-only local source tables]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A consumer signature can refer to a signed local function whose body
+forwards to a checked table. The renamer can resolve the regular term
+Name without reserving a table Name. The local demand scheduler solves
+the binding before checking the consumer. Use the existing indexed
+checker on the solved Core at this point, before the consumer could
+introduce an uninterpreted family for the call.
+
+Check only retained-only signatures in the Core closure of these demands.
+The indexed checker checks the body, including exact callee identity,
+nominal argument kinds, and rule dependencies. The post-simplification
+check also applies to these early tables. If a U: family already exists
+for the owner, keep its identity and leave it to the existing fallback.
+-}
+
+-- | Check only an independent producer fragment before family equations.
+-- See Note [Independent producers for family equations].
+tcIndependentFamilyProducersWith :: [DerivInfo] -> [(Name, SrcSpan)] -> HsGroup GhcRn
+                                 -> ((TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv))
+                                 -> TcM (TcGblEnv, TcLclEnv)
+tcIndependentFamilyProducersWith prev_deriv demands group@HsGroup
+  { hs_valds = XValBindsLR (HsVBG binds sigs), hs_tyclds = groups } finish = do
+    env <- getGblEnv
+    plugins <- readTcRef (tcg_plugins env)
+    let roots = mkNameSet (map fst demands)
+        pending = concatMap instance_uses (concatMap group_instds groups)
+        instance_uses inst = case unLoc inst of
+          TyFamInstD {tfid_inst = equation@TyFamInstDecl
+            {tfid_eqn = FamEqn {feqn_tycon = L _ family}}}
+            | not (nameIsLocalOrFrom (tcg_semantic_mod env) family) ->
+                [(getLocA inst, localUses roots equation)]
+          ClsInstD {cid_inst = ClsInstDecl
+            {cid_ext = (_, HsNestedGroup {ng_tyfam_insts = equations})}} ->
+              [(getLocA rhs, localUses roots rhs)
+              | L _ TyFamInstDecl {tfid_eqn = FamEqn {feqn_rhs = rhs}} <- equations]
+          _ -> []
+        in_equation (name, loc) (inst_loc, uses) = loc `isSubspanOf` inst_loc && name `elem` uses
+        selected = [d | d <- demands, any (in_equation d) pending]
+        ordinary_solver = null (solverTcMPlugins plugins) && null (defaultingTcMPlugins plugins) &&
+                          isNullUFM (rewriterTcMPlugins plugins)
+    let this_mod = tcg_semantic_mod env
+        data_groups = mkNameEnv
+          [(tcdName (unLoc decl), tg) | tg <- groups, decl <- group_tyclds tg]
+        constructor_owners = mkNameEnv
+          [(con, tcdName (unLoc decl))
+          | tg <- groups, decl@(L _ DataDecl{tcdDataDefn = defn}) <- group_tyclds tg
+          , DataTypeCons False cons <- [dd_cons defn], con_decl <- cons, L _ con <- getConNames (unLoc con_decl)]
+        value_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds group))
+        closed_family_uses decl@(L _ FamDecl{tcdFam = FamilyDecl
+          {fdLName = L _ family, fdInfo = ClosedTypeFamily _ (Just equations)}})
+          | null (localUses value_names decl)
+          , all (not . elemNameSet family . externalDeclUses . feqn_rhs . unLoc) equations =
+              Just (delFromNameSet (externalDeclUses decl) family)
+        closed_family_uses _ = Nothing
+        early_type_dependencies name
+          | not (nameIsLocalOrFrom this_mod name) = Right emptyNameSet
+          -- An earlier source-table stage can move a local TyClGroup into
+          -- tcg_type_env while remaining groups still list it in group_ext.
+          | not (name `elemNameEnv` data_groups)
+          , Just (ATyCon tc) <- lookupTypeEnv (tcg_type_env env) name
+          , independentDataKind tc = Right emptyNameSet
+          | otherwise = case lookupNameEnv data_groups name of
+              Just tg
+                | Just fv_sets <- traverse early_decl_uses (group_tyclds tg)
+                , null (group_instds tg)
+                , let decls = group_tyclds tg
+                      signatures = group_kisigs tg
+                , isSingleton decls || all (not . isFamilyDecl . unLoc) decls
+                , null (localUses value_names signatures)
+                , not (hasSplice (decls, signatures)) ->
+                    Right (unionNameSets (group_ext tg : externalDeclUses signatures : fv_sets))
+              _ -> Left "a type declaration dependency"
+        early_decl_uses decl
+          | Just refs <- closed_family_uses decl = Just refs
+          | L _ SynDecl{tcdTyVars = tvs, tcdRhs = rhs} <- decl
+          , Just params <- traverse ordinary_parameter (hsQTvExplicit tvs) =
+              independentTypeRefs (mkNameSet params) rhs
+          | otherwise = independentDataDecl decl
+        ordinary_parameter (L _ b@HsTvb{tvb_flag = HsBndrRequired{}, tvb_kind = HsBndrNoKind{}}) =
+          hsTyVarName b
+        ordinary_parameter _ = Nothing
+        type_prerequisites constructors signature_types =
+          either (const Nothing) Just $
+            closeLocalNames early_type_dependencies emptyNameSet
+              (nameSetElemsStable signature_types ++
+               mapMaybe (lookupNameEnv constructor_owners) (nameSetElemsStable constructors))
+        check_data_import name
+          | name `hasKey` liftedTypeKindTyConKey = pure True
+          | isTyConName name = do
+              thing <- tcLookupGlobal name
+              pure $ case thing of
+                ATyCon tc -> independentDataKind tc
+                _ -> False
+          | otherwise = pure False
+    candidate <- case independentClosure this_mod constructor_owners binds sigs (map fst selected) of
+      Just (names, constructors, imported, signature_types)
+        | not (null selected), ordinary_solver
+        , Just prerequisites <- type_prerequisites constructors signature_types -> do
+            let local_data = filterNameSet (nameIsLocalOrFrom this_mod) prerequisites
+                imported_data = prerequisites `minusNameSet` local_data
+            checked_data <- and <$> traverse check_data_import (nameSetElemsStable imported_data)
+            if checked_data then do
+              verified <- traverse independentImport (nameSetElemsStable imported)
+              pure ((names, constructors, local_data,) . mkNameSet <$> sequence verified)
+            else pure Nothing
+      _ -> pure Nothing
+    case candidate of
+      Just (names, constructors, data_names, imported) -> do
+        let (early_groups, rest_groups) = partition
+              (any ((`elemNameSet` data_names) . tcdName . unLoc) . group_tyclds) groups
+            (early_binds, rest_binds) = partition (any (selectedBind names) . snd) binds
+            (early_sigs, rest_sigs) = splitSignatures names sigs
+            early = emptyRnGroup { hs_tyclds = early_groups
+                                 , hs_valds = XValBindsLR (HsVBG early_binds early_sigs) }
+            rest = group { hs_tyclds = rest_groups
+                         , hs_valds = XValBindsLR (HsVBG rest_binds rest_sigs) }
+        (envs@(early_env, _), wanted) <- captureTopConstraints (tcTopSrcDeclGroup early)
+        restoreEnvs envs $ do
+          evs <- withLaterHoleSigIds (hsGroupTopSigs rest) wanted (checkNoErrs (simplifyTop wanted))
+          checked@(definitions, _) <- localOpenDefinitions selected
+            (tcg_ev_binds early_env `unionBags` evs) (tcg_binds early_env)
+          workers <- traverse independentImport (nameSetElemsStable constructors)
+          let allowed = unionNameSets [names, imported, mkNameSet (catMaybes workers)]
+              planned_types = mkNameSet
+                [tcdName decl | tg <- early_groups, L _ decl <- group_tyclds tg,
+                               isFamilyDecl decl || isSynDecl decl]
+          unless (all isJust workers && isEmptyBag evs &&
+                    all (independentCore planned_types allowed . snd)
+                        (nonDetNameEnvElts definitions)) $
+            rejectLocalOpen selected "The checked producer requires evidence outside the independent fragment."
+          addTopEvBinds evs $ withLocalOpenDefinitions checked $
+            tcTopSrcDeclsThenWith prev_deriv (filter (not . (`elemNameSet` names) . fst) demands) rest finish
+      _ -> tcLocalOpenGroupWith prev_deriv demands group finish
+tcIndependentFamilyProducersWith prev_deriv demands group finish =
+  tcLocalOpenGroupWith prev_deriv demands group finish
+
+-- | Select ordinary declarations and retain resolved dependencies omitted
+-- from the local SCC graph, including references to imported families.
+independentDataDecl :: LTyClDecl GhcRn -> Maybe NameSet
+independentDataDecl (L _ DataDecl
+  { tcdDExt = DataDeclRn{tcdFVs = fvs}, tcdModifiers = []
+  , tcdTyVars = HsQTvs{hsq_explicit = params}
+  , tcdDataDefn = HsDataDefn{dd_derivs = [], dd_ctxt = Nothing, dd_kindSig = Nothing,
+                            dd_cons = DataTypeCons False cons} })
+  | all bare_binder params, all vanilla_con cons =
+      let bound = mkNameSet (mapMaybe (hsTyVarName . unLoc) params)
+      in Just (fvs `minusNameSet` bound)
+  where
+    bare_binder (L _ HsTvb{tvb_kind = HsBndrNoKind _}) = True
+    bare_binder _ = False
+    vanilla_con (L _ ConDeclH98{con_modifiers = [], con_telescope = []}) = True
+    vanilla_con _ = False
+independentDataDecl _ = Nothing
+
+-- | Close a producer over independent signatures and lexical applications.
+independentClosure :: Module -> NameEnv Name -> [(RecFlag, [LHsBind GhcRn])] -> [LSig GhcRn]
+                   -> [Name] -> Maybe (NameSet, NameSet, NameSet, NameSet)
+independentClosure this_mod constructors binds sigs roots = do
+    names <- foldM (visit emptyNameSet) emptyNameSet roots
+    let local = filterNameSet (nameIsLocalOrFrom this_mod) names
+    let local_cons = filterNameSet (`elemNameEnv` constructors) local
+        local_binds = local `minusNameSet` local_cons
+    signature_types <- traverse (fmap snd . signature) (nameSetElemsStable local_binds)
+    pure (local_binds, local_cons, names `minusNameSet` local, unionNameSets signature_types)
+  where
+    signatures = signaturesByOwner sigs
+    functions = mkNameEnv
+      [(name, matches) | (NonRecursive, [L _ FunBind{fun_id = L _ name, fun_matches = matches}]) <- binds]
+
+    -- Complete signatures can split a mutually recursive group for typing.
+    -- Check cycles in the resolved body dependencies too.
+    visit active done name
+      | name `elemNameSet` done = Just done
+      | name `elemNameSet` active = Nothing
+      | otherwise = do
+          refs <- deps name
+          checked <- foldM (visit (extendNameSet active name)) done (nameSetElemsStable refs)
+          pure (extendNameSet checked name)
+
+    deps name
+      | name `elemNameEnv` constructors = Just emptyNameSet
+      | isExternalName name, not (nameIsLocalOrFrom this_mod name) = Just emptyNameSet
+      | Just matches <- lookupNameEnv functions name
+      , Just (tyvars, _) <- signature name
+      , Just refs <- match_refs tyvars emptyNameSet matches
+      = Just refs
+      | otherwise = Nothing
+
+    signature name
+      | let pragmas = fromMaybe [] (lookupNameEnv signatures name)
+      , all ordinary_pragma pragmas = independent_signature (filter is_type_sig pragmas)
+      | otherwise = Nothing
+
+    is_type_sig TypeSig{} = True
+    is_type_sig _ = False
+    ordinary_pragma TypeSig{} = True
+    ordinary_pragma InlineSig{} = True
+    ordinary_pragma _ = False
+
+    independent_signature [] = Just (emptyNameSet, emptyNameSet)
+    independent_signature [TypeSig _ [] _ (HsWC _ (L _ HsSig
+      { sig_bndrs = outer, sig_body = body }))]
+      | Just params <- signature_binders outer
+      , let bound = mkNameSet params
+      , Just refs <- independentTypeRefs bound body = Just (bound, refs)
+    independent_signature _ = Nothing
+    signature_binders HsOuterImplicit{hso_ximplicit = quantified} = Just quantified
+    signature_binders HsOuterExplicit{hso_matchability = Nothing, hso_bndrs = quantified} =
+      traverse bare_binder quantified
+    signature_binders _ = Nothing
+    bare_binder (L _ b@HsTvb {tvb_kind = HsBndrNoKind _}) = hsTyVarName b
+    bare_binder _ = Nothing
+    arrow_type params ty = case unLoc (ignoreParens ty) of
+      HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) input result ->
+        arrow_type params input && arrow_type params result
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ n)) -> n `elemNameSet` params
+      _ -> False
+
+    match_refs tyvars locals (MG {mg_alts = L _ [L _ Match
+      { m_pats = L _ pats
+      , m_grhss = GRHSs _ (L _ (GRHS _ [] rhs) :| []) (L _ EmptyLocalBinds{}) }]}) = do
+      binders <- traverse pat_binders pats
+      expr_refs tyvars (locals `unionNameSet` mkNameSet (catMaybes binders)) rhs
+    match_refs _ _ _ = Nothing
+    pat_binders (L _ (VarPat _ (L _ n))) = Just (Just n)
+    pat_binders (L _ WildPat{}) = Just Nothing
+    pat_binders (L _ (ParPat _ p)) = pat_binders p
+    pat_binders _ = Nothing
+    expr_refs tyvars locals (L _ expr) = case expr of
+      HsVar _ (L _ (WithUserRdr _ n)) ->
+        Just (if n `elemNameSet` locals then emptyNameSet else unitNameSet n)
+      HsPar _ e -> recur e
+      HsApp _ fun arg -> unionNameSet <$> recur fun <*> recur arg
+      HsLam _ LamSingle matches -> match_refs tyvars locals matches
+      ExprWithTySig _ e (HsWC [] (L _ HsSig
+        { sig_bndrs = HsOuterImplicit{hso_ximplicit = []}, sig_body = ty }))
+        | arrow_type tyvars ty -> recur e
+      _ -> Nothing
+      where
+        recur = expr_refs tyvars locals
+
+-- | Read dependencies in an ordinary producer signature or synonym RHS.
+independentTypeRefs :: NameSet -> LHsType GhcRn -> Maybe NameSet
+independentTypeRefs params ty = case unLoc (ignoreParens ty) of
+  HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) input result ->
+    unionNameSet <$> recur input <*> recur result
+  HsAppTy _ fun arg -> unionNameSet <$> recur fun <*> recur arg
+  HsTyVar _ NotPromoted (L _ (WithUserRdr _ n))
+    | n `elemNameSet` params -> Just emptyNameSet
+    | isTyConName n, isExternalName n -> Just (unitNameSet n)
+  _ -> Nothing
+  where
+    recur = independentTypeRefs params
+
+-- | Verify an imported occurrence and return the name found in checked Core.
+independentImport :: Name -> TcM (Maybe Name)
+independentImport name = do
+    thing <- tcLookupGlobal name
+    pure $ case thing of
+      AnId ident
+        | independentType emptyNameSet (idType ident) -> Just (idName ident)
+      AConLike (RealDataCon con)
+        | isJust (independentDataFields con (mkTyVarTys (dataConUnivTyVars con))) ->
+            Just (idName (dataConWorkId con))
+      _ -> Nothing
+
+-- | Admit only boxed ordinary datatypes with a telescope of Type binders.
+independentDataKind :: TyCon -> Bool
+independentDataKind tc =
+  isVanillaAlgTyCon tc && isBoxedDataTyCon tc && isGenerativeTyCon tc Nominal &&
+  independentConstant liftedTypeKind (tyConResKind tc) &&
+  all (\v -> isTyVar v && independentConstant liftedTypeKind (varType v)) (tyConTyVars tc)
+
+-- | Match a constructor whose user arguments and worker arguments agree.
+independentDataFields :: DataCon -> [Type] -> Maybe [Type]
+independentDataFields con parameters
+  | independentDataKind (dataConTyCon con)
+  , dataConUserTyVars con == dataConUnivTyVars con =
+      openDataConFieldTypes con parameters
+  | otherwise = Nothing
+
+-- | Recheck pre-optimisation Core emitted by the source fragment.
+independentCore :: NameSet -> NameSet -> CoreExpr -> Bool
+independentCore planned_types producers = go emptyNameSet emptyNameSet
+  where
+    valid_type = independentTypeWith planned_types
+
+    go tyvars locals expression
+      | (Core.Var worker, args) <- Core.collectArgs expression
+      , Just con <- isDataConWorkId_maybe worker =
+          getName worker `elemNameSet` producers &&
+          let (types, fields) = span Core.isTyCoArg args
+          in case traverse core_type types of
+            Just parameters
+              | Just field_types <- independentDataFields con parameters ->
+                  equalLength fields field_types &&
+                  and (zipWith (\expr kind -> exprType expr `eqType` kind) fields field_types) &&
+                  all (valid_type tyvars) parameters &&
+                  all (go tyvars locals) fields
+            _ -> False
+    go tyvars locals (Core.Var v)
+      | getName v `elemNameSet` locals =
+          valid_type tyvars (varType v)
+      | getName v `elemNameSet` producers =
+          valid_type emptyNameSet (varType v)
+      | otherwise = False
+    go tyvars locals (Core.Lam v body)
+      | isTyVar v, independentConstant liftedTypeKind (varType v) =
+          go (extendNameSet tyvars (getName v)) locals body
+      | term_binder tyvars v = go tyvars (extendNameSet locals (getName v)) body
+      | otherwise = False
+    go tyvars locals (Core.App fun operand) = go tyvars locals fun && go tyvars locals operand
+    go tyvars locals (Core.Let (Core.NonRec v rhs) body) =
+      independent_let tyvars locals v rhs body
+    -- The singleton inferred AbsBinds path in dsAbsBinds emits mkLetRec.
+    -- Check its RHS without the monomorphic binder in scope.
+    go tyvars locals (Core.Let (Core.Rec [(v, rhs)]) body) =
+      independent_let tyvars locals v rhs body
+    go tyvars locals (Core.Cast body co)
+      | not (isEmptyNameSet planned_types)
+      , let lhs = coercionLKind co
+            rhs = coercionRKind co
+            normalize = reductionReducedType . normaliseType
+                          emptyFamInstEnvs Nominal
+      , valid_type tyvars lhs
+      , valid_type tyvars rhs
+      , normalize lhs `eqType` normalize rhs =
+          go tyvars locals body
+    go tyvars locals (Core.Case scrut binder case_ty alts@(_ : _))
+      | term_binder tyvars binder
+      , exprType scrut `eqType` varType binder
+      , valid_type tyvars case_ty
+      , go tyvars locals scrut
+      , Just (tc, tc_args) <- splitTyConApp_maybe (varType binder)
+      , independentDataKind tc && equalLength tc_args (tyConTyVars tc) && all (valid_type tyvars) tc_args
+      , let expected_cons = tyConDataCons tc
+            check_alt (Core.Alt (Core.DataAlt dc) fs rhs)
+              | Just ftys <- independentDataFields dc tc_args
+              , equalLength fs ftys && all (term_binder tyvars) fs
+              , and (zipWith eqType (map varType fs) ftys)
+              = Just (dc, go tyvars (extendNameSetList locals (map getName fs)) rhs)
+            check_alt _ = Nothing
+      , Just pairs <- traverse check_alt alts
+      , let (dcs, ok_rhss) = unzip pairs
+      , equalLength dcs expected_cons && mkNameSet (map getName dcs) == mkNameSet (map getName expected_cons)
+      = and ok_rhss
+    go tyvars _ (Core.Type ty) = valid_type tyvars ty
+    go _ _ _ = False
+
+    independent_let tyvars locals v rhs body =
+      term_binder tyvars v && not (getName v `elemNameSet` producers) &&
+      go tyvars locals rhs &&
+      go tyvars (extendNameSet locals (getName v)) body
+
+    term_binder tyvars v =
+      isId v && not (isCoVar v) && independentConstant manyDataConTy (idMult v) &&
+      valid_type tyvars (varType v)
+
+    core_type (Core.Type ty) = Just ty
+    core_type _ = Nothing
+
+-- | Check variables, ordinary arrows and generative boxed data types.
+independentType :: NameSet -> Type -> Bool
+independentType = independentTypeWith emptyNameSet
+
+independentTypeWith :: NameSet -> NameSet -> Type -> Bool
+independentTypeWith planned_types = check
+  where
+    check tyvars (TyVarTy var) = getName var `elemNameSet` tyvars
+    check tyvars FunTy{ft_af = FTF_T_T, ft_ma = ma, ft_mult = mult,
+                                 ft_arg = input, ft_res = result} =
+      independentConstant unmatchableDataConTy ma && independentConstant manyDataConTy mult &&
+      check tyvars input && check tyvars result
+    check tyvars (ForAllTy ma (Bndr var (Invisible _)) body) =
+      independentConstant unmatchableDataConTy ma && isTyVar var &&
+      independentConstant liftedTypeKind (varType var) &&
+      check (extendNameSet tyvars (getName var)) body
+    check tyvars ty@(TyConApp tc args)
+      | tyConName tc `elemNameSet` planned_types
+      , Just expanded <- coreView ty =
+          check tyvars expanded
+      | lengthIs args (tyConArity tc)
+      , independentDataKind tc ||
+        (isTypeFamilyTyCon tc && tyConName tc `elemNameSet` planned_types) =
+          all (check tyvars) args
+    check _ ty = independentConstant liftedTypeKind ty
+
+-- | Match a wired-in type constant without ignoring casts in its arguments.
+independentConstant :: Type -> Type -> Bool
+independentConstant expected actual
+  | TyConApp left xs <- coreFullView expected
+  , TyConApp right ys <- coreFullView actual =
+      left == right && equalLength xs ys && and (zipWith independentConstant xs ys)
+  | otherwise = False
+
+{- Note [Independent producers for family equations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An imported family can be named by an imported signature or a class
+instance. A renamed name closure alone cannot justify moving an ordinary
+producer ahead of that family's equation. Check a separate early batch
+with lexical lambda/application bindings. An expression signature may
+mention only ordinary arrows and the producer's scoped type variables.
+Reject named types, wildcards and newly quantified annotation variables,
+and syntax with overloaded operations. An imported Id
+can enter this batch if its entire declared type is independent.
+Check all binder kinds, argument types and arrow metadata. This
+check uses its interface, without evaluating or certifying its body.
+Imported data constructors have a source DataCon Name and a distinct
+Core worker Name. Match that worker at its exact saturated application,
+and check the representation and lazy field types. A generative boxed
+datatype can appear in an imported type when the constructor kind
+telescope is independent too. The observer checks the body and source
+RULE dependencies only if the checked producer needs the imported Id.
+
+For example, in "keep x = const x (hidden Proxy)", the dictionary for
+hidden may change when the family equation comes into scope. Observing
+that keep returns x cannot establish which dictionary GHC selected.
+Even an ignored type annotation may use the very equation we are
+checking. Inspect the renamed syntax before desugaring can erase it.
+Compare resolved names. A type with the same spelling as a producer's
+type variable can resolve to a different binder.
+
+Check the ordinary bindings and solve them without the candidate
+equation. Keep normal top-level inference for an unsigned binding.
+The source dependency graph still excludes recursive SCCs. Check
+each inferred monomorphic binding and its wrapper in the solved Core
+before observing the actual producer body.
+
+A constructor in the producer can require a local datatype. Move its
+entire renamed type SCC, including role annotations, before checking
+the producer. Follow the local dependencies in group_ext. Also check
+DataDeclRn.tcdFVs, which retains imported references omitted from
+group_ext. An imported family in a field can depend on the pending
+equation. Reject it before moving any group. The regular source checker
+then receives the remaining type groups and all instances, methods,
+defaults and deriving declarations.
+
+An associated equation can also use an independent local producer.
+Select calls in the right-hand side only. Keep the entire class instance
+in the regular pass. That pass checks its head and equations before
+its methods. The early producer cannot use a dictionary that would
+depend on the pending equation.
+A signed producer can name a closed type family in an input or result.
+Use those resolved names as additional roots of the same type SCC
+closure. Check the family's declaration, its standalone kind signature
+and their external references. Keep the signature with its group.
+The wired-in Type synonym in the signature has no declaration dependency.
+A recursive family or a cycle through another family blocks the split.
+A local synonym with ordinary binders and a checked RHS can also
+belong to the closure. Follow every dependency in it before moving
+the group, including arguments that synonym expansion could erase.
+The ordinary type checker still checks arity and synonym cycles.
+Expand only the planned synonyms when validating the solved Core.
+An imported open family in the transitive closure blocks the split,
+even when it occurs only in a field of an unused constructor.
+
+The checked Core may contain a cast from a planned closed family to
+its reduced type. Validate the endpoints by nominal normalization with
+empty open family instance environments. This check cannot use the
+postponed equation or an unrelated instance. Restrict the planned
+closed families to nonrecursive declarations before normalizing.
+The source annotation and imported Id checks still use the original
+family-free fragment.
+
+With a typechecker plugin, the early batch could have effects or solve
+constraints differently. Use the ordinary declaration order in that case.
+-}
+
+-- | Stage non-mutual and mutual local source tables while accumulating deferred deriving.
+-- See Note [Deriving for early source tables] and
+-- Note [Staging mutually recursive large eliminations].
+tcTopSrcTablesWith :: [DerivInfo] -> HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcTablesWith prev_deriv =
+  tcTopSrcTablesCont False prev_deriv [] $ \derivs methods extra_demands g ->
+    if null extra_demands
+      then do
+        (envs, _, _) <- tcTopSrcDeclGroupWithMethods Nothing (DeriveAll derivs) g
+        withDeferredMethods methods pure envs
+      else do
+        checkLocalOpenDeferrals extra_demands
+        tcIndependentFamilyProducersWith derivs extra_demands g (withDeferredMethods methods pure)
+
+-- | Instance methods that an early batch leaves for a later batch: the
+-- default-method Ids, the class declarations and the instance declarations.
+type DeferredMethods = ([Id], [LTyClDecl GhcRn], [InstInfo GhcRn])
+
+-- | Check deferred instance methods in the given environments, then continue.
+withDeferredMethods :: [DeferredMethods]
+                    -> ((TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv))
+                    -> (TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv)
+withDeferredMethods [] finish envs = finish envs
+withDeferredMethods methods finish envs = restoreEnvs envs $
+  tcExtendGlobalValEnv (concat [ids | (ids, _, _) <- methods]) $ do
+    bindings <- tcInstDecls2 (concat [classes | (_, classes, _) <- methods])
+                             (concat [infos | (_, _, infos) <- methods])
+    (env, lcl) <- getEnvs
+    env' <- installForgetMTyCons (env { tcg_binds = tcg_binds env ++ bindings })
+    finish (env', lcl)
+
+-- | Return 'True' when any typechecker plugin is active in 'HscEnv'.
+hasTcPlugins :: TcM Bool
+hasTcPlugins =
+  not . null . catMaybes . flip mapPlugins tcPlugin . hsc_plugins <$> getTopEnv
+
+-- | Check the early source-table batches of a group, then call the
+-- continuation on the last batch. The continuation receives the deferred
+-- deriving clauses and instance methods of the early batches. It checks the
+-- methods after the last batch with 'withDeferredMethods'.
+tcTopSrcTablesCont :: Bool -> [DerivInfo] -> [DeferredMethods]
+                   -> ([DerivInfo] -> [DeferredMethods] -> [(Name, SrcSpan)] -> HsGroup GhcRn
+                       -> TcM (TcGblEnv, TcLclEnv))
+                   -> HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcTablesCont has_open_demands prev_deriv prev_methods finish_cont group =
+    tcTopSrcTablesContWith group_names emptyNameSet has_open_demands prev_deriv prev_methods finish_cont group
+  where
+    -- Remainders remove whole type declaration groups or change only their
+    -- instances. A new renamed splice group starts with a new cache.
+    group_names = mkNameEnv
+      [ (tcdName (unLoc first), sourceTypeGroupNames tg)
+      | tg <- hs_tyclds group, first : _ <- [group_tyclds tg] ]
+
+-- | Reuse the renamed name lists while checking each successive remainder.
+tcTopSrcTablesContWith :: NameEnv [Name] -> NameSet -> Bool -> [DerivInfo] -> [DeferredMethods]
+                       -> ([DerivInfo] -> [DeferredMethods] -> [(Name, SrcSpan)] -> HsGroup GhcRn
+                           -> TcM (TcGblEnv, TcLclEnv))
+                       -> HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcTablesContWith group_names early_fam_deps has_open_demands prev_deriv prev_methods finish_cont group = do
+    enabled <- xoptM LangExt.DependentTypes
+    env <- getGblEnv
+    has_tc_plugins <- hasTcPlugins
+    strict_mode <- xoptM LangExt.Strict
+    hpc_mode <- goptM Opt_Hpc
+    defer_on <- or <$> sequence
+      [ goptM Opt_DeferTypeErrors
+      , goptM Opt_DeferTypedHoles
+      , goptM Opt_DeferOutOfScopeVariables ]
+    blocked_fam_ext <- if enabled
+                         then externalNamesMentioningFamilies env
+                                (localFamInstHeads (hs_tyclds group) `unionNameSet` early_fam_deps)
+                         else pure emptyNameEnv
+    stage_family_values <- if enabled && null prev_deriv && not (strict_mode || hpc_mode || defer_on)
+      then do
+        plugins <- readTcRef (tcg_plugins env)
+        pure (null (solverTcMPlugins plugins) && null (defaultingTcMPlugins plugins)
+              && isNullUFM (rewriterTcMPlugins plugins))
+      else pure False
+    let use = TableInType (sourceTableExternalTyConOk env) blocked_fam_ext early_fam_deps
+                          stage_family_values
+        finish = finish_cont prev_deriv prev_methods []
+        specialised_in grp = mkNameSet
+          [ b
+          | XValBindsLR (HsVBG _ sigs) <- [hs_valds grp]
+          , L _ s <- sigs
+          , b <- case s of
+                   SpecSig _ (L _ n) _ _ -> [n]
+                   SpecSigE n _ _ _      -> [n]
+                   _                     -> [] ]
+    case if enabled then splitLocalSourceTables use (tcg_dus env) group else Nothing of
+      Nothing -> finish group
+      Just (needed, early0, rest0) -> do
+        let early_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds early0))
+        if isEmptyNameSet early_names
+          then case splitMutualLargeElim group_names env needed group of
+                 Just stage -> tcMutualLargeElimStageCont group_names early_fam_deps has_open_demands
+                                 prev_deriv prev_methods finish_cont stage
+                 Nothing
+                   | has_open_demands -> finish group
+                   | otherwise -> do
+                       let unresolved =
+                             [ (term, family)
+                             | (term, family) <- needed
+                             , not (family `elemNameEnv` tcg_type_env env) ]
+                           grp_spec = specialised_in group
+                           -- A large elimination can also become an opaque
+                           -- U: head. See Note [Uninterpreted term
+                           -- applications for TcPlugins] in GHC.Tc.Gen.HsType.
+                           can_demote =
+                             not (null unresolved)
+                             && not defer_on
+                             && (has_tc_plugins
+                                 || (not strict_mode
+                                     && not hpc_mode
+                                     && all (\(t, _) -> not (t `elemNameSet` grp_spec)) unresolved))
+                       if can_demote
+                         then finish_cont prev_deriv prev_methods [(t, nameSrcSpan t) | (t, _) <- unresolved] group
+                         else do
+                           for_ needed $ \(term, family) ->
+                             unless (family `elemNameEnv` tcg_type_env env) $
+                               setSrcSpan (nameSrcSpan term) (addErr (TcRnNoSourceTable term))
+                           failIfErrsM
+                           finish group
+          else do
+            -- See Note [Deriving for early source tables] and
+            -- Note [Instances in early source-table batches] in GHC.Rename.Module.
+            (early, rest, held) <- holdBackOverlappingInstances early0 rest0
+            let rest_ty_names = mkNameSet (hsTyClForeignBinders (hs_tyclds rest) [])
+                rest_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds rest))
+                             `unionNameSet` rest_ty_names
+                blocked = held `unionNameSet` restInstanceClasses rest_ty_names rest
+            ((envs@(early_env, _), early_methods, deriving_info), wanteds) <- captureTopConstraints $
+              tcTopSrcDeclGroupWithMethods (Just rest_names) (DeriveReady blocked prev_deriv) early
+            let methods = prev_methods ++ [ m | Just m@(_, _, infos) <- [early_methods], not (null infos) ]
+            restoreEnvs envs $ do
+              evs <- withLaterHoleSigIds (hsGroupTopSigs rest) wanteds (simplifyTop wanteds)
+              (ordinary, companions, helpers) <- sourceTablesWithMappers True early_names evs early_env
+              let known = mkNameSet (map (tyConName . snd) ordinary)
+                  witness_owners = mkNameSet
+                    [idName owner | bind <- tcg_binds early_env
+                                  , owner <- collectHsBindBinders CollNoDictBinders (unLoc bind)
+                                  , idName owner `elemNameSet` early_names
+                                  , isMonomorphicRetainedWitness owner]
+                  witnesses = [(term, nameSrcSpan term)
+                              | (term, family) <- needed, not (family `elemNameSet` known)
+                              , term `elemNameSet` witness_owners]
+              cases <- if null witnesses then pure [] else do
+                -- See Note [Scheduling a retained witness projection].
+                checkLocalOpenDeferrals witnesses
+                failIfErrsM
+                (cores, _) <- localOpenDefinitions witnesses (tcg_ev_binds early_env `unionBags` evs) (tcg_binds early_env)
+                let wanted_names = mkNameSet (map fst witnesses)
+                    selected (owner, _) = idName owner `elemNameSet` wanted_names
+                sourceRetainedWitnessTables (filterNameEnv selected cores)
+              let tables = ordinary ++ cases
+                  found = mkNameSet (map (tyConName . snd) tables)
+                  used_in_early = mkNameSet (localUses (mkNameSet (map snd needed)) early)
+              local_defs@(local_def_map, _) <-
+                if not defer_on
+                  then tryTcDiscardingErrs (pure (emptyNameEnv, emptyNameEnv))
+                         (opportunisticOpenDefinitions
+                           (tcg_ev_binds early_env `unionBags` evs) (tcg_binds early_env))
+                  else pure (emptyNameEnv, emptyNameEnv)
+              let early_spec = specialised_in early
+                  no_pat_error nm = case lookupNameEnv local_def_map nm of
+                    Just (_, rhs) ->
+                      not (any (`hasKey` patErrorIdKey) (exprSomeFreeVarsList isId (pruneDeadNonRecLets rhs)))
+                    Nothing       -> False
+                  -- See Note [Fallback for uncertified local source functions]
+                  -- in GHC.Tc.Gen.SourceTable.
+                  open_fallback nm =
+                    not (nm `elemNameSet` early_spec) && not strict_mode && not hpc_mode
+                  only_closed_in_rest fam = closedSourceFamilyUsesIn rest fam
+              for_ needed $ \(term, family) ->
+                when (term `elemNameSet` early_names || family `elemNameSet` used_in_early) $
+                  unless (family `elemNameSet` found
+                          || (not (family `elemNameSet` used_in_early)
+                              && term `elemNameEnv` local_def_map
+                              && (has_tc_plugins
+                                  || open_fallback term
+                                  || (no_pat_error term && only_closed_in_rest family)))) $
+                    setSrcSpan (nameSrcSpan term) (addErr (TcRnNoSourceTable term))
+              failIfErrsM
+              addTopEvBinds evs $ do
+                tables_env0 <- installEarlyTables (tables, companions, helpers)
+                tables_env  <- installUninterpEquationTables False tables_env0
+                setGblEnv tables_env $
+                  withLocalOpenDefinitions local_defs $
+                    -- The early batch got prev_deriv, and deriving_info returns the rest of it.
+                    tcTopSrcTablesContWith group_names
+                      (earlyDataFamilyDependencies (hs_tyclds early) early_fam_deps)
+                      has_open_demands deriving_info methods finish_cont rest
+
+-- | Return the early instances of a class to the rest group when the class
+-- has an instance that stays in the rest group, and some instance of the
+-- class has an OVERLAPPABLE, OVERLAPPING or OVERLAPS mode.
+-- Also return the classes of the returned instances.
+-- See Note [Instances in early source-table batches] in GHC.Rename.Module.
+holdBackOverlappingInstances :: HsGroup GhcRn -> HsGroup GhcRn
+                             -> TcM (HsGroup GhcRn, HsGroup GhcRn, NameSet)
+holdBackOverlappingInstances early rest = do
+    inst_envs <- tcGetInstEnvs
+    flag_overlap <- xoptM LangExt.OverlappingInstances
+    let imported_overlap name = do
+          cls <- tcLookupClass name
+          pure (any (can_overlap . overlapMode . is_flag) (classInstances inst_envs cls))
+        risky name
+          | flag_overlap || any (local_overlap name) (early_insts ++ rest_insts) = pure True
+          | otherwise = imported_overlap name
+    held <- mkNameSet <$> filterM risky (nameSetElemsStable shared)
+    let back tg = null (group_tyclds tg)
+                  && any (maybe False (`elemNameSet` held) . inst_class) (group_instds tg)
+        (moved_back, early_tys) = partition back (hs_tyclds early)
+    pure (early { hs_tyclds = early_tys }, rest { hs_tyclds = hs_tyclds rest ++ moved_back }, held)
+  where
+    early_insts = [ inst | tg <- hs_tyclds early, null (group_tyclds tg), inst <- group_instds tg ]
+    rest_insts  = [ inst | tg <- hs_tyclds rest, inst <- group_instds tg ]
+    -- Some attached deriving clauses of the early group can go to a later
+    -- batch, so count all of them.
+    later_classes = mkNameSet (mapMaybe inst_class rest_insts ++ deriv_classes rest ++ deriv_classes early)
+    shared = mkNameSet (mapMaybe inst_class early_insts) `intersectNameSet` later_classes
+
+    inst_class :: LInstDecl GhcRn -> Maybe Name
+    inst_class (L _ ClsInstD{cid_inst = ClsInstDecl{cid_poly_ty = ty}}) =
+      unLocWithUserRdr <$> getLHsInstDeclClass_maybe ty
+    inst_class _ = Nothing
+
+    local_overlap name inst@(L _ ClsInstD{cid_inst = ClsInstDecl{cid_overlap_mode = Just (L _ mode)}}) =
+      can_overlap mode && inst_class inst == Just name
+    local_overlap _ _ = False
+
+    deriv_classes grp =
+      [ cls | tg <- hs_tyclds grp
+            , L _ DataDecl{tcdDataDefn = HsDataDefn{dd_derivs = clauses}} <- group_tyclds tg
+            , L _ HsDerivingClause{deriv_clause_tys = L _ dct} <- clauses
+            , ty <- case dct of { DctSingle _ t -> [t]; DctMulti _ ts -> ts }
+            , Just cls <- [unLocWithUserRdr <$> getLHsInstDeclClass_maybe ty] ]
+      ++ [ cls | L _ DerivDecl{deriv_type = HsWC{hswc_body = ty}} <- hs_derivds grp
+               , Just cls <- [unLocWithUserRdr <$> getLHsInstDeclClass_maybe ty] ]
+
+    -- An INCOHERENT or NONCANONICAL instance does not count. See the Note.
+    can_overlap :: OverlapMode p -> Bool
+    can_overlap Overlappable{} = True
+    can_overlap Overlapping{}  = True
+    can_overlap Overlaps{}     = True
+    can_overlap _              = False
+
+-- | The classes of the instances of the rest group that a derived instance of
+-- the early batch can need: class instances and standalone deriving whose
+-- head names no type of the rest group. The first argument has the type
+-- binders of the rest group. See Note [Deriving for early source tables].
+restInstanceClasses :: NameSet -> HsGroup GhcRn -> NameSet
+restInstanceClasses rest_ty_names rest = mkNameSet
+  [ cls
+  | ty <- [ ty | tg <- hs_tyclds rest
+               , L _ ClsInstD{cid_inst = ClsInstDecl{cid_poly_ty = ty}} <- group_instds tg ]
+          ++ [ ty | L _ DerivDecl{deriv_type = HsWC{hswc_body = ty}} <- hs_derivds rest ]
+  , Just cls_occ <- [getLHsInstDeclClass_maybe ty]
+  , let cls = unLocWithUserRdr cls_occ
+  , not (any (\n -> n /= cls && n `elemNameSet` rest_ty_names) (names_in (getLHsInstDeclHead ty))) ]
+  where
+    names_in :: Data a => a -> [Name]
+    names_in node = maybeToList (cast node) ++ concat (gmapQ names_in node)
+
+-- | The classes that a deriving clause derives.
+derivClauseClasses :: LHsDerivingClause GhcRn -> [Name]
+derivClauseClasses (L _ HsDerivingClause{deriv_clause_tys = L _ dct}) =
+  [ unLocWithUserRdr cls
+  | ty <- case dct of { DctSingle _ t -> [t]; DctMulti _ ts -> ts }
+  , Just cls <- [getLHsInstDeclClass_maybe ty] ]
+
+-- | Is a name from outside the current module, or already checked?
+checkedName :: TcGblEnv -> Name -> Bool
+checkedName env n =
+  not (isExternalName n) || not (nameIsLocalOrFrom (tcg_semantic_mod env) n)
+  || isJust (lookupTypeEnv (tcg_type_env env) n)
+
+-- | The transitive superclasses of each checked class that a deriving clause
+-- names. See Note [Deriving for early source tables].
+derivSuperclasses :: TcGblEnv -> [DerivInfo] -> TcM (NameEnv [Name])
+derivSuperclasses env infos = mkNameEnv <$> mapM supers classes
+  where
+    classes = nameSetElemsStable $ mkNameSet
+      [ cls | info <- infos, clause <- di_clauses info, cls <- derivClauseClasses clause
+            , checkedName env cls ]
+    supers name = do
+      cls <- tcLookupClass name
+      let pred = mkClassPred cls (mkTyVarTys (classTyVars cls))
+      pure (name, [ getName sc | sc_pred <- transSuperClasses pred
+                               , Just (sc, _) <- [getClassPredTys_maybe sc_pred] ])
+
+closedSourceFamilyUsesIn :: HsGroup GhcRn -> Name -> Bool
+closedSourceFamilyUsesIn grp fam = check_closed_uses grp
+  where
+    rest_local_vals = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds grp))
+    check_closed_uses :: Data a => a -> Bool
+    check_closed_uses node = case cast node :: Maybe (LHsType GhcRn) of
+      Just lty -> check_lty [] lty
+      Nothing  -> and (gmapQ check_closed_uses node)
+    check_lty acc (L _ t) = case t of
+      HsParTy _ inner -> check_lty acc inner
+      HsAppTy _ fn arg -> check_lty (arg : acc) fn && check_lty [] arg
+      HsAppKindTy _ fn k -> check_lty acc fn && check_lty [] k
+      HsTyVar _ _ (L _ (WithUserRdr _ nm))
+        | nm == fam -> not (null acc) && all closed_ty_arg acc
+        | otherwise -> True
+      _ -> and (gmapQ check_closed_uses t)
+    closed_ty_arg arg =
+      not (any (\n -> isInternalName n || isTyVarName n || n `elemNameSet` rest_local_vals)
+               (local_ty_names arg))
+    local_ty_names :: Data a => a -> [Name]
+    local_ty_names node = maybeToList (cast node) ++ concat (gmapQ local_ty_names node)
+
+-- | A signed value binding whose checked equations can be staged.
+data LargeElimOwner = LargeElimOwner
+  { leo_term    :: Name
+  , leo_family  :: Name
+  , leo_sig_loc :: SrcSpanAnnA
+  , leo_sig     :: LHsSigWcType GhcRn
+  , leo_arity   :: Int
+  , leo_uses    :: NameSet
+  }
+
+-- | Local types and the source tables they need in one recursive stage.
+-- See Note [Staging mutually recursive large eliminations].
+data MutualLargeElimStage = MutualLargeElimStage
+  { mles_owners       :: [LargeElimOwner]
+  , mles_pre_tycls    :: [TyClGroup GhcRn]
+  , mles_mutual_tycls :: [TyClGroup GhcRn]
+  , mles_binds        :: [(RecFlag, LHsBinds GhcRn)]
+  , mles_sigs         :: [LSig GhcRn]
+  , mles_rest         :: HsGroup GhcRn
+  }
+
+{- Note [Staging mutually recursive large eliminations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A logical relation can eliminate an earlier datatype into Type while a
+mutual datatype stores that relation in a constructor field:
+
+  data Val = Bot | Arr Val Val | Join Val Val
+  data HaltsV (v :: Val) where
+    MkHaltsV :: logVLam v -> HaltsV v
+  newtype LogArr (v :: Val) (w :: Val) =
+    MkLogArr { runLogArr :: HaltsV v -> HaltsV w }
+  logVLam :: Val -> Type
+  logVLam Bot        = type ()
+  logVLam (Arr v w)  = type (LogArr v w)
+  logVLam (Join u v) = type (logVLam u, logVLam v)
+
+This cycle is well-founded at the kind level when two conditions hold:
+1. Every type in the signature of logVLam is an earlier declaration.
+2. Every datatype or synonym in the mutual cycle has a header kind that
+   depends only on earlier declarations, not on logVLam.
+
+splitMutualLargeElim selects a stage when no non-mutual table is ready.
+Find the strongly connected components of eligible table bodies and
+TyClGroups. A table body depends on the type declarations it uses.
+A TyClGroup depends on each table that its declarations use. Check the
+one-table components first, in the order of the requested tables. More
+than one table in a component requires a standalone kind signature for
+each type declaration. Those signatures, the declaration headers and the
+value signatures must be checkable before any selected table. Use only
+the renamed declarations of this splice group.
+Each table body can use its own table under the existing certification
+rules, or another eligible pending table in the same stage (which
+certifyMutualEmbScc checks for mutual size-change termination).
+
+First, check any prerequisite TyClGroups (such as Val). Then check
+each explicit value signature and build an abstract family placeholder
+(CTF_Abstract) and a TcTyCon of the same kind. Check the mutual
+TyClGroups and the value bindings under these placeholders, and
+certify all selected tables before publishing any of them. Run fixM
+over the mutual TyClGroups with the certified tables rebuilt to point
+to the final TyCons. Check the value bindings against those TyCons,
+certify the final bindings, and install the tables. Then continue on
+the rest of the declaration group.
+-}
+
+-- | Identify a mutually recursive stage of local types and source tables.
+-- See Note [Staging mutually recursive large eliminations].
+splitMutualLargeElim :: NameEnv [Name] -> TcGblEnv -> [(Name, Name)] -> HsGroup GhcRn -> Maybe MutualLargeElimStage
+splitMutualLargeElim group_names env needed group@HsGroup
+  { hs_valds = XValBindsLR (HsVBG binds sigs)
+  , hs_tyclds = tycls }
+  | not (null indexed_owners)
+  = listToMaybe (mapMaybe build_component components)
+  where
+    value_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds group))
+    sigs_by_owner = signaturesByOwner sigs
+    indexed_tgs =
+      [ (i, tg { group_instds = [] })
+      | (i, tg) <- zip [0 :: Int ..] tycls
+      , not (null (group_tyclds tg)) ]
+    tg_binders =
+      [ (b, i)
+      | (i, tg) <- indexed_tgs
+      , b <- hsTyClForeignBinders [tg] [] ]
+    binder_to_tg = mkNameEnv tg_binders
+    all_tg_binders = mkNameSet (map fst tg_binders)
+    tg_map = M.fromList indexed_tgs
+    tg_deps = M.mapWithKey type_group_deps tg_map
+    group_uses names tg =
+      let raw = case group_tyclds tg of
+            first : _
+              | Just refs <- lookupNameEnv group_names (tcdName (unLoc first))
+              -> refs
+            _ -> sourceTypeGroupNames tg
+      in filter (`elemNameSet` names) raw
+
+    type_group_deps idx tg =
+      let raw = nameSetElemsStable (group_ext tg)
+                ++ group_uses all_tg_binders tg
+      in filter (/= idx) (type_group_roots raw)
+
+    close_tgs = foldl' visit
+      where
+        visit seen i
+          | S.member i seen = seen
+          | otherwise = foldl' visit (S.insert i seen) (M.findWithDefault [] i tg_deps)
+
+    demanded_terms = mkNameSet
+      [ term | (term, fam) <- needed, not (fam `elemNameEnv` tcg_type_env env) ]
+    declared_tables = mkOccEnv
+      [ (nameOccName f, f)
+      | f <- nameSetElemsStable (duDefs (tcg_dus env))
+      , isJust (sourceTableTermOcc (nameOccName f))
+      , nameModule_maybe f == Just (tcg_semantic_mod env) ]
+    all_candidates = needed ++
+      [ (term, fam)
+      | term <- nameSetElemsStable value_names
+      , not (term `elemNameSet` demanded_terms)
+      , Just fam <- [lookupOccEnv declared_tables (mkSourceTableOcc (nameOccName term))]
+      , not (fam `elemNameEnv` tcg_type_env env) ]
+    pending_tables = mkNameSet
+      [ fam | (_, fam) <- all_candidates, not (fam `elemNameEnv` tcg_type_env env) ]
+    needed_terms = mkNameSet
+      [ term | (term, fam) <- all_candidates, fam `elemNameSet` pending_tables ]
+    table_uses = M.map (group_uses pending_tables) tg_map
+    indexed_owners = zip [0 :: Int ..] (mapMaybe eligible_owner all_candidates)
+
+    eligible_owner :: (Name, Name) -> Maybe LargeElimOwner
+    eligible_owner (term, fam_name) = do
+      guard (fam_name `elemNameSet` pending_tables)
+      fb@FunBind{fun_matches = MG{mg_alts = L _ alts}, fun_ext = fvs} <- lookupNameEnv owner_binds term
+      L _ Match{m_pats = L _ pats} : _ <- pure alts
+      guard (not (hasSplice fb) && not (hasRnExprHole fb) && all is_emb_ty_match alts)
+      (sig_loc, sig_wc) <- find_large_elim_sig term
+      let other_values = value_names `delFromNameSet` term
+          disallowed_values = value_names `minusNameSet` needed_terms
+      guard (isEmptyNameSet (fvs `intersectNameSet` disallowed_values))
+      guard (all (\n -> n `elemNameSet` pending_tables || n `elemNameEnv` tcg_type_env env)
+                 [ n | n <- nameSetElemsStable fvs
+                     , isJust (sourceTableTermOcc (nameOccName n))
+                     , nameModule_maybe n == nameModule_maybe term ])
+      guard (null (localUses (other_values `unionNameSet` pending_tables) sig_wc))
+      pure LargeElimOwner
+        { leo_term = term, leo_family = fam_name, leo_sig_loc = sig_loc
+        , leo_sig = sig_wc, leo_arity = length pats, leo_uses = fvs }
+
+    type_group_roots names =
+      [ i | nm <- names, Just i <- [lookupNameEnv binder_to_tg nm] ]
+    sig_roots = type_group_roots . localUses all_tg_binders . leo_sig
+    body_roots = type_group_roots . nameSetElemsStable . leo_uses
+
+    owner_by_index = M.fromList indexed_owners
+    family_to_owner = mkNameEnv [(leo_family owner, i) | (i, owner) <- indexed_owners]
+    owner_ref_to_index = mkNameEnv
+      ([(leo_family owner, i) | (i, owner) <- indexed_owners] ++
+       [(leo_term owner, i) | (i, owner) <- indexed_owners])
+
+    -- Preserve the one-table stage order. Prefer those stages to any
+    -- component that needs several tables.
+    components = map snd (sortBy (comparing fst) indexed_components)
+    indexed_components =
+      [ ((not (null rest), i), (i : rest, S.fromList [j | Left j <- nodes]))
+      | CyclicSCC nodes <- stronglyConnCompFromEdgedVerticesOrd (type_nodes ++ body_nodes)
+      , i : rest <- [sort [j | Right j <- nodes]] ]
+    type_nodes =
+      [ let node = Left i
+            uses = M.findWithDefault [] i table_uses
+            table_deps = [j | n <- uses, Just j <- [lookupNameEnv family_to_owner n]]
+        in DigraphNode node node (map Left deps ++ map Right table_deps)
+      | (i, deps) <- M.toList tg_deps ]
+    body_nodes =
+      [ let peer_deps =
+              [ j | n <- nameSetElemsStable (leo_uses owner)
+                  , Just j <- [lookupNameEnv owner_ref_to_index n]
+                  , j /= i ]
+        in DigraphNode (Right i) (Right i) (map Left (body_roots owner) ++ map Right peer_deps)
+      | (i, owner) <- indexed_owners ]
+
+    build_component (indices, mutual_set) = do
+      cycle_owners <- traverse (`M.lookup` owner_by_index) indices
+      guard (any ((`elemNameSet` demanded_terms) . leo_term) cycle_owners)
+      let sig_tgs = close_tgs S.empty (concatMap sig_roots cycle_owners)
+          all_tgs = close_tgs sig_tgs (S.toList mutual_set ++ concatMap body_roots cycle_owners)
+          pre_set = all_tgs `S.difference` mutual_set
+      guard (S.null (S.intersection sig_tgs mutual_set))
+      case indices of
+        _ : _ : _ -> guard (all signed_tg (S.toList mutual_set))
+        _ -> pure ()
+      build_stage cycle_owners pre_set mutual_set
+
+    signed_tg i = case M.lookup i tg_map of
+      Just tg -> let ks = mkNameSet (map (standaloneKindSigName . unLoc) (group_kisigs tg))
+                 in all ((`elemNameSet` ks) . tcdName . unLoc) (group_tyclds tg)
+      Nothing -> False
+
+    build_stage selected_owners pre_set mutual_set = do
+      let selected_terms = mkNameSet (map leo_term selected_owners)
+          selected_families = mkNameSet (map leo_family selected_owners)
+          other_tables = pending_tables `minusNameSet` selected_families
+          unfinished = (value_names `minusNameSet` selected_terms) `unionNameSet` other_tables
+      guard (all (valid_pre_tg (unfinished `unionNameSet` selected_families)) (S.toList pre_set))
+      guard (all (valid_mutual_tg unfinished selected_families) (S.toList mutual_set))
+      guard (all (\o -> isEmptyNameSet (leo_uses o `intersectNameSet` unfinished)) selected_owners)
+      let pre_tycls    = [ tg | (idx, tg) <- indexed_tgs, S.member idx pre_set ]
+          mutual_tycls = [ tg | (idx, tg) <- indexed_tgs, S.member idx mutual_set ]
+          moved_set    = S.union pre_set mutual_set
+          rest_tycls   = mapMaybe (keep_rest_tg moved_set) (zip [0 :: Int ..] tycls)
+          (m_binds, r_binds) = partition (any (selectedBind selected_terms) . snd) binds
+          (m_sigs, r_sigs)   = splitSignatures selected_terms sigs
+      guard (all (\(_, bs) -> all (selectedBind selected_terms) bs) m_binds)
+      let rest_group = group { hs_valds = XValBindsLR (HsVBG r_binds r_sigs)
+                             , hs_tyclds = rest_tycls }
+      pure MutualLargeElimStage
+        { mles_owners       = selected_owners
+        , mles_pre_tycls    = pre_tycls
+        , mles_mutual_tycls = mutual_tycls
+        , mles_binds        = m_binds
+        , mles_sigs         = m_sigs
+        , mles_rest         = rest_group
+        }
+
+    owner_binds = mkNameEnv
+      [(b, fb) | (_, grp_binds) <- binds, L _ fb@FunBind{fun_id = L _ b} <- grp_binds]
+    type_sigs = extendNameEnvList_C (++) emptyNameEnv
+      [(unLoc n, [(loc, wc)]) | L loc (TypeSig _ [] ns wc) <- sigs, n <- ns]
+
+    is_emb_ty_match :: LMatch GhcRn (LHsExpr GhcRn) -> Bool
+    is_emb_ty_match (L _ Match{m_pats = L _ (_ : _), m_grhss = GRHSs _ (L _ (GRHS _ [] rhs) :| []) (L _ EmptyLocalBinds{})}) =
+      case unLoc (stripParensLHsExpr rhs) of
+        HsEmbTy{}         -> True
+        HsFunArr{}        -> True
+        HsForAll{}        -> True
+        HsQual{}          -> True
+        HsStar{}          -> True
+        HsVar{}           -> True
+        HsApp{}           -> True
+        HsAppType{}       -> True
+        ExplicitTuple{}   -> True
+        ExplicitList{}    -> True
+        ExprWithTySig{}   -> True
+        _                 -> False
+    is_emb_ty_match _ = False
+
+    find_large_elim_sig :: Name -> Maybe (SrcSpanAnnA, LHsSigWcType GhcRn)
+    find_large_elim_sig target = do
+      owner_sigs <- lookupNameEnv sigs_by_owner target
+      guard (all allowed_owner_sig owner_sigs)
+      [(sig_loc, sig_wc)] <- lookupNameEnv type_sigs target
+      guard (isCompleteHsSig sig_wc && not (hasSplice sig_wc))
+      let L _ HsSig{sig_body = body} = hswc_body sig_wc
+      guard (has_arrow_to_type False body)
+      pure (sig_loc, sig_wc)
+      where
+        allowed_owner_sig TypeSig{}   = True
+        allowed_owner_sig InlineSig{} = True
+        allowed_owner_sig SCCFunSig{} = True
+        allowed_owner_sig _           = False
+
+        has_arrow_to_type seen_arrow ty = case unLoc (ignoreParens ty) of
+          HsForAllTy{hst_body = inner} -> has_arrow_to_type seen_arrow inner
+          HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) _ cod ->
+            has_arrow_to_type True cod
+          HsStarTy{} -> seen_arrow
+          HsTyVar _ _ (L _ (WithUserRdr _ nm)) ->
+            seen_arrow && isLiftedTypeKindTyConName nm
+          _ -> False
+
+    valid_pre_tg :: NameSet -> Int -> Bool
+    valid_pre_tg unfinished idx = case M.lookup idx tg_map of
+      Nothing -> False
+      Just tg ->
+        let decls = (group_tyclds tg, group_kisigs tg)
+        in not (hasSplice decls)
+           && null (group_uses unfinished tg)
+           && all (ordinary_pre_decl . unLoc) (group_tyclds tg)
+      where
+        ordinary_pre_decl SynDecl{}   = True
+        ordinary_pre_decl FamDecl{}   = True
+        ordinary_pre_decl DataDecl{}  = True
+        ordinary_pre_decl ClassDecl{} = True
+        ordinary_pre_decl _           = False
+
+    valid_mutual_tg :: NameSet -> NameSet -> Int -> Bool
+    valid_mutual_tg unfinished families idx = case M.lookup idx tg_map of
+      Nothing -> False
+      Just tg ->
+        let decls = (group_tyclds tg, group_kisigs tg)
+        in not (hasSplice decls)
+           && null (group_uses unfinished tg)
+           && null (localUses families (group_kisigs tg))
+           && all (valid_mutual_decl families . unLoc) (group_tyclds tg)
+
+    valid_mutual_decl :: NameSet -> TyClDecl GhcRn -> Bool
+    valid_mutual_decl families DataDecl{tcdTyVars = tvs, tcdDataDefn = HsDataDefn{dd_ctxt = ctxt, dd_kindSig = ksig, dd_cons = cons}}
+      | valid_cons cons
+      = null (localUses families (tvs, ctxt, ksig))
+      where
+        valid_cons (DataTypeCons False _) = True
+        valid_cons NewTypeCon{}           = True
+        valid_cons _                      = False
+    valid_mutual_decl families SynDecl{tcdTyVars = tvs}
+      = null (localUses families tvs)
+    valid_mutual_decl _ _ = False
+
+    keep_rest_tg :: S.Set Int -> (Int, TyClGroup GhcRn) -> Maybe (TyClGroup GhcRn)
+    keep_rest_tg moved_set (idx, tg)
+      | not (S.member idx moved_set) = Just tg
+      | null (group_instds tg)       = Nothing
+      | otherwise                    = Just tg { group_tyclds = [], group_kisigs = [], group_roles = [] }
+splitMutualLargeElim _ _ _ _ = Nothing
+
+-- | Typecheck one mutually recursive large-elimination stage and continue on the remainder.
+-- See Note [Staging mutually recursive large eliminations].
+tcMutualLargeElimStageCont :: NameEnv [Name] -> NameSet -> Bool -> [DerivInfo] -> [DeferredMethods]
+                           -> ([DerivInfo] -> [DeferredMethods] -> [(Name, SrcSpan)] -> HsGroup GhcRn
+                               -> TcM (TcGblEnv, TcLclEnv))
+                           -> MutualLargeElimStage -> TcM (TcGblEnv, TcLclEnv)
+tcMutualLargeElimStageCont group_names early_fam_deps has_open_demands prev_deriv prev_methods finish_cont MutualLargeElimStage
+  { mles_owners       = owners
+  , mles_pre_tycls    = pre_tycls
+  , mles_mutual_tycls = mutual_tycls
+  , mles_binds        = mutual_binds
+  , mles_sigs         = mutual_sigs
+  , mles_rest         = rest_group }
+  = do
+      (env_pre, th_pre, deriv_pre, evs_pre) <- if null pre_tycls
+        then do
+          e <- getGblEnv
+          pure (e, emptyNameEnv, [], emptyBag)
+        else do
+          ((e_pre, _, th_p, _, d_pre), wanteds_pre) <-
+            captureTopConstraints (tcTyClsInstDecls DeferDeriving pre_tycls [] [] [])
+          evs_p <- setGblEnv e_pre (simplifyTop wanteds_pre)
+          failIfErrsM
+          pure (e_pre, th_p, d_pre, evs_p)
+
+      updLclCtxt (\lcl -> lcl { tcl_th_bndrs = th_pre `plusNameEnv` tcl_th_bndrs lcl }) $
+        setGblEnv env_pre $
+        addTopEvBinds evs_pre $ do
+          headers <- forM owners $ \LargeElimOwner
+            { leo_term = term, leo_family = fam_name, leo_sig_loc = sig_loc
+            , leo_sig = sig_wc, leo_arity = arity } -> do
+              sig_ty <- setSrcSpanA sig_loc (tcHsSigWcType True (FunSigCtxt term NoRRC) sig_wc)
+              failIfErrsM
+              mb_hdr <- buildPendingLargeElimHeaderWithArity (Just arity) fam_name sig_ty
+              case mb_hdr of
+                Just (abstract_fam, tc_fam) -> pure (ATyCon abstract_fam, (fam_name, ATcTyCon tc_fam))
+                Nothing -> no_source_table term
+
+          let (abstract_fams, kind_env) = unzip headers
+              with_abstract e =
+                e { tcg_type_env = extendTypeEnvList (tcg_type_env e) abstract_fams }
+          -- Phase A: validate mutual declarations and certify equations under CTF_Abstract.
+          tables_A <- checkNoErrs $ do
+            (phaseA_env, wanteds_A) <-
+              setGblEnv (with_abstract env_pre) $
+              captureTopConstraints $ do
+                (ty_env_A, _, th_A, _, _) <- tcTyClsInstDecls DeferDeriving mutual_tycls [] [] []
+                updLclCtxt (\lcl -> lcl { tcl_th_bndrs = th_A `plusNameEnv` tcl_th_bndrs lcl }) $
+                  setGblEnv ty_env_A $
+                  fst <$> tcTopBinds mutual_binds mutual_sigs
+            setGblEnv phaseA_env $ do
+              _ <- simplifyTop wanteds_A
+              failIfErrsM
+              map snd <$> certify_owners phaseA_env
+
+          -- Phase B: rebuild the tables with the knot-tied TyCons and check the values.
+          let mutual_tc_names = mkNameSet [tcdName (unLoc d) | tg <- mutual_tycls, d <- group_tyclds tg]
+              mutual_dc_names = mkNameSet
+                [ b | tg <- mutual_tycls, b <- hsTyClForeignBinders [tg] [], isDataConName b ]
+          ((ty_env_B, th_B, deriv_mutual, final_fams), ty_wanteds_B) <-
+            captureTopConstraints $
+            fixM $ \ ~(rec_ty_env, _, _, _) -> do
+              let rec_types = tcg_type_env rec_ty_env
+                  fam_subst = mkNameEnv (zip (map tyConName tables_A) fams_B)
+                  subst_tc tc
+                    | Just fam' <- lookupNameEnv fam_subst (tyConName tc) = fam'
+                    | tyConName tc `elemNameSet` mutual_tc_names =
+                        case lookupTypeEnv rec_types (tyConName tc) of
+                          Just (ATyCon tc') -> tc'
+                          _ -> tc
+                    | Just dc <- isPromotedDataCon_maybe tc
+                    , dataConName dc `elemNameSet` mutual_dc_names =
+                        case lookupTypeEnv rec_types (dataConName dc) of
+                          Just (AConLike (RealDataCon dc')) -> promoteDataCon dc'
+                          _ -> tc
+                    | otherwise = tc
+                  fams_B = map (rebuildSourceFamilyWith subst_tc) tables_A
+                  start_env = env_pre { tcg_type_env = extendTypeEnvList (tcg_type_env env_pre) (map ATyCon fams_B) }
+              (checked_ty_env, _, th_bndrs_B, _, derivs_B) <-
+                setGblEnv start_env $
+                tcExtendKindEnvList kind_env $
+                tcTyClsInstDecls DeferDeriving mutual_tycls [] [] []
+              pure (checked_ty_env, th_bndrs_B, derivs_B, fams_B)
+
+          updLclCtxt (\lcl -> lcl { tcl_th_bndrs = th_B `plusNameEnv` tcl_th_bndrs lcl }) $
+            setGblEnv ty_env_B $ do
+              ty_evs_B <- simplifyTop ty_wanteds_B
+              failIfErrsM
+              addTopEvBinds ty_evs_B $ do
+                ((val_env_B, val_lcl_B), val_wanteds_B) <-
+                  setGblEnv (with_abstract ty_env_B) $
+                  captureTopConstraints $
+                  tcTopBinds mutual_binds mutual_sigs
+                restoreEnvs (val_env_B, val_lcl_B) $ do
+                  val_evs_B <- simplifyTop val_wanteds_B
+                  owners_B <- map fst <$> certify_owners val_env_B
+                  failIfErrsM
+                  let clean_val_env = val_env_B
+                        { tcg_type_env = delListFromNameEnv (tcg_type_env val_env_B)
+                                           (map leo_family owners) }
+                  addTopEvBinds val_evs_B $
+                    setGblEnv clean_val_env $ do
+                      tables_env <- installEarlyTables (zip owners_B final_fams, [], [])
+                      setGblEnv tables_env $ do
+                        mapM_ sourceTableFamilyUse final_fams
+                        tcTopSrcTablesContWith group_names early_fam_deps has_open_demands
+                          (prev_deriv ++ deriv_pre ++ deriv_mutual) prev_methods finish_cont rest_group
+  where
+    no_source_table term = do
+      setSrcSpan (nameSrcSpan term) (addErr (TcRnNoSourceTable term))
+      failM
+
+    certify_owners env = do
+      (certified, _) <- sourceTablesFor True (mkNameSet (map leo_term owners)) env
+      let by_owner = extendNameEnvList_C const emptyNameEnv
+            [(idName owner, pair) | pair@(owner, _) <- certified]
+      forM owners $ \req ->
+        case lookupNameEnv by_owner (leo_term req) of
+          Just pair -> pure pair
+          Nothing -> no_source_table (leo_term req)
+
+{- Note [Scheduling a retained witness projection]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A dependent result signature can name a local ordinary witness
+projection. The renamer's existing source-table dependency selects
+the typed worker before the consumer signature, even in reversed
+source order. Read its identity from the checked bindings. The
+early group's value Ids may not be in the global type environment.
+
+After solving the early group, obtain the demanded Core definitions
+through the local observer. This checks for pending typed splices
+before zonking. Use the same direct witness check as the final
+interface writer. Install the resulting table through the normal
+dependency and RULE checks. The renamer still owns group and cycle
+eligibility.
+-}
+
+{- Note [Deriving for early source tables]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A checked source worker can use a local datatype before the rest of its
+declaration group. Check the datatype and worker first, then install the
+worker's equations. The worker can use a derived instance of the datatype:
+
+  data Colour = Red | Green deriving Show
+  name :: Colour -> String
+  name Red = "red"
+  name c   = show c
+
+So the early batch of tcTopSrcTablesCont derives the attached clauses of
+its datatypes with DeriveReady. The ordinary deriving code can need the
+explicit instances, defaults and other deriving declarations of the same
+group. For example, deriving Show for a datatype with an imported field can
+use a local Show instance for the field type. The early batch has the
+instance heads of Note [Instances in early source-table batches] in
+GHC.Rename.Module, but not the other instances of the group. So
+readyDeriving derives a clause early only when:
+
+* each local declaration that the clause names is checked, and
+* no class of the clause, and no superclass of such a class, is blocked.
+
+A class is blocked when holdBackOverlappingInstances keeps its instances in
+the rest group, or when the rest group has an instance or a standalone
+deriving declaration of the class whose head names no type of the rest
+group (restInstanceClasses). Such an instance can be the one that the
+derived instance needs, for a field or for a superclass. For example,
+deriving Ord for T needs Eq T, which a standalone deriving declaration in
+the rest group can give. A clause that is not ready also blocks its classes,
+for the same reason, and readyDeriving repeats until no new class is
+blocked. The batch returns the other clauses as DerivInfo, and the last
+batch derives them with DeriveAll.
+
+The early batch does not stage instance methods or derived bindings: the
+methods of its instances, derived or explicit, go to the last batch, and it
+checks the derived auxiliary bindings after its own values. Only a batch
+with DeriveAll stages them.
+
+The source certificate checks the early worker without the instance
+environment of the rest group. It accepts only checked matches and
+constructor equations without dictionary evidence.
+-}
+
+{- Note [Source tables under GHCi module scope]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHCi can put the full top-level scope of a loaded module M in scope with
+`*M`. The GREs of M's own top-level names then have no import spec. Their
+TyCons are not in the type environment of the prompt command. They are in
+the home package table.
+
+An empty import spec on a name of a different module therefore marks a
+checked top-level name of M. M is a loaded source module, not a boot file.
+So an early source-table candidate can use the name, as it can use an
+import. A name of the current module without an import spec stays
+rejected, because its TyCon is not checked yet.
+
+A name of an earlier prompt command also has no import spec. It stays
+rejected too, because nameIsLocalOrFrom treats every interactive module as
+local. runTcInteractive puts the TyCons of earlier commands in the type
+environment, so the ATyCon case above handles them.
+
+GHC.Tc.Gen.SourceTable.nonBootGRE applies the same rule when GHC checks
+whether the types of a table are public. It sees only names of other
+modules, so it accepts every GRE without an import spec.
+-}
+
+-- | Map each external 'TyCon', 'DataCon', 'PatSyn', and 'Id' name referenced
+-- by the current module to the subset of @fam_heads@ that its definition
+-- transitively mentions. Returns the empty map immediately when @fam_heads@ is
+-- empty. Ordinary algebraic 'TyCon' names inspect only their kind, because
+-- using a datatype name does not expose its constructors' types unless a
+-- constructor is also referenced.
+-- See Note [Instances in early source-table batches] in GHC.Rename.Module.
+externalNamesMentioningFamilies :: TcGblEnv -> NameSet -> TcM (NameEnv NameSet)
+externalNamesMentioningFamilies env fam_heads
+  | isEmptyNameSet fam_heads = pure emptyNameEnv
+  | otherwise = do
+      let cur_mod = tcg_semantic_mod env
+          ext_names =
+            [ nm
+            | nm <- nameSetElemsStable (allUses (tcg_dus env))
+            , isTyConName nm || isDataConName nm || isVarName nm
+            , not (isWiredInName nm)
+            , not (nameIsLocalOrFrom cur_mod nm) ]
+          tc_fams :: [TyCon] -> NameSet
+          tc_fams = go emptyNameSet emptyNameSet
+            where
+              go _ acc [] = acc
+              go seen acc (tc : rest)
+                | nm `elemNameSet` fam_heads = go seen (extendNameSet acc nm) rest
+                | isWiredInName nm || isPrimTyCon tc || nm `elemNameSet` seen = go seen acc rest
+                | otherwise =
+                    let seen' = extendNameSet seen nm
+                        tys   = tyConKind tc
+                                : maybeToList (synTyConRhs_maybe tc)
+                                ++ [ ty | isClassTyCon tc
+                                        , dc <- tyConDataCons tc
+                                        , ty <- [dataConRepType dc, dataConWrapperType dc] ]
+                                ++ [ cab_rhs br
+                                   | Just ax <- [closedFamilyTyConCoAxiom_maybe tc]
+                                   , br <- fromBranches (coAxiomBranches ax) ]
+                        next_tcs = nonDetEltsUniqSet
+                                     (foldr (unionUniqSets . tyConsOfType) emptyUniqSet tys)
+                    in go seen' acc (next_tcs ++ rest)
+                where
+                  nm = tyConName tc
+          tys_fams tys =
+            tc_fams (nonDetEltsUniqSet
+                       (foldr (unionUniqSets . tyConsOfType) emptyUniqSet tys))
+      entries <- forM ext_names $ \nm ->
+        if nm `elemNameSet` fam_heads
+          then pure (Just (nm, unitNameSet nm))
+          else do
+            mb_thing <- tryTcDiscardingErrs (pure Nothing) (Just <$> tcLookupGlobal nm)
+            let fams = case mb_thing of
+                  Just (ATyCon tc) -> tc_fams [tc]
+                  Just (AConLike (RealDataCon dc)) ->
+                    tc_fams [dataConTyCon dc]
+                    `unionNameSet` tys_fams [dataConRepType dc, dataConWrapperType dc]
+                  Just (AConLike (PatSynCon ps)) ->
+                    let (_, req, _, prov, args, res) = patSynSig ps
+                    in tys_fams (req ++ prov ++ map scaledThing args ++ [res])
+                  Just (AnId fn) -> tys_fams [idType fn]
+                  _ -> emptyNameSet
+            pure (if isEmptyNameSet fams then Nothing else Just (nm, fams))
+      pure (mkNameEnv (catMaybes entries))
+
+-- | Check that an external 'TyCon' referenced by an early source-table
+-- candidate is family-free and non-boot, or an already-installed source table.
+-- See Note [Ordering local source tables] in GHC.Rename.Module.
+sourceTableExternalTyConOk :: TcGblEnv -> Name -> Bool
+sourceTableExternalTyConOk env name
+  | isWiredInName name || isLiftedTypeKindTyConName name = True
+  | isVarName name, nameModule_maybe name == Just (tcg_semantic_mod env)
+  = case lookupTypeEnv (tcg_type_env env) name of
+      Just (AnId fn) -> isJust (sourceTableId_maybe fn)
+      _              -> False
+  | Just (ATyCon tc) <- lookupTypeEnv (tcg_type_env env) name
+  = isAlgTyCon tc
+    || (isTypeSynonymTyCon tc && isFamFreeTyCon tc)
+    || isJust (sourceTableTermOcc (nameOccName name))
+  | Just gre <- lookupGRE_Name (tcg_rdr_env env) name
+  = if isEmptyBag (gre_imp gre)
+      -- See Note [Source tables under GHCi module scope].
+      then not (nameIsLocalOrFrom (tcg_semantic_mod env) name)
+      else any ((== NotBoot) . is_isboot . is_decl) (gre_imp gre)
+  | otherwise = True
+
+{- Note [Scheduling local open definitions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Only the new application-head fallback records a demand. It keeps the
+resolved local term Name and the call's source span. Pass the group's
+demands to the scheduler before checking its type declarations. A standalone
+kind signature can make a synonym's binder rigid. The term producer still
+needs a checked body. Its ordinary forall
+is erased and does not bind a retained term in the caller's type.
+
+Follow the producer's resolved RHS dependencies in renamed SCC order.
+The producer and any unsigned helper use ordinary inference. Include
+every member of a recursive value SCC. Ordinary checking handles the
+recursive term bindings. A type dependency on an unavailable declaration
+still prevents early checking. Observation uses the existing reduction
+limit when it demands a divergent member. Check
+selected signatures for dependencies on declarations that have not
+been checked. If a signature or RHS needs a local datatype or synonym,
+include its whole renamed TyClGroup and lexical prerequisites. A reference
+to a constructor or field selects its parent group. group_ext omits term
+names: inspect the declarations and standalone kind signatures before
+moving them ahead of the value group. A dependency back to the requested
+function is a mixed cycle. If a type needs a different local function,
+stage the ready functions first, then retry the remaining calls with their
+checked definitions in scope. Each pass removes at least one demand.
+See Note [Prepare TyClGroup FVs] in GHC.Rename.Module.
+Instance selection and defaulting can affect expressions that never
+name the relevant declaration. Bring all deriving clauses, standalone
+deriving declarations and default declarations into the first pass along
+with their required type groups. tcTyClsInstDecls installs the defaults
+and derives the instances before checking the selected functions.
+Later groups inherit both environments. If an instance or default
+needs a type that depends on an unfinished local value, report the edge.
+Keep INLINE pragmas with their bindings. Split a shared
+signature between the groups at its original location. Check the ordinary
+instance heads with the early group. Their original instance groups can
+depend on method bodies. Build dependencies from the heads, modifiers
+and associated type equations before moving them. The first pass checks
+these equations with the instance heads and saves the InstInfo for each
+instance. Check the methods after the remaining value bindings and before
+returning to the enclosing splice group. Run that pass inside the
+continuations of all scheduled batches. A method can then use a producer
+whose checked Core becomes available in a later batch.
+
+Schedule family instances with the types in their equations, constructor
+fields and deriving clauses. The ordinary instance pass introduces data
+constructors, record selectors and derived instances before checking
+the early value bindings. These constructors and selectors belong to
+the instance. They do not need a separate type declaration group.
+This order concerns term uses of constructors. See Note [No dependencies
+on data instances] in GHC.Rename.Module for the limits on promotion.
+
+The ordinary late source RULE check validates the owners the observer
+actually uses. An unrelated RULE does not stop the split. A producer
+after a splice cannot be renamed
+from the group's prefix. For a producer in an earlier group, use the binds
+and evidence solved before the splice. Build the Core map on demand.
+
+Solve and zonk the early binds before desugaring. Drop duplicate
+desugaring messages and keep ordinary runtime compilation unchanged.
+Follow the checked bindings' resolved term references to find helpers
+from earlier groups. Inspect only the resulting closure for pending
+typed splices. Pass only its checked Core to the observer. The type
+checker cannot execute an object for the current module.
+
+For observation, desugar each AbsBinds export separately. Keep the full
+monomorphic binding group, evidence and export wrapper. This uses the
+single-export desugaring path instead of building a synthetic tuple
+and selecting its field. Ordinary Core generation still receives the
+original AbsBinds. When observation demands a monomorphic binder, its
+ABExport identifies the source owner. Record that owner for RULE checks.
+-}
+
+-- | Check the independently schedulable local definitions first.
+tcLocalOpenGroupWith :: [DerivInfo] -> [(Name, SrcSpan)] -> HsGroup GhcRn
+                     -> ((TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv))
+                     -> TcM (TcGblEnv, TcLclEnv)
+tcLocalOpenGroupWith prev_deriv demands group@HsGroup
+  { hs_valds = XValBindsLR (HsVBG binds sigs)
+  , hs_tyclds = tycls
+  , hs_derivds = standalone, hs_defds = defaults } finish
+  = do
+      init_env <- getGblEnv
+      let local_val_by_occ = mkOccEnv
+            [ (nameOccName v, v) | v <- nameSetElemsStable value_names ]
+          demote_local_table nm
+            | nameModule_maybe nm == Just (tcg_semantic_mod init_env)
+            , not (nm `elemNameEnv` tcg_type_env init_env)
+            , Just term_occ <- sourceTableTermOcc (nameOccName nm)
+            , Just v <- lookupOccEnv local_val_by_occ term_occ
+            = Just v
+            | otherwise = Nothing
+          localValueUses :: Data a => a -> [Name]
+          localValueUses node =
+            [ v
+            | nm <- externalDeclUsesList node
+            , Just v <- [if nm `elemNameSet` value_names then Just nm else demote_local_table nm] ]
+      instances <- traverse (instance_group localValueUses . snd) (early_instancesWith localValueUses)
+      for_ (late localValueUses) $ \(_, inst) ->
+        when (hasSplice inst) $
+          rejectLocalOpen (instance_calls (getLocA inst)) "This deferred type instance contains a splice."
+      when (hasSplice (standalone, defaults)) $
+        rejectLocalOpen demands "A splice prevents checking a standalone deriving or default declaration early."
+      let late_list = late localValueUses
+          late_call_list = late_calls localValueUses
+          late_fam_leaders = mkNameSet [leader | (_, _, leader) <- late_call_list]
+          heads = concatMap (nameSetElemsStable . group_ext) instances
+          prerequisite_types = do
+            with_heads <- closeLocalNames (typeDeps localValueUses "the instance declarations" instanceNeedsTerm)
+                                          emptyNameSet heads
+            closeLocalNames (typeDeps localValueUses "the deriving and default declarations" needsTerm)
+                            with_heads instance_default_roots
+      prerequisites <- case prerequisite_types of
+        Left reason -> rejectLocalOpen demands reason
+        Right names -> pure names
+      for_ late_call_list $ \(inst, family, leader) ->
+        when (leader `elemNameSet` prerequisites) $
+          rejectLocalOpen (instance_calls (getLocA inst))
+            ("Cannot defer this type instance because the earlier declarations require "
+             ++ getOccString family ++ ". This may form a type dependency cycle.")
+      let (selected, ready, blocked) = foldl' (tryDemand localValueUses late_fam_leaders) (prerequisites, [], []) demands
+      case (ready, reverse blocked) of
+        ([], (demand, reason) : _) -> rejectLocalOpen [demand] reason
+        _ -> pure ()
+      let (early_binds, rest_binds) = partition (any (selectedBind selected) . snd) binds
+          (early_sigs, rest_sigs) = splitSignatures selected sigs
+          type_groups = [tg { group_instds = [] } | tg <- tycls, not (null (group_tyclds tg))]
+          (early_tys, rest_tys) = partition (any ((`elemNameSet` selected) . tcdName . unLoc)
+                                                 . group_tyclds) type_groups
+          early = emptyRnGroup { hs_valds = XValBindsLR (HsVBG early_binds early_sigs)
+                               , hs_tyclds = early_tys ++ instances
+                               , hs_derivds = standalone, hs_defds = defaults }
+          rest = group { hs_valds = XValBindsLR (HsVBG rest_binds rest_sigs)
+                       , hs_tyclds = rest_tys ++ map (uncurry make_instance_group) late_list
+                       , hs_derivds = [], hs_defds = [] }
+      let rest_ty_names = mkNameSet (hsTyClForeignBinders (hs_tyclds rest) [])
+          rest_val_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds rest))
+                           `unionNameSet` rest_ty_names
+          deferred_vals
+            | not (null instances) || not (null prev_deriv) = Just rest_val_names
+            | otherwise                                     = Nothing
+      ((envs@(early_env, _), methods, _), wanted) <- captureTopConstraints $
+        tcTopSrcDeclGroupWithMethods deferred_vals (DeriveAll prev_deriv) early
+      restoreEnvs envs $ do
+        evs <- withLaterHoleSigIds (hsGroupTopSigs rest) wanted (checkNoErrs (simplifyTop wanted))
+        let checked_demands = reverse ready
+        (req_defs, req_owners) <- localOpenDefinitions checked_demands
+                                    (tcg_ev_binds early_env `unionBags` evs) (tcg_binds early_env)
+        (opp_defs, opp_owners) <- tryTcDiscardingErrs (pure (emptyNameEnv, emptyNameEnv))
+                                    (opportunisticOpenDefinitions
+                                      (tcg_ev_binds early_env `unionBags` evs) (tcg_binds early_env))
+        let definitions@(def_map, _) = (opp_defs `plusNameEnv` req_defs, opp_owners `plusNameEnv` req_owners)
+        has_tc_plugins <- hasTcPlugins
+        strict_mode <- xoptM LangExt.Strict
+        hpc_mode <- goptM Opt_Hpc
+        let demoted_in_rest = M.toList $ M.fromList
+              [ (term, fam_nm)
+              | fam_nm <- externalDeclUsesList rest
+              , Just term <- [demote_local_table fam_nm]
+              , term `elemNameSet` selected ]
+            -- See Note [Fallback for uncertified local source functions]
+            -- in GHC.Tc.Gen.SourceTable.
+            demoted_ok (term, fam_nm) = case lookupNameEnv def_map term of
+              Just (_, rhs) ->
+                has_tc_plugins
+                || (not strict_mode && not hpc_mode)
+                || (not (any (`hasKey` patErrorIdKey) (exprSomeFreeVarsList isId (pruneDeadNonRecLets rhs)))
+                    && closedSourceFamilyUsesIn rest fam_nm)
+              Nothing -> False
+        addTopEvBinds evs $ withLocalCaseTables checked_demands definitions $ do
+          env_with_cases <- getGblEnv
+          for_ demoted_in_rest $ \(term, fam_nm) ->
+            unless (fam_nm `elemNameEnv` tcg_type_env env_with_cases || demoted_ok (term, fam_nm)) $
+              setSrcSpan (nameSrcSpan term) (addErr (TcRnNoSourceTable term))
+          failIfErrsM
+          tcTopSrcDeclsThen (map fst (reverse blocked)) rest $
+            withDeferredMethods (maybeToList methods) finish
+  where
+    externalDeclUsesList :: Data a => a -> [Name]
+    externalDeclUsesList node
+      | Just name <- cast node = [name]
+      | otherwise = concat (gmapQ externalDeclUsesList node)
+
+    group_names = mkNameSet (hsGroupBinders group)
+    value_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds group))
+    all_instances = [(group_ext tg, inst) | tg <- tycls, inst <- group_instds tg]
+    early_instancesWith :: (forall a. Data a => a -> [Name]) -> [((NameSet, LInstDecl GhcRn))]
+    early_instancesWith lv = snd (partition (belongs_to_late_family lv . snd) all_instances)
+    late :: (forall a. Data a => a -> [Name]) -> [(NameSet, LInstDecl GhcRn)]
+    late lv = fst (partition (belongs_to_late_family lv . snd) all_instances)
+    late_calls :: (forall a. Data a => a -> [Name]) -> [(LInstDecl GhcRn, Name, Name)]
+    late_calls lv = mapMaybe (late_family_instance lv . snd) all_instances
+    belongs_to_late_family :: (forall a. Data a => a -> [Name]) -> LInstDecl GhcRn -> Bool
+    belongs_to_late_family lv inst =
+      let lfs = mkNameSet [family | (_, family, _) <- late_calls lv]
+      in case unLoc inst of
+           TyFamInstD{tfid_inst = TyFamInstDecl{tfid_eqn = FamEqn{feqn_tycon = L _ family}}} ->
+             family `elemNameSet` lfs
+           _ -> False
+
+    instance_group :: (forall a. Data a => a -> [Name]) -> LInstDecl GhcRn -> TcM (TyClGroup GhcRn)
+    instance_group lv inst = do
+      names <- case unLoc inst of
+        ClsInstD{cid_inst = ClsInstDecl
+          { cid_poly_ty = head_ty, cid_modifiers = modifiers
+          , cid_ext = (_, HsNestedGroup { ng_tyfam_insts = equations
+                                       , ng_datafam_insts = data_instances }) }} ->
+          concat <$> sequence [ instance_part lv "This instance head"
+                                  (getLocA head_ty : map getLocA modifiers) (head_ty, modifiers)
+                              , instance_part lv "An associated type equation" (map getLocA equations) equations
+                              , instance_part lv "An associated data instance" (map getLocA data_instances) data_instances ]
+        TyFamInstD{tfid_inst = equation} -> instance_part lv "This type instance" [getLocA inst] equation
+        DataFamInstD{dfid_inst = data_inst} -> instance_part lv "This data instance" [getLocA inst] data_inst
+      let deps = [leader | name <- names, Just (leader, _) <- [lookupNameEnv types name]]
+      pure (make_instance_group (mkNameSet deps) inst)
+
+    make_instance_group deps inst =
+      TyClGroup { group_ext = deps, group_tyclds = []
+                , group_kisigs = [], group_roles = [], group_instds = [inst] }
+
+    -- See Note [Deferring a local type instance].
+    late_family_instance :: (forall a. Data a => a -> [Name]) -> LInstDecl GhcRn -> Maybe (LInstDecl GhcRn, Name, Name)
+    late_family_instance lv inst
+      | TyFamInstD{tfid_inst = equation@TyFamInstDecl
+           {tfid_eqn = FamEqn{feqn_tycon = L _ family}}} <- unLoc inst
+      , not (hasSplice equation)
+      , not (null (lv equation))
+      , Just (leader, tg) <- lookupNameEnv types family
+      , any (declares_open_family family . unLoc) (group_tyclds tg) = Just (inst, family, leader)
+      | otherwise = Nothing
+    declares_open_family name FamDecl{tcdFam = FamilyDecl{fdLName = L _ family, fdInfo = info}} =
+      name == family && isOpenTypeFamilyInfo info
+    declares_open_family _ _ = False
+
+    instance_calls loc =
+      case filter ((`isSubspanOf` loc) . snd) demands of
+        [] -> demands
+        calls -> calls
+
+    instance_part :: Data a => (forall b. Data b => b -> [Name]) -> String -> [SrcSpan] -> a -> TcM [Name]
+    instance_part lv what locations part
+      | hasSplice part = rejectLocalOpen demands (what ++ " contains a splice.")
+      | term : _ <- lv part = do
+          let calls = [d | d@(n, loc) <- demands, n == term, any (loc `isSubspanOf`) locations]
+              reason = what ++ " requires the unfinished local function " ++ getOccString term ++ "."
+          -- A generated declaration can have no real source span.
+          rejectLocalOpen (if null calls then demands else calls) reason
+      | otherwise = pure (localUses group_names part)
+
+    instance_default_roots =
+      [tcdName (unLoc decl) | decl <- tyClGroupTyClDecls tycls, not (no_deriving decl)]
+      ++ localUses group_names (standalone, defaults)
+    instanceNeedsTerm dep term = "Checking an instance declaration requires "
+                              ++ getOccString dep
+                              ++ ", whose declaration uses the local function "
+                              ++ getOccString term ++ "."
+    needsTerm dep term = "Checking the deriving and default declarations requires "
+                      ++ getOccString dep ++ ", whose declaration uses the local function "
+                      ++ getOccString term ++ "."
+    types = mkNameEnv [(binder, (leader, tg)) | tg <- tycls, first : _ <- [group_tyclds tg]
+                                             , let leader = tcdName (unLoc first)
+                                             , binder <- hsTyClForeignBinders [tg { group_instds = [] }] []]
+    instance_binders = mkNameSet (hsTyClForeignBinders [tg { group_tyclds = [] } | tg <- tycls] [])
+    graph = mkNameEnv
+      [ (owner, (bind, fvs, group_edge))
+      | (_, scc_binds) <- binds
+      , Just definitions <- [traverse functionBinding scc_binds]
+      , (representative, _, _) : _ <- [definitions]
+      , let members = mkNameSet [name | (name, _, _) <- definitions]
+      , (owner, bind, fvs) <- definitions
+      , let group_edge = if owner == representative then members else unitNameSet representative ]
+    functionBinding bind@(L _ FunBind{fun_id = L _ name, fun_ext = fvs}) =
+      Just (name, bind, fvs)
+    functionBinding bind@(L _ (PatSynBind _ PSB{psb_id = L _ name, psb_ext = ext, psb_args = args}))
+      | not (is_rec_pat_syn args) = Just (name, bind, psb_fvs ext)
+      where
+        is_rec_pat_syn RecCon{} = True
+        is_rec_pat_syn _        = False
+    functionBinding _ = Nothing
+    signatures = signaturesByOwner sigs
+
+    tryDemand :: (forall a. Data a => a -> [Name]) -> NameSet
+              -> (NameSet, [(Name, SrcSpan)], [((Name, SrcSpan), String)])
+              -> (Name, SrcSpan)
+              -> (NameSet, [(Name, SrcSpan)], [((Name, SrcSpan), String)])
+    tryDemand lv late_fam_leaders (selected, ready, blocked) demand@(name, _) =
+      case visit lv late_fam_leaders name selected name of
+        Right result -> (result, demand : ready, blocked)
+        Left reason -> (selected, ready, (demand, reason) : blocked)
+
+    visit :: (forall a. Data a => a -> [Name]) -> NameSet -> Name -> NameSet -> Name -> Either String NameSet
+    visit lv late_fam_leaders root selected name
+      | name `elemNameSet` selected = Right selected
+      | otherwise = case lookupNameEnv graph name of
+          Just (bind, fvs, members)
+            | hasSplice bind -> Left ("A pending splice prevents observing " ++ getOccString name ++ ".")
+            | otherwise -> do
+                sig_deps <- mapM (signatureDeps lv name) (fromMaybe [] (lookupNameEnv signatures name))
+                let rhs_val_uses = mkNameSet (lv bind) `delFromNameSet` name
+                    rhs_deps = (fvs `intersectNameSet` group_names) `minusNameSet` value_names
+                    required = unionNameSets (rhs_deps : sig_deps)
+                    values = members `unionNameSet` (fvs `intersectNameSet` value_names) `unionNameSet` rhs_val_uses
+                checked <- closeLocalNames (producerTypeDeps lv late_fam_leaders root name)
+                                           (extendNameSet selected name)
+                                           (nameSetElemsStable required)
+                foldM (visit lv late_fam_leaders root) checked (nameSetElemsStable values)
+          _ -> Left ("The local dependency " ++ getOccString name
+                     ++ " is not an ordinary function binding.")
+    signatureDeps :: (forall a. Data a => a -> [Name]) -> Name -> Sig GhcRn -> Either String NameSet
+    signatureDeps lv name sig = case sig of
+      TypeSig _ [] _ tau
+        | not (isCompleteHsSig tau) ->
+            Left ("The signature of " ++ getOccString name ++ " contains a wildcard.")
+        | hasSplice tau ->
+            Left ("The signature of " ++ getOccString name ++ " contains a splice.")
+        | dep : _ <- lv tau ->
+            Left ("The signature of " ++ getOccString name ++ " requires the local function "
+                  ++ getOccString dep ++ " before it can be observed.")
+        | otherwise -> Right (mkNameSet (localUses group_names tau))
+      PatSynSig _ _ tau
+        | not (isCompleteHsSig (HsWC [] tau)) ->
+            Left ("The signature of " ++ getOccString name ++ " contains a wildcard.")
+        | hasSplice tau ->
+            Left ("The signature of " ++ getOccString name ++ " contains a splice.")
+        | dep : _ <- lv tau ->
+            Left ("The signature of " ++ getOccString name ++ " requires the local function "
+                  ++ getOccString dep ++ " before it can be observed.")
+        | otherwise -> Right (mkNameSet (localUses group_names tau))
+      InlineSig{} -> Right emptyNameSet
+      TotalSig{} -> Right emptyNameSet
+      _ -> Left ("The local dependency " ++ getOccString name
+                 ++ " has a signature or pragma that cannot be checked early.")
+
+    valueNeedsTerm root owner dep term
+      | term == root = "This call forms a type dependency cycle through " ++ getOccString owner
+                       ++ " and " ++ getOccString dep ++ "."
+      | otherwise = "The declaration of " ++ getOccString dep ++ " requires the local function "
+                    ++ getOccString term ++ " before it can be observed."
+
+    producerTypeDeps :: (forall a. Data a => a -> [Name]) -> NameSet -> Name -> Name -> Name -> Either String NameSet
+    producerTypeDeps lv late_fam_leaders root owner dep
+      | dep `elemNameSet` late_fam_leaders =
+          Left ("The local function " ++ getOccString owner ++ " requires "
+                ++ getOccString dep ++ " before the dependent type instance can be checked.")
+      | otherwise =
+          typeDeps lv ("local dependency " ++ getOccString owner) (valueNeedsTerm root owner) dep
+
+    typeDeps :: (forall a. Data a => a -> [Name]) -> String -> (Name -> Name -> String) -> Name -> Either String NameSet
+    -- An earlier stage of this HsGroup can check a local TyClGroup and remove
+    -- it from group_names while remaining groups still list it in group_ext.
+    typeDeps _ _ _ dep
+      | dep `elemNameSet` instance_binders || not (dep `elemNameSet` group_names)
+      = Right emptyNameSet
+    typeDeps lv owner needs_term dep = case lookupNameEnv types dep of
+      Just (leader, tg)
+        | dep /= leader -> Right (unitNameSet leader)
+        | let decls = (group_tyclds tg, group_kisigs tg)
+        , term : _ <- lv decls -> Left (needs_term dep term)
+        | all (ordinaryType . unLoc) (group_tyclds tg)
+        , not (hasSplice (group_tyclds tg, group_kisigs tg)) ->
+            -- group_ext contains type dependencies. A class default method
+            -- can also use a local constructor, selector or class method.
+            Right (group_ext tg `unionNameSet` mkNameSet
+                    [use | L _ decl@ClassDecl{} <- group_tyclds tg, use <- localUses group_names decl])
+      _ -> Left ("Cannot check " ++ owner ++ " before the same-group declaration "
+                 ++ getOccString dep ++ ".")
+    ordinaryType SynDecl{} = True
+    ordinaryType FamDecl{} = True
+    ordinaryType DataDecl{} = True
+    ordinaryType ClassDecl{} = True
+    ordinaryType _ = False
+
+    no_deriving (L _ DataDecl{tcdDataDefn = HsDataDefn{dd_derivs = ds}}) =
+      all empty_deriving ds
+    no_deriving _ = True
+    empty_deriving (L _ HsDerivingClause{deriv_clause_tys = L _ (DctMulti _ [])}) = True
+    empty_deriving _ = False
+tcLocalOpenGroupWith _ demands _ _ =
+    rejectLocalOpen demands
+      "Early checking of local definitions requires renamed value bindings."
+
+{- Note [Deferring a local type instance]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A standalone type instance can need a local function in its RHS.
+Delay an equation only for an open type family declared in the same
+group. Keep class instances, data instances, deriving and defaults in
+their ordinary early pass. The earlier batches must not check the
+family declaration. This excludes references from their signatures,
+bodies and instance environments, including transitive references.
+Imported or earlier declarations cannot refer to the fresh family.
+
+Keep all same-group equations for that family together and retain each
+equation's renamed dependencies. Put the singleton instance groups after
+the remaining type groups, in their original order. See Note [Put instances
+at the end] in GHC.Rename.Module. The ordinary family instance checker
+checks the LHS, RHS and consistency with other equations. The continuation keeps
+the needed, solved Core in scope. This split does not move a splice or
+change the class instance environment used to check an early producer.
+-}
+
+-- | Return the owners of signatures and pragmas relevant to scheduling.
+-- 'CompleteMatchSig' stays in the remaining group so a pragma mentioning a
+-- later constructor or pattern synonym does not move ahead of it.
+signatureOwners :: Sig GhcRn -> [Name]
+signatureOwners (TypeSig _ _ ns _) = map unLoc ns
+signatureOwners (PatSynSig _ ns _) = map unLoc ns
+signatureOwners (InlineSig _ (L _ n) _) = [n]
+signatureOwners (SCCFunSig _ (L _ n) _) = [n]
+signatureOwners (TerminatingSig _ (L _ n)) = [n]
+signatureOwners (TotalSig _ (L _ n)) = [n]
+signatureOwners (PartialSig _ (L _ n)) = [n]
+signatureOwners (TrustedSig _ (L _ n)) = [n | isValName n]
+signatureOwners (ProgrammaticSig _ (L _ n)) = [n | isValName n]
+signatureOwners (SpecSig _ (L _ n) _ _) = [n]
+signatureOwners (SpecSigE n _ _ _) = [n]
+signatureOwners _ = []
+
+-- | Collect the signatures and pragmas that move with each producer.
+signaturesByOwner :: [LSig GhcRn] -> NameEnv [Sig GhcRn]
+signaturesByOwner = foldr add emptyNameEnv
+  where
+    add (L _ sig) env =
+      foldr (\owner acc -> extendNameEnv_C (++) acc owner [sig]) env (signatureOwners sig)
+
+-- | Select the function and pattern-synonym bindings that belong to an early group.
+selectedBind :: NameSet -> LHsBind GhcRn -> Bool
+selectedBind names (L _ FunBind{fun_id = L _ b}) = b `elemNameSet` names
+selectedBind names (L _ (PatSynBind _ PSB{psb_id = L _ b})) = b `elemNameSet` names
+selectedBind _ _ = False
+
+-- | Keep each shared signature with its corresponding set of owners.
+splitSignatures :: NameSet -> [LSig GhcRn] -> ([LSig GhcRn], [LSig GhcRn])
+splitSignatures selected = foldr split ([], [])
+  where
+    split sig@(L loc (TypeSig ext mods owners tau)) (early, rest) =
+      case partition ((`elemNameSet` selected) . unLoc) owners of
+        ([], _) -> (early, sig : rest)
+        (_, []) -> (sig : early, rest)
+        (before, after) ->
+          (L loc (TypeSig ext mods before tau) : early,
+           L loc (TypeSig ext mods after tau) : rest)
+    split sig@(L loc (PatSynSig ext owners tau)) (early, rest) =
+      case partition ((`elemNameSet` selected) . unLoc) owners of
+        ([], _) -> (early, sig : rest)
+        (_, []) -> (sig : early, rest)
+        (before, after) ->
+          (L loc (PatSynSig ext before tau) : early,
+           L loc (PatSynSig ext after tau) : rest)
+    split sig@(L _ decl) (early, rest)
+      | any (`elemNameSet` selected) (signatureOwners decl) = (sig : early, rest)
+      | otherwise = (early, sig : rest)
+
+-- | Desugar only demanded bindings after their owning group has solved.
+localOpenDefinitions :: [(Name, SrcSpan)] -> Bag EvBind -> LHsBinds GhcTc
+                     -> TcM (NameEnv (Id, CoreExpr), NameEnv Id)
+localOpenDefinitions demands evidence binds = do
+    let requested = mkNameSet (map fst demands)
+        named_binds =
+          [ (mkNameSet (map idName owners), bind)
+          | bind <- binds
+          , let owners = collectHsBindBinders CollNoDictBinders (unLoc bind)
+          , not (null owners) ]
+        local_names = unionNameSets (map fst named_binds)
+        by_owner = mkNameEnv
+          [ (owner, bind) | (owners, bind) <- named_binds, owner <- nameSetElemsStable owners ]
+        dependencies name = do
+          case lookupNameEnv by_owner name of
+            Just bind -> Right (mkNameSet (localOpenReferences bind) `intersectNameSet` local_names)
+            Nothing -> Left "No checked Core definition is available for this call."
+    selected <- case closeLocalNames dependencies emptyNameSet (nameSetElemsStable requested) of
+      Right names -> pure names
+      Left reason -> rejectLocalOpen demands reason
+    let relevant_binds = [(owners, bind) | (owners, bind) <- named_binds
+                                       , intersectsNameSet owners selected]
+        relevant = map snd relevant_binds
+        definition_names = unionNameSets (map fst relevant_binds)
+    when (any hasPendingTypedSplice relevant) $
+      rejectLocalOpen demands "This earlier definition contains a pending typed splice."
+    when (any hasExprHole relevant) $
+      rejectLocalOpen demands "This earlier definition contains an expression hole."
+    (_, zonked_ev_binds, zonked, _, _, _, _) <- withReadOnlyFinalZonk $ zonkTopDecls evidence relevant [] [] [] []
+    let collect_lets (Core.Let b e) = let (bs, body) = collect_lets e in (b : bs, body)
+        collect_lets e              = ([], e)
+    -- See Note [No pattern-match checks in certification] in GHC.Tc.Gen.SourceTable.
+    (messages, proposal) <- initDsTcNoPmCheck $
+      dsHsWrapper (WpLet (EvBinds zonked_ev_binds)) $ \wrap_ev -> do
+        core_prs <- dsTopLHsBinds (concatMap singleExport zonked)
+        let (ev_core_binds, _) = collect_lets (wrap_ev (Core.Var unitDataConId))
+        return (flattenBinds ev_core_binds ++ fromOL core_prs)
+    let owners = mkNameEnv (concatMap monoOwners zonked)
+        all_pairs =
+          [ (idName owner, (owner, rhs))
+          | pairs <- maybeToList proposal, not (errorsFound messages)
+          , (owner, rhs) <- pairs
+          , exprType rhs `eqType` idType owner ]
+        all_map = mkNameEnv all_pairs
+        pair_deps nm = pure $ case lookupNameEnv all_map nm of
+          Just (_, rhs) ->
+            mkNameSet [ idName v | v <- exprSomeFreeVarsList (const True) rhs
+                                 , idName v `elemNameEnv` all_map ]
+          Nothing -> emptyNameSet
+    reachable <- closeLocalNames pair_deps emptyNameSet
+                   [ nm | nm <- nameSetElemsStable definition_names, nm `elemNameEnv` all_map ]
+    let definitions = filterNameEnv (\(owner, _) -> idName owner `elemNameSet` reachable) all_map
+        missing = filter (not . (`elemNameEnv` definitions) . fst) demands
+    unless (null missing) $
+      rejectLocalOpen missing "No checked Core definition is available for this call."
+    pure (definitions, owners)
+  where
+    singleExport :: LHsBind GhcTc -> LHsBinds GhcTc
+    singleExport (L loc (XHsBindsLR (abs_binds@AbsBinds{abs_exports = exports@(_ : _ : _)}))) =
+      [L loc (XHsBindsLR (abs_binds { abs_exports = [owner] })) | owner <- exports]
+    singleExport bind = [bind]
+
+    monoOwners :: LHsBind GhcTc -> [(Name, Id)]
+    monoOwners (L _ (XHsBindsLR AbsBinds{abs_exports = exports})) =
+      [(idName mono, poly) | ABE{abe_mono = mono, abe_poly = poly} <- exports]
+    monoOwners _ = []
+
+-- | Close the requested names over the eligible bindings in the graph.
+closeLocalNames :: Monad m => (Name -> m NameSet) -> NameSet -> [Name] -> m NameSet
+closeLocalNames dependencies = foldM visit
+  where
+    visit checked name
+      | name `elemNameSet` checked = pure checked
+      | otherwise = do
+          uses <- dependencies name
+          foldM visit (extendNameSet checked name) (nameSetElemsStable uses)
+
+-- | Select bindings transitively reachable from local dictionary functions
+-- so 'certifyLocalInstanceMethods' does not zonk or desugar unrelated module
+-- bindings.
+instanceRelevantBinds :: [ClsInst] -> LHsBinds GhcTc -> LHsBinds GhcTc
+instanceRelevantBinds insts binds =
+  let named_binds =
+        [ (mkNameSet (map idName owners), bind, [idName b | b <- owners, isDFunId b])
+        | bind <- binds
+        , let owners = collectHsBindBinders CollNoDictBinders (unLoc bind)
+        , not (null owners) ]
+      roots = map (idName . is_dfun) insts ++ concatMap (\(_, _, ds) -> ds) named_binds
+  in if null roots
+       then []
+       else
+         let local_names = unionNameSets [os | (os, _, _) <- named_binds]
+             by_owner = mkNameEnv
+               [ (owner, bind) | (os, bind, _) <- named_binds, owner <- nameSetElemsStable os ]
+             deps name = case lookupNameEnv by_owner name of
+               Just bind -> Right (mkNameSet (localOpenReferences bind) `intersectNameSet` local_names)
+               Nothing   -> Right emptyNameSet
+         in case closeLocalNames deps emptyNameSet roots of
+              Right reachable ->
+                [ bind | (os, bind, _) <- named_binds, intersectsNameSet os reachable ]
+              Left () -> binds
+
+-- | Opportunistically desugar solved bindings (such as early source-table
+-- candidates, derived instances, and independent class instances) without
+-- failing when an unrelated binding cannot be observed.
+opportunisticOpenDefinitions :: Bag EvBind -> LHsBinds GhcTc
+                             -> TcM (NameEnv (Id, CoreExpr), NameEnv Id)
+opportunisticOpenDefinitions evidence binds = do
+    let safe_binds = [ bind | bind <- binds, not (hasPendingTypedSplice bind), not (hasExprHole bind) ]
+    if null safe_binds
+      then pure (emptyNameEnv, emptyNameEnv)
+      else do
+        (_, zonked_ev_binds, zonked, _, _, _, _) <-
+          withReadOnlyFinalZonk $ zonkTopDecls evidence safe_binds [] [] [] []
+        let collect_lets (Core.Let b e) = let (bs, body) = collect_lets e in (b : bs, body)
+            collect_lets e              = ([], e)
+            single_export (L loc (XHsBindsLR (abs_binds@AbsBinds{abs_exports = exports@(_ : _ : _)}))) =
+              [L loc (XHsBindsLR (abs_binds { abs_exports = [owner] })) | owner <- exports]
+            single_export bind = [bind]
+            mono_owners (L _ (XHsBindsLR AbsBinds{abs_exports = exports})) =
+              [(idName mono, poly) | ABE{abe_mono = mono, abe_poly = poly} <- exports]
+            mono_owners _ = []
+        rep_ids <- earlyTypeableRepIds
+        -- See Note [Typeable identifiers in speculative desugaring].
+        let with_rep_ids action = case rep_ids of
+              [] -> action
+              _  -> updGblEnv (\env -> env
+                      { tcg_type_env = extendTypeEnvWithIds (tcg_type_env env) rep_ids }) action
+        -- See Note [No pattern-match checks in certification] in GHC.Tc.Gen.SourceTable.
+        (messages, proposal) <- with_rep_ids $ initDsTcNoPmCheck $
+          dsHsWrapper (WpLet (EvBinds zonked_ev_binds)) $ \wrap_ev -> do
+            core_prs <- dsTopLHsBinds (concatMap single_export zonked)
+            let (ev_core_binds, _) = collect_lets (wrap_ev (Core.Var unitDataConId))
+            return (flattenBinds ev_core_binds ++ fromOL core_prs)
+        let owners = mkNameEnv (concatMap mono_owners zonked)
+            definitions = mkNameEnv
+              [ (idName owner, (owner, rhs))
+              | pairs <- maybeToList proposal, not (errorsFound messages)
+              , (owner, rhs) <- pairs
+              , exprType rhs `eqType` idType owner ]
+        case rep_ids of
+          [] -> pure (definitions, owners)
+          _  -> do
+            let rep_names = mkNameSet (map idName rep_ids)
+                relevant v = isId v && (idName v `elemNameSet` rep_names ||
+                                        idName v `elemNameEnv` definitions)
+                dependencies =
+                  [ (idName owner, map idName (exprSomeFreeVarsList relevant rhs))
+                  | (owner, rhs) <- nonDetNameEnvElts definitions ]
+                blocked = [name | (name, deps) <- dependencies,
+                                  any (`elemNameSet` rep_names) deps]
+            if null blocked
+              then pure (definitions, owners)
+              else do
+                let dependents = extendNameEnvList_C unionNameSet emptyNameEnv
+                      [ (dep, unitNameSet name) | (name, deps) <- dependencies, dep <- deps ]
+                    users name = pure (lookupNameEnv dependents name `orElse` emptyNameSet)
+                unavailable <- closeLocalNames users emptyNameSet blocked
+                let ready owner = not (idName owner `elemNameSet` unavailable)
+                pure (filterNameEnv (ready . fst) definitions, filterNameEnv ready owners)
+
+{- Note [Typeable identifiers in speculative desugaring]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The normal Typeable pass runs after typechecking. Before that pass, an
+opportunistic desugaring batch can contain a superclass dictionary that
+needs the representation of a local type. Missing that identifier can
+prevent desugaring of unrelated instance methods in the same batch.
+
+For eligible local data types, use the same identifier as the final
+Typeable pass. Extend only the type environment that initDsTc copies
+into its private lookup knot. The shared typechecker knot and the set
+of actual bindings stay as they are.
+
+These representations have no binding yet. Exclude the definitions that
+refer to them and the transitive users of those definitions before any
+later phase can evaluate them. The reverse dependency map uses only
+references to the batch and the missing representations. Find those
+references once and build the map only if a representation is used.
+-}
+
+-- | Collect resolved term and evidence references from one checked binding.
+localOpenReferences :: Data a => a -> [Name]
+localOpenReferences node = case cast node :: Maybe (HsExpr GhcTc) of
+    Just (HsVar _ (L _ v)) -> [idName v]
+    -- See Note [Stand-in for a reused definition] in GHC.Hs.Expr.
+    Just (XExpr (ReusedDefinitionTc _ facts)) -> sf_mentions facts
+    Just HsTypedSplice{} -> []
+    _ -> case cast node :: Maybe PatSyn of
+           Just ps ->
+             let (matcher_nm, _, _) = patSynMatcher ps
+             in matcher_nm : [builder_nm | Just (builder_nm, _, _) <- [patSynBuilder ps]]
+           Nothing ->
+             maybe [] (\v -> [idName (v :: Id)]) (cast node)
+             ++ concat (gmapQ localOpenReferences node)
+
+-- | Confine the checked definitions to the current typechecking continuation.
+withLocalOpenDefinitions :: (NameEnv (Id, CoreExpr), NameEnv Id)
+                         -> TcM (TcGblEnv, TcLclEnv) -> TcM (TcGblEnv, TcLclEnv)
+withLocalOpenDefinitions (definitions, owners) check = do
+    env <- getGblEnv
+    let old_defs = tcg_local_open_defs env
+        old_owners = tcg_local_open_owners env
+    (checked_env, checked_lcl) <- setGblEnv
+      (env { tcg_local_open_defs = old_defs `plusNameEnv` definitions
+           , tcg_local_open_owners = old_owners `plusNameEnv` owners }) check
+    pure (checked_env { tcg_local_open_defs = old_defs
+                      , tcg_local_open_owners = old_owners }, checked_lcl)
+
+-- | Retain resolved external references that the local SCC graph omits.
+externalDeclUses :: Data a => a -> NameSet
+externalDeclUses node
+  | Just name <- cast node =
+      if isExternalName name && (isTyConName name || isDataConName name || isVarName name)
+      then unitNameSet name else emptyNameSet
+  | otherwise = unionNameSets (gmapQ externalDeclUses node)
+
+-- | Find resolved local names in a renamed declaration or signature.
+localUses :: Data a => NameSet -> a -> [Name]
+localUses names node
+  | Just name <- cast node = [name | name `elemNameSet` names]
+  | otherwise = concat (gmapQ (localUses names) node)
+
+-- | List the resolved names in the immutable parts of a type declaration group.
+sourceTypeGroupNames :: TyClGroup GhcRn -> [Name]
+sourceTypeGroupNames tg = names (group_tyclds tg, group_kisigs tg)
+  where
+    names :: Data a => a -> [Name]
+    names node
+      | Just name <- cast node = [name]
+      | otherwise = concat (gmapQ names node)
+
+hasSplice :: Data a => a -> Bool
+hasSplice node =
+    isJust (cast node :: Maybe (HsTypedSplice GhcRn))
+    || isJust (cast node :: Maybe (HsUntypedSplice GhcRn))
+    || or (gmapQ hasSplice node)
+
+hasRnExprHole :: Data a => a -> Bool
+hasRnExprHole node = case cast node :: Maybe (HsExpr GhcRn) of
+    Just HsHole{}          -> True
+    Just HsTypedSplice{}   -> False
+    Just HsUntypedSplice{} -> False
+    _                      -> or (gmapQ hasRnExprHole node)
+
+{- Note [Complete signatures from later groups at early holes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When an early-staged binding group contains an expression hole, the remaining
+declaration group can still hold top-level bindings with complete user type
+signatures. Ordinary top-level checking puts every complete signature of the
+group into tcl_env before checking any binding SCC. Mirror that scope around
+simplifyTop when the captured constraints contain an expression hole, for each
+complete signature in the remaining group whose local references are already in
+scope.
+-}
+
+hsGroupTopSigs :: HsGroup GhcRn -> [LSig GhcRn]
+hsGroupTopSigs HsGroup{hs_valds = XValBindsLR (HsVBG _ sigs)} = sigs
+hsGroupTopSigs _ = []
+
+-- | Bring complete user type signatures from the remaining group into scope
+-- when simplifying an early group that contains an expression hole.
+-- See Note [Complete signatures from later groups at early holes].
+withLaterHoleSigIds :: [LSig GhcRn] -> WantedConstraints -> TcM a -> TcM a
+withLaterHoleSigIds rest_sigs wanteds action
+  | null rest_sigs || not (wcHasExprHole wanteds) = action
+  | otherwise = do
+      gbl_env <- getGblEnv
+      lcl_env <- getLclTypeEnv
+      let sem_mod  = tcg_semantic_mod gbl_env
+          type_env = tcg_type_env gbl_env
+          local_ref_ready nm
+            | nameModule_maybe nm /= Just sem_mod = True
+            | otherwise = nm `elemNameEnv` lcl_env || nm `elemNameEnv` type_env
+          sig_refs :: Data d => d -> [Name]
+          sig_refs node =
+            [ nm | nm <- maybeToList (cast node), isExternalName nm ]
+            ++ concat (gmapQ sig_refs node)
+          check_one loc sig_wc (L _ nm)
+            | nm `elemNameEnv` lcl_env || nm `elemNameEnv` type_env = pure Nothing
+            | not (all local_ref_ready (sig_refs sig_wc))           = pure Nothing
+            | otherwise =
+                tryTcDiscardingErrs (pure Nothing) $ do
+                  (mb_id, sig_cts) <- captureTopConstraints $
+                    completeSigPolyId_maybe . TcIdSig <$> tcUserTypeSig (locA loc) sig_wc (Just nm)
+                  if isEmptyWC sig_cts
+                    then pure mb_id
+                    else do
+                      _ <- simplifyTop sig_cts
+                      errs <- ifErrsM (pure True) (pure False)
+                      pure (if errs then Nothing else mb_id)
+      poly_ids <- fmap catMaybes $ sequence
+        [ check_one loc sig_wc lnm
+        | L loc (TypeSig _ [] lnames sig_wc) <- rest_sigs
+        , isCompleteHsSig sig_wc
+        , not (hasSplice sig_wc)
+        , lnm <- lnames ]
+      if null poly_ids
+        then action
+        else tcExtendSigIds TopLevel poly_ids action
+
+rejectLocalOpen :: [(Name, SrcSpan)] -> String -> TcM a
+rejectLocalOpen demands reason = do
+    for_ demands $ \(name, loc) ->
+      setSrcSpan loc (addErr (TcRnOpenTypeEval name Nothing reason))
+    failM
+
+-- | Solve independent source functions before retained calls in the same value group.
+-- Also stage and certify any ready local instances whose value dependencies were
+-- solved in earlier rounds.
+-- See Note [Ordering local source tables] in GHC.Rename.Module.
+tcSourceValueBindsWithInsts
+  :: Bool -> [Id] -> NameSet -> NameSet -> [InstInfo GhcRn] -> HsGroup GhcRn
+  -> TcM ((TcGblEnv, TcLclEnv), [InstInfo GhcRn], LHsBinds GhcTc)
+tcSourceValueBindsWithInsts stages dm_ids late_class_names deferred_names init_insts group = do
+    enabled <- xoptM LangExt.DependentTypes
+    env <- getGblEnv
+    let cur_mod = tcg_mod env
+        simple_funs = if enabled then collect_simple_funs (hs_valds group) else emptyNameEnv
+    prev_simple <- setLocalSimpleFunBinds cur_mod simple_funs
+    let restore_simple res = do
+          _ <- setLocalSimpleFunBinds cur_mod (fromMaybe emptyNameEnv prev_simple)
+          pure res
+    -- Keep one simple-function table for all rounds.
+    -- See Note [Ordering local source tables] in GHC.Rename.Module.
+    let check_rounds rem_insts acc_inst_binds grp =
+          case if enabled then splitLocalSourceTables TableInTerm (tcg_dus env) (grp { hs_tyclds = [] }) else Nothing of
+            Nothing -> do
+              envs <- check_group grp
+              pure (envs, rem_insts, acc_inst_binds)
+            Just (_, first, rest) -> do
+              (envs@(first_env, _), wanteds) <- captureTopConstraints (check_group first)
+              restoreEnvs envs $ do
+                evs <- withLaterHoleSigIds (hsGroupTopSigs rest) wanteds (simplifyTop wanteds)
+                let names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds first))
+                (tables, maybe_members) <- sourceTablesFor False names first_env
+                let new_tcs = [ tc | (_, tbl) <- tables
+                                   , tc <- tbl : [g | g <- fromMaybe [] (sourceTableCallees tbl), isSourceFilterGuard g]
+                                   , not (tyConName tc `elemNameSet` maybe_members)
+                                   , isNothing (lookupTypeEnv (tcg_type_env first_env) (tyConName tc)) ]
+                addTopEvBinds evs $ do
+                  env_tcs <- if null new_tcs then getGblEnv else fst <$> addTyConsToGblEnv new_tcs
+                  env' <- setGblEnv env_tcs (installSourceTables tables)
+                  let rest_val_names = mkNameSet (collectHsValBinders CollNoDictBinders (hs_valds rest))
+                                       `unionNameSet` deferred_names
+                      (ready_insts, still_late_insts)
+                        | enabled && stages && not (null rem_insts)
+                        = partition (\info ->
+                            null (localUses rest_val_names (ib_binds (iBinds info)))
+                            && null (localUses late_class_names (idType (instanceDFunId (iSpec info)))))
+                            rem_insts
+                        | otherwise = ([], rem_insts)
+                  (env'', newly_staged_binds) <-
+                    if null ready_insts
+                      then pure (env', [])
+                      else setGblEnv env' $ do
+                        l0 <- getLclEnv
+                        ((g1, l1, r_inst_binds), wanteds_inst) <- captureTopConstraints $
+                          tcExtendGlobalValEnv dm_ids $ do
+                            ib <- tcInstDecls2 [] ready_insts
+                            (g_cur, l_cur) <- getEnvs
+                            pure (g_cur, l_cur, ib)
+                        evs_inst <- restoreEnvs (g1, l1) (simplifyTop wanteds_inst)
+                        let g2 = (g1 `addEvBinds` evs_inst) { tcg_binds = tcg_binds env' ++ r_inst_binds }
+                        errs <- ifErrsM (pure True) (pure False)
+                        if errs
+                          then pure (g2 { tcg_binds = tcg_binds env' }, r_inst_binds)
+                          else restoreEnvs (g2, l1) $ do
+                            (_, zonked_ev, zonked_insts, _, _, _, _) <-
+                              withReadOnlyFinalZonk (zonkTopDecls (tcg_ev_binds g2) r_inst_binds [] [] [] [])
+                            defer_on <- or <$> sequence
+                              [ goptM Opt_DeferTypeErrors
+                              , goptM Opt_DeferTypedHoles
+                              , goptM Opt_DeferOutOfScopeVariables ]
+                            (extra_meth_binds, extra_meth_tables, extra_dfuns) <-
+                              if not defer_on && not (null r_inst_binds)
+                                then do
+                                  (def_map, _) <- tryTcDiscardingErrs (pure (emptyNameEnv, emptyNameEnv))
+                                                    (opportunisticOpenDefinitions zonked_ev zonked_insts)
+                                  certifyLocalInstanceMethods g2 zonked_insts (nonDetNameEnvElts def_map)
+                                else pure ([], [], [])
+                            g3 <- setGblEnv g2 (installSourceTables extra_meth_tables)
+                            for_ extra_dfuns $ \(_, m_pairs) -> for_ m_pairs $ \(_, target) ->
+                              keepAlive (idName target)
+                            let upd_dfuns =
+                                  [ let cur = case lookupTypeEnv (tcg_type_env g3) (idName dfun) of
+                                          Just (AnId existing) -> existing
+                                          _                    -> dfun
+                                    in addSourceMethods cur m_pairs
+                                  | (dfun, m_pairs) <- extra_dfuns ]
+                            g3b <- setGblEnv g3 (tcExtendGlobalValEnv upd_dfuns getGblEnv)
+                            let all_staged = r_inst_binds ++ extra_meth_binds
+                                all_zonked = zonked_insts ++ extra_meth_binds
+                            g4 <- installSourceMethods (const True) (g3b { tcg_binds = all_zonked, tcg_ev_binds = zonked_ev })
+                            let g5 = g4 { tcg_binds = tcg_binds env', tcg_ev_binds = tcg_ev_binds g2 }
+                            setLclEnv l0 (pure (g5, all_staged))
+                  setGblEnv env'' (check_rounds still_late_insts (acc_inst_binds ++ newly_staged_binds) rest)
+    res <- check_rounds init_insts [] group
+    restore_simple res
+  where
+    check_group :: HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
+    check_group HsGroup{hs_valds = XValBindsLR (HsVBG binds sigs)} = tcTopBinds binds sigs
+    check_group _ = panic "tcSourceValueBindsWithInsts: expected renamed value bindings"
+
+    collect_simple_funs :: HsValBinds GhcRn -> NameEnv (Maybe (LocatedN Name), LHsExpr GhcRn)
+    collect_simple_funs (XValBindsLR (HsVBG binds _)) = mkNameEnv
+      [ (fn, (mb_pat, rhs))
+      | (NonRecursive, [L _ FunBind { fun_id = L _ fn, fun_ext = fvs
+                                    , fun_matches = MG { mg_alts = L _ [L _ Match
+                                        { m_pats = L _ [pat]
+                                        , m_grhss = GRHSs { grhssGRHSs = L _ (GRHS _ [] rhs) :| []
+                                                          , grhssLocalBinds = L _ EmptyLocalBinds{} } }] } }])
+          <- binds
+      , isExternalName fn
+      , not (fn `elemNameSet` fvs)
+      , Just mb_pat <- [simple_pat (unLoc pat)] ]
+    collect_simple_funs _ = emptyNameEnv
+
+    simple_pat (ParPat _ inner) = simple_pat (unLoc inner)
+    simple_pat (VarPat _ lname) = Just (Just lname)
+    simple_pat WildPat{}        = Just Nothing
+    simple_pat _                = Nothing
+
+tcTopSrcDeclGroup :: HsGroup GhcRn -> TcM (TcGblEnv, TcLclEnv)
+tcTopSrcDeclGroup group = do
+    (envs, _, _) <- tcTopSrcDeclGroupWithMethods Nothing (DeriveAll []) group
+    pure envs
+
+-- | Check a source batch. If deriving info is absent, save the attached
+-- deriving clauses for a later batch. When @deferred_val_names@ is 'Just',
+-- defer only class and instance methods that reference those later value bindings.
+tcTopSrcDeclGroupWithMethods :: Maybe NameSet -> BatchDeriving -> HsGroup GhcRn
+  -> TcM ((TcGblEnv, TcLclEnv), Maybe ([Id], [LTyClDecl GhcRn], [InstInfo GhcRn]), [DerivInfo])
+tcTopSrcDeclGroupWithMethods deferred_val_names previous_deriving group@(HsGroup { hs_tyclds = tycl_decls,
                          hs_derivds = deriv_decls,
                          hs_fords  = foreign_decls,
                          hs_defds  = default_decls,
@@ -1737,11 +4968,144 @@ tcTopSrcDecls (HsGroup { hs_tyclds = tycl_decls,
                 -- Source-language instances, including derivings,
                 -- and import the supporting declarations
         traceTc "Tc3" empty ;
-        (tcg_env, inst_infos, th_bndrs,
-         XValBindsLR (HsVBG deriv_binds deriv_sigs))
-            <- tcTyClsInstDecls tycl_decls deriv_decls default_decls val_binds ;
+        dep_types <- xoptM LangExt.DependentTypes ;
+        let { -- Stage methods and derived bindings only in a batch that derives
+              -- all its clauses. See Note [Deriving for early source tables].
+              stages = case previous_deriving of { DeriveAll{} -> True; _ -> False }
+            ; is_syn_only_group tg =
+                null (group_instds tg) && null (group_roles tg)
+                && all (isSynDecl . unLoc) (group_tyclds tg)
+            ; tg_defs tg = mkNameSet (map (tcdName . unLoc) (group_tyclds tg))
+            ; tg_uses tg = group_ext tg `unionNameSet` externalDeclUses (group_tyclds tg, group_kisigs tg, group_instds tg)
+            ; close_needed needed
+                | let more = unionNameSets [ tg_uses tg | tg <- tycl_decls, is_syn_only_group tg
+                                           , not (isEmptyNameSet (tg_defs tg `intersectNameSet` needed)) ]
+                , not (isEmptyNameSet (more `minusNameSet` needed))
+                = close_needed (needed `unionNameSet` more)
+                | otherwise = needed
+            ; non_syn_uses = externalDeclUses (deriv_decls, default_decls) `unionNameSet`
+                             unionNameSets [ tg_uses tg | tg <- tycl_decls, not (is_syn_only_group tg) ]
+            ; needed_early_syns = close_needed non_syn_uses
+            ; val_bind_names = mkNameSet (collectHsValBinders CollNoDictBinders hs_val_binds)
+            ; group_method_names = mkNameSet [ b | t <- tycl_decls, b <- hsTyClForeignBinders [t] [], isVarName b ]
+            ; syn_val_triggers = val_bind_names `unionNameSet` group_method_names
+                                 `unionNameSet` fromMaybe emptyNameSet deferred_val_names
+            ; close_trailing deferred
+                | let more = unionNameSets
+                        [ tg_defs tg | tg <- tycl_decls, is_syn_only_group tg
+                        , not (isEmptyNameSet (tg_uses tg `intersectNameSet` (syn_val_triggers `unionNameSet` deferred))) ]
+                , not (isEmptyNameSet (more `minusNameSet` deferred))
+                = close_trailing (deferred `unionNameSet` more)
+                | otherwise = deferred
+            ; wanted_trailing_syns = close_trailing emptyNameSet
+            ; (trailing_syn_decls, main_tycl_decls) =
+                if dep_types && stages && not (isEmptyNameSet wanted_trailing_syns)
+                  then partition (\tg -> is_syn_only_group tg
+                                      && not (isEmptyNameSet (tg_defs tg `intersectNameSet` wanted_trailing_syns))
+                                      && isEmptyNameSet (tg_defs tg `intersectNameSet` needed_early_syns))
+                                 tycl_decls
+                  else ([], tycl_decls)
+            ; trailing_syn_names = unionNameSets (map tg_defs trailing_syn_decls)
+            ; unready_val_names = val_bind_names
+                                  `unionNameSet` trailing_syn_names
+                                  `unionNameSet` fromMaybe emptyNameSet deferred_val_names } ;
+        (tcg_env0, inst_infos, th_bndrs0,
+         XValBindsLR (HsVBG deriv_binds deriv_sigs), deferred_deriving)
+            <- tcTyClsInstDecls previous_deriving main_tycl_decls deriv_decls default_decls val_binds ;
 
-        updLclCtxt (\tcl_env -> tcl_env { tcl_th_bndrs = th_bndrs `plusNameEnv` tcl_th_bndrs tcl_env }) $
+        updLclCtxt (\tcl_env -> tcl_env { tcl_th_bndrs = th_bndrs0 `plusNameEnv` tcl_th_bndrs tcl_env }) $
+        setGblEnv tcg_env0 $ do {
+        let { all_method_classes = tyClGroupTyClDecls main_tycl_decls
+            ; (early_deriv_binds, early_deriv_sigs, late_deriv_binds, late_deriv_sigs)
+                | dep_types, stages
+                , null (localUses unready_val_names (deriv_binds, deriv_sigs))
+                = (deriv_binds, deriv_sigs, [], [])
+                | otherwise = ([], [], deriv_binds, deriv_sigs)
+            ; (early_classes, late_classes)
+                | dep_types, stages
+                = partition (null . localUses unready_val_names) all_method_classes
+                | otherwise = ([], all_method_classes)
+            ; late_class_names = mkNameSet (map (tcdName . unLoc) late_classes)
+            ; (early_insts, late_insts)
+                | dep_types, stages
+                = partition (\info ->
+                    null (localUses unready_val_names (ib_binds (iBinds info)))
+                    && null (localUses late_class_names (idType (instanceDFunId (iSpec info)))))
+                    inst_infos
+                | otherwise = ([], inst_infos) } ;
+
+        (tcg_env_staged, early_dm_ids, early_open_defs, early_staged_binds) <-
+          if null early_deriv_binds && null early_classes && null early_insts
+            then do { g <- getGblEnv ; pure (g, [], (emptyNameEnv, emptyNameEnv), []) }
+            else do {
+              let { prev_bind_count = length (tcg_binds tcg_env0) } ;
+              ((g1, l1, e_inst_binds), wanteds_inst) <- captureTopConstraints $ do {
+                envs_d <- discardWarnings (tcTopBinds early_deriv_binds early_deriv_sigs) ;
+                restoreEnvs envs_d $ do {
+                  ib <- tcInstDecls2 early_classes early_insts ;
+                  (g_cur, l_cur) <- getEnvs ;
+                  pure (g_cur, l_cur, ib) } } ;
+              let { new_deriv_binds = drop prev_bind_count (tcg_binds g1)
+                  ; staged_binds = new_deriv_binds ++ e_inst_binds
+                  ; dm_ids =
+                      [ v
+                      | bind <- e_inst_binds
+                      , v <- collectHsBindBinders CollNoDictBinders (unLoc bind)
+                      , take 3 (getOccString v) == "$dm" ] } ;
+              evs_inst <- restoreEnvs (g1, l1) (simplifyTop wanteds_inst) ;
+              let { g2 = (g1 `addEvBinds` evs_inst) { tcg_binds = tcg_binds tcg_env0 ++ staged_binds } } ;
+              errs <- ifErrsM (pure True) (pure False) ;
+              if errs
+                then pure (g2, dm_ids, (emptyNameEnv, emptyNameEnv), staged_binds)
+                else restoreEnvs (g2, l1) $ do {
+                  (_, zonked_ev, zonked_staged, _, _, _, _) <-
+                    withReadOnlyFinalZonk (zonkTopDecls (tcg_ev_binds g2) staged_binds [] [] [] []) ;
+                  defer_on <- or <$> sequence
+                    [ goptM Opt_DeferTypeErrors
+                    , goptM Opt_DeferTypedHoles
+                    , goptM Opt_DeferOutOfScopeVariables ] ;
+                  (meth_tables0, _, _) <- sourceTableTyCons bindingCore True False zonked_staged ;
+                  g3 <- installSourceTables meth_tables0 ;
+                  (inst_defs, extra_meth_binds, extra_meth_tables, extra_dfuns) <-
+                    if not defer_on && not (null staged_binds)
+                      then do {
+                        defs@(def_map, _) <- tryTcDiscardingErrs (pure (emptyNameEnv, emptyNameEnv))
+                                               (opportunisticOpenDefinitions zonked_ev zonked_staged) ;
+                        let { ds_pairs = nonDetNameEnvElts def_map } ;
+                        (m_binds, m_tables, m_dfuns) <- certifyLocalInstanceMethods g3 zonked_staged ds_pairs ;
+                        pure (defs, m_binds, m_tables, m_dfuns) }
+                      else pure ((emptyNameEnv, emptyNameEnv), [], [], []) ;
+                  g3b <- setGblEnv g3 (installSourceTables extra_meth_tables) ;
+                  for_ extra_dfuns $ \(_, m_pairs) -> for_ m_pairs $ \(_, target) ->
+                    keepAlive (idName target) ;
+                  let { upd_dfuns =
+                          [ let cur = case lookupTypeEnv (tcg_type_env g3b) (idName dfun) of
+                                  Just (AnId existing) -> existing
+                                  _                    -> dfun
+                            in addSourceMethods cur m_pairs
+                          | (dfun, m_pairs) <- extra_dfuns ] } ;
+                  g3c <- setGblEnv g3b (tcExtendGlobalValEnv upd_dfuns getGblEnv) ;
+                  let { all_staged = staged_binds ++ extra_meth_binds
+                      ; all_zonked = zonked_staged ++ extra_meth_binds } ;
+                  g4 <- installSourceMethods (const True) (g3c { tcg_binds = all_zonked, tcg_ev_binds = zonked_ev }) ;
+                  let { g5 = g4 { tcg_binds = tcg_binds tcg_env0, tcg_ev_binds = tcg_ev_binds g2 } } ;
+                  pure (g5, dm_ids, inst_defs, all_staged) } } ;
+
+        setGblEnv tcg_env_staged $ do {
+        (tcg_env, th_bndrs_syn) <-
+          if null trailing_syn_decls
+            then pure (tcg_env_staged, emptyNameEnv)
+            else do {
+              th_ref <- newTcRef emptyNameEnv ;
+              (g_syn, _) <- withLocalOpenDefinitions early_open_defs $ do {
+                (g_s, _, _, th_s) <- tcTyAndClassDecls trailing_syn_decls ;
+                writeTcRef th_ref th_s ;
+                l_s <- getLclEnv ;
+                pure (g_s, l_s) } ;
+              th_s <- readTcRef th_ref ;
+              pure (g_syn, th_s) } ;
+
+        updLclCtxt (\tcl_env -> tcl_env { tcl_th_bndrs = th_bndrs_syn `plusNameEnv` tcl_th_bndrs tcl_env }) $
         setGblEnv tcg_env       $ do {
 
                 -- Foreign import declarations next.
@@ -1755,20 +5119,33 @@ tcTopSrcDecls (HsGroup { hs_tyclds = tycl_decls,
                 -- may be defined in terms of the former. (For instance,
                 -- the bindings produced in a Data instance.)
         traceTc "Tc5" empty ;
-        tc_envs <- tcTopBinds val_binds val_sigs;
+        (tc_envs, rem_late_insts, mid_staged_inst_binds) <- do {
+          mid_ref <- newTcRef ([], []) ;
+          tc_envs' <- withLocalOpenDefinitions early_open_defs $ do {
+            (envs', rem_insts, mid_binds) <-
+              tcSourceValueBindsWithInsts stages early_dm_ids late_class_names
+                (trailing_syn_names `unionNameSet` fromMaybe emptyNameSet deferred_val_names)
+                late_insts group ;
+            writeTcRef mid_ref (rem_insts, mid_binds) ;
+            pure envs' } ;
+          (rem_insts, mid_binds) <- readTcRef mid_ref ;
+          pure (tc_envs', rem_insts, mid_binds) } ;
         restoreEnvs tc_envs $ do {
 
                 -- Now GHC-generated derived bindings, generics, and selectors
                 -- Do not generate warnings from compiler-generated code;
                 -- hence the use of discardWarnings
         tc_envs@(tcg_env, tcl_env)
-            <- discardWarnings (tcTopBinds deriv_binds deriv_sigs) ;
+            <- discardWarnings (tcTopBinds late_deriv_binds late_deriv_sigs) ;
         restoreEnvs tc_envs $ do {  -- Environment doesn't change now
 
                 -- Second pass over class and instance declarations,
                 -- now using the kind-checked decls
         traceTc "Tc6" empty ;
-        inst_binds <- tcInstDecls2 (tyClGroupTyClDecls tycl_decls) inst_infos ;
+        (inst_binds, pending_methods) <- case deferred_val_names of {
+          Just _  -> pure ([], Just (early_dm_ids, late_classes, rem_late_insts)) ;
+          Nothing -> tcExtendGlobalValEnv early_dm_ids $
+                       (, Nothing) <$> tcInstDecls2 late_classes rem_late_insts } ;
 
                 -- Foreign exports
         traceTc "Tc7" empty ;
@@ -1782,7 +5159,7 @@ tcTopSrcDecls (HsGroup { hs_tyclds = tycl_decls,
 
                 -- Wrap up
         traceTc "Tc7a" empty ;
-        let { all_binds = inst_binds ++ foe_binds
+        let { all_binds = early_staged_binds ++ mid_staged_inst_binds ++ inst_binds ++ foe_binds
 
             ; fo_gres = fi_gres `unionBags` foe_gres
             ; fo_fvs = foldr (\gre fvs -> fvs `addOneFN` (greName gre))
@@ -1806,13 +5183,58 @@ tcTopSrcDecls (HsGroup { hs_tyclds = tycl_decls,
         -- See Note [Newtype constructor usage in foreign declarations]
         addUsedGREs NoDeprecationWarnings (bagToList fo_gres) ;
 
-        return (tcg_env', tcl_env)
-    }}}}}
+        tcg_env'' <- installForgetMTyCons tcg_env' ;
+        return ((tcg_env'', tcl_env), pending_methods, deferred_deriving)
+    }}}}}}}
 
-tcTopSrcDecls _ = panic "tcTopSrcDecls: ValBindsIn"
+tcTopSrcDeclGroupWithMethods _ _ _ = panic "tcTopSrcDeclGroup: ValBindsIn"
+
+installForgetMTyCons :: TcGblEnv -> TcM TcGblEnv
+installForgetMTyCons env = do
+  forget_tcs <- drainForgetMTyCons (tcg_mod env)
+  synth_funs <- drainSynthesizedSourceFuns (tcg_mod env)
+  uninterp_owners <- drainUninterpRetainedOwners (tcg_mod env)
+  let synth_ids   = [fid | (fid, _, _) <- synth_funs]
+      synth_binds = [fb  | (_, fb, _)  <- synth_funs]
+      synth_tcs   = [ftc | (_, _, ftc) <- synth_funs]
+      all_cands   = forget_tcs ++ synth_tcs
+      new_tcs     = [tc | tc <- all_cands
+                        , isNothing (lookupTypeEnv (tcg_type_env env) (tyConName tc))]
+  -- See Note [Names of synthesized families] in GHC.Tc.Gen.HsType.
+  sequence_ [ checkSameSynthTyCon old (synthTyConEquations tc)
+            | tc <- all_cands, Just (ATyCon old) <- [lookupTypeEnv (tcg_type_env env) (tyConName tc)] ]
+  env1 <- if null new_tcs
+          then pure env
+          else setGblEnv env (fst <$> addTyConsToGblEnv new_tcs)
+  let (matched_uninterp, pending_uninterp) =
+        partition (\(owner_nm, _) -> case lookupTypeEnv (tcg_type_env env1) owner_nm of
+                                       Just (AnId _) -> True
+                                       _             -> False)
+                  uninterp_owners
+      upd_uninterp_ids =
+        [ setIdDetails v (UninterpTableId owner_nm fam_tc' (isWithheldBodyId v))
+        | (owner_nm, fam_tc) <- matched_uninterp
+        , Just (AnId v) <- [lookupTypeEnv (tcg_type_env env1) owner_nm]
+        , case idDetails v of { VanillaId -> True; WithheldBodyId -> True; _ -> False }
+        , let fam_tc' = case lookupTypeEnv (tcg_type_env env1) (tyConName fam_tc) of
+                          Just (ATyCon existing) -> existing
+                          _                      -> fam_tc ]
+  -- Keep owners whose top-level bindings have not entered tcg_type_env yet so
+  -- the post-zonk installForgetMTyCons call attaches their UninterpTableId.
+  unless (null pending_uninterp) $
+    setGblEnv env1 $ for_ pending_uninterp (uncurry recordUninterpRetainedOwner)
+  env1b <- if null upd_uninterp_ids
+           then pure env1
+           else setGblEnv env1 (tcExtendGlobalValEnv upd_uninterp_ids getGblEnv)
+  if null synth_funs
+    then pure env1b
+    else setGblEnv env1b $ do
+      env2 <- tcExtendGlobalValEnv synth_ids getGblEnv
+      pure (env2 `addTypecheckedBinds` [synth_binds])
 
 ---------------------------
-tcTyClsInstDecls :: [TyClGroup GhcRn]
+tcTyClsInstDecls :: BatchDeriving
+                 -> [TyClGroup GhcRn]
                  -> [LDerivDecl GhcRn]
                  -> [LDefaultDecl GhcRn]
                  -> [(RecFlag, LHsBinds GhcRn)]
@@ -1821,10 +5243,10 @@ tcTyClsInstDecls :: [TyClGroup GhcRn]
                                               -- process; contains all dfuns for
                                               -- this module
                           ThBindEnv,          -- TH binding levels
-                          HsValBinds GhcRn)   -- Supporting bindings for derived
-                                              -- instances
+                          HsValBinds GhcRn,  -- Supporting bindings for derived instances
+                         [DerivInfo])        -- Attached deriving for a later batch
 
-tcTyClsInstDecls tycl_decls deriv_decls default_decls binds
+tcTyClsInstDecls previous_deriving tycl_decls deriv_decls default_decls binds
  = tcAddDataFamConPlaceholders (tycl_decls >>= group_instds) $
    tcAddPatSynPlaceholders (getPatSynBinds binds) $
    do { (tcg_env, inst_info, deriv_info, th_bndrs)
@@ -1844,12 +5266,60 @@ tcTyClsInstDecls tycl_decls deriv_decls default_decls binds
           -- Careful to quit now in case there were instance errors, so that
           -- the deriving errors don't pile up as well.
           ; failIfErrsM
-          ; (tcg_env', inst_info', val_binds)
-              <- tcInstDeclsDeriv deriv_info deriv_decls
-          ; setGblEnv tcg_env' $ do {
-                failIfErrsM
-              ; pure ( tcg_env', inst_info' ++ inst_info, th_bndrs, val_binds )
-      }}}}
+          ; let derive now later = do
+                  (tcg_env', inst_info', val_binds) <- tcInstDeclsDeriv now deriv_decls
+                  setGblEnv tcg_env' $ do
+                    failIfErrsM
+                    pure (tcg_env', inst_info' ++ inst_info, th_bndrs, val_binds, later)
+          ; case previous_deriving of
+              DeferDeriving -> pure (tcg_env, inst_info, th_bndrs, emptyValBindsRn, deriv_info)
+              DeriveAll earlier -> derive (deriv_info ++ earlier) []
+              DeriveReady blocked earlier -> do
+                let infos = deriv_info ++ earlier
+                supers <- derivSuperclasses tcg_env infos
+                uncurry derive (readyDeriving tcg_env supers blocked infos)
+      }}}
+
+-- | How a source batch handles the attached deriving clauses of its types.
+-- See Note [Deriving for early source tables].
+data BatchDeriving
+  = DeferDeriving
+    -- ^ Return all attached deriving clauses for a later batch.
+  | DeriveAll [DerivInfo]
+    -- ^ Derive these clauses of earlier batches and all clauses of this batch.
+  | DeriveReady NameSet [DerivInfo]
+    -- ^ Derive the clauses that 'readyDeriving' selects, and return the
+    -- others for a later batch. The set names the blocked classes.
+
+-- | Split deriving clauses into the clauses that an early batch derives and
+-- the clauses that it returns for a later batch. A clause is ready when
+-- each local name in it is checked, and none of its classes and their
+-- superclasses is blocked. A clause that is not ready blocks its classes,
+-- because a ready clause can need its instance. The second argument gives
+-- the superclasses of each checked class.
+-- See Note [Deriving for early source tables].
+readyDeriving :: TcGblEnv -> NameEnv [Name] -> NameSet -> [DerivInfo] -> ([DerivInfo], [DerivInfo])
+readyDeriving env supers blocked0 infos = go blocked0
+  where
+    clauses = [ (idx, clause) | (idx, info) <- zip [0 :: Int ..] infos, clause <- di_clauses info ]
+    go blocked
+      | isEmptyNameSet (later_classes `minusNameSet` blocked) = (regroup now, regroup later)
+      | otherwise = go (blocked `unionNameSet` later_classes)
+      where
+        (now, later) = partition (ready blocked . snd) clauses
+        later_classes = mkNameSet (concatMap (clause_classes . snd) later)
+    ready blocked clause =
+      all (checkedName env) (names_in clause)
+      && not (any (`elemNameSet` blocked) (concatMap with_supers (clause_classes clause)))
+    with_supers cls = cls : fromMaybe [] (lookupNameEnv supers cls)
+    clause_classes = derivClauseClasses
+    names_in :: Data a => a -> [Name]
+    names_in node = maybeToList (cast node) ++ concat (gmapQ names_in node)
+    regroup pairs =
+      [ info { di_clauses = cs }
+      | (idx, info) <- zip [0 ..] infos
+      , let cs = [ c | (i, c) <- pairs, i == idx ]
+      , not (null cs) ]
 
 {- *********************************************************************
 *                                                                      *
@@ -2128,6 +5598,21 @@ module graph will be empty. Therefore `downsweepInteractiveImports` will perform
 for the unit portion of the graph, if it's not already been performed.
 
 
+Note [Interactive family instance visibility]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The home family instance environment also contains instances from modules
+that GHCi has loaded but the prompt has not imported. Collect the family
+instance modules from each interactive import, just as rnImports does for
+a source module. Do not add interactive prompt modules (interactive:Ghci<N>)
+to imp_finsts: those modules have no interface files on disk, and
+loadDependentFamInstModules loads every matching module in imp_finsts.
+Earlier prompt instances are already present in tcg_fam_inst_env via
+ic_finsts, and GHC.Tc.Gen.HsType.tcConvertedNumeral treats interactive
+prompt instances as visible when typechecking interactive inputs. A type
+numeral in Vec Bool (n + 1) can then use a visible FromNatural instance
+from either an interactive import or an earlier prompt declaration.
+See Note [Registered type numerals] in GHC.Tc.Gen.HsType.
+
 *********************************************************
 *                                                       *
                 GHCi stuff
@@ -2161,24 +5646,20 @@ runTcInteractive tcm_plugin_handling hsc_env thing_inside
                                                  , let local_gres = filter isLocalGRE gres
                                                  , not (null local_gres) ]) ]
 
-       ; let getOrphansForModuleName m mb_pkg = do
-              iface <- loadSrcInterface (text "runTcInteractive") LookupUser m NotBoot mb_pkg
-              pure $ mi_module iface : dep_orphs (mi_deps iface)
-
-             getOrphansForModule m = do
-              iface <- loadModuleInterface (text "runTcInteractive") m
-              pure $ mi_module iface : dep_orphs (mi_deps iface)
-
-       ; !orphs <- fmap (force . concat) . forM (ic_imports icxt) $ \i ->
-            case i of                   -- force above: see #15111
-                IIModule n -> getOrphansForModule n
-                IIDecl i   -> getOrphansForModuleName (hsModuleName (unLoc (ideclName i)))
-                                         (renameRawPkgQual (hsc_unit_env hsc_env) (hsModuleName $ unLoc $ ideclName i) (ideclPkgQual i))
-
+       ; !(orphs, finsts) <- fmap (force . mconcat) . forM (ic_imports icxt) $ \i -> do
+             -- Force the result to release the imported interfaces. See #15111.
+             iface <- case i of
+               IIModule m -> loadModuleInterface (text "runTcInteractive") m
+               IIDecl decl -> do
+                 let m = hsModuleName (unLoc (ideclName decl))
+                     pkg = renameRawPkgQual (hsc_unit_env hsc_env) m (ideclPkgQual decl)
+                 loadSrcInterface (text "runTcInteractive") LookupUser m NotBoot pkg
+             pure (mi_module iface : dep_orphs (mi_deps iface), importedFamInstModules iface)
 
        ; (home_insts, home_fam_insts) <- liftIO $ UnitEnv.hugAllInstances (hsc_unit_env hsc_env)
 
-       ; let imports = emptyImportAvails { imp_orphs = orphs }
+       ; let imports = emptyImportAvails { imp_orphs = orphs
+                                         , imp_finsts = moduleSetElts (mkModuleSet finsts) }
 
              upd_envs (gbl_env, lcl_env) = (gbl_env', lcl_env')
 
@@ -2193,8 +5674,7 @@ runTcInteractive tcm_plugin_handling hsc_env thing_inside
                               home_fam_insts
                    , tcg_fix_env      = ic_fix_env icxt
                    , tcg_default      = ic_default icxt
-                        -- must calculate imp_orphs of the ImportAvails
-                        -- so that instance visibility is done correctly
+                        -- See Note [Interactive family instance visibility].
                    , tcg_imports      = imports }
 
                  lcl_env' = modifyLclCtxt (tcExtendLocalTypeEnv lcl_ids) lcl_env
@@ -2251,23 +5731,60 @@ lead to duplicate "perhaps you meant..." suggestions (e.g. T5564).
 We don't bother with the tcl_th_bndrs environment either.
 -}
 
+{- Note [Large eliminations in GHCi let statements]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A declaration at the GHCi prompt goes through tcRnDeclsi, so the
+source-table finisher certifies its large eliminations. A `let` statement
+goes through tcRnStmt, which never runs the finisher. So after
+`let { g :: Nat -> Type; g x = Fin (Succ x) }`, a later type cannot reduce
+`g Zero` or use `g` unapplied. The User's Guide documents this limit, and
+the declaration form is the workaround.
+
+sourceTableTyCons needs owners with external Names: it names each table
+from its owner and looks the owner up in the type environment. The
+binds of a `let` statement bind internal Ids. tcRnStmt externalises
+them only after type checking, and the typechecked binds still mention
+the internal Ids. Two ways to remove the limit:
+  B1. Rename the statement binds to the externalised Ids before
+      certification, and add the new tables to the interactive context
+      with the bound Ids.
+  B2. Give sourceTableTyCons a statement variant that makes external
+      Names for the tables of local owners.
+-}
+
 -- | The returned [Id] is the list of new Ids bound by this statement. It can
 -- be used to extend the InteractiveContext via extendInteractiveContext.
 --
 -- The returned TypecheckedHsExpr is of type IO [ Any ], a list of the bound
 -- values, coerced to Any.
+-- TODO: See Note [Large eliminations in GHCi let statements].
 tcRnStmt :: HscEnv -> GhciLStmt GhcPs
          -> IO (Messages TcRnMessage, Maybe ([Id], LHsExpr GhcTc, FixityEnv))
-tcRnStmt hsc_env rdr_stmt
+tcRnStmt hsc_env rdr_stmt =
+  fmap (fmap (fmap bind_aliases)) (tcRnStmtWithAliases hsc_env rdr_stmt)
+  where
+    bind_aliases (ids, aliases, expr, fix_env) =
+      (ids, bindGhciPromptAliases aliases expr, fix_env)
+
+-- | Return the selected plan's zonked aliases separately for desugaring.
+tcRnStmtWithAliases :: HscEnv -> GhciLStmt GhcPs
+                    -> IO (Messages TcRnMessage,
+                           Maybe ([Id], [(Id, Id)], LHsExpr GhcTc, FixityEnv))
+tcRnStmtWithAliases hsc_env rdr_stmt
   = runTcInteractive StartAndStopTcMPlugins hsc_env $ do {
     -- Don't bother to keep TcM plugins running, as the consumer of
     -- the output of 'tcRnStmt' is 'deSugarExpr' which has no need to
     -- invoke 'TcM' plugins, unlike Note [Stop TcM plugins after desugaring] in GHC.Driver.Main.
 
     -- The real work is done here
-    ((bound_ids, tc_expr), fix_env) <- tcUserStmt rdr_stmt ;
-    zonked_expr <- zonkTopLExpr tc_expr ;
+    ((bound_ids, aliases, tc_expr), fix_env) <- tcUserStmt rdr_stmt ;
+    _ <- drainForgetMTyCons =<< getModule ;
+    _ <- drainSynthesizedSourceFuns =<< getModule ;
+    _ <- drainUninterpRetainedOwners =<< getModule ;
+    (zonked_aliases, zonked_expr) <- zonkTopGhciExpr aliases tc_expr ;
     zonked_ids  <- zonkTopBndrs bound_ids ;
+    env <- getGblEnv ;
+    checkOptionalSourceUses env ;
 
     failIfErrsM ;  -- we can't do the next step if there are
                    -- representation polymorphism errors
@@ -2285,9 +5802,9 @@ tcRnStmt hsc_env rdr_stmt
 
     traceOptTcRn Opt_D_dump_tc
         (vcat [text "Bound Ids" <+> pprWithCommas ppr global_ids,
-               text "Typechecked expr" <+> ppr zonked_expr]) ;
+               text "Typechecked expr" <+> ppr (bindGhciPromptAliases zonked_aliases zonked_expr)]) ;
 
-    return (global_ids, zonked_expr, fix_env)
+    return (global_ids, zonked_aliases, zonked_expr, fix_env)
     }
 
 {-
@@ -2315,7 +5832,7 @@ Here is the grand plan, implemented in tcUserStmt
 -}
 
 -- | A plan is an attempt to lift some code into the IO monad.
-type PlanResult = ([Id], LHsExpr GhcTc)
+type PlanResult = ([Id], [(Id, Id)], LHsExpr GhcTc)
 type Plan = TcM PlanResult
 
 -- | Try the plans in order. If one fails (by raising an exn), try the next.
@@ -2336,6 +5853,7 @@ tcUserStmt :: GhciLStmt GhcPs -> TcM (PlanResult, FixityEnv)
 -- An expression typed at the prompt is treated very specially
 tcUserStmt (L loc (BodyStmt _ expr _ _))
   = do  { (rn_expr, fvs) <- checkNoErrs (rnLExpr expr)
+        ; aliases <- ghciPromptAliases fvs
 
         ; dumpOptTcRn Opt_D_dump_rn_ast "Renamer" FormatHaskell
             (showAstData NoBlankSrcSpan NoBlankEpAnnotations rn_expr)
@@ -2359,7 +5877,7 @@ tcUserStmt (L loc (BodyStmt _ expr _ _))
 
               -- [let it = expr]
               let_stmt  = L loc $ LetStmt noAnn $ noLocA $ HsValBinds noAnn
-                           $ noLocA $ XValBindsLR
+                           $ XValBindsLR
                                (HsVBG [(NonRecursive,[the_bind])] [])
 
               -- [it <- e]
@@ -2397,29 +5915,29 @@ tcUserStmt (L loc (BodyStmt _ expr _ _))
 
               it_plans =
                     -- Plan A
-                    do { stuff@([it_id], _) <- tcGhciStmts [bind_stmt, print_it]
+                    do { stuff@([it_id], _, _) <- tcGhciStmts aliases [bind_stmt, print_it]
                        ; it_ty <- liftZonkM $ zonkTcType (idType it_id)
                        ; when (isUnitTy it_ty) failM
                        ; return stuff } :|
 
                         -- Plan B; a naked bind statement
-                  [ tcGhciStmts [bind_stmt]
+                  [ tcGhciStmts aliases [bind_stmt]
 
                         -- Plan C; check that the let-binding is typeable all by itself.
                         -- If not, fail; if so, try to print it.
                         -- The two-step process avoids getting two errors: one from
                         -- the expression itself, and one from the 'print it' part
                         -- This two-step story is very clunky, alas
-                  , do { _ <- checkNoErrs (discardWarnings (tcGhciStmts [let_stmt]))
+                  , do { _ <- checkNoErrs (discardWarnings (tcGhciStmts aliases [let_stmt]))
                                 --- checkNoErrs defeats the error recovery of let-bindings
                                 --- discardWarnings: warnings come from the second typecheck
-                       ; tcGhciStmts [let_stmt, print_it] } ]
+                       ; tcGhciStmts aliases [let_stmt, print_it] } ]
 
               -- Plans where we don't bind "it"
               no_it_plans =
-                tcGhciStmts [no_it_a] :|
-                tcGhciStmts [no_it_b] :
-                tcGhciStmts [no_it_c] :
+                tcGhciStmts aliases [no_it_a] :|
+                tcGhciStmts aliases [no_it_b] :
+                tcGhciStmts aliases [no_it_c] :
                 []
 
         ; generate_it <- goptM Opt_NoIt
@@ -2499,6 +6017,7 @@ tcUserStmt rdr_stmt@(L loc _)
              fix_env <- getFixityEnv
              return (fix_env, emptyFNs)
             -- Don't try to typecheck if the renamer fails!
+       ; aliases <- ghciPromptAliases fvs
        ; traceRn "tcRnStmt" (vcat [ppr rdr_stmt, ppr rn_stmt, ppr fvs])
        ; rnDump rn_stmt ;
 
@@ -2512,7 +6031,7 @@ tcUserStmt rdr_stmt@(L loc _)
                      = rn_stmt
 
              mk_print_result_plan stmt v
-               = do { stuff@([v_id], _) <- tcGhciStmts [stmt, mk_print v]
+               = do { stuff@([v_id], _, _) <- tcGhciStmts aliases [stmt, mk_print v]
                     ; v_ty <- liftZonkM $ zonkTcType (idType v_id)
                     ; when (isUnitTy v_ty || not (isTauTy v_ty)) failM
                     ; return stuff }
@@ -2531,7 +6050,7 @@ tcUserStmt rdr_stmt@(L loc _)
         --      [stmt; print v]         if one binder and not v::()
         --      [stmt]                  otherwise
        ; plan <- runPlans $ maybe id (NE.<|) print_result_plan $
-                 NE.singleton $ tcGhciStmts [gi_stmt]
+                 NE.singleton $ tcGhciStmts aliases [gi_stmt]
        ; return (plan, fix_env) }
 
 {-
@@ -2555,14 +6074,70 @@ The reason for -fno-it is explained in #14336. `it` can lead to the repl
 leaking memory as it is repeatedly queried.
 -}
 
+-- | Create one lazy alias per eligible earlier prompt binding. Use the
+-- renamed Name to distinguish different bindings of the same identifier.
+-- See Note [Runtime indices from earlier GHCi commands].
+ghciPromptAliases :: NameSet -> TcM [(Id, Id)]
+ghciPromptAliases names = do
+  enabled <- xoptM LangExt.DependentTypes
+  if not enabled then return [] else do
+    env <- tcg_type_env <$> getGblEnv
+    fmap catMaybes $ forM (nameSetElemsStable names) $ \name ->
+      case lookupTypeEnv env name of
+        Just (AnId rhs)
+          | Just mod <- nameModule_maybe name, isInteractiveModule mod
+          , isGlobalId rhs, isManyTy (idMult rhs), isVarOcc (nameOccName name)
+          , let ty = idType rhs
+          , isTauTy ty, not (isFunTy ty), noFreeVarsOfType ty
+          , isNativeOpaqueValueType ty -> do
+              alias_name <- newName (nameOccName name)
+              return (Just (mkLocalId alias_name ManyTy ty, rhs))
+        _ -> return Nothing
+
+bindGhciPromptAliases :: [(Id, Id)] -> LHsExpr GhcTc -> LHsExpr GhcTc
+bindGhciPromptAliases [] body = body
+bindGhciPromptAliases aliases body =
+  noLocA (HsLet noExtField (noLocA binds) body)
+  where
+    binds = HsValBinds noAnn (XValBindsLR (HsVBG
+      [(NonRecursive, [bind alias rhs]) | (alias, rhs) <- aliases] []))
+    bind alias rhs = noLocA PatBind
+      { pat_ext = XPatBindTc (idType alias) [] [] ManyTy
+      , pat_lhs = noLocA (LazyPat noExtField (noLocA (VarPat noExtField (noLocA alias))))
+      , pat_mods = []
+      , pat_rhs = unguardedGRHSs (nameSrcSpan (idName rhs)) (nlHsVar rhs) noAnn }
+
+{- Note [Runtime indices from earlier GHCi commands]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A previous command's value has an external Name so the bytecode compiler
+can find the existing closure. Look up the global Id in ordinary
+expressions. Retained operands use a fresh local Id and the usual
+lexical scope rules. Repeated occurrences share one alias. Rebinding
+the same spelling resolves to a different global Name.
+
+The normal driver passes the aliases to the desugarer. A lazy Core let
+binds each alias that occurs in the Core expression, including in its
+types and coercions. The 'tcRnStmt' API returns a self-contained
+expression. It binds the aliases with explicit lazy patterns. Both forms
+stay lazy under Strict.
+
+The aliases live only in the statements and expressions of this command.
+After solving its constraints, check the exported result types with
+`tcCloseRuntimeScope` before giving GHCi a new Id or a visible type. A
+closed result can leave. A nominal family reduction can close the type
+without changing the value passed through `Any`. An exposed type cannot
+refer to an alias. A constructor that packages the index with its value
+can leave the command because its result type binds the index internally.
+-}
+
 any_lifted :: Type
 any_lifted = anyTypeOfKind liftedTypeKind
 
 -- | Typecheck the statements given and then return the results of the
 -- statement in the form 'IO [Any]'.
-tcGhciStmts :: [GhciLStmt GhcRn] -> TcM PlanResult
-tcGhciStmts stmts
- = do { ioTyCon <- tcLookupKnownKeyTyCon ioTyConKey
+tcGhciStmts :: [(Id, Id)] -> [GhciLStmt GhcRn] -> TcM PlanResult
+tcGhciStmts aliases stmts
+ = tcExtendGhciPromptAliases aliases $ do { ioTyCon <- tcLookupKnownKeyTyCon ioTyConKey
       ; ret_id  <- tcLookupKnownOccId returnIOIdOcc             -- return @ IO
       ; let ret_ty      = mkListTy any_lifted
             io_ret_ty   = mkTyConApp ioTyCon [ret_ty]
@@ -2583,6 +6158,12 @@ tcGhciStmts stmts
       ; const_binds <- checkNoErrs (simplifyInteractive lie)
                 -- checkNoErrs ensures that the plan fails if context redn fails
 
+
+      ; exposed <- forM ids $ \ident -> do
+          Reduction _ ty <- setSrcSpan (nameSrcSpan (idName ident)) $
+            tcCloseRuntimeScope (map (idName . fst) aliases)
+              (OccurrenceOf (idName ident)) (idType ident)
+          return (setIdType ident ty)
 
       ; traceTc "GHC.Tc.Module.tcGhciStmts: done" empty
 
@@ -2615,8 +6196,8 @@ tcGhciStmts stmts
                                           `nlHsApp` nlHsVar id
             stmts = tc_stmts ++ [noLocA (mkLastStmt ret_expr)]
 
-      ; return (ids, mkHsDictLet (EvBinds const_binds) $
-                     noLocA (HsDo io_ret_ty GhciStmtCtxt (noLocA stmts)))
+      ; return (exposed, aliases, mkHsDictLet (EvBinds const_binds) $
+                 noLocA (HsDo io_ret_ty GhciStmtCtxt (noLocA stmts)))
     }
 
 -- | Generate a typed ghciStepIO expression (ghciStep :: Ty a -> IO a)
@@ -2684,8 +6265,10 @@ tcRnExpr hsc_env mode rdr_expr
   = runTcInteractive StartAndStopTcMPlugins hsc_env $
     do {
 
-    (rn_expr, _fvs) <- rnLExpr rdr_expr ;
+    (rn_expr, fvs) <- rnLExpr rdr_expr ;
     failIfErrsM ;
+    aliases <- ghciPromptAliases fvs ;
+    tcExtendGhciPromptAliases aliases $ do {
 
     -- Typecheck the expression
     ((tclvl, (_tc_expr, res_ty)), lie)
@@ -2708,16 +6291,18 @@ tcRnExpr hsc_env mode rdr_expr
     _ <- perhaps_disable_default_warnings $
          simplifyInteractive residual ;
 
-    let { all_expr_ty = mkInfForAllTys qtvs $
+    let { all_expr_ty = mkInfForAllTys [(unmatchableDataConTy,tv) | tv <- qtvs] $
                         mkPhiTy (map idType dicts) res_ty } ;
-    ty <- liftZonkM $ zonkTcType all_expr_ty ;
+    Reduction _ closed_ty <- setSrcSpanA (getLoc rn_expr) $
+      tcCloseRuntimeScope (map (idName . fst) aliases) (lexprCtOrigin rn_expr) all_expr_ty ;
+    ty <- liftZonkM $ zonkTcType closed_ty ;
 
     -- See Note [Normalising the type in :type]
     fam_envs <- tcGetFamInstEnvs ;
-    let { normalised_type = reductionReducedType $ normaliseType fam_envs Nominal ty
+    let { normalised_type = reductionReducedType $ normaliseTypeWithFuel 2000 fam_envs Nominal ty
           -- normaliseType returns a coercion which we discard, so the Role is irrelevant.
         ; final_type = if isSigmaTy res_ty then ty else normalised_type } ;
-    return final_type }
+    return final_type } }
   where
     -- Optionally instantiate the type of the expression
     -- See Note [TcRnExprMode]
@@ -2849,7 +6434,7 @@ tcRnType hsc_env flexi normalise rdr_type
                  | otherwise = ty
 
        ; traceTc "tcRnExpr" (debugPprType ty $$ debugPprType ty')
-       ; return (ty', mkInfForAllTys kvs (typeKind ty')) }
+       ; return (ty', mkInfForAllTys [(matchableDataConTy,kv) | kv <- kvs] (typeKind ty')) }
 
 
 {- Note [TcRnExprMode]
@@ -2945,8 +6530,9 @@ tcRnDeclsi hsc_env local_decls
   -- without having to re-initialise them.
   --
   -- See Note [Stop TcM plugins after desugaring] in GHC.Driver.Main.
-  = runTcInteractive StartAndKeepRunningTcMPlugins hsc_env $
-    tcRnSrcDecls False Nothing local_decls
+  = runTcInteractive StartAndKeepRunningTcMPlugins hsc_env $ do
+    checkLogicalModuleSource hsc_env HsSrcFile False local_decls
+    tcRnSrcDecls Nothing False Nothing local_decls
 
 externaliseAndTidyId :: Module -> Id -> TcM Id
 externaliseAndTidyId this_mod id
@@ -3159,6 +6745,9 @@ ppr_types debug type_env
       | otherwise = hasTopUserName id
                     && case idDetails id of
                          VanillaId              -> True
+                         WithheldBodyId         -> True
+                         UninterpTableId {}     -> True
+                         SourceTableId {}       -> True
                          WorkerLikeId {}        -> True
                          RecSelId {}            -> True
                          ClassOpId {}           -> True
@@ -3277,6 +6866,78 @@ getRenamedStuff tc_result
                     , tcg_rn_exports tc_result, doc_hdr, name_hdr ))
          (tcg_rn_decls tc_result)
   where (doc_hdr, name_hdr) = tcg_hdr_info tc_result
+
+-- | Verify every zonked call to @closeCo@ / @closeCo#@ in the module:
+-- the target family @c :: ExtSize %U -> Type@ must reduce to a concrete,
+-- non-trusted @CoinductiveData@ application whose @ExtSize@ parameter occurs
+-- directly in a contravariant or irrelevant slot.
+checkCloseCoUses :: TcGblEnv -> TcM ()
+checkCloseCoUses tcg_env
+  | tcg_mod tcg_env == gHC_INTERNAL_SIZE = return ()
+  | otherwise = do
+      has_close_co <- readTcRef (tcg_has_close_co tcg_env)
+      when has_close_co $ do
+        let uses = collectCloseCoUses (tcg_binds tcg_env)
+        unless (null uses) $ do
+          fam_envs <- tcGetFamInstEnvs
+          forM_ uses $ \(sp, mb_c_ty) -> case mb_c_ty of
+            Nothing ->
+              addErrAt sp (TcRnInvalidCloseCo Nothing (CloseCoNotCoinductiveApp extSizeTy))
+            Just c_ty ->
+              case checkCloseCoTarget (Just fam_envs) c_ty of
+                Right ()         -> pure ()
+                Left fail_reason -> addErrAt sp (TcRnInvalidCloseCo (Just c_ty) fail_reason)
+  where
+    collectCloseCoUses :: Data a => a -> [(SrcSpan, Maybe Type)]
+    collectCloseCoUses x
+      | Just (_ :: Type)          <- cast x = []
+      | Just (_ :: Coercion)      <- cast x = []
+      | Just (_ :: Name)          <- cast x = []
+      | Just (_ :: Id)            <- cast x = []
+      | Just (_ :: SrcSpan)       <- cast x = []
+      | Just (_ :: SrcSpanAnnA)   <- cast x = []
+      | Just (_ :: SrcSpanAnnN)   <- cast x = []
+      | Just (_ :: EpAnnComments) <- cast x = []
+      | Just (_ :: TcEvBinds)     <- cast x = []
+      | Just (_ :: FastString)    <- cast x = []
+      | Just (_ :: HsWrapper)     <- cast x = []
+      | Just (L sp expr :: LHsExpr GhcTc) <- cast x =
+          case peelCloseCo (locA sp) [] expr of
+            Just res -> [res]
+            Nothing  -> concat (gmapQ collectCloseCoUses expr)
+      | Just (expr :: HsExpr GhcTc) <- cast x =
+          case peelCloseCo noSrcSpan [] expr of
+            Just res -> [res]
+            Nothing  -> concat (gmapQ collectCloseCoUses expr)
+      | otherwise = concat (gmapQ collectCloseCoUses x)
+
+    peelCloseCo :: SrcSpan -> [Type] -> HsExpr GhcTc -> Maybe (SrcSpan, Maybe Type)
+    peelCloseCo sp acc (XExpr (WrapExpr w inner)) =
+      peelCloseCo sp (wpTyApps w ++ acc) inner
+    peelCloseCo sp acc (HsAppType ty (L inner_sp inner) _) =
+      let sp' = if isGoodSrcSpan sp then sp else locA inner_sp
+      in peelCloseCo sp' (ty : acc) inner
+    peelCloseCo sp acc (HsPar _ (L inner_sp inner)) =
+      let sp' = if isGoodSrcSpan sp then sp else locA inner_sp
+      in peelCloseCo sp' acc inner
+    peelCloseCo sp acc (HsPragE _ _ (L inner_sp inner)) =
+      let sp' = if isGoodSrcSpan sp then sp else locA inner_sp
+      in peelCloseCo sp' acc inner
+    peelCloseCo sp acc (XExpr (ExpandedThingTc (HSE _ (L inner_sp inner)))) =
+      let sp' = if isGoodSrcSpan sp then sp else locA inner_sp
+      in peelCloseCo sp' acc inner
+    peelCloseCo sp acc (HsVar _ (L vloc v))
+      | isCloseCoId v =
+          let sp' = if isGoodSrcSpan sp then sp else locA vloc
+          in Just (sp', listToMaybe acc)
+    peelCloseCo _ _ _ = Nothing
+
+    wpTyApps :: HsWrapper -> [Type]
+    wpTyApps WpHole            = []
+    wpTyApps (WpTyApp ty)      = [ty]
+    wpTyApps (WpSubType w)     = wpTyApps w
+    wpTyApps (WpCompose w1 w2) = wpTyApps w2 ++ wpTyApps w1
+    wpTyApps _                 = []
 
 runTypecheckerPlugin :: ModSummary -> TcGblEnv -> TcM TcGblEnv
 runTypecheckerPlugin sum gbl_env = do

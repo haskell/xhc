@@ -1,0 +1,14 @@
+NativeMethodGiven.hs:10:37: error: [GHC-83605]
+    • GHC cannot use method ‘fromInteger’ as a retained index.
+      This call needs a known ‘Num Nat’ dictionary.
+    • In the expression: replicateNative @Bool 3 True
+      In an equation for ‘withLiteral’:
+          withLiteral = replicateNative @Bool 3 True
+
+NativeMethodGiven.hs:13:41: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: replicateNative @Bool (S (n + m)) True
+      In an equation for ‘nestedGiven’:
+          nestedGiven n m = replicateNative @Bool (S (n + m)) True

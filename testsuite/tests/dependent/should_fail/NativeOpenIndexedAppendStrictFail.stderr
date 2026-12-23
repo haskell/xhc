@@ -1,0 +1,48 @@
+NativeOpenIndexedAppendStrictFail.hs:12:10: error: [GHC-25897]
+    • Couldn't match type ‘xs’ with ‘P.appendStrictNil P.VNil xs’
+      Expected: P.appendStrictNil P.VNil xs :~: xs
+        Actual: xs :~: xs
+      ‘xs’ is a rigid type variable bound by
+        the type signature for:
+          badNil :: forall a (n :: P.Nat) (xs :: P.Vec a n).
+                    P.appendStrictNil P.VNil xs :~: xs
+        at NativeOpenIndexedAppendStrictFail.hs:(10,1)-(11,45)
+    • In the expression: Refl
+      In an equation for ‘badNil’: badNil = Refl
+    • Relevant bindings include
+        badNil :: P.appendStrictNil P.VNil xs :~: xs
+          (bound at NativeOpenIndexedAppendStrictFail.hs:12:1)
+
+NativeOpenIndexedAppendStrictFail.hs:22:25: error: [GHC-83865]
+    • Couldn't match type: P.appendStrictHead (P.VCons x xs) ys
+                     with: P.VCons x (P.appendStrictHead xs ys)
+      Expected: P.appendStrictHead (P.VCons x xs) ys
+                :~: P.VCons x (P.appendStrictHead xs ys)
+        Actual: P.VCons x (P.appendStrictHead xs ys)
+                :~: P.VCons x (P.appendStrictHead xs ys)
+    • In the expression: Refl
+      In an equation for ‘badConsStrictHead’:
+          badConsStrictHead _ _ = Refl
+    • Relevant bindings include
+        badConsStrictHead :: Proxy xs
+                             -> Proxy ys
+                             -> P.appendStrictHead (P.VCons x xs) ys
+                                :~: P.VCons x (P.appendStrictHead xs ys)
+          (bound at NativeOpenIndexedAppendStrictFail.hs:22:1)
+
+NativeOpenIndexedAppendStrictFail.hs:28:22: error: [GHC-83865]
+    • Couldn't match type: P.appendChangeCarried (P.VCons x xs) ys
+                     with: P.VCons x (P.appendChangeCarried xs ys)
+      Expected: P.appendChangeCarried (P.VCons x xs) ys
+                :~: P.VCons x (P.appendChangeCarried xs ys)
+        Actual: P.VCons x (P.appendChangeCarried xs ys)
+                :~: P.VCons x (P.appendChangeCarried xs ys)
+    • In the expression: Refl
+      In an equation for ‘badConsCarried’: badConsCarried _ _ = Refl
+    • Relevant bindings include
+        badConsCarried :: Proxy xs
+                          -> Proxy ys
+                          -> P.appendChangeCarried (P.VCons x xs) ys
+                             :~: P.VCons x (P.appendChangeCarried xs ys)
+          (bound at NativeOpenIndexedAppendStrictFail.hs:28:1)
+

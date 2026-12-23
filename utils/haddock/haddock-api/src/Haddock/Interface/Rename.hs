@@ -34,10 +34,11 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Traversable (mapM)
 
-import GHC hiding (NoLink, HsTypeGhcPsExt (..))
+import GHC hiding (NoLink, HsTypeGhcPsExt (..), typeKind)
 import GHC.Builtin.WiredIn.Types ( tupleDataConName, tupleTyConName)
 import GHC.Builtin.KnownKeys ( eqTyConKey )
 import GHC.Core.TyCon (tyConResKind)
+import GHC.Core.Type (typeKind)
 import GHC.Driver.DynFlags (getDynFlags)
 import GHC.Hs.Decls.Overlap (OverlapMode(..))
 import GHC.Types.Basic (TupleSort (..))
@@ -47,7 +48,7 @@ import GHC.Types.Name
 import Language.Haskell.Syntax.BooleanFormula(BooleanFormula(..))
 
 import Haddock.Backends.Hoogle (ppExportD)
-import Haddock.Convert (synifyKindSig)
+import Haddock.Convert (hasPrivateTypeCase, synifyKindSig, synifyTypeCase)
 import Haddock.GhcUtils
 import Haddock.Types
 
@@ -163,6 +164,9 @@ liftGhc = RnM . lift . lift
 data RnMEnv = RnMEnv
   { rnLinkEnv :: LinkEnv
   -- ^ The linking environment (map from names to modules)
+  , rnTermLinkEnv :: Map.Map (Module, OccName) (Name, Module)
+  -- ^ Secondary index of external value-namespace names keyed by defining
+  -- module and occurrence name. See Note [Linking promoted term names in Haddock].
   , rnExportInfo :: Maybe ExportInfo
   -- ^ Information about exported names and modules, only if
   -- redact-type-synonyms is enabled
@@ -187,11 +191,25 @@ runRnM mdl linkEnv mbExpInfo warnName hoogleOutput rn =
     rnEnv =
       RnMEnv
         { rnLinkEnv = linkEnv
+        , rnTermLinkEnv = buildTermLinkEnv linkEnv
         , rnExportInfo = mbExpInfo
         , rnWarnName = warnName
         , rnModuleString = moduleString mdl
         , rnHoogleOutput = hoogleOutput
         }
+
+-- | Build a lazy secondary index of external value-namespace names in 'LinkEnv'
+-- keyed by @(defining Module, OccName)@.
+-- See Note [Linking promoted term names in Haddock].
+buildTermLinkEnv :: LinkEnv -> Map.Map (Module, OccName) (Name, Module)
+buildTermLinkEnv = Map.foldrWithKey insert Map.empty
+  where
+    insert n destMod !acc
+      | isExternalName n
+      , let occ = nameOccName n
+      , isVarOcc occ =
+          Map.insert (nameModule n, occ) (n, destMod) acc
+      | otherwise = acc
 
 --------------------------------------------------------------------------------
 -- Renaming
@@ -214,13 +232,64 @@ renameInterfaceRn iface = do
       , ifaceOrphanInstances = []
       }
 
+{- Note [Linking promoted term names in Haddock]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Under -XDependentTypes, a type signature can reference a promoted term through
+its source-equation or uninterpreted-head family TyCon (for example @T:id@ or
+@U:id@). During interface conversion, 'unmangleSourceTyConName' strips the
+@T:@ or @U:@ prefix into a value-namespace 'OccName' for display while keeping
+the family TyCon's 'Unique'. A renamed source signature can also keep the raw
+@T:@ or @U:@ 'TyCon' 'Name'.
+
+Because 'LinkEnv' keys on 'Name' (which compares by 'Unique'), an exact
+@Map.lookup name linkEnv@ misses even when the defining or re-exporting module
+exports the underlying term. Only after that exact lookup fails, look up the
+same defining 'Module' and value-namespace 'OccName' in the lazy secondary
+index 'rnTermLinkEnv'. Return the exported term 'Name' inside 'Documented' so
+Haddock links to the term anchor and emits no missing-link warning. Never guess
+across modules or shadow an exact 'LinkEnv' entry.
+-}
+
 -- | Lookup a 'Name' in the renaming environment.
 lookupRn :: Name -> RnM DocName
 lookupRn name = RnM $ do
   linkEnv <- asks rnLinkEnv
   case Map.lookup name linkEnv of
-    Nothing -> return $ Undocumented name
     Just mdl -> return $ Documented name mdl
+    Nothing -> do
+      termLinkEnv <- asks rnTermLinkEnv
+      case promotedTermLinkKey name >>= (`Map.lookup` termLinkEnv) of
+        Just (target, mdl) -> return $ Documented target mdl
+        Nothing -> return $ Undocumented name
+
+-- | Recover the defining @(Module, varName OccName)@ key for an external
+-- promoted term name whose exact 'Name' lookup missed 'LinkEnv'.
+-- See Note [Linking promoted term names in Haddock].
+promotedTermLinkKey :: Name -> Maybe (Module, OccName)
+promotedTermLinkKey name
+  | not (isExternalName name) = Nothing
+  | Just termOcc <- sourceTableTermOcc occ
+  , isUserTermOcc termOcc =
+      Just (nameModule name, termOcc)
+  | isTcOcc occ
+  , 'U' : ':' : rest <- occNameString occ
+  , not (null rest)
+  , case rest of { '@' : _ -> False; _ -> True } =
+      let termOcc = mkVarOcc rest
+       in if isUserTermOcc termOcc
+            then Just (nameModule name, termOcc)
+            else Nothing
+  | isVarOcc occ
+  , isUserTermOcc occ =
+      Just (nameModule name, occ)
+  | otherwise = Nothing
+  where
+    occ = nameOccName name
+    isUserTermOcc o = case occNameString o of
+      ""      -> False
+      '#' : _ -> False
+      '$' : _ -> False
+      _       -> True
 
 -- | Rename a 'Name' in the renaming environment. This is very similar to
 -- 'lookupRn', but tracks any names not found in the renaming environment if the
@@ -379,6 +448,23 @@ renameModifiedFunArr (HsModifiedFunArr _ mods arr) = do
 
 renameType :: HsType GhcRn -> RnM (HsType DocNameI)
 renameType t = case t of
+  HsForEachTy{hst_xforeach = (tok, vis), hst_bndrs = bndrs, hst_body = ltype} -> do
+    (metas, bndrs') <- unzip <$> mapM rename_foreach_bndr bndrs
+    ltype' <- renameLType ltype
+    return
+      ( HsForEachTy
+          { hst_xforeach = (tok, vis, metas)
+          , hst_bndrs = bndrs'
+          , hst_body = ltype'
+          }
+      )
+    where
+      rename_foreach_bndr (L l bndr) = do
+        let (mods, raw_kind) = splitForEachBndrModifiers bndr
+            inferred = isInferredForEachBndr bndr
+        mods' <- renameModifiers mods
+        bndr' <- renameLTyVarBndr return (L l (bndr { tvb_kind = raw_kind }))
+        return ((inferred, mods'), bndr')
   HsForAllTy{hst_tele = tele, hst_body = ltype} -> do
     tele' <- renameHsForAllTelescope tele
     ltype' <- renameLType ltype
@@ -434,7 +520,24 @@ renameType t = case t of
     doc' <- renameLDocHsSyn doc
     return (HsDocTy noAnn ty' doc')
   HsTyLit _ x -> return (HsTyLit noAnn (renameTyLit x))
-  XHsType a -> pure (XHsType (HsCoreTy a))
+  XHsType (HsCoreTyRn ty) -> pure (XHsType (HsCoreTy ty))
+  XHsType (HsGadtFieldRn cdf) ->
+    case cdf_doc cdf of
+      Just doc -> HsDocTy noAnn <$> renameLType (cdf_type cdf) <*> renameLDocHsSyn doc
+      Nothing  -> renameType (unLoc (cdf_type cdf))
+  XHsType (HsTypeExistsRn flag binder body) ->
+    XHsType <$> (HsErasedExists flag <$> renameLTyVarBndr pure binder <*> renameLType body)
+  XHsType (HsTypeCaseRn scrut rows) ->
+    XHsType <$> (HsCheckedTypeCase <$> renameLType scrut
+                   <*> mapM (\(_, pat, rhs) -> (,) <$> renameLType pat <*> renameLType rhs) rows)
+  XHsType (HsTypeLambdaCheckRn _ _ lowered) ->
+    renameType (unLoc lowered)
+  XHsType (HsTypeLetProductCheckRn _ _ rhs) ->
+    renameType (unLoc rhs)
+  -- See Note [Checked types in Haddock].
+  XHsType HsTypeLambdaQuoteRn{} -> throwE "Cannot document a source type lambda without its checked type."
+  XHsType HsTypeLetRn{} -> throwE "Cannot document a source type let without its checked type."
+  XHsType HsTypeCaseAliasRn{} -> throwE "Cannot document a source type case alias without its checked type."
   HsExplicitListTy _ a b -> HsExplicitListTy noAnn a <$> mapM renameLType b
   -- Special-case unary boxed tuples so that they are pretty-printed as
   -- `'MkSolo x`, not `'(x)`
@@ -448,12 +551,41 @@ renameType t = case t of
   HsSpliceTy (HsUntypedSpliceNested _) _ -> error "renameType: not an top level type splice"
   HsWildCardTy _ -> pure (HsWildCardTy noAnn)
 
+{- Note [Checked types in Haddock]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Haddock.Interface.Create obtains declarations from checked TyThings.
+Haddock.Interface.AttachInstances converts checked class and family instances.
+Both paths rebuild syntax from checked types before this renaming pass.
+A renamed source type let or type case alias still has a local binding.
+Report it if it reaches this pass, since dropping the binding changes the type.
+-}
+
 renameTyLit :: HsLit GhcRn -> HsLit DocNameI
 renameTyLit t = case t of
-  HsNatural _ v -> HsNatural noExtField $ v { il_text = NoExtField }
-  HsString  _ v -> HsString  noExtField v
-  HsChar    _ v -> HsChar    noExtField v
-  _             -> error "renameTyLit: unsupported lit"
+  HsNatural    _ v -> HsNatural    noExtField $ renameIntegralLit v
+  HsInt        _ v -> HsInt        noExtField $ renameIntegralLit v
+  HsString     _ v -> HsString     noExtField v
+  HsStringPrim _ v -> HsStringPrim noExtField v
+  HsChar       _ v -> HsChar       noExtField v
+  HsCharPrim   _ v -> HsCharPrim   noExtField v
+  HsDouble     _ v -> HsDouble     noExtField $ renameFractionalLit v
+  HsIntPrim    _ v -> HsIntPrim    noExtField v
+  HsWordPrim   _ v -> HsWordPrim   noExtField v
+  HsInt8Prim   _ v -> HsInt8Prim   noExtField v
+  HsInt16Prim  _ v -> HsInt16Prim  noExtField v
+  HsInt32Prim  _ v -> HsInt32Prim  noExtField v
+  HsInt64Prim  _ v -> HsInt64Prim  noExtField v
+  HsWord8Prim  _ v -> HsWord8Prim  noExtField v
+  HsWord16Prim _ v -> HsWord16Prim noExtField v
+  HsWord32Prim _ v -> HsWord32Prim noExtField v
+  HsWord64Prim _ v -> HsWord64Prim noExtField v
+  HsFloatPrim  _ v -> HsFloatPrim  noExtField $ renameFractionalLit v
+  HsDoublePrim _ v -> HsDoublePrim noExtField $ renameFractionalLit v
+  where
+    renameIntegralLit :: IntegralLit GhcRn -> IntegralLit DocNameI
+    renameIntegralLit v = v { il_text = NoExtField }
+    renameFractionalLit :: FractionalLit GhcRn -> FractionalLit DocNameI
+    renameFractionalLit (FL txt neg signi expn base) = FL txt neg signi expn base
 
 renameSigType :: HsSigType GhcRn -> RnM (HsSigType DocNameI)
 renameSigType (HsSig{sig_bndrs = bndrs, sig_body = body}) = do
@@ -480,15 +612,19 @@ renameHsGadtTelescope :: LHsGadtTelescope GhcRn -> RnM (LHsGadtTelescope DocName
 renameHsGadtTelescope (L l HsGadtPar{}) = pure $ L l $ HsGadtPar noExtField
 renameHsGadtTelescope (L l (HsGadtForAll _ tele)) =
   L l . HsGadtForAll noExtField <$> renameHsForAllTelescope tele
+renameHsGadtTelescope (L l (HsGadtContext ctxt)) =
+  L l . HsGadtContext <$> renameLContext ctxt
 
 renameHsForAllTelescope :: HsForAllTelescope GhcRn -> RnM (HsForAllTelescope DocNameI)
 renameHsForAllTelescope tele = case tele of
-  HsForAllVis _ bndrs -> do
+  HsForAllVis _ ma bndrs -> do
+    ma' <- traverse renameLType ma
     bndrs' <- mapM (renameLTyVarBndr return) bndrs
-    pure $ HsForAllVis noExtField bndrs'
-  HsForAllInvis _ bndrs -> do
+    pure $ HsForAllVis noExtField ma' bndrs'
+  HsForAllInvis _ ma bndrs -> do
+    ma' <- traverse renameLType ma
     bndrs' <- mapM (renameLTyVarBndr return) bndrs
-    pure $ HsForAllInvis noExtField bndrs'
+    pure $ HsForAllInvis noExtField ma' bndrs'
 
 renameLTyVarBndr :: (flag -> RnM flag') -> LHsTyVarBndr flag GhcRn -> RnM (LHsTyVarBndr flag' DocNameI)
 renameLTyVarBndr rn_flag (L loc (HsTvb _ fl n kind)) =
@@ -574,7 +710,7 @@ renameTyClD d = case d of
   SynDecl{tcdLName = lname, tcdTyVars = tyvars, tcdFixity = fixity, tcdRhs = rhs} -> do
     lname' <- renameNameL lname
     tyvars' <- renameLHsQTyVars tyvars
-    rhs' <- maybe (renameLType rhs) pure <=< runMaybeT $ do
+    rhs' <- maybe (renameSynonymRhs rhs) pure <=< runMaybeT $ do
       expInfo <- MaybeT $ asks rnExportInfo
       -- Given that we have matched on a 'SynDecl', this lookup /really should/
       -- be 'ATyCon', and the 'synTyConRhs_maybe' result /really should/ be
@@ -656,6 +792,18 @@ renameTyClD d = case d of
 
     renameLSig (L loc sig) = return . L (locA loc) =<< renameSig sig
 
+-- | Reconstruct a checked type case or show the kind of the synonym RHS.
+-- See Note [Checked type cases in Haddock] in Haddock.Convert.
+renameSynonymRhs :: LHsType GhcRn -> RnM (LHsType DocNameI)
+renameSynonymRhs (L _ (XHsType (HsCoreTyRn ty)))
+  | Just (scrutinee, rows) <- synifyTypeCase ty = do
+      scrutinee' <- renameLType scrutinee
+      rows' <- traverse (\(pat, rhs) -> (,) <$> renameLType pat <*> renameLType rhs) rows
+      pure (noLocA (XHsType (HsCheckedTypeCase scrutinee' rows')))
+  | hasPrivateTypeCase ty =
+      fmap (XHsType . HsRedacted) <$> renameLType (synifyKindSig (typeKind ty))
+renameSynonymRhs rhs = renameLType rhs
+
 renameFamilyDecl :: FamilyDecl GhcRn -> RnM (FamilyDecl DocNameI)
 renameFamilyDecl
   ( FamilyDecl
@@ -688,10 +836,10 @@ renameFamilyDecl
 renameFamilyInfo :: FamilyInfo GhcRn -> RnM (FamilyInfo DocNameI)
 renameFamilyInfo (DataFamily x) = return (DataFamily x)
 renameFamilyInfo (OpenTypeFamily x) = return (OpenTypeFamily x)
-renameFamilyInfo (ClosedTypeFamily x eqns) =
+renameFamilyInfo (ClosedTypeFamily (anns, _) eqns) =
   do
     eqns' <- mapM (mapM (mapM renameTyFamInstEqn)) eqns
-    return $ ClosedTypeFamily x eqns'
+    return $ ClosedTypeFamily anns eqns'
 
 renameDataDefn :: HsDataDefn GhcRn -> RnM (HsDataDefn DocNameI)
 renameDataDefn
@@ -727,17 +875,14 @@ renameCon :: ConDecl GhcRn -> RnM (ConDecl DocNameI)
 renameCon
   decl@( ConDeclH98
           { con_name = lname
-          , con_ex_tvs = ltyvars
-          , con_mb_cxt = lcontext
+          , con_telescope = telescope
           , con_args = details
           , con_doc = mbldoc
-          , con_forall = forall_
           , con_modifiers = mods
           }
         ) = do
     lname' <- renameNameL lname
-    ltyvars' <- mapM (renameLTyVarBndr return) ltyvars
-    lcontext' <- traverse renameLContext lcontext
+    telescope' <- mapM renameHsGadtTelescope telescope
     details' <- renameH98Details details
     mods' <- renameModifiers mods
     mbldoc' <- mapM (renameLDocHsSyn) mbldoc
@@ -745,9 +890,7 @@ renameCon
       ( decl
           { con_ext = noExtField
           , con_name = lname'
-          , con_ex_tvs = ltyvars'
-          , con_mb_cxt = lcontext'
-          , con_forall = forall_ -- Remove when #18311 is fixed
+          , con_telescope = telescope'
           , con_args = details'
           , con_modifiers = mods'
           , con_doc = mbldoc'
@@ -757,8 +900,7 @@ renameCon
   ConDeclGADT
     { con_names = lnames
     , con_outer_bndrs = outer_bndrs
-    , con_inner_bndrs = inner_bndrs
-    , con_cxts = lcontexts
+    , con_telescope = telescope
     , con_g_args = details
     , con_res_ty = res_ty
     , con_modifiers = mods
@@ -766,8 +908,7 @@ renameCon
     } = do
     lnames' <- mapM renameNameL lnames
     outer_bndrs' <- mapM renameOuterTyVarBndrs outer_bndrs
-    inner_bndrs' <- mapM renameHsGadtTelescope inner_bndrs
-    lcontexts' <- traverse renameLContext lcontexts
+    telescope' <- mapM renameHsGadtTelescope telescope
     details' <- renameGADTDetails details
     res_ty' <- renameLType res_ty
     mods' <- renameModifiers mods
@@ -777,8 +918,7 @@ renameCon
           { con_g_ext = noExtField
           , con_names = lnames'
           , con_outer_bndrs = outer_bndrs'
-          , con_inner_bndrs = inner_bndrs'
-          , con_cxts = lcontexts'
+          , con_telescope = telescope'
           , con_g_args = details'
           , con_res_ty = res_ty'
           , con_modifiers = mods'
@@ -840,10 +980,11 @@ renameSig sig = case sig of
     ltype' <- renameLSigWcType ltype
     mods' <- renameModifiers mods
     return (TypeSig noExtField mods' lnames' ltype')
-  ClassOpSig _ is_default lnames sig_ty -> do
+  ClassOpSig (ClassOpSigAnn _ mb_hdr) is_default lnames sig_ty -> do
     lnames' <- mapM renameNameL lnames
     ltype' <- renameLSigType sig_ty
-    return (ClassOpSig noExtField is_default lnames' ltype')
+    hdr' <- mapM (mapM (\(HsClassMethodBndr vis (L _ n)) -> (\n' -> (vis, n')) <$> renameName n)) mb_hdr
+    return (ClassOpSig hdr' is_default lnames' ltype')
   PatSynSig _ lnames sig_ty -> do
     lnames' <- mapM renameNameL lnames
     sig_ty' <- renameLSigType sig_ty
@@ -1048,8 +1189,8 @@ renameOuterTyVarBndrs
   -> RnM (HsOuterTyVarBndrs flag DocNameI)
 renameOuterTyVarBndrs (HsOuterImplicit{}) =
   pure $ HsOuterImplicit{hso_ximplicit = noExtField}
-renameOuterTyVarBndrs (HsOuterExplicit{hso_bndrs = exp_bndrs}) =
-  HsOuterExplicit noExtField <$> mapM (renameLTyVarBndr return) exp_bndrs
+renameOuterTyVarBndrs (HsOuterExplicit{hso_matchability = ma, hso_bndrs = exp_bndrs}) =
+  HsOuterExplicit noExtField <$> traverse renameLType ma <*> mapM (renameLTyVarBndr return) exp_bndrs
 
 renameWc
   :: (in_thing -> RnM out_thing)

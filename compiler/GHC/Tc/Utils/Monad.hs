@@ -1,3 +1,4 @@
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE RecordWildCards #-}
 
 {-# OPTIONS_GHC -fno-warn-orphans #-}
@@ -12,15 +13,22 @@
 -- getters...).
 module GHC.Tc.Utils.Monad(
   -- * Initialisation
-  initTc, initTcInteractive, initTcRnIf,
+  initTc, initTcGblEnv, initTcWithGbl, initTcInteractive, initTcRnIf,
 
   -- * Simple accessors
   discardResult,
   getTopEnv, updTopEnv, updTopEnvIO, getGblEnv, updGblEnv,
   setGblEnv, getLclEnv, updLclEnv, updLclCtxt, setLclEnv, restoreLclEnv,
+  logicalDeclarations, inDeclaration, inLogicalDeclaration,
+  tcExtendLexicalGivens, tcWithUnsafeEquations, getLexicalGivens, getMatchedEquations,
+  getNativeGivens, tcWithSourceLetView,
+  tcExtendDotLetRhss,
+  withMotiveScrutinee, getMotiveScrutinees,
+  tcWithPartialSigContext, getPartialSigPredicates,
+  getTermScopeDepth, getIdTermDepths, tcExtendTermScopeBinders,
   updTopFlags,
   getEnvs, setEnvs, updEnvs, restoreEnvs,
-  xoptM, doptM, goptM, woptM,
+  xoptM, unsaturatedTypeFamiliesEnabled, doptM, goptM, woptM,
   setXOptM, setWOptM,
   unsetXOptM, unsetGOptM, unsetWOptM,
   whenDOptM, whenGOptM, whenWOptM,
@@ -36,6 +44,7 @@ module GHC.Tc.Utils.Monad(
   TcMPluginHandling(..),
   withTcMPlugins, shutdownTcMPluginsIO,
   rewriterTcMPlugins, holeFitTcMPlugins, defaultingTcMPlugins, solverTcMPlugins,
+  getTypeEvalPlugins, mkTypeEvalCtx,
 
   -- * Arrow scopes
   newArrowScope, escapeArrowScope,
@@ -46,6 +55,7 @@ module GHC.Tc.Utils.Monad(
 
   -- * Accessing input/output
   newTcRef, readTcRef, writeTcRef, updTcRef, updTcRefM,
+  recordSourceProofUse,
 
   -- * Debugging
   traceTc, traceRn, traceOptTcRn, dumpOptTcRn,
@@ -62,6 +72,8 @@ module GHC.Tc.Utils.Monad(
   getFixityEnv, extendFixityEnv,
   getDeclaredDefaultTys,
   addDependentFiles, addDependentDirectories,
+  recordHomeRuleDependencies,
+  tcHasDepImports, tcHasLogicalImports, tcHasSourceProofEnv,
 
   -- * Error management
   getSrcSpanM, getRealSrcSpanM, setSrcSpan, setSrcSpanA, addLocM,
@@ -84,7 +96,7 @@ module GHC.Tc.Utils.Monad(
   attemptM, tryTc,
   askErrsFound, discardErrs,
   tryTcDiscardingErrs,
-  tryTcDiscardingErrs',
+  tryTcDiscardingErrs', tryTcDiscardingErrsUnless,
   checkNoErrs, whenNoErrs,
   ifErrsM, failIfErrsM,
 
@@ -142,6 +154,7 @@ module GHC.Tc.Utils.Monad(
   initIfaceCheck,
   initIfaceLcl,
   initIfaceLclWithSubst,
+  withIfaceTrackLogical,
   initIfaceLoad,
   initIfaceLoadModule,
   getIfModule,
@@ -166,6 +179,7 @@ module GHC.Tc.Utils.Monad(
   ) where
 
 import GHC.Prelude
+import GHC.Base (reallyUnsafePtrEquality#)
 
 
 import GHC.Builtin.KnownKeys
@@ -173,6 +187,8 @@ import GHC.Builtin.WiredIn.Types( unusedTypeTyCon )
 
 import GHC.Tc.Errors.Types
 import GHC.Tc.Errors.Hole.Plugin ( HoleFitPlugin, HoleFitPluginR (..) )
+import GHC.Tc.Reuse.Key (pluginsPreventReuse)
+import GHC.Tc.Reuse.State (newReuseState)
 import GHC.Tc.Types     -- Re-export all
 import GHC.Tc.Types.Constraint
 import GHC.Tc.Types.CtLoc
@@ -191,8 +207,12 @@ import GHC.Unit
 import GHC.Unit.Env
 import GHC.Unit.External
 import GHC.Unit.Module.Warnings
+import GHC.Unit.Module.ModIface (ModIface, mi_hsc_src, mi_module, mi_iface_hash)
+import qualified GHC.Unit.Home.Graph as HUG
 import GHC.Unit.Home.PackageTable
 
+import qualified GHC.Core as Core
+import GHC.Core.Dependent ( hasNativeDependentExpr )
 import GHC.Core.UsageEnv
 import GHC.Core.Coercion ( isReflCo )
 import GHC.Core.Multiplicity
@@ -237,7 +257,10 @@ import GHC.Types.Name.Reader
 import GHC.Types.Name
 import GHC.Types.SafeHaskell
 import GHC.Types.Id
+import GHC.Types.Id.Info (totalityInfo)
+import GHC.Types.TyThing (TyThing(AnId))
 import GHC.Types.TypeEnv
+import GHC.Types.Var ( EvVar, isCoVar, isNonCoVarId, varType )
 import GHC.Types.Var.Env
 import GHC.Types.Var.Set
 import GHC.Types.SrcLoc
@@ -249,7 +272,7 @@ import GHC.Types.Unique.DFM
 import GHC.Types.Unique.Supply
 import GHC.Types.Unique (uniqueTag)
 import GHC.Types.Annotations
-import GHC.Types.Basic( TypeOrKind(..) )
+import GHC.Types.Basic( TypeOrKind(..), IntWithInf )
 import GHC.Types.CostCentre.State
 import GHC.Types.SourceFile
 
@@ -347,7 +370,21 @@ initTc plugin_handling hsc_env hsc_src keep_rn_syntax mod loc do_this
 initTcGblEnv :: HscEnv -> HscSource -> Bool -> Module -> RealSrcSpan -> IO TcGblEnv
 initTcGblEnv hsc_env hsc_src keep_rn_syntax mod loc =
   do { keep_var             <- newIORef emptyNameSet
+     ; has_dep_imports      <- newIORef False
+     ; has_logical_imports  <- newIORef False
+     ; has_close_co         <- newIORef False
      ; used_gre_var         <- newIORef []
+     ; source_check         <- newIORef emptySourceCheckState
+     ; terminating_var      <- newIORef emptyNameSet
+     ; total_var            <- newIORef emptyNameSet
+     ; partial_var          <- newIORef emptyNameSet
+     ; programmatic_var     <- newIORef emptyNameSet
+     ; logical_var          <- newIORef emptyNameSet
+     ; funext_var           <- newIORef []
+     ; coinductive_var      <- newIORef emptyNameEnv
+     ; coinductive_chk_var  <- newIORef emptyNameSet
+     ; trusted_var          <- newIORef emptyNameSet
+     ; trusted_tcs_var      <- newIORef emptyNameSet
      ; th_var               <- newIORef False
      ; infer_var            <- newIORef True
      ; infer_reasons_var    <- newIORef emptyMessages
@@ -362,6 +399,8 @@ initTcGblEnv hsc_env hsc_src keep_rn_syntax mod loc =
      ; th_modfinalizers_var <- newIORef []
      ; th_coreplugins_var   <- newIORef []
      ; th_state_var         <- newIORef Map.empty
+     ; synth_type_state_var <- newIORef emptySynthTypeState
+     ; reuse_state <- newReuseState (hsc_dflags hsc_env) (pluginsPreventReuse hsc_env) hsc_src mod
      ; th_remote_state_var  <- newIORef Nothing
      ; th_docs_var          <- newIORef Map.empty
      ; th_needed_deps_var   <- newIORef ([], emptyUDFM)
@@ -395,6 +434,8 @@ initTcGblEnv hsc_env hsc_src keep_rn_syntax mod loc =
           , tcg_th_modfinalizers   = th_modfinalizers_var
           , tcg_th_coreplugins     = th_coreplugins_var
           , tcg_th_state           = th_state_var
+          , tcg_reuse              = reuse_state
+          , tcg_synth_type_state   = synth_type_state_var
           , tcg_th_remote_state    = th_remote_state_var
           , tcg_th_docs            = th_docs_var
 
@@ -415,9 +456,29 @@ initTcGblEnv hsc_env hsc_src keep_rn_syntax mod loc =
           , tcg_th_used            = th_var
           , tcg_th_needed_deps     = th_needed_deps_var
           , tcg_exports            = []
+          , tcg_withheld_bodies    = Nothing
           , tcg_imports            = emptyImportAvails
           , tcg_import_decls       = []
           , tcg_used_gres          = used_gre_var
+          , tcg_has_dep_imports    = has_dep_imports
+          , tcg_has_logical_imports = has_logical_imports
+          , tcg_has_close_co       = has_close_co
+          , tcg_source_check        = source_check
+          , tcg_terminating         = terminating_var
+          , tcg_total               = total_var
+          , tcg_partial             = partial_var
+          , tcg_programmatic        = programmatic_var
+          , tcg_logical             = logical_var
+          , tcg_funext_proofs       = funext_var
+          , tcg_coinductive         = coinductive_var
+          , tcg_coinductive_checked = coinductive_chk_var
+          , tcg_codata_result_spans = emptyNameEnv
+          , tcg_module_trusted      = Nothing
+          , tcg_trusted             = trusted_var
+          , tcg_trusted_tcs         = trusted_tcs_var
+          , tcg_local_open_demands  = Nothing
+          , tcg_local_open_defs     = emptyNameEnv
+          , tcg_local_open_owners   = emptyNameEnv
           , tcg_dus                = emptyDUs
 
           , tcg_rn_imports = []
@@ -427,6 +488,7 @@ initTcGblEnv hsc_env hsc_src keep_rn_syntax mod loc =
                              then Just []
                              else maybe_rn_syntax []
           , tcg_rn_decls            = maybe_rn_syntax emptyRnGroup
+          , tcg_rn_local_lambdas    = Nothing
           , tcg_tr_module           = Nothing
           , tcg_binds               = emptyLHsBinds
           , tcg_imp_specs           = []
@@ -475,17 +537,34 @@ initTcWithGbl hsc_env gbl_env loc do_this
                 -- tcl_loc should be over-ridden very soon!
                 tcl_in_gen_code = False,
                 tcl_err_ctxt   = [],
-                tcl_rdr        = emptyLocalRdrEnv,
+                tcl_rdr        = if wopt Opt_WarnPunUses (hsc_dflags hsc_env)
+                                    || wopt Opt_WarnPunBindings (hsc_dflags hsc_env)
+                                 then trackPunScopes emptyLocalRdrEnv
+                                 else emptyLocalRdrEnv,
                 tcl_th_ctxt    = topLevel,
                 tcl_th_bndrs   = emptyNameEnv,
+                tcl_th_retained_indices = [],
                 tcl_arrow_ctxt = NoArrowCtxt,
                 tcl_env        = emptyNameEnv,
                 tcl_bndrs      = [],
-                tcl_tclvl      = topTcLevel
+                tcl_poly_sig_ids = emptyNameEnv,
+                tcl_sig_ids    = [],
+                tcl_lexical_givens = emptyLexicalGivens,
+                tcl_source_let_views = emptyVarEnv,
+                tcl_dot_let_rhss = emptyNameEnv,
+                tcl_motive_scrutinees = emptyVarSet,
+                tcl_tclvl      = topTcLevel,
+                tcl_term_depth = topTermScopeDepth,
+                tcl_id_depths  = emptyVarEnv,
+                tcl_funext_host = Nothing,
+                tcl_logical     = False
                 },
                 tcl_usage      = usage_var,
                 tcl_lie        = lie_var,
-                tcl_errs       = errs_var
+                tcl_kind_arrow_defaults = Nothing,
+                tcl_errs       = errs_var,
+                tcl_read_only_final_zonk = False,
+                tcl_app_unpack_state = Nothing
                 }
 
       ; maybe_res <- initTcRnIf TcTag hsc_env gbl_env lcl_env $
@@ -583,6 +662,177 @@ updLclEnv upd = updEnv (\ env@(Env { env_lcl = lcl }) ->
 updLclCtxt :: (TcLclCtxt -> TcLclCtxt) -> TcRnIf gbl TcLclEnv a -> TcRnIf gbl TcLclEnv a
 updLclCtxt = updLclEnv . modifyLclCtxt
 
+-- | Scope a checked definition for choosing an omitted argument.
+tcWithSourceLetView :: Id -> TcType -> TcM a -> TcM a
+tcWithSourceLetView value rhs = updLclCtxt $ \ctxt ->
+    ctxt { tcl_source_let_views = extendVarEnv (tcl_source_let_views ctxt) value rhs }
+
+-- | Record unsigned local dot-projection let bindings for dependent
+-- OverloadedRecordDot resolution.
+-- See Note [Let-bound receivers of a dependent projection] in GHC.Tc.Gen.App.
+tcExtendDotLetRhss :: [(Name, (Name, [FieldLabelString]))] -> TcM a -> TcM a
+tcExtendDotLetRhss []    = id
+tcExtendDotLetRhss pairs = updLclCtxt $ \ctxt ->
+    ctxt { tcl_dot_let_rhss = extendNameEnvList (tcl_dot_let_rhss ctxt) pairs }
+
+-- | Record a retained scrutinee whose name a dependent-case motive rebinds.
+-- See Note [Kind-dependent variables of a dependent case] in GHC.Tc.Gen.Match.
+withMotiveScrutinee :: Id -> TcM a -> TcM a
+withMotiveScrutinee index = updLclCtxt $ \ctxt ->
+    ctxt { tcl_motive_scrutinees = extendVarSet (tcl_motive_scrutinees ctxt) index }
+
+-- | The retained scrutinees whose names a dependent-case motive rebinds.
+getMotiveScrutinees :: TcM VarSet
+getMotiveScrutinees = tcl_motive_scrutinees . tcl_lcl_ctxt <$> getLclEnv
+
+-- | Which declarations of a module are logical? See Note [The mode of a declaration].
+logicalDeclarations :: DynFlags -> TcGblEnv -> IO (Name -> Bool)
+logicalDeclarations dflags env = do
+  logical      <- readIORef (tcg_logical env)
+  programmatic <- readIORef (tcg_programmatic env)
+  pure $ \name -> name `elemNameSet` logical
+                  || xopt LangExt.Logical dflags && not (name `elemNameSet` programmatic)
+
+-- | Check the signature or the body of a top-level declaration in its mode. Return its name to
+-- the checker if it is logical. A local declaration keeps the mode of the enclosing one.
+-- See Note [The mode of a declaration].
+inDeclaration :: Name -> (Maybe Name -> TcM a) -> TcM a
+inDeclaration name thing_inside
+  | not (isExternalName name) = thing_inside Nothing
+  | otherwise = do
+      dflags <- getDynFlags
+      env <- getGblEnv
+      logical <- ($ name) <$> liftIO (logicalDeclarations dflags env)
+      updLclCtxt (\ctxt -> ctxt { tcl_logical = logical }) $
+        thing_inside (if logical then Just name else Nothing)
+
+-- | Is this the signature or the body of a logical declaration?
+inLogicalDeclaration :: TcM Bool
+inLogicalDeclaration = tcl_logical . tcl_lcl_ctxt <$> getLclEnv
+
+{- Note [The mode of a declaration]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With -XLogicalTypes, the signature of a top-level value can have a mode:
+
+  weaken :: %L foreach (k %L :: Nat) -> ..      -- a logical declaration
+  readIn :: %P Idx k -> ..                      -- a programmatic declaration
+
+GHC checks the definition of a logical declaration as a proof and gives it a certificate, see Note
+[Checking logical module definitions] in GHC.Core.Termination. An error is at the definition.
+
+-XLogical changes only the defaults, as -XStrict does: an unmarked value arrow and an unmarked
+declaration are logical. Without it, they are programmatic. So a module with -XLogical has the same
+meaning as a module with -XLogicalTypes and -XLogicalData and all modes written out.
+
+So the compiler asks for the mode of a declaration (logicalDeclarations, inLogicalDeclaration). Only
+two places ask for -XLogical: logicalDeclarations, for the default of a declaration, and
+GHC.Tc.Gen.HsType, for the default of an arrow and of a binder.
+
+Other declarations, such as a class or a type synonym, have no mode. GHC checks their use in a logical
+declaration there.
+-}
+
+-- | Record Given evidence parameters in their lexical scope.
+-- See Note [Lexical Givens].
+tcExtendLexicalGivens :: [EvVar] -> TcM a -> TcM a
+tcExtendLexicalGivens [] thing_inside = thing_inside
+tcExtendLexicalGivens givens thing_inside =
+  updLexicalGivens (\scope -> scope { lexicalEvidence = givens ++ lexicalEvidence scope }) thing_inside
+
+-- | Record that some Givens in scope come from UnsafeRefl, which makes an equation from nothing.
+tcWithUnsafeEquations :: [EvVar] -> TcM a -> TcM a
+tcWithUnsafeEquations givens = updLexicalGivens $ \scope -> scope { unsafeEquations = givens ++ unsafeEquations scope }
+
+-- | Scope the premises written in a partial signature over its right-hand side.
+-- See Note [Lexical Givens].
+tcWithPartialSigContext :: TcIdSigInst -> TcM a -> TcM a
+tcWithPartialSigContext TISI { sig_inst_sig = TcPartialSig{}, sig_inst_theta = theta@(_:_) } =
+  updLexicalGivens $ \scope -> scope { partialSigPredicates = theta ++ partialSigPredicates scope }
+tcWithPartialSigContext _ = id
+
+-- | Update the Given context without changing the enclosing scope, registering
+-- any newly introduced local runtime index prototypes in 'tcl_id_depths'.
+updLexicalGivens :: (LexicalGivens -> LexicalGivens) -> TcM a -> TcM a
+updLexicalGivens f = updLclCtxt $ \ctxt ->
+  let next_lg  = f (tcl_lexical_givens ctxt)
+      id_ds    = tcl_id_depths ctxt
+      ev_ids   = [ v | ev <- lexicalEvidence next_lg
+                     , v <- ev : tyCoVarsOfTypeList (varType ev)
+                     , isNonCoVarId v, isLocalId v
+                     , not (v `elemVarEnv` id_ds) ]
+  in case ev_ids of
+       [] -> ctxt { tcl_lexical_givens = next_lg }
+       _  -> let !d' = bumpTermScopeDepth (tcl_term_depth ctxt)
+             in ctxt { tcl_lexical_givens = next_lg
+                     , tcl_term_depth     = d'
+                     , tcl_id_depths      = extendVarEnvList id_ds [(v, d') | v <- ev_ids] }
+
+getTermScopeDepth :: TcM TermScopeDepth
+getTermScopeDepth = getLclEnvTermDepth <$> getLclEnv
+
+getIdTermDepths :: TcM (VarEnv TermScopeDepth)
+getIdTermDepths = getLclEnvIdDepths <$> getLclEnv
+
+-- | Bump 'tcl_term_depth' and record fresh local value binders in 'tcl_id_depths'.
+tcExtendTermScopeBinders :: [Id] -> TcM a -> TcM a
+tcExtendTermScopeBinders [] thing_inside = thing_inside
+tcExtendTermScopeBinders bndrs thing_inside =
+  updLclCtxt (\ctxt ->
+    let id_ds   = tcl_id_depths ctxt
+        new_ids = [b | b <- bndrs, not (b `elemVarEnv` id_ds)]
+    in case new_ids of
+         [] -> ctxt
+         _  -> let !d' = bumpTermScopeDepth (tcl_term_depth ctxt)
+               in ctxt { tcl_term_depth = d'
+                       , tcl_id_depths  = extendVarEnvList id_ds [(b, d') | b <- new_ids] })
+    thing_inside
+
+-- | Get only the written premises of enclosing partial signatures.
+getPartialSigPredicates :: TcM TcThetaType
+getPartialSigPredicates = partialSigPredicates . tcl_lexical_givens . tcl_lcl_ctxt <$> getLclEnv
+
+-- | Get the evidence parameters of the enclosing implications.
+getLexicalGivens :: TcM [EvVar]
+getLexicalGivens = lexicalEvidence . tcl_lexical_givens . tcl_lcl_ctxt <$> getLclEnv
+
+-- | Select the Givens that a logical proof can use: the equations of the enclosing matches, without
+-- those of UnsafeRefl. See Note [Matched equalities as logical evidence] in GHC.Core.Termination.
+getMatchedEquations :: TcM (EvVar -> Bool)
+getMatchedEquations = do
+  scope <- tcl_lexical_givens . tcl_lcl_ctxt <$> getLclEnv
+  pure $ \ev -> isCoVar ev && ev `notElem` unsafeEquations scope
+
+-- | Get the lexical evidence parameters with native-dependent predicates.
+getNativeGivens :: TcM [EvVar]
+getNativeGivens =
+  filter (hasNativeDependentExpr . Core.Type . varType) <$> getLexicalGivens
+
+{- Note [Lexical Givens]
+~~~~~~~~~~~~~~~~~~~~~~~
+A retained source case must transport lexical evidence whose predicate depends
+on its runtime index. A constrained family in a local signature can use the
+evidence of an enclosing implication to prove its domain. A source use of a
+class method in a type checks which dictionary the implication selects.
+Record the actual evidence parameters while checking the implication body.
+We build the implication after checking that body.
+
+The source name environment and the pending Wanteds do not contain all these
+parameters. Use TcS to derive superclass evidence and solve constraints.
+Retained source cases select native-dependent predicates, including equality
+CoVars. Mutable metavariables cannot be filled with native syntax.
+
+For a partial signature, simplifyInfer binds the evidence after checking
+the right-hand side. Record its written predicates while checking that
+expression. A family formation check can assume them in its own implication.
+That check discards its evidence. Keep those predicates separate from the
+evidence parameters used to build Core. An extra-constraints wildcard cannot
+supply a premise.
+
+Static forms clear the context because StaticFormSkol excludes enclosing Givens.
+Arrow scope escape restores the enclosing list with the original constraint
+accumulator. Nested typed splices restore the list saved at bracket entry.
+-}
+
 setLclEnv :: lcl' -> TcRnIf gbl lcl' a -> TcRnIf gbl lcl a
 setLclEnv lcl_env = updEnv (\ env -> env { env_lcl = lcl_env })
 
@@ -592,6 +842,7 @@ restoreLclEnv new_lcl_env = updLclEnv upd
   where
     upd old_lcl_env =  new_lcl_env { tcl_errs  = tcl_errs  old_lcl_env
                                    , tcl_lie   = tcl_lie   old_lcl_env
+                                   , tcl_kind_arrow_defaults = tcl_kind_arrow_defaults old_lcl_env
                                    , tcl_usage = tcl_usage old_lcl_env }
 
 getEnvs :: TcRnIf gbl lcl (gbl, lcl)
@@ -639,13 +890,21 @@ This led to #19470 and #20981.
 
 Solution: instead of setLclEnv use restoreLclEnv, which preserves from
 the /parent/ context these mutable collection IORefs:
-      tcl_errs, tcl_lie, tcl_usage
+      tcl_errs, tcl_lie, tcl_usage and tcl_kind_arrow_defaults
 -}
 
 -- Command-line flags
 
 xoptM :: LangExt.Extension -> TcRnIf gbl lcl Bool
 xoptM flag = xopt flag <$> getDynFlags
+
+-- | Keep the umbrella's existing admission without applying the standalone
+-- extension's TypeFamilies and printing implications to umbrella modules.
+unsaturatedTypeFamiliesEnabled :: TcM Bool
+unsaturatedTypeFamiliesEnabled =
+  xoptM LangExt.UnsaturatedTypeFamilies
+    <||> xoptM LangExt.DependentTypes
+    <||> xoptM LangExt.SizedTypes
 
 doptM :: DumpFlag -> TcRnIf gbl lcl Bool
 doptM flag = do
@@ -808,12 +1067,17 @@ initTcMPlugins hsc_env = mask $ \ restore -> do
   (hf_plugins, hf_stops) <-
     restore (start_holefit_plugins hsc_env)
       `onException` liftIO (runPluginShutdowns (tc_shutdowns ++ dflt_shutdowns))
+  (te_plugins, te_stops) <-
+    start_type_eval_plugins hsc_env
+      `onException`
+        (sequence_ hf_stops `finally` liftIO (runPluginShutdowns (tc_shutdowns ++ dflt_shutdowns)))
   let runs =
         TcMPluginsRun
           { tcmp_solvers    = solvers
           , tcmp_rewriters  = rewritersUniqFM
           , tcmp_defaulters = defaulters
           , tcmp_hole_fits  = hf_plugins
+          , tcmp_type_eval  = te_plugins
           }
       post_tcs =
         TcMPluginsPostTc
@@ -825,6 +1089,7 @@ initTcMPlugins hsc_env = mask $ \ restore -> do
         TcMPluginsShutdown
           { tcps_tc_plugins         = tc_shutdowns
           , tcps_defaulting_plugins = dflt_shutdowns
+          , tcps_type_eval_plugins  = te_stops
           }
   set_TcMPlugins_initialised $
     RunningTcMPlugins runs post_tcs shutdowns
@@ -896,6 +1161,17 @@ start_holefit_plugins hsc_env =
       ref <- init
       return (plugin ref, stop ref)
 
+start_type_eval_plugins :: HscEnv -> TcM ([TypeEvalStep], [IO ()])
+start_type_eval_plugins hsc_env =
+  case catMaybes $ mapPlugins (hsc_plugins hsc_env) typeEvalPlugin of
+    []      -> return ([], [])
+    plugins ->
+      startPluginsWithCleanup (liftIO . runPluginShutdowns) start_plugin plugins
+  where
+    start_plugin (TypeEvalPlugin init_fn step_fn stop_fn) = do
+      s <- liftIO (init_fn hsc_env)
+      return (step_fn s, stop_fn s)
+
 -- | Run the "post-tc" actions of all 'TcM' plugins, at the end of typechecking.
 tcMPluginsPostTc :: HasDebugCallStack => TcM ()
 tcMPluginsPostTc = do
@@ -922,18 +1198,15 @@ stopTcMPluginsTcM =
 
 -- | Runs the "shutdown" actions of all 'TcM' plugins.
 shutdownTcMPluginsTcM :: TcM ()
-shutdownTcMPluginsTcM = mask_ $ do
-  tcg_env <- getGblEnv
-  tcm_plugins_ref <- tcg_plugins <$> getGblEnv
-  tcm_plugins <- readTcRef tcm_plugins_ref
-  liftIO $ shutdownTcMPlugins tcm_plugins
-  writeTcRef (tcg_plugins tcg_env) TcMPluginsStopped
+shutdownTcMPluginsTcM = do
+  ref <- tcg_plugins <$> getGblEnv
+  liftIO (shutdownTcMPluginsIO ref)
 
 shutdownTcMPluginsIO :: TcRef TcMPluginsState -> IO ()
 shutdownTcMPluginsIO plugins_ref = mask_ $ do
-  tcm_plugins <- readTcRef plugins_ref
+  -- The pipeline can retry cleanup if a shutdown action throws.
+  tcm_plugins <- atomicModifyIORef' plugins_ref (\s -> (TcMPluginsStopped, s))
   shutdownTcMPlugins tcm_plugins
-  writeIORef plugins_ref TcMPluginsStopped
 
 -- | Shutdown all 'TcM' plugins.
 --
@@ -946,8 +1219,8 @@ shutdownTcMPlugins = \case
     (RunningTcMPlugins { rtcmp_shutdown = stops }) ->
       do_stop stops
   where
-    do_stop (TcMPluginsShutdown tcs defs) =
-      runPluginShutdowns (tcs ++ defs)
+    do_stop (TcMPluginsShutdown tcs defs tes) =
+      runPluginShutdowns (tcs ++ defs ++ tes)
 
 solverTcMPlugins :: HasDebugCallStack => TcMPluginsState -> [TcPluginSolver]
 solverTcMPlugins =
@@ -965,6 +1238,32 @@ holeFitTcMPlugins :: HasDebugCallStack => TcMPluginsState -> [HoleFitPlugin]
 holeFitTcMPlugins =
   tcmp_hole_fits . tcMPluginsRunActions . runningTcMPlugins
 
+-- | Return the running 'typeEvalPlugin' steps for the current module, or @[]@
+-- when none are active.
+getTypeEvalPlugins :: TcM [TypeEvalStep]
+getTypeEvalPlugins = do
+  tcm_plugins_ref <- tcg_plugins <$> getGblEnv
+  tcm_plugins <- readTcRef tcm_plugins_ref
+  return $ case tcm_plugins of
+    TcMPluginsRunning running -> tcmp_type_eval (tcMPluginsRunActions running)
+    _                         -> []
+
+-- | Look up totality metadata in the current lexical scope, module, or
+-- previously loaded interfaces. The callback has no typechecker action.
+mkTypeEvalCtx :: VarSet -> Kind -> IntWithInf -> TcM TypeEvalCtx
+mkTypeEvalCtx scope kind fuel = do
+  hsc_env <- getTopEnv
+  ty_env <- tcg_type_env <$> getGblEnv
+  let lookup_totality name
+        | Just v <- lookupVarSetByName scope name, isNonCoVarId v =
+            pure (Just (totalityInfo (idInfo v)))
+        | Just thing <- lookupTypeEnv ty_env name = pure (verdict thing)
+        | isExternalName name = (>>= verdict) <$> lookupType hsc_env name
+        | otherwise = pure Nothing
+      verdict (AnId v) = Just (totalityInfo (idInfo v))
+      verdict _        = Nothing
+  pure (TypeEvalCtx hsc_env kind scope fuel lookup_totality)
+
 {-
 ************************************************************************
 *                                                                      *
@@ -976,7 +1275,11 @@ holeFitTcMPlugins =
 newArrowScope :: TcM a -> TcM a
 newArrowScope
   = updLclEnv $ \env ->
-      modifyLclCtxt (\ctx -> ctx { tcl_arrow_ctxt = ArrowCtxt (getLclEnvRdrEnv env) (tcl_lie env) } ) env
+      modifyLclCtxt (\ctx -> ctx { tcl_arrow_ctxt = ArrowCtxt (getLclEnvRdrEnv env)
+                                                  (tcl_lie env) (tcl_lexical_givens ctx)
+                                                  (tcl_source_let_views ctx)
+                                                  (tcl_term_depth ctx)
+                                                  (tcl_id_depths ctx) }) env
 
 -- Return to the stored environment (from the enclosing proc)
 escapeArrowScope :: TcM a -> TcM a
@@ -984,9 +1287,14 @@ escapeArrowScope
   = updLclEnv $ \ env ->
     case getLclEnvArrowCtxt env of
       NoArrowCtxt       -> env
-      ArrowCtxt rdr_env lie -> env { tcl_lcl_ctxt = (tcl_lcl_ctxt env) { tcl_arrow_ctxt = NoArrowCtxt
-                                                                       , tcl_rdr = rdr_env }
-                                   , tcl_lie = lie }
+      ArrowCtxt rdr_env lie givens views term_depth id_depths -> env
+        { tcl_lcl_ctxt = (tcl_lcl_ctxt env) { tcl_arrow_ctxt = NoArrowCtxt
+                                          , tcl_rdr = rdr_env
+                                          , tcl_lexical_givens = givens
+                                          , tcl_source_let_views = views
+                                          , tcl_term_depth = term_depth
+                                          , tcl_id_depths = id_depths }
+        , tcl_lie = lie }
 
 {-
 ************************************************************************
@@ -1237,6 +1545,25 @@ addDependentDirectories ds = do
   dep_dirs <- readTcRef ref
   writeTcRef ref (ds ++ dep_dirs)
 
+-- | Record the exact home interfaces inspected by an accepted source proof.
+-- Pass only source ancestors of the module in the current build. A usage
+-- does not add a build dependency. Call this after committing to the proof.
+recordHomeRuleDependencies :: [ModIface] -> TcM ()
+recordHomeRuleDependencies ifaces = do
+  env <- getGblEnv
+  unit_env <- hsc_unit_env <$> getTopEnv
+  let home_units = HUG.allUnits (ue_home_unit_graph unit_env)
+      checked = Map.fromList
+        [ (mod, mi_iface_hash iface)
+        | iface <- ifaces
+        , mi_hsc_src iface == HsSrcFile
+        , let mod = mi_module iface
+        , mod /= tcg_mod env
+        , toUnitId (moduleUnit mod) `Set.member` home_units
+        ]
+  updTcRef (tcg_source_check env) $ \s ->
+    s { scs_home_rule_deps = Map.union (scs_home_rule_deps s) checked }
+
 {-
 ************************************************************************
 *                                                                      *
@@ -1244,6 +1571,14 @@ addDependentDirectories ds = do
 *                                                                      *
 ************************************************************************
 -}
+
+-- | Record source proof use until the module's rewrite rules are known.
+recordSourceProofUse :: SrcSpan -> Name -> [SourceProofRule] -> TcM ()
+recordSourceProofUse loc name deps = do
+    env <- getGblEnv
+    updTcRef (tcg_source_check env) $ \s ->
+      let r = scs_rule_uses s
+      in s { scs_rule_uses = r { sourceProofOccurrences = (name, loc, deps) : sourceProofOccurrences r } }
 
 getSrcSpanM :: TcRn SrcSpan
         -- Avoid clash with Name.getSrcLoc
@@ -1568,9 +1903,13 @@ getCtLocM origin t_or_k
 mkCtLocEnv :: TcLclEnv -> CtLocEnv
 mkCtLocEnv lcl_env =
   CtLocEnv { ctl_bndrs = getLclEnvBinderStack lcl_env
+           , ctl_poly_sig_ids = getLclEnvPolySigIds lcl_env
+           , ctl_sig_ids = getLclEnvSigIds lcl_env
            , ctl_ctxt  = getLclEnvErrCtxt lcl_env
            , ctl_loc = getLclEnvLoc lcl_env
            , ctl_tclvl = getLclEnvTcLevel lcl_env
+           , ctl_term_depth = getLclEnvTermDepth lcl_env
+           , ctl_id_depths = getLclEnvIdDepths lcl_env
            , ctl_in_gen_code = lclEnvInGeneratedCode lcl_env
            , ctl_rdr = getLclEnvRdrEnv lcl_env
            }
@@ -1581,6 +1920,8 @@ setCtLocM (CtLoc { ctl_env = lcl }) thing_inside
   = updLclEnv (\env -> setLclEnvLoc (ctl_loc lcl)
                      $ setLclEnvErrCtxt (ctl_ctxt lcl)
                      $ setLclEnvBinderStack (ctl_bndrs lcl)
+                     $ setLclEnvPolySigIds (ctl_poly_sig_ids lcl)
+                     $ setLclEnvSigIds (ctl_sig_ids lcl)
                      $ env) thing_inside
 
 {- *********************************************************************
@@ -1827,22 +2168,69 @@ tryTcDiscardingErrs' :: (WantedConstraints -> Messages TcRnMessage -> r -> Bool)
 --      otherwise discard everything from 'thing_inside', including errors,
 --          and try 'recover' instead.
 tryTcDiscardingErrs' validate recover_invalid recover_error thing_inside
-  = do { ((mb_res, lie), msgs) <- captureMessagesTcM    $
+  -- See Note [Type checker state and Template Haskell state] in GHC.Tc.Types.
+  = do { gbl <- getGblEnv
+       ; syn_st <- readTcRef (tcg_synth_type_state gbl)
+       ; sc_st <- readTcRef (tcg_source_check gbl)
+       ; let restore = do { writeTcRef (tcg_synth_type_state gbl) syn_st
+                          ; restoreSourceCheck gbl sc_st }
+       ; ((mb_res, lie), msgs) <- captureMessagesTcM    $
                                   captureConstraintsTcM $
                                   tcTryM thing_inside
-        ; case mb_res of
-            Just res | not (errorsFound msgs)
-                     , not (insolubleWC lie)
-                    -- 'thing_inside' succeeded with no errors
-              -> if validate lie msgs res
-                 then do { addMessages msgs  -- msgs might still have warnings
-                         ; emitConstraints lie
-                         ; return res }
-                 else recover_invalid
+       ; case mb_res of
+           Just res | not (errorsFound msgs)
+                    , not (insolubleWC lie)
+                   -- 'thing_inside' succeeded with no errors
+             -> if validate lie msgs res
+                then do { addMessages msgs  -- msgs might still have warnings
+                        ; emitConstraints lie
+                        ; return res }
+                else do { restore
+                        ; recover_invalid }
 
-            _ -> -- 'thing_inside' failed, or produced an error message
-                 recover_error
-        }
+           _ -> -- 'thing_inside' failed, or produced an error message
+                do { restore
+                   ; recover_error }
+       }
+
+-- | (tryTcDiscardingErrsUnless hard recover thing_inside) is
+-- 'tryTcDiscardingErrs', except when 'thing_inside' reports an error that
+-- satisfies 'hard'. Then it keeps all the messages of 'thing_inside' and
+-- fails instead of running 'recover'.
+tryTcDiscardingErrsUnless :: (TcRnMessage -> Bool) -> TcM r -> TcM r -> TcM r
+tryTcDiscardingErrsUnless hard recover thing_inside
+  = do { gbl <- getGblEnv
+       ; syn_st <- readTcRef (tcg_synth_type_state gbl)
+       ; sc_st <- readTcRef (tcg_source_check gbl)
+       ; ((mb_res, lie), msgs) <- captureMessagesTcM    $
+                                  captureConstraintsTcM $
+                                  tcTryM thing_inside
+       ; case mb_res of
+           Just res | not (errorsFound msgs)
+                    , not (insolubleWC lie)
+             -> do { addMessages msgs
+                   ; emitConstraints lie
+                   ; return res }
+           _ | any (hard . errMsgDiagnostic) (getErrorMessages msgs)
+             -> do { addMessages msgs
+                   ; failM }
+             | otherwise
+             -> do { writeTcRef (tcg_synth_type_state gbl) syn_st
+                   ; restoreSourceCheck gbl sc_st
+                   ; recover } }
+
+-- | Discard the source uses of an attempt. Keep the names of the functions whose
+-- bodies it read, because the attempt could have succeeded with other bodies.
+-- For the same reason, keep that it asked for rules.
+-- See Note [Functions whose bodies GHC reads] in GHC.Tc.Gen.SourceTable.
+restoreSourceCheck :: TcGblEnv -> SourceCheckState -> TcM ()
+restoreSourceCheck gbl old = updTcRef (tcg_source_check gbl) $ \new ->
+  let add names field
+        -- Most attempts record nothing. This test is cheaper than a union.
+        | 1# <- reallyUnsafePtrEquality# (field new) (field old) = names
+        | otherwise = names `unionNameSet` field new
+  in old { scs_read_bodies = foldl' add (scs_read_bodies old) [scs_read_bodies, scs_table_uses, scs_evaluated_uses]
+         , scs_asked_rules = scs_asked_rules new }
 
 {- Note [Constraints and errors]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2436,12 +2824,12 @@ emitNamedTypeHole (name, tv)
 
 -- | Put a value in a coercion hole
 fillCoercionHole :: CoercionHole -> CoercionPlusHoles -> TcM ()
-fillCoercionHole (CH { ch_ref = ref, ch_co_var = cv }) co
+fillCoercionHole (CH { ch_ref = ref, ch_name = nm }) co
   = do { when debugIsOn $
          do { cts <- readTcRef ref
             ; whenIsJust cts $ \old_co ->
-              pprPanic "Filling a filled coercion hole" (ppr cv $$ ppr co $$ ppr old_co) }
-       ; traceTc "Filling coercion hole" (ppr cv <+> text ":=" <+> ppr co)
+              pprPanic "Filling a filled coercion hole" (ppr nm $$ ppr co $$ ppr old_co) }
+       ; traceTc "Filling coercion hole" (ppr nm <+> text ":=" <+> ppr co)
        ; writeTcRef ref (Just co) }
 
 
@@ -2564,7 +2952,9 @@ mkIfLclEnv mod loc boot
                                 if_nsubst  = Nothing,
                                 if_implicits_env = Nothing,
                                 if_tv_env  = emptyFsEnv,
-                                if_id_env  = emptyFsEnv }
+                                if_id_env  = emptyFsEnv,
+                                if_track_logical = True,
+                                if_logical_values = emptyVarEnv }
 
 -- | Run an 'IfG' (top-level interface monad) computation inside an existing
 -- 'TcRn' (typecheck-renaming monad) computation by initializing an 'IfGblEnv'
@@ -2583,9 +2973,30 @@ initIfaceTcRn thing_inside
               if_env = IfGblEnv { if_doc = text "initIfaceTcRn"
                                 , if_rec_types = if is_instantiate
                                                  then emptyKnotVars
-                                                 else readTcRef <$> knot_vars }
+                                                 else readTcRef <$> knot_vars
+                                , if_has_dep_imports = Just (tcg_has_dep_imports tcg_env)
+                                , if_has_logical_imports = Just (tcg_has_logical_imports tcg_env) }
 
         ; setEnvs (if_env, ()) thing_inside }
+
+-- | Return @True@ once an imported interface with dependent constructs is loaded.
+tcHasDepImports :: TcRn Bool
+tcHasDepImports = getGblEnv >>= readTcRef . tcg_has_dep_imports
+{-# INLINE tcHasDepImports #-}
+
+-- | Return @True@ once an imported interface with logical-mode constructs is loaded.
+tcHasLogicalImports :: TcRn Bool
+tcHasLogicalImports = getGblEnv >>= readTcRef . tcg_has_logical_imports
+{-# INLINE tcHasLogicalImports #-}
+
+-- | Return @True@ when source-proof or retained family checks can be active.
+tcHasSourceProofEnv :: TcRn Bool
+tcHasSourceProofEnv = do
+  dflags <- getDynFlags
+  if gopt Opt_WriteSourceEquations dflags || gopt Opt_SuppressSourceEquations dflags
+    then return True
+    else tcHasDepImports
+{-# INLINE tcHasSourceProofEnv #-}
 
 -- | 'initIfaceLoad' can be used when there's no chance that the action will
 -- call 'typecheckIface' when inside a module loop and hence 'tcIfaceGlobal'.
@@ -2593,7 +3004,9 @@ initIfaceLoad :: HscEnv -> IfG a -> IO a
 initIfaceLoad hsc_env do_this
  = do let gbl_env = IfGblEnv {
                         if_doc = text "initIfaceLoad",
-                        if_rec_types = emptyKnotVars
+                        if_rec_types = emptyKnotVars,
+                        if_has_dep_imports = Nothing,
+                        if_has_logical_imports = Nothing
                     }
       initTcRnIf IfaceTag (hsc_env { hsc_type_env_vars = emptyKnotVars }) gbl_env () do_this
 
@@ -2604,7 +3017,9 @@ initIfaceLoadModule :: HscEnv -> Module -> IfG a -> IO a
 initIfaceLoadModule hsc_env this_mod do_this
  = do let gbl_env = IfGblEnv {
                         if_doc = text "initIfaceLoadModule",
-                        if_rec_types = readTcRef <$> knotVarsWithout this_mod (hsc_type_env_vars hsc_env)
+                        if_rec_types = readTcRef <$> knotVarsWithout this_mod (hsc_type_env_vars hsc_env),
+                        if_has_dep_imports = Nothing,
+                        if_has_logical_imports = Nothing
                     }
       initTcRnIf IfaceTag hsc_env gbl_env () do_this
 
@@ -2614,7 +3029,9 @@ initIfaceCheck :: SDoc -> HscEnv -> IfG a -> IO a
 initIfaceCheck doc hsc_env do_this
  = do let gbl_env = IfGblEnv {
                         if_doc = text "initIfaceCheck" <+> doc,
-                        if_rec_types = readTcRef <$> hsc_type_env_vars hsc_env
+                        if_rec_types = readTcRef <$> hsc_type_env_vars hsc_env,
+                        if_has_dep_imports = Nothing,
+                        if_has_logical_imports = Nothing
                     }
       initTcRnIf IfaceTag hsc_env gbl_env () do_this
 
@@ -2628,6 +3045,11 @@ initIfaceLcl mod loc_doc hi_boot_file thing_inside
 initIfaceLclWithSubst :: Module -> SDoc -> IsBootInterface -> NameShape -> IfL a -> IfM lcl a
 initIfaceLclWithSubst mod loc_doc hi_boot_file nsubst thing_inside
   = setLclEnv ((mkIfLclEnv mod loc_doc hi_boot_file) { if_nsubst = Just nsubst }) thing_inside
+
+-- | Enable or disable finite logical-value tracking while decoding an interface.
+withIfaceTrackLogical :: Bool -> IfL a -> IfL a
+withIfaceTrackLogical track = updLclEnv (\lcl -> lcl { if_track_logical = track })
+{-# INLINE withIfaceTrackLogical #-}
 
 getIfModule :: IfL Module
 getIfModule = do { env <- getLclEnv; return (if_mod env) }

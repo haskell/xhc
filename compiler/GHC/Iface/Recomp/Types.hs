@@ -130,10 +130,12 @@ pprUsage UsagePackageModule{ usg_mod = mod, usg_mod_hash = hash, usg_safe = safe
   = pprUsageImport mod hash safe
 pprUsage UsageHomeModule{ usg_unit_id = unit_id, usg_mod_name = mod_name
                               , usg_mod_hash = hash, usg_safe = safe
-                              , usg_exports = exports, usg_entities = entities }
+                              , usg_exports = exports, usg_entities = entities
+                              , usg_ordinary = ordinary }
   = pprUsageImport (mkModule unit_id mod_name) hash safe $$
     nest 2 (
         maybe empty (\v -> text "exports: " <> ppr v) exports $$
+        ppUnless ordinary (text "uses bodies") $$
         vcat [ ppr n <+> ppr v | (n,v) <- entities ]
         )
 pprUsage usage@UsageFile{}
@@ -146,6 +148,8 @@ pprUsage usage@UsageDirectory{}
           ppr (usg_dir_hash usage)]
 pprUsage usage@UsageMergedRequirement{}
   = hsep [text "merged", ppr (usg_mod usage), ppr (usg_mod_hash usage)]
+pprUsage UsageHomeModuleInterface{ usg_mod = mod, usg_iface_hash = hash }
+  = hsep [text "proofInterface", ppr mod, ppr hash]
 pprUsage usage@UsageHomeModuleBytecode{}
   = hsep [text "Bytecode", ppr (usg_mod_name usage)
                                , ppr (usg_unit_id usage)

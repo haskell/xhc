@@ -15,6 +15,7 @@ Types
     existential_quantification
     gadt_syntax
     gadt
+    gacodts
     type_families
     data_kinds
     type_data
@@ -24,6 +25,7 @@ Types
     type_applications
     type_abstractions
     required_type_arguments
+    dependent_types
     rank_polymorphism
     impredicative_types
     linear_types

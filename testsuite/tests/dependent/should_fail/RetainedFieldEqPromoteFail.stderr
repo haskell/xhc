@@ -1,0 +1,5 @@
+RetainedFieldEqPromoteFail.hs:11:10: error: [GHC-83605]
+    • A constructor with a class constraint after its fields cannot be promoted.
+      A kind cannot contain class constraints.
+    • In the type ‘'MkC 'Z’
+      In the type synonym declaration for ‘X’

@@ -1,0 +1,3 @@
+TotalityRetryConsistency.hs:10:1: error: [GHC-92844]
+    Binding ‘stmRetry’ has a TOTAL pragma, but could not be verified as total: calls ‘retry’, which is not total (calls ‘GHC.Internal.Prim.retry#’) at 10:12.
+

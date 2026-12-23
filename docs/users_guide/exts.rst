@@ -25,6 +25,7 @@ Language extensions
     exts/strict
     exts/parallel
     exts/primitives
+    exts/avx512
     exts/ffi
     exts/safe_haskell
     exts/misc

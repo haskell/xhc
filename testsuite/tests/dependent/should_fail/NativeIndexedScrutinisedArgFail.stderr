@@ -1,0 +1,9 @@
+NativeIndexedScrutinisedArgFail.hs:24:13: error: [GHC-83865]
+    • Couldn't match type: grow Z (All t)
+                     with: grow (S Z) t
+      Expected: grow Z (All t) :~: grow (S Z) t
+        Actual: grow Z (All t) :~: grow Z (All t)
+      Note: ‘grow’ is a non-injective type family.
+    • In the expression: Refl
+      In an equation for ‘useGrow’: useGrow _ = Refl
+

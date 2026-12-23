@@ -1,0 +1,5 @@
+SizedDisabledFail.hs:7:1: error: [GHC-92848]
+    Illegal sized datatype declaration for ‘BadNoExt’.
+    Suggested fix:
+      Perhaps you intended to use the ‘SizedTypes’ extension
+

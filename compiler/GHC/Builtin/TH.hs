@@ -17,7 +17,7 @@ quoteClassOcc :: KnownOcc
 quoteClassOcc = mkTcOcc "Quote"
 
 qTyConOcc, nameTyConOcc, fieldExpTyConOcc, patTyConOcc, fieldPatTyConOcc,
-  expTyConOcc, decTyConOcc, typeTyConOcc, matchTyConOcc, funDepTyConOcc,
+  expTyConOcc, decTyConOcc, typeTyConOcc, matchTyConOcc, typeCaseAltTyConOcc, funDepTyConOcc,
   codeTyConOcc, injAnnTyConOcc, overlapTyConOcc, decsTyConOcc, modNameTyConOcc,
   quasiQuoterTyConOcc :: KnownOcc
 qTyConOcc             = mkTcOcc "Q"
@@ -30,6 +30,7 @@ decTyConOcc           = mkTcOcc "Dec"
 decsTyConOcc          = mkTcOcc "Decs"
 typeTyConOcc          = mkTcOcc "Type"
 matchTyConOcc         = mkTcOcc "Match"
+typeCaseAltTyConOcc   = mkTcOcc "TypeCaseAlt"
 funDepTyConOcc        = mkTcOcc "FunDep"
 codeTyConOcc          = mkTcOcc "Code"
 injAnnTyConOcc        = mkTcOcc "InjectivityAnn"
@@ -76,7 +77,7 @@ charPrimLOcc   = mkVarOcc "charPrimL"
 -- data Pat = ...
 litPOcc, varPOcc, tupPOcc, unboxedTupPOcc, unboxedSumPOcc, conPOcc,
     infixPOcc, tildePOcc, bangPOcc, asPOcc, wildPOcc, recPOcc, listPOcc,
-    sigPOcc, viewPOcc, typePOcc, invisPOcc, orPOcc :: KnownOcc
+    sigPOcc, viewPOcc, typePOcc, invisPOcc, orPOcc, modifiedPOcc :: KnownOcc
 litPOcc        = mkVarOcc "litP"
 varPOcc        = mkVarOcc "varP"
 tupPOcc        = mkVarOcc "tupP"
@@ -95,6 +96,7 @@ viewPOcc       = mkVarOcc "viewP"
 orPOcc         = mkVarOcc "orP"
 typePOcc       = mkVarOcc "typeP"
 invisPOcc      = mkVarOcc "invisP"
+modifiedPOcc   = mkVarOcc "modifiedP"
 
 -- type FieldPat = ...
 fieldPatOcc, matchOcc, clauseOcc ::KnownOcc
@@ -107,7 +109,7 @@ varEOcc, conEOcc, litEOcc, appEOcc, appTypeEOcc, infixAppOcc, sectionLOcc,
   sectionROcc, lamEOcc, lamCaseEOcc, lamCasesEOcc, tupEOcc, unboxedTupEOcc,
   unboxedSumEOcc, condEOcc, multiIfEOcc, letEOcc, caseEOcc, doEOcc, mdoEOcc,
   compEOcc, staticEOcc, unboundVarEOcc, labelEOcc, implicitParamVarEOcc,
-  getFieldEOcc, projectionEOcc, typeEOcc, forallEOcc, forallVisEOcc,
+  getFieldEOcc, projectionEOcc, typeEOcc, forallEOcc, forallVisEOcc, forallMatchEOcc,
   constrainedEOcc :: KnownOcc
 varEOcc              = mkVarOcc "varE"
 conEOcc              = mkVarOcc "conE"
@@ -151,6 +153,7 @@ projectionEOcc       = mkVarOcc "projectionE"
 typeEOcc             = mkVarOcc "typeE"
 forallEOcc           = mkVarOcc "forallE"
 forallVisEOcc        = mkVarOcc "forallVisE"
+forallMatchEOcc      = mkVarOcc "forallMatchE"
 constrainedEOcc      = mkVarOcc "constrainedE"
 
 -- type FieldExp = ...
@@ -185,7 +188,8 @@ funDOcc, valDOcc, dataDOcc, newtypeDOcc, typeDataDOcc, tySynDOcc, classDOcc,
     dataInstDOcc, newtypeInstDOcc, tySynInstDOcc, dataFamilyDOcc,
     openTypeFamilyDOcc, closedTypeFamilyDOcc, infixLWithSpecDOcc,
     infixRWithSpecDOcc, infixNWithSpecDOcc, roleAnnotDOcc, patSynDOcc,
-    patSynSigDOcc, pragCompleteDOcc, implicitParamBindDOcc, pragOpaqueDOcc :: KnownOcc
+    patSynSigDOcc, pragCompleteDOcc, implicitParamBindDOcc, pragOpaqueDOcc,
+    classMethodHeaderDOcc, modifiedDOcc :: KnownOcc
 funDOcc                         = mkVarOcc "funD"
 valDOcc                         = mkVarOcc "valD"
 dataDOcc                        = mkVarOcc "dataD"
@@ -223,6 +227,8 @@ roleAnnotDOcc                   = mkVarOcc "roleAnnotD"
 patSynDOcc                      = mkVarOcc "patSynD"
 patSynSigDOcc                   = mkVarOcc "patSynSigD"
 implicitParamBindDOcc           = mkVarOcc "implicitParamBindD"
+classMethodHeaderDOcc           = mkVarOcc "classMethodHeaderD"
+modifiedDOcc                    = mkVarOcc "modifiedD"
 
 -- type Ctxt = ...
 cxtName :: KnownOcc
@@ -241,13 +247,26 @@ sourceLazyOcc         = mkVarOcc "sourceLazy"
 sourceStrictOcc       = mkVarOcc "sourceStrict"
 
 -- data Con = ...
-normalCOcc, recCOcc, infixCOcc, forallCOcc, gadtCOcc, recGadtCOcc :: KnownOcc
+normalCOcc, recCOcc, infixCOcc, forallCOcc, forallMatchCOcc, gadtCOcc, recGadtCOcc,
+  modifiedCOcc :: KnownOcc
 normalCOcc  = mkVarOcc "normalC"
 recCOcc     = mkVarOcc "recC"
 infixCOcc   = mkVarOcc "infixC"
 forallCOcc  = mkVarOcc "forallC"
+forallMatchCOcc = mkVarOcc "forallMatchC"
 gadtCOcc    = mkVarOcc "gadtC"
+retainedGadtCOcc, gadtValueArgOcc, gadtIndexArgOcc, retainedGadtArgTyConOcc :: KnownOcc
+retainedGadtCOcc = mkVarOcc "retainedGadtC"
+gadtValueArgOcc = mkVarOcc "gadtValueArg"
+gadtIndexArgOcc = mkVarOcc "gadtIndexArg"
+retainedGadtArgTyConOcc = mkTcOcc "RetainedGadtArg"
+
+gadtInvisibleArgsOcc, gadtRequiredArgsOcc, gadtContextArgsOcc :: KnownOcc
+gadtInvisibleArgsOcc = mkVarOcc "gadtInvisibleArgs"
+gadtRequiredArgsOcc = mkVarOcc "gadtRequiredArgs"
+gadtContextArgsOcc = mkVarOcc "gadtContextArgs"
 recGadtCOcc = mkVarOcc "recGadtC"
+modifiedCOcc = mkVarOcc "modifiedC"
 
 -- data Bang = ...
 bangName :: KnownOcc
@@ -274,13 +293,22 @@ infixPatSynName  = mkVarOcc "infixPatSyn"
 recordPatSynName = mkVarOcc "recordPatSyn"
 
 -- data Type = ...
-forallTName, forallVisTName, varTName, conTName, infixTName, tupleTName,
+forallTName, forallVisTName, forallMatchTName, forEachWithTName, indexVarTName,
+    varTName, conTName, infixTName, tupleTName,
     unboxedTupleTName, unboxedSumTName, arrowTName, mulArrowTName, listTName,
     appTName, appKindTName, sigTName, equalityTName, litTName, promotedTName,
     promotedTupleTName, promotedNilTName, promotedConsTName,
-    wildCardTName, implicitParamTName :: KnownOcc
+    wildCardTName, implicitParamTName, parensTName, caseTName, typeCaseAltName, letTName, lamTName :: KnownOcc
 forallTName         = mkVarOcc "forallT"
 forallVisTName      = mkVarOcc "forallVisT"
+forallMatchTName    = mkVarOcc "forallMatchT"
+forEachWithTName    = mkVarOcc "forEachWithT"
+parensTName         = mkVarOcc "parensT"
+indexVarTName       = mkVarOcc "indexVarT"
+caseTName           = mkVarOcc "caseT"
+letTName            = mkVarOcc "letT"
+lamTName            = mkVarOcc "lamT"
+typeCaseAltName     = mkVarOcc "typeCaseAlt"
 varTName            = mkVarOcc "varT"
 conTName            = mkVarOcc "conT"
 tupleTName          = mkVarOcc "tupleT"

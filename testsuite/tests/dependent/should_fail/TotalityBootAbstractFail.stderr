@@ -1,0 +1,8 @@
+TotalityBootAbstractFail.hs:17:1: error: [GHC-92844]
+    Binding ‘badVisible’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘K’.
+
+TotalityBootAbstractFail.hs:26:1: error: [GHC-92844]
+    Binding ‘badHidden’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘M’.
+
+TotalityBootAbstractFail.hs:36:1: error: [GHC-92844]
+    Binding ‘badClass’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘TC’.

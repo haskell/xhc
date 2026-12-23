@@ -18,7 +18,6 @@ Bug.$tc'C:C [InlPrag=[~]]
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepVar 0
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepVar 1
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
-$krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepFun GHC.Internal.Types.krepStar $krep
 $krep [InlPrag=[~]]
@@ -26,11 +25,40 @@ $krep [InlPrag=[~]]
       GHC.Internal.Types.krepStar GHC.Internal.Types.krepConstraint
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tcFUN
+      ((:) @GHC.Internal.Types.KindRep
+         $krep
+         ((:) @GHC.Internal.Types.KindRep
+            $krep
+            ((:) @GHC.Internal.Types.KindRep
+               $krep
+               ((:) @GHC.Internal.Types.KindRep
+                  $krep
+                  ((:) @GHC.Internal.Types.KindRep
+                     $krep
+                     ((:) @GHC.Internal.Types.KindRep
+                        $krep [] @GHC.Internal.Types.KindRep))))))
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
       Bug.$tcC
       ((:) @GHC.Internal.Types.KindRep
          $krep
          ((:) @GHC.Internal.Types.KindRep
             $krep [] @GHC.Internal.Types.KindRep))
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Unmatchable [] @GHC.Internal.Types.KindRep
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Many [] @GHC.Internal.Types.KindRep
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Lifted [] @GHC.Internal.Types.KindRep
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'BoxedRep
+      ((:) @GHC.Internal.Types.KindRep
+         $krep [] @GHC.Internal.Types.KindRep)
 Bug.$trModule [InlPrag=[~]]
   = GHC.Internal.Types.Module
       (GHC.Internal.Types.TrNameS "main"#)

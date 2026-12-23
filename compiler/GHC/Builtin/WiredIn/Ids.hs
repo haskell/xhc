@@ -27,6 +27,7 @@ module GHC.Builtin.WiredIn.Ids (
         coerceName, leftSectionName, rightSectionName,
         pcRepPolyId,
         boxId, unboxId,
+        requiresId, proofTokenId, proofOfId,
 
         unboxedUnitExpr,
         mkRepPolyIdConcreteTyVars,
@@ -38,6 +39,7 @@ import GHC.Builtin.WiredIn.Prim
 import GHC.Builtin.WiredIn.Types
 import GHC.Builtin.WiredIn.Types.Box ( boxTyCon )
 import GHC.Builtin.KnownKeys
+import GHC.Types.Demand ( absDmd, evalDmd, mkClosedDmdSig, topDiv )
 import GHC.Builtin.Modules( gHC_PRIM, gHC_MAGIC )
 
 import GHC.Core
@@ -56,6 +58,11 @@ import GHC.Types.Name.Env
 import GHC.Types.Id
 import GHC.Types.Id.Info
 import GHC.Types.InlinePragma
+import GHC.Types.Totality
+  ( TotalityInfo (TotalityFun)
+  , TotalityProvenance (CoreTotalityProv)
+  , TotalityVerdict (VerdictTotal)
+  )
 import GHC.Types.Var (VarBndr(Bndr), visArgConstraintLike, tyVarName)
 
 import GHC.Tc.Types.Origin
@@ -141,7 +148,12 @@ wiredInIds :: [Id]
 wiredInIds
   =  magicIds
   ++ ghcPrimIds
+  ++ proofIds
   ++ errorIds           -- Defined in GHC.Core.Make
+
+-- | Functions that only the compiler uses. See Note [Proofs without a size].
+proofIds :: [Id]
+proofIds = [proofTokenId, proofOfId]
 
 magicIds :: [Id]    -- See Note [magicIds]
 magicIds = [lazyId, oneShotId, noinlineId, noinlineConstraintId, nospecId]
@@ -157,6 +169,7 @@ ghcPrimIds
     , leftSectionId
     , rightSectionId
     , boxId, unboxId
+    , requiresId
     ]
 
 {-
@@ -193,17 +206,45 @@ proxyName         = mkWiredInIdName gHC_PRIM  (fsLit "proxy#")         proxyHash
 leftSectionName   = mkWiredInIdName gHC_PRIM  (fsLit "leftSection")    leftSectionKey     leftSectionId
 rightSectionName  = mkWiredInIdName gHC_PRIM  (fsLit "rightSection")   rightSectionKey    rightSectionId
 
+proofTokenId, proofOfId :: Id    -- See Note [Proofs without a size]
+proofTokenId = pcMiscPrelId proofTokenName ty info
+  where
+    -- proofToken# :: forall p. p -> (Proved ~# p)
+    ty   = mkSpecForAllTy unmatchableDataConTy alphaTyVar $
+           mkFunTy visArgConstraintLike unmatchableDataConTy ManyTy alphaTy (provedEq alphaTy)
+    info = totalWiredInInfo `setArityInfo` 1 `setDmdSigInfo` mkClosedDmdSig [absDmd] topDiv
+
+proofOfId = pcMiscPrelId proofOfName ty info
+  where
+    -- proofOf# :: forall p. (Proved ~# p) -> p
+    ty   = mkSpecForAllTy unmatchableDataConTy alphaTyVar $ mkInvisFunTy (provedEq alphaTy) alphaTy
+    info = totalWiredInInfo `setArityInfo` 1
+
+provedEq :: Type -> Type
+provedEq proof = mkTyConApp eqPrimTyCon [liftedTypeKind, provedTy, proof]
+
+requiresName, proofTokenName, proofOfName :: Name
+proofTokenName    = mkWiredInIdName gHC_PRIM  (fsLit "proofToken#")    proofTokenIdKey    proofTokenId
+proofOfName       = mkWiredInIdName gHC_PRIM  (fsLit "proofOf#")       proofOfIdKey       proofOfId
+requiresName      = mkWiredInIdName gHC_PRIM  (fsLit "requires#")      requiresIdKey      requiresId
+
 -- Names listed in magicIds; see Note [magicIds]
 lazyIdName, oneShotName, nospecIdName :: Name
 lazyIdName        = mkWiredInIdName gHC_MAGIC (fsLit "lazy")           lazyIdKey          lazyId
 oneShotName       = mkWiredInIdName gHC_MAGIC (fsLit "oneShot")        oneShotKey         oneShotId
 nospecIdName      = mkWiredInIdName gHC_MAGIC (fsLit "nospec")         nospecIdKey        nospecId
 
+-- | Base 'IdInfo' for pure, non-failing wired-in Ids (constants, identities,
+-- and safe coercions). Error and partial Ids must not use this helper.
+totalWiredInInfo :: IdInfo
+totalWiredInInfo =
+  noCafIdInfo `setTotalityInfo` TotalityFun (VerdictTotal CoreTotalityProv)
+
 ------------------------------------------------
 proxyHashId :: Id
 proxyHashId
   = pcMiscPrelId proxyName ty
-       (noCafIdInfo `setUnfoldingInfo` evaldUnfolding) -- Note [evaldUnfoldings]
+       (totalWiredInInfo `setUnfoldingInfo` evaldUnfolding) -- Note [evaldUnfoldings]
   where
     -- proxy# :: forall {k} (a:k). Proxy# k a
     --
@@ -212,7 +253,7 @@ proxyHashId
     [kv,tv] = mkTemplateKiTyVar liftedTypeKind (\x -> [x])
     kv_ty   = mkTyVarTy kv
     tv_ty   = mkTyVarTy tv
-    ty      = mkInfForAllTy kv $ mkSpecForAllTy tv $ mkProxyPrimTy kv_ty tv_ty
+    ty      = mkInfForAllTy unmatchableDataConTy kv $ mkSpecForAllTy unmatchableDataConTy tv $ mkProxyPrimTy kv_ty tv_ty
 
 ------------------------------------------------
 nullAddrId :: Id
@@ -221,16 +262,16 @@ nullAddrId :: Id
 -- a way to write this literal in Haskell.
 nullAddrId = pcMiscPrelId nullAddrName addrPrimTy info
   where
-    info = noCafIdInfo `setInlinePragInfo` alwaysInlinePragma
-                       `setUnfoldingInfo`  mkCompulsoryUnfolding (Lit nullAddrLit)
+    info = totalWiredInInfo `setInlinePragInfo` alwaysInlinePragma
+                            `setUnfoldingInfo`  mkCompulsoryUnfolding (Lit nullAddrLit)
 
 ------------------------------------------------
 seqId :: Id     -- See Note [seqId magic]
 seqId = pcRepPolyId seqName ty concs info
   where
-    info = noCafIdInfo `setInlinePragInfo` inline_prag
-                       `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
-                       `setArityInfo`      arity
+    info = totalWiredInInfo `setInlinePragInfo` inline_prag
+                            `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
+                            `setArityInfo`      arity
 
     inline_prag
          = alwaysInlinePragma `setInlinePragmaActivation` activeAfter (Phase 0)
@@ -241,9 +282,9 @@ seqId = pcRepPolyId seqName ty concs info
 
     -- seq :: forall (r :: RuntimeRep) a (b :: TYPE r). a -> b -> b
     ty  =
-      mkInfForAllTy runtimeRep2TyVar
-      $ mkSpecForAllTys [alphaTyVar, openBetaTyVar]
-      $ mkVisFunTyMany alphaTy (mkVisFunTyMany openBetaTy openBetaTy)
+      mkInfForAllTy unmatchableDataConTy runtimeRep2TyVar
+      $ mkSpecForAllTys [(unmatchableDataConTy, tv) | tv <- [alphaTyVar, openBetaTyVar]]
+      $ mkVisFunTyManyU alphaTy (mkVisFunTyManyU openBetaTy openBetaTy)
 
     [x,y] = mkTemplateLocals [alphaTy, openBetaTy]
     rhs = mkLams ([runtimeRep2TyVar, alphaTyVar, openBetaTyVar, x, y]) $
@@ -255,11 +296,28 @@ seqId = pcRepPolyId seqName ty concs info
     arity = 2
 
 ------------------------------------------------
+requiresId :: Id    -- See Note [requires# magic]
+requiresId = pcRepPolyId requiresName ty concs info
+  where
+    -- GHC does not evaluate the proof.
+    info = totalWiredInInfo `setArityInfo` 2
+                            `setDmdSigInfo` mkClosedDmdSig [absDmd, evalDmd] topDiv
+
+    -- requires# :: forall {r :: RuntimeRep} p (b :: TYPE r). p -> b -> b
+    ty  =
+      mkInfForAllTy unmatchableDataConTy runtimeRep2TyVar
+      $ mkSpecForAllTys [(unmatchableDataConTy, tv) | tv <- [alphaTyVar, openBetaTyVar]]
+      $ mkVisFunTyManyU alphaTy (mkVisFunTyManyU openBetaTy openBetaTy)
+
+    concs = mkRepPolyIdConcreteTyVars
+        [ ((openBetaTy, mkArgPos 2 Top), runtimeRep2TyVar)]
+
+------------------------------------------------
 lazyId :: Id    -- See Note [lazyId magic]
 lazyId = pcMiscPrelId lazyIdName ty info
   where
-    info = noCafIdInfo
-    ty  = mkSpecForAllTys [alphaTyVar] (mkVisFunTyMany alphaTy alphaTy)
+    info = totalWiredInInfo
+    ty  = mkSpecForAllTy unmatchableDataConTy alphaTyVar (mkVisFunTyManyU alphaTy alphaTy)
 
 ------------------------------------------------
 noinlineIdName, noinlineConstraintIdName :: Name
@@ -271,35 +329,35 @@ noinlineConstraintIdName = mkWiredInIdName gHC_MAGIC (fsLit "noinlineConstraint"
 noinlineId :: Id -- See Note [noinlineId magic]
 noinlineId = pcMiscPrelId noinlineIdName ty info
   where
-    info = noCafIdInfo
-    ty  = mkSpecForAllTys [alphaTyVar] $
-          mkVisFunTyMany alphaTy alphaTy
+    info = totalWiredInInfo
+    ty  = mkSpecForAllTy unmatchableDataConTy alphaTyVar $
+          mkVisFunTyManyU alphaTy alphaTy
 
 noinlineConstraintId :: Id -- See Note [noinlineId magic]
 noinlineConstraintId = pcMiscPrelId noinlineConstraintIdName ty info
   where
-    info = noCafIdInfo
-    ty   = mkSpecForAllTys [alphaConstraintTyVar] $
-           mkFunTy visArgConstraintLike ManyTy alphaTy alphaConstraintTy
+    info = totalWiredInInfo
+    ty   = mkSpecForAllTy unmatchableDataConTy alphaConstraintTyVar $
+           mkFunTy visArgConstraintLike unmatchableDataConTy ManyTy alphaTy alphaConstraintTy
 
 ------------------------------------------------
 nospecId :: Id -- See Note [nospecId magic]
 nospecId = pcMiscPrelId nospecIdName ty info
   where
-    info = noCafIdInfo
-    ty  = mkSpecForAllTys [alphaTyVar] (mkVisFunTyMany alphaTy alphaTy)
+    info = totalWiredInInfo
+    ty  = mkSpecForAllTy unmatchableDataConTy alphaTyVar (mkVisFunTyManyU alphaTy alphaTy)
 
 oneShotId :: Id -- See Note [oneShot magic]
 oneShotId = pcRepPolyId oneShotName ty concs info
   where
-    info = noCafIdInfo `setInlinePragInfo` alwaysInlinePragma
-                       `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
-                       `setArityInfo`      arity
+    info = totalWiredInInfo `setInlinePragInfo` alwaysInlinePragma
+                            `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
+                            `setArityInfo`      arity
     -- oneShot :: forall {r1 r2} (a :: TYPE r1) (b :: TYPE r2). (a -> b) -> (a -> b)
-    ty  = mkInfForAllTys  [ runtimeRep1TyVar, runtimeRep2TyVar ] $
-          mkSpecForAllTys [ openAlphaTyVar, openBetaTyVar ]      $
-          mkVisFunTyMany fun_ty fun_ty
-    fun_ty = mkVisFunTyMany openAlphaTy openBetaTy
+    ty  = mkInfForAllTys  [(unmatchableDataConTy, tv) | tv <- [ runtimeRep1TyVar, runtimeRep2TyVar ]] $
+          mkSpecForAllTys [(unmatchableDataConTy, tv) | tv <- [ openAlphaTyVar, openBetaTyVar ]]      $
+          mkVisFunTyManyU fun_ty fun_ty
+    fun_ty = mkVisFunTyManyU openAlphaTy openBetaTy
     [body, x] = mkTemplateLocals [fun_ty, openAlphaTy]
     x' = setOneShotLambda x  -- Here is the magic bit!
     rhs = mkLams [ runtimeRep1TyVar, runtimeRep2TyVar
@@ -337,13 +395,13 @@ does not linger for long.
 leftSectionId :: Id
 leftSectionId = pcRepPolyId leftSectionName ty concs info
   where
-    info = noCafIdInfo `setInlinePragInfo` alwaysInlinePragma
-                       `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
-                       `setArityInfo`      arity
-    ty  = mkInfForAllTys  [runtimeRep1TyVar,runtimeRep2TyVar, multiplicityTyVar1] $
-          mkSpecForAllTys [openAlphaTyVar,  openBetaTyVar]    $
+    info = totalWiredInInfo `setInlinePragInfo` alwaysInlinePragma
+                            `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
+                            `setArityInfo`      arity
+    ty  = mkInfForAllTys  [(unmatchableDataConTy, tv) | tv <- [runtimeRep1TyVar,runtimeRep2TyVar, multiplicityTyVar1]] $
+          mkSpecForAllTys [(unmatchableDataConTy, tv) | tv <- [openAlphaTyVar,  openBetaTyVar]]    $
           exprType body
-    [f,x] = mkTemplateLocals [mkVisFunTy mult openAlphaTy openBetaTy, openAlphaTy]
+    [f,x] = mkTemplateLocals [mkVisFunTy unmatchableDataConTy mult openAlphaTy openBetaTy, openAlphaTy]
 
     mult = mkTyVarTy multiplicityTyVar1 :: Mult
     xmult = setIdMult x mult
@@ -365,17 +423,17 @@ leftSectionId = pcRepPolyId leftSectionName ty concs info
 rightSectionId :: Id
 rightSectionId = pcRepPolyId rightSectionName ty concs info
   where
-    info = noCafIdInfo `setInlinePragInfo` alwaysInlinePragma
-                       `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
-                       `setArityInfo`      arity
-    ty  = mkInfForAllTys  [runtimeRep1TyVar,runtimeRep2TyVar,runtimeRep3TyVar
-                          , multiplicityTyVar1, multiplicityTyVar2 ] $
-          mkSpecForAllTys [openAlphaTyVar,  openBetaTyVar,   openGammaTyVar ]  $
+    info = totalWiredInInfo `setInlinePragInfo` alwaysInlinePragma
+                            `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
+                            `setArityInfo`      arity
+    ty  = mkInfForAllTys  [(unmatchableDataConTy, tv) | tv <- [runtimeRep1TyVar,runtimeRep2TyVar,runtimeRep3TyVar
+                          , multiplicityTyVar1, multiplicityTyVar2 ]] $
+          mkSpecForAllTys [(unmatchableDataConTy, tv) | tv <- [openAlphaTyVar,  openBetaTyVar,   openGammaTyVar ]]  $
           exprType body
     mult1 = mkTyVarTy multiplicityTyVar1
     mult2 = mkTyVarTy multiplicityTyVar2
 
-    [f,x,y] = mkTemplateLocals [ mkScaledFunTys [ Scaled mult1 openAlphaTy
+    [f,x,y] = mkTemplateLocals [ mkScaledFunTysU [ Scaled mult1 openAlphaTy
                                                 , Scaled mult2 openBetaTy ] openGammaTy
                                , openAlphaTy, openBetaTy ]
     xmult = setIdMult x mult1
@@ -406,10 +464,10 @@ unboxIdName = mkWiredInIdName gHC_PRIM (fsLit "unbox") unboxIdKey unboxId
 boxId :: Id
 boxId = pcRepPolyId boxIdName ty concs info
   where
-    info = noCafIdInfo
-    ty  = mkInfForAllTys  [ runtimeRep1TyVar ] $
-          mkSpecForAllTys [ openAlphaTyVar ]   $
-          mkVisFunTyMany openAlphaTy
+    info = totalWiredInInfo
+    ty  = mkInfForAllTy unmatchableDataConTy runtimeRep1TyVar $
+          mkSpecForAllTy unmatchableDataConTy openAlphaTyVar   $
+          mkVisFunTyManyU openAlphaTy
           (mkTyConApp boxTyCon [runtimeRep1Ty, openAlphaTy])
     concs = mkRepPolyIdConcreteTyVars
           [((openAlphaTy, mkArgPos 1 Top), runtimeRep1TyVar)]
@@ -422,10 +480,10 @@ boxId = pcRepPolyId boxIdName ty concs info
 unboxId :: Id
 unboxId = pcRepPolyId unboxIdName ty concs info
   where
-    info = noCafIdInfo
-    ty  = mkInfForAllTys  [ runtimeRep1TyVar ] $
-          mkSpecForAllTys [ openAlphaTyVar ]   $
-          mkVisFunTyMany
+    info = totalWiredInInfo
+    ty  = mkInfForAllTy unmatchableDataConTy runtimeRep1TyVar $
+          mkSpecForAllTy unmatchableDataConTy openAlphaTyVar   $
+          mkVisFunTyManyU
             (mkTyConApp boxTyCon [runtimeRep1Ty, openAlphaTy])
             openAlphaTy
     concs = mkRepPolyIdConcreteTyVars
@@ -438,16 +496,16 @@ unboxId = pcRepPolyId unboxIdName ty concs info
 coerceId :: Id
 coerceId = pcRepPolyId coerceName ty concs info
   where
-    info = noCafIdInfo `setInlinePragInfo` alwaysInlinePragma
-                       `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
-                       `setArityInfo`      2
-    eqRTy     = mkTyConApp coercibleTyCon  [ tYPE_r,         a, b ]
-    eqRPrimTy = mkTyConApp eqReprPrimTyCon [ tYPE_r, tYPE_r, a, b ]
-    ty        = mkInvisForAllTys [ Bndr rv InferredSpec
+    info = totalWiredInInfo `setInlinePragInfo` alwaysInlinePragma
+                            `setUnfoldingInfo`  mkCompulsoryUnfolding rhs
+                            `setArityInfo`      2
+    eqRTy     = mkTyConApp coercibleTyCon  [ tYPE_r, a, b ]
+    eqRPrimTy = mkTyConApp eqReprPrimTyCon [ tYPE_r, a, b ]
+    ty        = mkInvisForAllTys [(unmatchableDataConTy, tv) | tv <- [ Bndr rv InferredSpec
                                  , Bndr av SpecifiedSpec
-                                 , Bndr bv SpecifiedSpec ] $
+                                 , Bndr bv SpecifiedSpec ]] $
                 mkInvisFunTy eqRTy $
-                mkVisFunTyMany a b
+                mkVisFunTyManyU a b
 
     bndrs@[rv,av,bv] = mkTemplateKiTyVar runtimeRepTy
                         (\r -> [mkTYPEapp r, mkTYPEapp r])
@@ -630,6 +688,82 @@ This is crucial: otherwise, we could import an unfolding in which
 * To defeat the specialiser when we have incoherent instances.
   See Note [Coherence and specialisation: overview] in GHC.Core.InstEnv.
 
+Note [requires# magic]
+~~~~~~~~~~~~~~~~~~~~~~
+An unsafe operation can be safe only because of a proof. For example, this read has no bounds
+check at run time:
+
+  readAt :: forall k n a. Lt k n %L -> Idx k -> Arr n a -> a
+  readAt p (UnsafeIdx i) (UnsafeArr a) = case indexArray# (requires# p a) i of (# x #) -> x
+
+Two things must hold. GHC must evaluate the evidence of the proof, because evidence can fail. And the
+read must not run before it.
+
+The second one does not need requires#: GHC can move the read in front of a match, but then the read
+stays a thunk that runs in its turn. See Note [Moved bindings run in their turn] in
+GHC.Core.Opt.SetLevels.
+
+The first one needs requires#. GHC drops evidence that nothing uses:
+
+  go :: forall (b :: Bool). Safe b => Idx b -> Arr a -> a     -- class b ~ True => Safe b
+  go i a = readAt .. i a
+
+The equality b ~ True is a superclass of Safe b. Without requires#, the read does not mention it, so
+GHC never evaluates the dictionary. If the dictionary is a loop, then b ~ True is false, and the
+program reads outside of the array.
+
+  requires# :: forall {r} p (b :: TYPE r). p -> b -> b
+
+requires# p x is x. It checks nothing at run time. But the expression mentions the proof, and the
+proof mentions each equality that it uses. So GHC keeps the evidence, and it moves the operation not
+even as a thunk out of the scope of that evidence.
+
+* requires# has no unfolding, so no pass can look through it.
+* A proof without a condition has no evidence to keep. For example, the proof can be a closed
+  constructor tree, or use an equality from an erased lemma. Then the simplifier replaces
+  (requires# p x) by x. See Note [Conditions of an erased proof] in GHC.Core.Opt.Pipeline. The
+  operation can still depend on a match around it, through the types of its operands. It runs in its
+  turn, so this is safe.
+* CorePrep replaces (requires# p x) by x. No later pass moves code out of a case alternative. This
+  happens after GHC wrote the unfoldings to the interface, as for nospec.
+* The type checker accepts only a proof that is in scope as the first argument, and it refuses a
+  partial application. See Note [The proof of requires#] in GHC.Tc.Gen.App.
+* A cast of the operand with the equality would not work: GHC removes a cast from Int# to Int#.
+
+Note [Proofs without a size]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A function can take a logical proof that only requires# uses, or that it only gives to itself:
+
+  loop :: forall k n. Below k n %L -> Window k n -> Int -> Double -> Double
+  loop p w i acc = .. indexArray# (requires# p a) j .. loop (Next p) (forward w) ..
+
+The proof must not exist at run time. But the worker must mention it: if nothing in the worker
+depends on its caller, GHC can move the read out of the worker and in front of the proof.
+
+So worker/wrapper passes a coercion in the place of the proof. A coercion has no size:
+
+  loop  = \p w i acc -> case proofToken# p of (cv :: Proved ~# Below k n) -> $wloop cv ..
+  $wloop = \cv a j i acc -> let p = proofOf# cv in ..
+
+* proofToken# :: forall p. p -> (Proved ~# p) is the mention of a proof.
+* proofOf# :: forall p. (Proved ~# p) -> p is the proof in the worker. Nothing evaluates it, because
+  the demand analysis found that the worker does not use the proof.
+* Proved is a type without values and without another use. The equation must have two different
+  sides, because GHC replaces a coercion of type t ~# t by a trivial one. See Note [Optimise CoVarCo
+  to Refl] in GHC.Core.Coercion.Opt.
+
+The simplifier replaces proofToken# e by a coercion that depends on the coercion variables of e. See
+evidenceConditions in GHC.Core.Opt.ConstantFold. So proofToken# (Next (proofOf# cv)) depends on cv, and
+the loop passes cv itself at each step. Next is not allocated.
+
+If GHC loses a coercion variable of a proof, the mark loses its condition. So:
+
+* The demand analysis counts the coercion variables of an unused proof argument as used. See Note
+  [Unused proofs in demand analysis] in GHC.Core.Opt.DmdAnal.
+* GHC never replaces an unused local proof by a filler. It keeps the definition.
+
+CorePrep removes both functions. The type checker cannot see them.
+
 Note [seq# magic]
 ~~~~~~~~~~~~~~~~~
 The purpose of the magic Id (See Note [magicIds])
@@ -787,8 +921,8 @@ inlined.
 
 realWorldPrimId :: Id   -- :: State# RealWorld
 realWorldPrimId = pcMiscPrelId realWorldName id_ty
-                     (noCafIdInfo `setUnfoldingInfo` evaldUnfolding    -- Note [evaldUnfoldings]
-                                  `setOneShotInfo`   typeOneShot id_ty)
+                     (totalWiredInInfo `setUnfoldingInfo` evaldUnfolding    -- Note [evaldUnfoldings]
+                                       `setOneShotInfo`   typeOneShot id_ty)
    where
      id_ty = realWorldStatePrimTy
 
@@ -799,7 +933,7 @@ voidPrimId :: Id     -- Global constant :: Void#
                      -- We cannot define it in normal Haskell, since it's
                      -- a top-level unlifted value.
 voidPrimId  = pcMiscPrelId voidPrimIdName unboxedUnitTy
-                (noCafIdInfo `setUnfoldingInfo` mkCompulsoryUnfolding unboxedUnitExpr)
+                (totalWiredInInfo `setUnfoldingInfo` mkCompulsoryUnfolding unboxedUnitExpr)
 
 unboxedUnitExpr :: CoreExpr
 unboxedUnitExpr = Var (dataConWorkId unboxedUnitDataCon)
@@ -810,8 +944,8 @@ voidArgId = mkSysLocal (fsLit "void") voidArgIdKey ManyTy unboxedUnitTy
 coercionTokenId :: Id         -- :: () ~# ()
 coercionTokenId -- See Note [Coercion tokens] in "GHC.CoreToStg"
   = pcMiscPrelId coercionTokenName
-                 (mkTyConApp eqPrimTyCon [liftedTypeKind, liftedTypeKind, unitTy, unitTy])
-                 noCafIdInfo
+                 (mkTyConApp eqPrimTyCon [liftedTypeKind, unitTy, unitTy])
+                 totalWiredInInfo
 
 pcMiscPrelId :: Name -> Type -> IdInfo -> Id
 pcMiscPrelId name ty info

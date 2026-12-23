@@ -1,0 +1,3 @@
+NativeJointLargeElimKindCycle.hs:17:1: error: [GHC-70566]
+    Cannot reduce the open call to ‘innerField’ in a type.
+      The declaration of Outer requires the local function outerKind before it can be observed.

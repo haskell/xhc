@@ -1,0 +1,18 @@
+NativeCheckedClosureWithheldFail.hs:9:19: error: [GHC-83865]
+    • Couldn't match type: P.substSingle (P.At P.New) P.Lit
+                     with: P.Lit
+      Expected: P.substSingle (P.At P.New) P.Lit :~: P.Lit
+        Actual: P.Lit :~: P.Lit
+    • In the expression: Refl
+      In an equation for ‘badHiddenHelper’: badHiddenHelper = Refl
+
+NativeCheckedClosureWithheldFail.hs:12:16: error: [GHC-83865]
+    • Couldn't match type ‘P.lookupHidden e i’ with ‘True’
+      Expected: P.lookupHidden e i :~: True
+        Actual: True :~: True
+    • In the expression: Refl
+      In an equation for ‘badHiddenEnv’: badHiddenEnv = Refl
+    • Relevant bindings include
+        badHiddenEnv :: P.lookupHidden e i :~: True
+          (bound at NativeCheckedClosureWithheldFail.hs:12:1)
+

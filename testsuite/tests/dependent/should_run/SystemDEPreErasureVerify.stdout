@@ -1,0 +1,6 @@
+PASS a Core plugin withdraws a certificate (O0)
+PASS a Core plugin withdraws a certificate (O2)
+PASS ordinary non-logical control keeps Core Lint opt-in
+True
+PASS reflectEq verification without -dcore-lint
+PASS structural induction verification without -dcore-lint

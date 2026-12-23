@@ -1,0 +1,7 @@
+RetainedRefineUnsupported.hs:18:7: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘SR’ has the constructor ‘SNode’, which cannot carry the equality of a branch.
+
+RetainedRefineUnsupported.hs:26:7: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘StrictOrd’ has the constructor ‘SOLeaf’, which cannot carry the equality of a branch.

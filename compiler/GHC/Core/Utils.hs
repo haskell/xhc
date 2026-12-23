@@ -29,7 +29,7 @@ module GHC.Core.Utils (
         exprIsTrivial, getIdFromTrivialExpr, getIdFromTrivialExpr_maybe,
         trivial_expr_fold,
         exprIsDupable, exprIsCheap, exprIsExpandable, exprIsCheapX, CheapAppFun,
-        exprIsHNF, varIsHNF, exprOkForSpeculation, exprOkToDiscard, exprOkForSpecEval,
+        exprIsHNF, isMovedThunk, varIsHNF, exprOkForSpeculation, exprOkToDiscard, exprOkForSpecEval,
         exprIsWorkFree, exprIsConLike,
         isCheapApp, isExpandableApp, isSaturatedConApp,
         exprIsTickedString, exprIsTickedString_maybe,
@@ -37,14 +37,15 @@ module GHC.Core.Utils (
         exprIsUnaryClassFun, isUnaryClassId,
         altsAreExhaustive,
         canCollectArgsThroughTick, cantEtaReduceFun,
+        exprWeightExceeds,
 
         -- * Equality
         cheapEqExpr, cheapEqExpr', diffBinds,
 
         -- * Manipulating data constructors and types
         exprToType,
-        applyTypeToArgs,
-        dataConRepInstPat, dataConRepFSInstPat,
+        applyTypeToArgs, applyTypeToArgs_maybe, applyTypeToArgHoles, isVacuousRetainedBinder,
+        dataConRepInstPat, dataConRepFSInstPat, dataConOrigInstPat,
         isEmptyTy, normSplitTyConApp_maybe,
 
         -- * Working with ticks
@@ -75,9 +76,11 @@ import GHC.Platform
 
 import GHC.Core
 import GHC.Core.Ppr
-import GHC.Core.FVs( exprFreeVars, bindFreeVars )
+import GHC.Core.FVs( exprFreeVars, exprsFreeVars, bindFreeVars )
 import GHC.Core.DataCon
 import GHC.Core.Type as Type
+import GHC.Core.TyCo.Rep ( Type(CoercionTy, DepDictTy, DepFunTy, ForAllTy, FunTy, LitTy, TyConApp, ft_af, ft_ma, ft_mult, ft_arg, ft_res) )
+import GHC.Core.TyCo.Subst ( hasRuntimeIdTy, substNativeIndexBndr )
 import GHC.Core.Predicate( isEqPred )
 import GHC.Core.Predicate( isUnaryClass )
 import GHC.Core.FamInstEnv
@@ -87,8 +90,9 @@ import GHC.Core.Reduction
 import GHC.Core.TyCon
 import GHC.Core.Multiplicity
 
-import GHC.Builtin.KnownKeys ( makeStaticKey, unsafeEqualityProofIdKey, unsafeReflDataConKey )
+import GHC.Builtin.KnownKeys ( isSizeEvidenceIdKey, isSizeLoweredPrimIdKey, makeStaticKey, proofTokenIdKey, unsafeEqualityProofIdKey, unsafeReflDataConKey )
 import GHC.Builtin.PrimOps
+import GHC.Builtin.WiredIn.Types (unmatchableDataConTy)
 
 import GHC.Types.Var
 import GHC.Types.SrcLoc
@@ -116,7 +120,7 @@ import GHC.Utils.Outputable
 import GHC.Utils.Panic
 import GHC.Utils.Misc
 
-import Control.Monad       ( guard )
+import Control.Monad       ( foldM, guard )
 import Data.ByteString     ( ByteString )
 import Data.Function       ( on )
 import Data.List           ( sort, sortBy, partition, zipWith4, mapAccumL )
@@ -142,8 +146,14 @@ exprType (Coercion co)       = coercionType co
 exprType (Let bind body)
   | NonRec tv rhs <- bind    -- See Note [Type bindings]
   , Type ty <- rhs           = substTyWithUnchecked [tv] [ty] (exprType body)
-  | otherwise                = exprType body
+  | otherwise
+  = let body_ty = exprType body
+    in if any (\b -> isNonCoVarId b && b `elemVarSet` tyCoVarsOfType body_ty) (bindersOf bind)
+       then pprPanic "exprType: let-bound runtime index escapes its scope" (ppr body_ty)
+       else body_ty
 exprType (Case _ _ ty _)     = ty
+exprType (Pack package_ty _ _) = package_ty
+exprType (Unpack _ _ _ body)   = exprType body
 exprType (Cast _ co)         = coercionRKind co
 exprType (Tick _ e)          = exprType e
 exprType (Lam binder expr)   = mkLamType binder (exprType expr)
@@ -177,17 +187,36 @@ mkLamTypes :: [Var] -> Type -> Type
 
 mkLamType v body_ty
    | isTyVar v
-   = mkForAllTy (Bndr v coreTyLamForAllTyFlag) body_ty
+   = mkForAllTy unmatchableDataConTy (Bndr v forall_flag) body_ty
      -- coreTyLamForAllTyFlag: see Note [Required foralls in Core]
      --                        in GHC.Core.TyCo.Rep
 
    | isCoVar v
    , v `elemVarSet` tyCoVarsOfType body_ty
      -- See Note [Unused coercion variable in ForAllTy] in GHC.Core.TyCo.Rep
-   = mkForAllTy (Bndr v coreTyLamForAllTyFlag) body_ty
+   = mkForAllTy unmatchableDataConTy (Bndr v coreTyLamForAllTyFlag) body_ty
+
+   | depends_on_v
+   , isNativeClassDictionaryId v
+   , typeKind body_ty `eqType` liftedTypeKind
+   = DepDictTy v body_ty
+
+   | depends_on_v || varTermMode v == LogicalMode
+   , isNativeOpaqueValueId v
+     -- See Note [Opaque runtime index values] in GHC.Core.Type.
+   = assertPpr (isNativeOpaqueValueId v && typeKind body_ty `eqType` liftedTypeKind)
+       (text "Unsupported retained dependent lambda:" <+> ppr v <+> dcolon <+> ppr body_ty) $
+     mkDepFunTy v body_ty
+
+   | depends_on_v
+   = pprPanic "mkLamType: unsupported runtime dependency"
+       (ppr v $$ ppr body_ty)
 
    | otherwise
-   = mkFunctionType (idMult v) (idType v) body_ty
+   = mkFunctionType unmatchableDataConTy (idMult v) (idType v) body_ty
+  where
+    forall_flag = setForAllTermMode (varTermMode v) coreTyLamForAllTyFlag
+    depends_on_v = anyFreeVarsOfType (== v) body_ty
 
 mkLamTypes vs ty = foldr mkLamType ty vs
 
@@ -228,30 +257,240 @@ Various possibilities suggest themselves:
 Note that there might be existentially quantified coercion variables, too.
 -}
 
+{- Note [Single-pass application spine hole types]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In RetainedCore mode, the simplifier inspects 'sc_hole_ty' on every value
+argument in an application spine (in 'rebuildCall' and 'simplArg'). Computing
+@exprType fun@ separately at each 'App' node walks the prefix of the spine
+again for every argument. When 'applyTypeToArgs' also substitutes each
+'DepFunTy' binder one by one, a spine of @k@ retained arguments takes O(k^3)
+work.
+
+Two changes keep both operations linear in the spine length:
+
+1. 'applyTypeToArgs' accumulates consecutive 'DepFunTy' and 'DepDictTy' value
+   arguments in a single 'IdSubstEnv' and flushes it once at the end of the
+   value-argument run (or before a 'Type'/'Coercion' argument).
+
+2. 'applyTypeToArgHoles' walks a spine @(hd, args)@ once from @exprType hd@
+   and produces the list of 'OutType' hole types for @args@. At each 'FunTy',
+   'DepFunTy', and 'DepDictTy' step, it builds the outer constructor directly
+   with a lazy result-type thunk. Callers that only check the outer arrow form
+   or the argument domain type never force the substitution of the remaining
+   result telescope.
+-}
+
+-- | Check whether a Core argument expression matches a retained binder's domain.
+-- See Notes [Function-valued retained binders] and
+-- [Opaque runtime index values] in GHC.Core.Type.
+retainedAppArgMatches :: Id -> CoreExpr -> Bool
+retainedAppArgMatches b arg
+  | isNativeIndexFunctionId b
+  = case nativeIndexFunctionArgIndex arg of
+      Just index -> typeKind index `eqType` varType b
+      Nothing    -> False
+  | isNativeOpaqueValueId b
+  , Just index <- retainedArgIndex arg
+  = typeKind index `eqType` varType b
+  | otherwise = False
+
 applyTypeToArgs :: HasDebugCallStack => Type -> [CoreExpr] -> Type
 -- ^ Determines the type resulting from applying an expression with given type
---- to given argument expressions.
+-- to given argument expressions.
+-- See Note [Single-pass application spine hole types].
 applyTypeToArgs op_ty args
-  = go op_ty args
+  = go_val emptyVarEnv [] op_ty args
   where
-    go op_ty []                   = op_ty
-    go op_ty (Type ty : args)     = go_ty_args op_ty [ty] args
-    go op_ty (Coercion co : args) = go_ty_args op_ty [mkCoercionTy co] args
-    go op_ty (_ : args)           | Just (_, _, _, res_ty) <- splitFunTy_maybe op_ty
-                                  = go res_ty args
-    go _ args = pprPanic "applyTypeToArgs" (panic_msg args)
+    flush id_env rev_args ty
+      | isEmptyVarEnv id_env || not (hasRuntimeIdTy ty) = ty
+      | otherwise
+      = let in_scope = mkInScopeSet (tyCoVarsOfType ty `unionVarSet` exprsFreeVars rev_args)
+        in substTy (Subst in_scope id_env emptyVarEnv emptyVarEnv) ty
+
+    go_val id_env rev_args ty [] = flush id_env rev_args ty
+    go_val id_env rev_args ty (Type t : rest)
+      = go_ty_args (flush id_env rev_args ty) [t] rest
+    go_val id_env rev_args ty (Coercion co : rest)
+      = go_ty_args (flush id_env rev_args ty) [mkCoercionTy co] rest
+    go_val id_env rev_args ty (arg : rest)
+      | DepDictTy b res_ty <- coreFullView ty
+      = let b_ty = flush id_env rev_args (varType b)
+        in case arg of
+             Var dict
+               | isNativeClassDictionaryId b
+               , isNativeClassDictionaryId dict
+               , b_ty `eqType` varType dict
+               -> go_val (extendVarEnv id_env b arg) (arg : rev_args) res_ty rest
+             _ -> panic "applyTypeToArgs: invalid dependent dictionary argument"
+    go_val id_env rev_args ty (arg : rest)
+      | DepFunTy _ b res_ty <- coreFullView ty
+      = let b' | isEmptyVarEnv id_env || not (hasRuntimeIdTy (varType b)) = b
+               | otherwise = setVarType b (flush id_env rev_args (varType b))
+        in if isNativeOpaqueValueId b' && retainedAppArgMatches b' arg
+             then go_val (extendVarEnv id_env b arg) (arg : rev_args) res_ty rest
+             -- See Note [Vacuous retained applications].
+             else if isVacuousRetainedBinder b res_ty
+               then go_val (delVarEnv id_env b) rev_args res_ty rest
+               else pprPanic "applyTypeToArgs" (panic_msg (arg : rest))
+    go_val id_env rev_args ty (_ : rest)
+      | Just (_, _, _, _, res_ty) <- splitFunTy_maybe ty
+      = go_val id_env rev_args res_ty rest
+    go_val _ _ _ rest = pprPanic "applyTypeToArgs" (panic_msg rest)
 
     -- go_ty_args: accumulate type arguments so we can
     -- instantiate all at once with piResultTys
-    go_ty_args op_ty rev_tys (Type ty : args)
-       = go_ty_args op_ty (ty:rev_tys) args
-    go_ty_args op_ty rev_tys (Coercion co : args)
-       = go_ty_args op_ty (mkCoercionTy co : rev_tys) args
-    go_ty_args op_ty rev_tys args
-       = go (piResultTys op_ty (reverse rev_tys)) args
+    go_ty_args ty rev_tys (Type t : rest)
+       = go_ty_args ty (t : rev_tys) rest
+    go_ty_args ty rev_tys (Coercion co : rest)
+       = go_ty_args ty (mkCoercionTy co : rev_tys) rest
+    go_ty_args ty rev_tys rest
+       = go_val emptyVarEnv [] (piResultTys ty (reverse rev_tys)) rest
 
     panic_msg as = vcat [ text "Type:" <+> ppr op_ty
                         , text "Args:" <+> ppr args
+                        , text "Args':" <+> ppr as ]
+
+-- | Total version of 'applyTypeToArgs' that returns 'Nothing' when an argument
+-- does not satisfy a 'DepFunTy', 'DepDictTy', 'ForAllTy', or 'FunTy' arrow.
+applyTypeToArgs_maybe :: Type -> [CoreExpr] -> Maybe Type
+applyTypeToArgs_maybe op_ty args
+  = go_val emptyVarEnv [] op_ty args
+  where
+    flush id_env rev_args ty
+      | isEmptyVarEnv id_env || not (hasRuntimeIdTy ty) = ty
+      | otherwise
+      = let in_scope = mkInScopeSet (tyCoVarsOfType ty `unionVarSet` exprsFreeVars rev_args)
+        in substTy (Subst in_scope id_env emptyVarEnv emptyVarEnv) ty
+
+    go_val id_env rev_args ty [] = Just (flush id_env rev_args ty)
+    go_val id_env rev_args ty (Type t : rest)
+      = go_ty_args (flush id_env rev_args ty) [t] rest
+    go_val id_env rev_args ty (Coercion co : rest)
+      = go_ty_args (flush id_env rev_args ty) [mkCoercionTy co] rest
+    go_val id_env rev_args ty (arg : rest)
+      | DepDictTy b res_ty <- coreFullView ty
+      = let b_ty = flush id_env rev_args (varType b)
+        in case arg of
+             Var dict
+               | isNativeClassDictionaryId b
+               , isNativeClassDictionaryId dict
+               , b_ty `eqType` varType dict
+               -> go_val (extendVarEnv id_env b arg) (arg : rev_args) res_ty rest
+             _ -> Nothing
+    go_val id_env rev_args ty (arg : rest)
+      | DepFunTy _ b res_ty <- coreFullView ty
+      = let b' | isEmptyVarEnv id_env || not (hasRuntimeIdTy (varType b)) = b
+               | otherwise = setVarType b (flush id_env rev_args (varType b))
+        in if isNativeOpaqueValueId b' && retainedAppArgMatches b' arg
+             then go_val (extendVarEnv id_env b arg) (arg : rev_args) res_ty rest
+             else if isVacuousRetainedBinder b res_ty
+               then go_val (delVarEnv id_env b) rev_args res_ty rest
+               else Nothing
+    go_val id_env rev_args ty (_ : rest)
+      | Just (_, _, _, _, res_ty) <- splitFunTy_maybe ty
+      = go_val id_env rev_args res_ty rest
+    go_val _ _ _ _ = Nothing
+
+    go_ty_args ty rev_tys (Type t : rest)
+      = go_ty_args ty (t : rev_tys) rest
+    go_ty_args ty rev_tys (Coercion co : rest)
+      = go_ty_args ty (mkCoercionTy co : rev_tys) rest
+    go_ty_args ty rev_tys rest
+      = do { ty' <- foldM pi_res_maybe ty (reverse rev_tys)
+           ; go_val emptyVarEnv [] ty' rest }
+
+    pi_res_maybe ty arg = case coreFullView ty of
+      FunTy { ft_res = res } -> Just res
+      ForAllTy _ (Bndr tv _) res ->
+        let in_scope = mkInScopeSet (tyCoVarsOfType arg `unionVarSet` tyCoVarsOfType ty)
+        in Just (substTy (extendTCvSubst (mkEmptySubst in_scope) tv arg) res)
+      _ -> Nothing
+
+-- | Compute the substituted hole type before each argument in an application
+-- spine in one left-to-right pass over the head type.
+-- See Note [Single-pass application spine hole types].
+applyTypeToArgHoles :: HasDebugCallStack => Subst -> Type -> [CoreExpr] -> [Type]
+applyTypeToArgHoles env_subst hd_ty args0
+  = go_val emptyVarEnv (mkInScopeSet (tyCoVarsOfType hd_ty)) hd_ty args0
+  where
+    env_empty = isEmptySubst env_subst
+
+    subst_in id_env in_scope ty
+      | isEmptyVarEnv id_env || not (hasRuntimeIdTy ty) = ty
+      | otherwise = substTy (Subst in_scope id_env emptyVarEnv emptyVarEnv) ty
+
+    subst_out_raw ty
+      | env_empty = ty
+      | otherwise = substTy env_subst ty
+
+    subst_out id_env in_scope ty = subst_out_raw (subst_in id_env in_scope ty)
+
+    step_in_bndr id_env in_scope b
+      | isEmptyVarEnv id_env = (emptySubst, b)
+      | otherwise            = substNativeIndexBndr (Subst in_scope id_env emptyVarEnv emptyVarEnv) b
+
+    step_out_bndr b_in
+      | env_empty = (env_subst, b_in)
+      | otherwise = substNativeIndexBndr env_subst b_in
+
+    subst_under in_subst1 env_subst1 res_ty =
+      let res_in = if isEmptySubst in_subst1 then res_ty else substTy in_subst1 res_ty
+      in if env_empty then res_in else substTy env_subst1 res_in
+
+    go_val _ _ _ [] = []
+    go_val id_env in_scope ty args@(Type {} : _)
+      = go_ty_args (subst_in id_env in_scope ty) [] args
+    go_val id_env in_scope ty args@(Coercion {} : _)
+      = go_ty_args (subst_in id_env in_scope ty) [] args
+    go_val id_env in_scope ty (arg : rest)
+      | DepDictTy b res_ty <- coreFullView ty
+      = let !(in_subst1, b_in)   = step_in_bndr id_env in_scope b
+            !(env_subst1, b_out) = step_out_bndr b_in
+            res_out = subst_under in_subst1 env_subst1 res_ty
+            hole_ty = DepDictTy b_out res_out
+        in case arg of
+             Var dict
+               | isNativeClassDictionaryId b_in
+               , isNativeClassDictionaryId dict
+               , varType b_in `eqType` varType dict
+               -> let in_scope' = extendInScopeSet in_scope b `extendInScopeSetSet` exprFreeVars arg
+                  in hole_ty : go_val (extendVarEnv id_env b arg) in_scope' res_ty rest
+             _ -> panic "applyTypeToArgHoles: invalid dependent dictionary argument"
+    go_val id_env in_scope ty (arg : rest)
+      | DepFunTy vis b res_ty <- coreFullView ty
+      = let !(in_subst1, b_in)   = step_in_bndr id_env in_scope b
+            !(env_subst1, b_out) = step_out_bndr b_in
+            res_out = subst_under in_subst1 env_subst1 res_ty
+            hole_ty = DepFunTy vis b_out res_out
+        in if isNativeOpaqueValueId b_in && retainedAppArgMatches b_in arg
+             then let in_scope' = extendInScopeSet in_scope b `extendInScopeSetSet` exprFreeVars arg
+                  in hole_ty : go_val (extendVarEnv id_env b arg) in_scope' res_ty rest
+             else if isVacuousRetainedBinder b res_ty
+               then hole_ty : go_val (delVarEnv id_env b) (extendInScopeSet in_scope b) res_ty rest
+               else pprPanic "applyTypeToArgHoles" (panic_msg (arg : rest))
+    go_val id_env in_scope ty (_ : rest)
+      | Just (af, ma, mult, arg_ty, res_ty) <- splitFunTy_maybe ty
+      = let hole_ty = FunTy { ft_af   = af
+                            , ft_ma   = subst_out id_env in_scope ma
+                            , ft_mult = subst_out id_env in_scope mult
+                            , ft_arg  = subst_out id_env in_scope arg_ty
+                            , ft_res  = subst_out id_env in_scope res_ty }
+        in hole_ty : go_val id_env in_scope res_ty rest
+    go_val _ _ _ rest = pprPanic "applyTypeToArgHoles" (panic_msg rest)
+
+    go_ty_args _ _ [] = []
+    go_ty_args base_ty rev_tys (Type t : rest)
+      = let hole_ty = subst_out_raw (if null rev_tys then base_ty else piResultTys base_ty (reverse rev_tys))
+        in hole_ty : go_ty_args base_ty (t : rev_tys) rest
+    go_ty_args base_ty rev_tys (Coercion co : rest)
+      = let hole_ty = subst_out_raw (if null rev_tys then base_ty else piResultTys base_ty (reverse rev_tys))
+        in hole_ty : go_ty_args base_ty (mkCoercionTy co : rev_tys) rest
+    go_ty_args base_ty rev_tys rest
+      = let ty' = piResultTys base_ty (reverse rev_tys)
+        in go_val emptyVarEnv (mkInScopeSet (tyCoVarsOfType ty')) ty' rest
+
+    panic_msg as = vcat [ text "Type:" <+> ppr hd_ty
+                        , text "Args:" <+> ppr args0
                         , text "Args':" <+> ppr as ]
 
 mkCastMCo :: CoreExpr -> MCoercionR -> CoreExpr
@@ -260,9 +499,9 @@ mkCastMCo e (MCo co) = mkCast e co
   -- We are careful to use (MCo co) only when co is not reflexive
   -- Hence (Cast e co) rather than (mkCast e co)
 
-mkPiMCo :: Var -> MCoercionR -> MCoercionR
-mkPiMCo _  MRefl   = MRefl
-mkPiMCo v (MCo co) = MCo (mkPiCo Representational v co)
+mkPiMCo :: Matchability -> Var -> MCoercionR -> MCoercionR
+mkPiMCo _ _ MRefl = MRefl
+mkPiMCo ma v (MCo co) = MCo (mkPiCo Representational ma v co)
 
 
 {- *********************************************************************
@@ -270,6 +509,26 @@ mkPiMCo v (MCo co) = MCo (mkPiCo Representational v co)
              Casts
 *                                                                      *
 ********************************************************************* -}
+
+-- | Whether an opaque retained application needs no index substitution.
+-- See Note [Vacuous retained applications].
+isVacuousRetainedBinder :: Id -> Type -> Bool
+isVacuousRetainedBinder binder body =
+    isNativeOpaqueValueId binder && not (binder `elemVarSet` tyCoVarsOfType body)
+
+{- Note [Vacuous retained applications]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An invisible retained binder takes a runtime argument even when its value
+does not occur in the result type. For example, the elaboration of
+`foreach (a :: Type). a -> a` takes a witness of type `TypeRep a`.
+The value of the witness is absent from the result `a -> a`.
+
+When the result does not mention the value, application needs no
+conversion of the argument to a type index. The argument can be any
+expression of the domain type. Core Lint checks the expression, its
+domain and its usage before returning the result type. A dependent
+result still requires a checked index for substitution.
+-}
 
 -- | Wrap the given expression in the coercion safely, dropping
 -- identity coercions and coalescing nested coercions
@@ -665,11 +924,49 @@ mkTickNoHNF t e
 
 -- push a tick into the arguments of a HNF (call or constructor app)
 tickHNFArgs :: CoreTickish -> CoreExpr -> CoreExpr
-tickHNFArgs t e = push t e
+tickHNFArgs t e
+  | (fun, args) <- collectArgs e
+  , may_have_dep_binder (exprType fun)
+  = go_spine (exprType fun) fun args
+  | otherwise = push t e
  where
   push t (App f (Type u)) = App (push t f) (Type u)
   push t (App f arg) = App (push t f) (mkTick t arg)
   push _t e = e
+
+  may_have_dep_binder ty = case coreFullView ty of
+    DepDictTy{}         -> True
+    DepFunTy{}          -> True
+    ForAllTy _ _ body   -> may_have_dep_binder body
+    FunTy{ft_res = res} -> may_have_dep_binder res
+    TyConApp tc _       -> isTypeFamilyTyCon tc
+    LitTy{}             -> False
+    CoercionTy{}        -> False
+    _                   -> True
+
+  go_spine _ acc [] = acc
+  go_spine ty acc (arg : rest) = case arg of
+    Type{}     -> next (App acc arg) arg
+    Coercion{} -> next (App acc arg) arg
+    _ -> case coreFullView ty of
+      -- DepDictTy requires a bare dictionary Var; never wrap it in a Tick.
+      DepDictTy{} -> next (App acc arg) arg
+      DepFunTy _ b body
+        | isVacuousRetainedBinder b body || isTransparentNativeTick t ->
+            let arg' = mkTick t arg
+            in next (App acc arg') arg'
+        | otherwise ->
+            next (App acc arg) arg
+      FunTy{ft_res = res} -> case rest of
+        [] -> App acc (mkTick t arg)
+        _  -> go_spine res (App acc (mkTick t arg)) rest
+      _ ->
+        let arg' = mkTick t arg
+        in next (App acc arg') arg'
+    where
+      next acc' arg' = case rest of
+        [] -> acc'
+        _  -> go_spine (applyTypeToArgs ty [arg']) acc' rest
 
 -- | Strip ticks satisfying a predicate from top of an expression
 stripTicksTop :: (CoreTickish -> Bool) -> Expr b -> ([CoreTickish], Expr b)
@@ -700,6 +997,8 @@ stripTicksE p expr = go expr
         go (Let b e)        = Let (go_bs b) (go e)
         go (Case e b t as)  = Case (go e) b t (map go_a as)
         go (Cast e c)       = Cast (go e) c
+        go (Pack s w e)     = Pack s w (go e)
+        go (Unpack w p pkg body) = Unpack w p (go pkg) (go body)
         go (Tick t e)
           | p t             = go e
           | otherwise       = Tick t (go e)
@@ -716,6 +1015,8 @@ stripTicksT p expr = fromOL $ go expr
         go (Let b e)        = go_bs b `appOL` go e
         go (Case e _ _ as)  = go e `appOL` concatOL (map go_a as)
         go (Cast e _)       = go e
+        go (Pack _ _ e)     = go e
+        go (Unpack _ _ pkg body) = go pkg `appOL` go body
         go (Tick t e)
           | p t             = t `consOL` go e
           | otherwise       = go e
@@ -972,7 +1273,9 @@ mergeCaseAlts scrut outer_bndr (Alt DEFAULT _ deflt_rhs : outer_alts)
                 -- inner_bndr is never dead!  It's the scrutinee!
                 -- The let is OK even for unboxed binders
                 -- See Note [Merge Nested Cases] wrinkle (MC2)
-             do_one (Alt con bndrs rhs)
+             do_one alt@(Alt con bndrs rhs)
+               -- See Note [Case merge and native index proofs].
+               | isNativeIndexAlt alt || isNativeIndexAliasAlt alt = Nothing
                | any (== outer_bndr) bndrs = Nothing
                | otherwise                 = Just (Alt con bndrs (wrap_let rhs))
        = do { alts' <- mapM do_one inner_alts
@@ -1147,6 +1450,15 @@ refineDefaultAlt us mult tycon tys imposs_deflt_cons all_alts
 
   | otherwise      -- The common case
   = (False, all_alts)
+
+{- Note [Case merge and native index proofs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A native index proof in an inner case alternative names the inner
+scrutinee. Case merging moves the alternative to the outer scrutinee.
+The let that binds the old case binder scopes over the RHS only. It
+cannot update the type of the proof binder. Keep the two cases when
+any moved alternative carries native index evidence.
+-}
 
 {- Note [Merge Nested Cases]
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1923,6 +2235,8 @@ exprIsCheapX ok_app expandable e
     ok e = go 0 e
 
     -- n is the number of value arguments
+    go n (Pack _ _ payload)           = go n payload
+    go _ Unpack{}                     = False
     go n (Var v)                      = ok_app v n
     go _ (Lit {})                     = True
     go _ (Type {})                    = True
@@ -2010,7 +2324,7 @@ isExpandableApp fn n_val_args
        | n_val_args == 0
        = True
 
-       | Just (bndr, ty) <- splitPiTy_maybe ty
+       | Just (_, bndr, ty) <- splitPiTy_maybe ty
        = case bndr of
            Named {}  -> all_pred_args n_val_args ty
            Anon _ af -> isInvisibleFunArg af && all_pred_args (n_val_args-1) ty
@@ -2228,6 +2542,9 @@ expr_ok _ _ (Coercion _) = True
 
 expr_ok fun_ok primop_ok (Var v)    = app_ok fun_ok primop_ok v []
 expr_ok fun_ok primop_ok (Cast e _) = expr_ok fun_ok primop_ok e
+expr_ok fun_ok primop_ok (Pack _ _ e) = expr_ok fun_ok primop_ok e
+expr_ok fun_ok primop_ok (Unpack _ _ pkg body) =
+  expr_ok fun_ok primop_ok pkg && expr_ok fun_ok primop_ok body
 expr_ok fun_ok primop_ok (Lam b e)
                  | isTyVar b = expr_ok fun_ok primop_ok  e
                  | otherwise = True
@@ -2279,7 +2596,7 @@ app_ok fun_ok primop_ok fun val_args
 
   | otherwise
   = case idDetails fun of
-      DFunId terminating -> terminating
+      DFunId terminating _ -> terminating
          -- DFuns terminate, unless the dict is implemented
          -- by a no-op in which case they may not
          -- See (UCM3) in Note [Unary class magic] in GHC.Core.TyCon
@@ -2315,6 +2632,10 @@ app_ok fun_ok primop_ok fun val_args
               -- Assumes that the primop does not evaluate its
               -- definitely-lifted arguments
 
+      _ | fun `hasKey` proofTokenIdKey -> True
+          -- It only mentions its argument.
+          -- See Note [Proofs without a size] in GHC.Builtin.WiredIn.Ids
+
       _other  -- Unlifted and terminating types;
               -- Also c.f. the Var case of exprIsHNF
          |  isTerminatingType fun_ty  -- See Note [exprOkForSpeculation and type classes]
@@ -2329,6 +2650,10 @@ app_ok fun_ok primop_ok fun val_args
          -- Functions that terminate fast without raising exceptions etc
          -- See (U12) of Note [Implementing unsafeCoerce]
          | fun `hasKey` unsafeEqualityProofIdKey -> True
+
+         -- Pure zero-bit size evidence combinators always terminate without
+         -- allocating or throwing exceptions.
+         | isSizeEvidenceIdKey (getUnique fun) -> args_ok
 
          | otherwise -> False
              -- NB: even in the nullary case, do /not/ check
@@ -2414,6 +2739,9 @@ cantEtaReduceFun fun
     || isJust (idCbvMarks_maybe fun) -- (W)
        -- Don't undersaturate StrictWorkerIds.
        -- See Note [CBV Function Ids: overview] in GHC.Types.Id.Info.
+
+    || isSizeLoweredPrimIdKey (getUnique fun)
+       -- Don't undersaturate coerceSize#, delay#, or force#, which are lowered in CoreToStg.
 
 {- Note [exprOkForSpeculation]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2605,6 +2933,11 @@ it doesn't have the trickiness of the let-can-float invariant to worry about.
 ************************************************************************
 -}
 
+-- | Did float-out move the definition of this variable, and is it a thunk? A constructor counts too, because
+-- it can have a thunk in a field. See Note [Moved bindings run in their turn] in GHC.Core.Opt.SetLevels.
+isMovedThunk :: Var -> Bool
+isMovedThunk v = isId v && movedInfo (idInfo v) && idArity v == 0
+
 -- Note [exprIsHNF]             See also Note [exprIsCheap and exprIsHNF]
 -- ~~~~~~~~~~~~~~~~
 -- | exprIsHNF returns true for expressions that are certainly /already/
@@ -2700,6 +3033,8 @@ exprIsHNFlike is_con is_con_unf rubbish_lit_result e
                                    && is_hnf_like e
                                       -- See Note [exprIsHNF Tick]
     is_hnf_like (Cast e _)       = is_hnf_like e
+    is_hnf_like (Pack _ _ e)     = is_hnf_like e
+    is_hnf_like (Unpack _ _ _ e) = is_hnf_like e
     is_hnf_like (App e a)
       | isValArg a               = app_is_value e [a]
       | otherwise                = is_hnf_like e
@@ -2711,9 +3046,10 @@ exprIsHNFlike is_con is_con_unf rubbish_lit_result e
 
     -- Collect arguments through Casts and Ticks and call id_app_is_value
     app_is_value :: CoreExpr -> [CoreArg] -> Bool
-    app_is_value (Var f)    as = id_app_is_value f as
-    app_is_value (Tick _ f) as = app_is_value f as
-    app_is_value (Cast f _) as = app_is_value f as
+    app_is_value (Var f)      as = id_app_is_value f as
+    app_is_value (Tick _ f)   as = app_is_value f as
+    app_is_value (Cast f _)   as = app_is_value f as
+    app_is_value (Pack _ _ f) as = app_is_value f as
     app_is_value (App f a)  as | isValArg a = app_is_value f (a:as)
                                | otherwise  = app_is_value f as
     app_is_value _          _  = False
@@ -2882,17 +3218,20 @@ These InstPat functions go here to avoid circularity between DataCon and Id
 
 dataConRepInstPat   ::                 [Unique] -> Mult -> DataCon -> [Type] -> ([TyCoVar], [Id])
 dataConRepFSInstPat :: [FastString] -> [Unique] -> Mult -> DataCon -> [Type] -> ([TyCoVar], [Id])
+dataConOrigInstPat  ::                 [Unique] -> Mult -> DataCon -> [Type] -> ([TyCoVar], [Id])
 
-dataConRepInstPat   = dataConInstPat (repeat ((fsLit "ipv")))
-dataConRepFSInstPat = dataConInstPat
+dataConRepInstPat   = dataConInstPat False (repeat ((fsLit "ipv")))
+dataConRepFSInstPat = dataConInstPat False
+dataConOrigInstPat  = dataConInstPat True  (repeat ((fsLit "ipv")))
 
-dataConInstPat :: [FastString]          -- A long enough list of FSs to use for names
+dataConInstPat :: Bool                  -- True <=> use source field types and telescope (for PMC)
+               -> [FastString]          -- A long enough list of FSs to use for names
                -> [Unique]              -- An equally long list of uniques, at least one for each binder
                -> Mult                  -- The multiplicity annotation of the case expression: scales the multiplicity of variables
                -> DataCon
                -> [Type]                -- Types to instantiate the universally quantified tyvars
                -> ([TyCoVar], [Id])     -- Return instantiated variables
--- dataConInstPat arg_fun fss us mult con inst_tys returns a tuple
+-- dataConInstPat use_orig fss us mult con inst_tys returns a tuple
 -- (ex_tvs, arg_ids),
 --
 --   ex_tvs are intended to be used as binders for existential type args
@@ -2900,7 +3239,8 @@ dataConInstPat :: [FastString]          -- A long enough list of FSs to use for 
 --   arg_ids are intended to be used as binders for value arguments,
 --     and their types have been instantiated with inst_tys and ex_tys
 --     The arg_ids include both evidence and
---     programmer-specified arguments (both after rep-ing)
+--     programmer-specified arguments (after rep-ing when use_orig is False,
+--     or source fields when use_orig is True)
 --
 -- Example.
 --  The following constructor T1
@@ -2913,20 +3253,36 @@ dataConInstPat :: [FastString]          -- A long enough list of FSs to use for 
 --   forall a. forall a1. forall b. (a ~ (a1,b)) =>
 --     Int -> b -> T a
 --
---  dataConInstPat fss us T1 (a1',b') will return
+--  dataConInstPat False fss us T1 (a1',b') will return
 --
 --  ([a1'', b''], [c :: (a1', b')~(a1'', b''), x :: Int, y :: b''])
 --
 --  where the double-primed variables are created with the FastStrings and
 --  Uniques given as fss and us
-dataConInstPat fss uniqs mult con inst_tys
+dataConInstPat use_orig fss uniqs mult con inst_tys
   = assert (univ_tvs `equalLength` inst_tys) $
     (ex_bndrs, arg_ids)
   where
     univ_tvs = dataConUnivTyVars con
     ex_tvs   = dataConExTyCoVars con
-    arg_tys  = dataConRepArgTys con
-    arg_strs = dataConRepStrictness con  -- 1-1 with arg_tys
+    (_, _, eq_spec, theta, orig_arg_tys, _) = dataConFullSig con
+    arg_tys
+      | use_orig
+      , dataConHasLateEvidence con
+      = let ev_tele = filter (not . isTyVar . ctb_var) (dataConTeleBndrs con)
+        in map unrestricted theta
+           ++ interleaveConTele ev_tele (unrestricted . varType . ctb_var) orig_arg_tys
+           ++ map unrestricted result_pred_types
+      | use_orig
+      = map unrestricted (eqSpecPreds eq_spec ++ theta) ++ orig_arg_tys
+      | otherwise = dataConRepArgTys con
+    result_proofs = dataConRetainedResultProofs con
+    result_pred_types
+      | null result_proofs = eqSpecPreds eq_spec
+      | otherwise = map varType result_proofs
+    arg_strs
+      | use_orig  = repeat NotMarkedStrict
+      | otherwise = drop (count isCoVar ex_tvs) (dataConRepStrictness con)
     n_ex = length ex_tvs
 
       -- split the Uniques and FastStrings
@@ -2952,11 +3308,73 @@ dataConInstPat fss uniqs mult con inst_tys
         kind   = Type.substTyUnchecked subst (varType tv)
 
       -- Make value vars, instantiating types
-    arg_ids = zipWith4 mk_id_var id_uniqs id_fss arg_tys arg_strs
-    mk_id_var uniq fs (Scaled m ty) str
+    arg_ids
+      | null retained_binders
+      = zipWith4 (mk_id_var full_subst) id_uniqs id_fss arg_tys arg_strs
+      | otherwise
+      = snd $ mapAccumL mk_retained_slot full_subst $
+          zip3 retained_binders id_uniqs id_fss `align` zip arg_tys arg_strs
+    -- Each slot is a type binder of the telescope or a constructor argument.
+    field_binders
+      | use_orig  = dataConRepArgBinders con
+      | otherwise = dataConRepFieldBinders con
+    tele_bndrs
+      | use_orig  = dataConTeleBndrs con
+      | otherwise = dataConRepTeleBndrs con
+    retained_binders = case field_binders of
+      [] -> []
+      binders -> [Right Nothing | _ <- dataConOtherTheta con]
+                 ++ interleaveConTele tele_bndrs tele_slot (map Right binders)
+                 ++ (if null result_proofs
+                     then [Right Nothing | _ <- eq_spec]
+                     else map (Right . Just) result_proofs)
+      -- See Note [Retained constructor result equality],
+      -- Note [Constructor telescope after the fields], and
+      -- Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+    tele_slot (ConTeleBndr _ v _) | isTyVar v = Left v
+                                | otherwise = Right Nothing
+    -- A type slot takes no argument type.
+    align ((Left tv, uniq, fs) : slots) args = (Left (tv, uniq, fs)) : align slots args
+    align ((Right mb, uniq, fs) : slots) ((ty, str) : args) = Right (mb, (uniq, fs, ty, str)) : align slots args
+    align _ _ = []
+    mk_retained_slot subst (Left (tv, uniq, fs)) = mk_ex_var subst (tv, fs, uniq)
+    mk_retained_slot subst (Right field) = mk_retained_field subst field
+
+    mk_id_var subst uniq fs (Scaled m ty) str
       = setCaseBndrEvald str $  -- See Note [Mark evaluated arguments]
         mkUserLocalOrCoVar (mkVarOccFS fs) uniq
-                           (mult `mkMultMul` m) (Type.substTy full_subst ty) noSrcSpan
+                           (mult `mkMultMul` m) (Type.substTy subst ty) noSrcSpan
+
+    -- See Note [Instantiating retained constructor fields].
+    mk_retained_field subst (mb, (uniq, fs, ty, str))
+      = (subst', field)
+      where
+        field = mk_id_var subst uniq fs ty str
+        Subst in_scope ids tvs cvs = subst
+        subst'
+          | Just old <- mb, isCoVar old = Type.extendTCvSubstWithClone subst old field
+          | otherwise = Subst (extendInScopeSet in_scope field) ids' tvs cvs
+        ids' = case mb of
+                 Nothing  -> ids
+                 Just old -> extendVarEnv ids old (Var field)
+
+{- Note [Instantiating retained constructor fields]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained constructor field binds a runtime Id over the types of later fields.
+Freshen fields from left to right. After each retained field, substitute its
+actual pattern Id for the template Id in the remaining field types. Extend the
+in-scope set too, so substitution avoids capture under nested retained binders.
+A named result proof can occur in the types of later proofs. Clone it in
+the coercion substitution, in the same pass that clones the other binders.
+Do not put runtime fields or these proofs among the leading existentials.
+
+Keep the ordinary constructor path unchanged. A retained constructor can
+unpack ordinary fields; use 'dataConRepFieldBinders' and
+'dataConRepTeleBndrs' for worker patterns, and 'dataConOrigInstPat' for
+source patterns. The dictionary prefix has no retained binders.
+See Note [Retained constructor field telescopes] and
+Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+-}
 
 {-
 Note [Mark evaluated arguments]
@@ -2979,6 +3397,29 @@ c.f. add_evals in GHC.Core.Opt.Simplify.simplAlt
 *                                                                      *
 ************************************************************************
 -}
+
+-- | Return 'True' as soon as the accumulated node weight of 'expr0' exceeds
+-- @limit@. Short-circuits once @limit@ is exceeded.
+exprWeightExceeds :: Int -> (CoreExpr -> Int) -> CoreExpr -> Bool
+exprWeightExceeds limit weight expr0 = go 0 expr0 > limit
+  where
+    go !acc _ | acc > limit = acc
+    go !acc e =
+      let !acc' = acc + weight e
+      in if acc' > limit then acc' else case e of
+           Var _                   -> acc'
+           Lit _                   -> acc'
+           Type _                  -> acc'
+           Coercion _              -> acc'
+           App f a                 -> go (go acc' f) a
+           Lam _ body              -> go acc' body
+           Cast body _             -> go acc' body
+           Tick _ body             -> go acc' body
+           Pack _ _ payload        -> go acc' payload
+           Unpack _ _ sc bd        -> go (go acc' sc) bd
+           Let (NonRec _ rhs) body -> go (go acc' rhs) body
+           Let (Rec pairs) body    -> go (foldl' (\a (_, rhs) -> go a rhs) acc' pairs) body
+           Case sc _ _ alts        -> foldl' (\a (Alt _ _ rhs) -> go a rhs) (go acc' sc) alts
 
 -- | A cheap equality test which bales out fast!
 --      If it returns @True@ the arguments are definitely equal,

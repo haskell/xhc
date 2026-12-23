@@ -7,7 +7,7 @@
 -}
 
 module GHC.Tc.Gen.Bind
-   ( tcLocalBinds
+   ( tcLocalBinds, tcNonRecLets, tcNonRecLetAtType
    , tcTopBinds
    , tcValBinds
    , tcHsBootSigs
@@ -32,16 +32,22 @@ import GHC.Rename.Bind ( rejectBootDecls )
 
 import GHC.Tc.Errors.Types
 import GHC.Tc.Gen.Sig
+import GHC.Tc.Gen.SourceTable ( certifyLocalSourceTable, lookupLocalSourceCaptures )
 import GHC.Tc.Utils.Concrete ( hasFixedRuntimeRep_syntactic )
 import GHC.Tc.Utils.Monad
+import GHC.Tc.Types.LclEnv ( TcLclCtxt(tcl_funext_host, tcl_poly_sig_ids), getLclEnvDotLetRhss )
 import GHC.Tc.Types.Origin
 import GHC.Tc.Types.ErrCtxt( ReportRedundantConstraints(..) )
 import GHC.Tc.Utils.Env
 import GHC.Tc.Utils.Unify
+import GHC.Tc.Reuse.Group (checkAlone, reuseDefinition, visibleState)
+import GHC.Tc.Reuse.State (CheckedDefinition(..), StoredDefinition(..), addCheckedDefinition, addGroupEvidence, addTopIds, isReusableSource, takeGroupEvidence, topIdsClosed)
 import GHC.Tc.Solver
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Types.Constraint
 import GHC.Core.Predicate
+import GHC.Core ( Expr(Type) )
+import GHC.Core.Dependent ( hasNativeDependentExpr )
 import GHC.Core.UsageEnv ( bottomUE )
 import GHC.Tc.Gen.HsType
 import GHC.Tc.Gen.Pat
@@ -52,24 +58,29 @@ import GHC.Tc.Validity (checkValidType, checkEscapingKind)
 import GHC.Tc.Zonk.TcType
 import GHC.Core.Reduction ( Reduction(..) )
 import GHC.Core.Multiplicity
-import GHC.Core.FamInstEnv( normaliseType )
+import GHC.Core.FamInstEnv( normaliseTypeWithFuel )
 import GHC.Core.Class   ( Class )
-import GHC.Core.Coercion( mkSymCo )
-import GHC.Core.Type (mkStrLitTy, mkCastTy)
+import GHC.Core.Coercion( hasCoercionHole, mkSymCo )
+import GHC.Core.Type (anyFreeVarsOfType, mkStrLitTy, mkCastTy, coreFullView, isFamFreeTy)
+import GHC.Core.TyCon ( tyConName )
+import GHC.Core.TyCo.Rep (Type(DepFunTy, ExistsTy, TyConApp))
 import GHC.Core.TyCo.Ppr( pprTyVars )
 import GHC.Core.TyCo.Tidy( tidyOpenTypeX )
 
-import GHC.Builtin.WiredIn.Types ( mkConstraintTupleTy )
+import GHC.Builtin.WiredIn.Types ( mkConstraintTupleTy, unmatchableDataConTy )
 import GHC.Builtin.WiredIn.Prim
 import GHC.Unit.Module
 
 import GHC.Types.Id
+import GHC.Types.Id.Info ( IdDetails(SourceTableId, CheckedClosureSourceTableId) )
+import GHC.Types.TypeEnv ( extendTypeEnvWithIds )
 import GHC.Types.Var as Var
 import GHC.Types.Var.Set
 import GHC.Types.Var.Env( TyVarEnv, mkVarEnv, lookupVarEnv )
 import GHC.Types.Name
 import GHC.Types.Name.Set
 import GHC.Types.Name.Env
+import GHC.Types.Name.Reader ( unLocWithUserRdr )
 import GHC.Types.SourceFile
 import GHC.Types.SrcLoc
 
@@ -86,7 +97,10 @@ import GHC.Data.Graph.Directed
 import GHC.Data.Maybe
 
 import Control.Monad
+import Data.Data (Data, cast, gmapQ)
 import Data.Foldable (find, traverse_)
+import Data.List (partition)
+import Data.List.NonEmpty (NonEmpty((:|)))
 
 {-
 ************************************************************************
@@ -186,7 +200,10 @@ tcTopBinds :: [(RecFlag, LHsBinds GhcRn)] -> [LSig GhcRn]
 -- The TcLclEnv has an extended type envt for the new bindings
 tcTopBinds binds sigs
   = do  { -- Pattern synonym bindings populate the global environment
-          (binds', (tcg_env, tcl_env)) <- tcValBinds TopLevel binds sigs getEnvs
+          reuse <- tcg_reuse <$> getGblEnv
+        ; _ <- liftIO (takeGroupEvidence reuse)  -- of an attempt that failed
+        ; (binds', (tcg_env, tcl_env)) <- tcValBinds TopLevel binds sigs getEnvs
+        ; evidence <- liftIO (takeGroupEvidence reuse)
         ; specs <- tcImpPrags sigs   -- SPECIALISE prags for imported Ids
 
 
@@ -194,7 +211,7 @@ tcTopBinds binds sigs
                                       = specs ++ tcg_imp_specs tcg_env }
                            `addTypecheckedBinds` map snd binds' }
 
-        ; return (tcg_env', tcl_env) }
+        ; return (tcg_env' `addEvBinds` evidence, tcl_env) }
         -- The top level bindings are flattened into a giant
         -- implicitly-mutually-recursive LHsBinds
 
@@ -209,7 +226,7 @@ tcHsBootSigs binds sigs
     tc_boot_sig (TypeSig _ _ lnames hs_ty) = mapM f lnames
       where
         f (L _ name)
-          = do { sigma_ty <- tcHsSigWcType (FunSigCtxt name NoRRC) hs_ty
+          = do { sigma_ty <- tcHsSigWcType False (FunSigCtxt name NoRRC) hs_ty
                ; return (mkVanillaGlobal name sigma_ty) }
         -- Notice that we make GlobalIds, not LocalIds
     tc_boot_sig s = pprPanic "tcHsBootSigs/tc_boot_sig" (ppr s)
@@ -223,10 +240,12 @@ tcLocalBinds (EmptyLocalBinds x) thing_inside
   = do  { thing <- thing_inside
         ; return (EmptyLocalBinds x, thing) }
 
-tcLocalBinds (HsValBinds x (L lb (XValBindsLR (HsVBG grps sigs)))) thing_inside
-  = do  { (grps', thing) <- tcValBinds NotTopLevel grps sigs thing_inside
-        ; return (HsValBinds x (L lb (XValBindsLR (HsVBG grps' sigs))), thing) }
-tcLocalBinds (HsValBinds _ (L _ ValBinds {})) _ = panic "tcLocalBinds"
+tcLocalBinds (HsValBinds x (XValBindsLR (HsVBG grps sigs))) thing_inside
+  = do  { let (syn_sigs, val_sigs) = partition isLocalTySynLSig sigs
+        ; (grps', thing) <- tcWithLocalTySyns syn_sigs $
+                            tcLocalValBinds grps val_sigs thing_inside
+        ; return (HsValBinds x (XValBindsLR (HsVBG grps' val_sigs)), thing) }
+tcLocalBinds (HsValBinds _ (ValBinds {})) _ = panic "tcLocalBinds"
 
 tcLocalBinds (HsIPBinds x (IPBinds _ ip_binds)) thing_inside
   = do  { ipClass <- tcLookupKnownKeyClass ipClassKey
@@ -251,6 +270,82 @@ tcLocalBinds (HsIPBinds x (IPBinds _ ip_binds)) thing_inside
             ; ip_id <- newDict ipClass [p, ty]
             ; expr' <- tcCheckMonoExpr expr ty
             ; return (ip_id, IPBind ip_id l_name expr') }
+
+{- Note [Closed local functions in types]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A signature in a let or where group can call an earlier closed function.
+The renamer includes references from local signatures when it sorts the
+binding groups. For singleton function groups with ordinary signatures,
+check each binding with its signature before checking the remaining groups
+and the body. A signature can name functions from different groups.
+Pass only the current name to tcValBinds. This keeps the other functions
+out of scope until we check their groups. Like tcNativeLet in
+GHC.Tc.Gen.Expr, keep the original signature type and source location.
+
+Require a complete signature, no free type variables and no surrounding
+givens. The checked clauses use the same source-table compiler as a
+top-level binding. It checks size-change termination on recursive calls
+(or direct structural decrease for local large eliminations). The table
+is available only while checking the later bindings and the body. The
+local term Id still has its ordinary binding. Follow recursive calls at
+the head and under type constructors, applications, and arrows within
+the reduction depth limit. Keep a reduced result only if it does not
+mention the local table. No local table or axiom enters the interface.
+
+A monomorphic function (recursive or non-recursive) can also capture
+local logical indices. For example, choose True = x and choose False = y
+can refer to two pattern binders from the enclosing equation, and a
+recursive helper can capture an outer logical index k and pass it
+unchanged across recursive calls. Abstract the indices as leading
+parameters of the checked Core body and rewrite each recursive self-call
+to apply those leading parameters. Each captured index has a closed type,
+so no parameter can depend on another. Check that the Core body has no
+other free local variables. In particular, desugaring must not add a
+dependency on local evidence. The ordinary equation checker must validate
+the body and its termination for all inputs.
+
+Store the Names in parameter order in CheckedClosureSourceTableId. Its
+internal owner identifies a lexical table. At each call, look up the same
+binders in that order before checking the written operands. Do not recover
+the order from the types. Both x and y can have the same type. The term's
+binding retains its original body and demand.
+-}
+
+-- | Check local signatures that depend on earlier closed functions.
+tcLocalValBinds :: [(RecFlag, LHsBinds GhcRn)] -> [LSig GhcRn] -> TcM a
+                -> TcM ([(RecFlag, LHsBinds GhcTc)], a)
+tcLocalValBinds groups sigs inside = do
+  enabled <- xoptM LangExt.DependentTypes
+  strict <- xoptM LangExt.Strict
+  if enabled && not strict && not (null sigs) && all simple_sig sigs
+    then case traverse singleton_function groups of
+           Just binds
+             | let names = mkNameSet [n | (n, _, _) <- binds]
+             , any (mentionsLocalName names) sigs -> foldr check (([],) <$> inside) binds
+           _ -> regular
+    else regular
+  where
+    regular = tcValBinds NotTopLevel groups sigs inside
+
+    singleton_function (rec, [b@(L _ FunBind{fun_id = L _ n})]) = Just (n, rec, b)
+    singleton_function _ = Nothing
+
+    simple_sig (L _ (TypeSig _ [] (_:_) _)) = True
+    simple_sig _ = False
+
+    check (n, rec, b) rest = do
+      (checked, (bs, result)) <- tcValBinds NotTopLevel [(rec, [b])]
+        [ L loc (TypeSig ext [] [target] ty)
+        | L loc (TypeSig ext [] names ty) <- sigs
+        , target <- names, unLoc target == n ] rest
+      pure (checked ++ bs, result)
+
+    mentionsLocalName :: Data t => NameSet -> t -> Bool
+    mentionsLocalName bound node
+      | Just (L _ (HsTyVar _ _ name) :: LHsType GhcRn) <- cast node =
+          unLocWithUserRdr name `elemNameSet` bound
+      | Just (_ :: SrcSpan) <- cast node = False
+      | otherwise = or (gmapQ (mentionsLocalName bound) node)
 
 tcValBinds :: TopLevelFlag
            -> [(RecFlag, LHsBinds GhcRn)] -> [LSig GhcRn]
@@ -348,22 +443,114 @@ tc_nonrec_group  top_lvl sig_fn prag_fn [lbind] thing_inside
        ; return ((NonRecursive, aux_binds), thing) }
 
   | otherwise
-  =     -- A single non-recursive binding
-        -- We want to keep non-recursive things non-recursive
-        -- so that we desugar unlifted bindings correctly
-    do { type_env <- getLclTypeEnv
-       ; let closed = isClosedBndrGroup type_env [lbind]
-       ; (bind', ids) <- tcPolyBinds top_lvl sig_fn prag_fn
-                                      NonRecursive NonRecursive
-                                      closed
-                                      [lbind]
-
-       ; thing <- tcExtendLetEnv top_lvl sig_fn closed ids thing_inside
-
-       ; return ( (NonRecursive, bind'), thing ) }
+  = tcNonRecValBind top_lvl sig_fn prag_fn lbind $ \binds -> do
+      result <- thing_inside
+      return ((NonRecursive, binds), result)
 
 tc_nonrec_group _ _ _ binds _   -- Non-rec groups should always be a singleton
   = pprPanic "tc_nonrec_group" (ppr binds)
+
+-- | Check acyclic local value bindings with the ordinary signature environment.
+-- The continuation for each binding runs inside that binding's usage check.
+-- See Note [Signed and grouped local indices] in GHC.Tc.Gen.Expr.
+tcNonRecLets :: [LHsBind GhcRn] -> [LSig GhcRn]
+             -> (LHsBinds GhcTc -> TcM a -> TcM a) -> TcM a -> TcM a
+tcNonRecLets binds sigs inside body = do
+    (poly_ids, sig_fn) <- tcTySigs sigs
+    let check binding rest = tcNonRecValBind NotTopLevel sig_fn emptyNameEnv binding
+                                 (\checked -> inside checked rest)
+    tcExtendSigIds NotTopLevel poly_ids (foldr check body binds)
+
+-- | Check an acyclic local binding at an already checked type.
+tcNonRecLetAtType :: Name -> TcType -> LHsBind GhcRn -> TcM a
+                  -> TcM (LHsBinds GhcTc, a)
+tcNonRecLetAtType name ty binding body =
+  let ident = mkLocalId name ManyTy ty
+      sig = TcIdSig (TcCompleteSig (completeSigFromId (FunSigCtxt name NoRRC) ident))
+      sig_fn n | n == name = Just sig
+               | otherwise = Nothing
+  in tcExtendSigIds NotTopLevel [ident] $
+       tcNonRecValBind NotTopLevel sig_fn emptyNameEnv binding $ \checked ->
+         (checked,) <$> body
+
+tcNonRecValBind :: TopLevelFlag -> TcSigFun -> TcPragEnv -> LHsBind GhcRn
+                -> (LHsBinds GhcTc -> TcM a) -> TcM a
+tcNonRecValBind top_lvl sig_fn prag_fn lbind inside
+  = do { type_env <- getLclTypeEnv
+       ; let closed = isClosedBndrGroup type_env [lbind]
+       ; (binds, ids) <- tcPolyBinds top_lvl sig_fn prag_fn
+                                    NonRecursive NonRecursive closed [lbind]
+       ; dot_rhss <- extractDotLetRhss top_lvl sig_fn [lbind]
+       ; tcExtendLetEnv top_lvl sig_fn closed ids $
+         tcExtendDotLetRhss dot_rhss $
+           withLocalSourceTable top_lvl sig_fn lbind binds (inside binds) }
+
+-- | Make checked equations available in the function's lexical scope.
+withLocalSourceTable :: TopLevelFlag -> TcSigFun -> LHsBind GhcRn -> LHsBinds GhcTc -> TcM a -> TcM a
+withLocalSourceTable NotTopLevel sig_fn (L _ FunBind{fun_id = L _ name, fun_ext = fvs}) [checked] inside
+  | hasCompleteSig sig_fn name = do
+      enabled <- xoptM LangExt.DependentTypes
+      strict <- xoptM LangExt.Strict
+      given <- getLexicalGivens
+      partial <- getPartialSigPredicates
+      if enabled && not strict && null given && null partial
+        then case filter (\fv -> fv /= name && not (isExternalName fv)) (nameSetElemsStable fvs) of
+          []    -> certify []
+          names -> lookupLocalSourceCaptures names >>= maybe inside certify
+        else inside
+  where
+    certify captures = do
+      table <- certifyLocalSourceTable captures checked
+      case table of
+        Just (owner, fam) ->
+          let details = case captures of
+                [] -> SourceTableId name fam NominalSourceTable
+                _  -> CheckedClosureSourceTableId name fam (map idName captures)
+              v = setIdDetails owner details
+          in updGblEnv (\env -> env { tcg_type_env = extendTypeEnvWithIds (tcg_type_env env) [v] }) inside
+        Nothing -> inside
+withLocalSourceTable _ _ _ _ inside = inside
+
+-- | Extract unsigned local dot-projection bindings (@let i = b.inner@ or
+-- @let i = b.a.b@) so dependent @OverloadedRecordDot@ resolution can inspect
+-- the receiver when @i@'s type is still an unfilled metavariable.
+-- See Note [Let-bound receivers of a dependent projection] in GHC.Tc.Gen.App.
+extractDotLetRhss :: TopLevelFlag -> TcSigFun -> [LHsBind GhcRn]
+                  -> TcM [(Name, (Name, [FieldLabelString]))]
+extractDotLetRhss TopLevel _ _ = pure []
+extractDotLetRhss NotTopLevel sig_fn binds = do
+    dot_rhss <- getLclEnvDotLetRhss <$> getLclEnv
+    pure (mapMaybe (extract_one dot_rhss) binds)
+  where
+    extract_one dot_rhss (L _ bind) = do
+      (name, rhs) <- case bind of
+        FunBind { fun_id = L _ nm
+                , fun_matches = MG { mg_alts = L _
+                    [L _ Match { m_pats = L _ []
+                               , m_grhss = GRHSs _ (L _ (GRHS _ [] r) :| [])
+                                                 (L _ EmptyLocalBinds{}) }] } } ->
+          Just (nm, r)
+        PatBind { pat_lhs = L _ (VarPat _ (L _ nm))
+                , pat_rhs = GRHSs _ (L _ (GRHS _ [] r) :| [])
+                                  (L _ EmptyLocalBinds{}) } ->
+          Just (nm, r)
+        _ -> Nothing
+      guard (not (hasCompleteSig sig_fn name))
+      chain <- peel_dot_chain dot_rhss [] rhs
+      pure (name, chain)
+
+    peel_dot_chain dot_rhss acc e = case unLoc (stripParensLHsExpr e) of
+      XExpr (ExpandedThingRn (HSE (ExprCtxt (HsGetField _ recv (L _ dfo))) _)) ->
+        peel_dot_chain dot_rhss (unLoc (dfoLabel dfo) : acc) recv
+      HsApp _ fn recv
+        | XExpr (ExpandedThingRn (HSE (ExprCtxt (HsProjection _ (dfo :| []))) _)) <- unLoc (stripParensLHsExpr fn) ->
+          peel_dot_chain dot_rhss (unLoc (dfoLabel dfo) : acc) recv
+      HsVar _ lname ->
+        let base_nm = unLocWithUserRdr lname
+        in if not (null acc) || base_nm `elemNameEnv` dot_rhss
+             then Just (base_nm, acc)
+             else Nothing
+      _ -> Nothing
 
 ---------------------
 tc_rec_group :: forall thing.
@@ -400,11 +587,18 @@ tc_rec_group top_lvl sig_fn prag_fn binds thing_inside
     go :: ClosedTypeId -> [SCC (LHsBind GhcRn)] -> TcM (LHsBinds GhcTc, thing)
     go closed (scc:sccs)
             = do  { (binds1, ids1) <- tc_scc closed scc
+                  ; dot_rhss <- case scc of
+                      AcyclicSCC bind -> extractDotLetRhss top_lvl sig_fn [bind]
+                      CyclicSCC{}     -> pure []
                    -- recursive bindings must be unrestricted
                    -- (the ids added to the environment here are
                    --  the name of the recursive definitions)
+                  ; let with_table = case binds of
+                          [bind] -> withLocalSourceTable top_lvl sig_fn bind binds1
+                          _      -> id
                   ; (binds2, thing) <- tcExtendLetEnv top_lvl sig_fn closed ids1 $
-                                       go closed sccs
+                                       tcExtendDotLetRhss dot_rhss $
+                                       with_table (go closed sccs)
                   ; return (binds1 ++ binds2, thing) }
     go _ [] = do  { thing <- thing_inside; return ([], thing) }
 
@@ -478,11 +672,22 @@ tcPolyBinds top_lvl sig_fn prag_fn rec_group rec_tc closed bind_list
     ; let plan = decideGeneralisationPlan dflags top_lvl closed sig_fn bind_list
     ; traceTc "Generalisation plan" (ppr plan)
     ; result@(_, scaled_poly_ids) <- case plan of
-         NoGen              -> tcPolyNoGen rec_tc prag_fn sig_fn bind_list
+         NoGen              -> tcPolyNoGen top_lvl rec_tc prag_fn sig_fn bind_list
          InferGen           -> tcPolyInfer top_lvl rec_tc prag_fn sig_fn bind_list
-         CheckGen lbind sig -> tcPolyCheck prag_fn sig lbind
+         CheckGen lbind sig
+           | isTopLevel top_lvl -> reuseOrCheck prag_fn sig lbind
+           | otherwise          -> tcPolyCheck prag_fn sig lbind
 
     ; let poly_ids = map scaledThing scaled_poly_ids
+    ; when (isTopLevel top_lvl) $ do
+        reuse <- tcg_reuse <$> getGblEnv
+        -- 'mkExport' has zonked the inferred Ids. At top level NoGen
+        -- has no binders and CheckGen has a complete signature.
+        -- See Note [Reuse and inferred siblings] in GHC.Tc.Reuse.GroupHash.
+        let types_closed = case plan of
+              InferGen -> all (noFreeVarsOfType . idType) poly_ids
+              _        -> True
+        liftIO (addTopIds reuse types_closed poly_ids)
 
     ; mapM_ (\ poly_id ->
         hasFixedRuntimeRep_syntactic (FRRBinder $ idName poly_id) (idType poly_id))
@@ -499,6 +704,91 @@ tcPolyBinds top_lvl sig_fn prag_fn rec_group rec_tc closed bind_list
          -- The mbinds have been dependency analysed and
          -- may no longer be adjacent; so find the narrowest
          -- span that includes them all
+
+{- Note [Solving the constraints of a group with the group]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC solves the constraints of all top-level bindings together, at the end of the
+module. Then two functions can share a dictionary, and the result of one function
+depends on the other functions. To store the result of one function,
+-freuse-definitions needs constraints and evidence that belong to it alone. So with
+the flag, 'solveWithGroup' solves the constraints of a top-level function with a
+complete signature directly after its check:
+
+* The evidence goes to the top level of the module, as without the flag. It does not
+  go to the 'abs_ev_binds' of the function, because the certifier of source tables
+  refuses a function with evidence of its own. 'tcTopBinds' takes it from the state.
+* If GHC cannot solve all constraints of the function, or finds an error, it forgets
+  this check and checks the function as without the flag. At this time, an instance of
+  the module may not have its certified methods yet, so the solver can fail here and
+  not at the end of the module. So each message comes from the ordinary path, and the
+  module still reports all errors together.
+* GHC does this only for a function that it can reuse. See 'recordSource' in
+  GHC.Tc.Reuse.Group.
+* GHC does not do this if the type of a sibling is not closed, as with the
+  monomorphism restriction: a later binding can still refine that type.
+
+The cost is that two functions do not share a dictionary.
+-}
+
+-- | Take the result of a top-level function from the last compilation, or check the
+-- function. See Note [When GHC can reuse a definition] in GHC.Tc.Reuse.State and
+-- Note [Stand-in for a reused definition] in GHC.Hs.Expr.
+reuseOrCheck :: TcPragEnv -> TcCompleteSig -> LHsBind GhcRn -> TcM (LHsBinds GhcTc, [Scaled TcId])
+reuseOrCheck prag_fn sig bind = do
+    reuse  <- tcg_reuse <$> getGblEnv
+    closed <- maybe (pure False) (liftIO . topIdsClosed) reuse
+    stored <- case (reuse, unLoc bind) of
+      (Just state, FunBind { fun_id = L _ name })
+        | closed, name == idName (sig_bndr sig) -> reuseDefinition state (locA (getLoc bind)) name
+      _ -> pure Nothing
+    case stored of
+      Nothing | not closed -> tcPolyCheck prag_fn sig bind
+      Nothing  -> solveWithGroup bind (tcPolyCheck prag_fn sig bind)
+      Just def -> do
+        poly_id <- addInlinePrags (sig_bndr sig) (lookupPragEnv prag_fn (st_name def))
+        let rhs = XExpr (ReusedDefinitionTc poly_id (st_facts def))
+        pure ( [L (getLoc bind) (VarBind { var_ext = noExtField, var_id = poly_id, var_rhs = L (getLoc bind) rhs })]
+             , [Scaled ManyTy poly_id] )
+
+-- | Check a function with a complete signature. With -freuse-definitions, solve its
+-- constraints too. See Note [Solving the constraints of a group with the group].
+solveWithGroup :: LHsBind GhcRn -> TcM a -> TcM a
+solveWithGroup bind check = do
+    reuse <- tcg_reuse <$> getGblEnv
+    case reuse of
+      Nothing -> check
+      Just state -> do
+        type_env <- getLclTypeEnv
+        let closed name = case lookupNameEnv type_env name of
+              Just (ATcId { tct_id = sibling }) -> noFreeVarsOfType <$> liftZonkM (zonkTcType (idType sibling))
+              _                                 -> pure True
+        let names = collectHsBindBinders CollNoDictBinders (unLoc bind)
+        reusable   <- liftIO (allM (isReusableSource state) names)
+        all_closed <- allM closed (nameSetElemsStable (lHsBindFreeVars bind))
+        if not (reusable && all_closed) then check else do
+          visible <- forM names (visibleState state)
+          alone <- checkAlone state $ do
+            (result, wanted) <- captureConstraints check
+            (evidence, rest) <- simplifyGroup wanted
+            -- The rest keeps solved implications, for the warnings.
+            emitConstraints rest
+            warn_redundant <- woptM Opt_WarnRedundantConstraints
+            pure (isSolvedWC rest, (result, evidence, warn_redundant && has_dead_givens rest))
+          case alone of
+            Nothing -> check
+            Just ((result, evidence, pending_warning), uses, silent) -> do
+              liftIO $ do
+                addGroupEvidence state evidence
+                forM_ (zip names visible) $ \(name, seen) ->
+                  addCheckedDefinition state (CheckedDefinition name seen uses evidence (silent && not pending_warning))
+              pure result
+  where
+    -- 'reportImplic' in GHC.Tc.Errors reports redundant Givens only after
+    -- 'checkAlone' has counted the messages. A nested signature can have one too.
+    has_dead_givens = anyBag pending . wc_impl
+    pending ic = case ic_status ic of
+      IC_Solved { ics_dead = _ : _ } -> True
+      _ -> has_dead_givens (ic_wanted ic)
 
 --------------
 -- If typechecking the binds fails, then return with each
@@ -524,7 +814,7 @@ forall_a_a :: TcType
 -- kappa is a unification variable. But I don't think we need that
 -- complication here. I'm going to just use (forall (a::*). a).
 -- See #15276
-forall_a_a = mkSpecForAllTys [alphaTyVar] alphaTy
+forall_a_a = mkSpecForAllTys [(unmatchableDataConTy,alphaTyVar)] alphaTy
 
 {- *********************************************************************
 *                                                                      *
@@ -533,19 +823,31 @@ forall_a_a = mkSpecForAllTys [alphaTyVar] alphaTy
 ********************************************************************* -}
 
 tcPolyNoGen     -- No generalisation whatsoever
-  :: RecFlag       -- Whether it's recursive after breaking
+  :: TopLevelFlag
+  -> RecFlag       -- Whether it's recursive after breaking
                    -- dependencies based on type signatures
   -> TcPragEnv -> TcSigFun
   -> [LHsBind GhcRn]
   -> TcM (LHsBinds GhcTc, [Scaled TcId])
 
-tcPolyNoGen rec_tc prag_fn tc_sig_fn bind_list
+tcPolyNoGen top_lvl rec_tc prag_fn tc_sig_fn bind_list
   = do { (binds', mono_infos) <- tcMonoBinds rec_tc tc_sig_fn
                                              (LetGblBndr prag_fn)
                                              bind_list
+       ; checkInferredRetainedTypes local_value (pure False) mono_infos
        ; mono_ids' <- mapM tc_mono_info mono_infos
        ; return (binds', mono_ids') }
   where
+    -- See Note [Scoped inferred native values].
+    local_value ty
+      | NotTopLevel <- top_lvl, NonRecursive <- rec_tc, [L _ bind] <- bind_list
+      = case bind of
+          FunBind { fun_matches = MG { mg_alts = L _
+            [L _ (Match { m_pats = L _ [] })] } } -> True
+          PatBind{} | ExistsTy ImplicitExists _ _ <- coreFullView ty -> True
+          _ -> False
+      | otherwise = False
+
     tc_mono_info (MBI { mbi_poly_name = name, mbi_mono_id = mono_id, mbi_mono_mult = mult })
       = do { _specs <- tcSpecPrags mono_id (lookupPragEnv prag_fn name)
            ; return $ Scaled mult mono_id }
@@ -582,10 +884,23 @@ tcPolyCheck prag_fn
 
        ; mult <- newMultiplicityVar
        ; (wrap_gen, (wrap_res, matches'))
-             <- tcSkolemiseCompleteSig sig $ \invis_pat_tys rho_ty ->
+             <- withFunExtHost name $
+                tcSkolemiseCompleteSig sig $ \invis_pat_tys rho_ty ->
 
-                let mono_id = mkLocalId mono_name (idMult poly_id) rho_ty in
+                let mono_id = mkLocalId mono_name (idMult poly_id) rho_ty
+                    -- Record poly_id in tcl_poly_sig_ids when idName poly_id
+                    -- matches the source binder name, keeping synthetic method
+                    -- bindings ($cfmap, $dm...) monomorphic.
+                    -- See Note [Polymorphic recursion in valid hole fits]
+                    -- in GHC.Tc.Errors.Hole.
+                    extend_poly_sig
+                      | idName poly_id == name
+                      = updLclCtxt (\env -> env { tcl_poly_sig_ids =
+                          extendNameEnv (tcl_poly_sig_ids env) mono_name poly_id })
+                      | otherwise
+                      = id in
                 tcExtendBinderStack [TcIdBndr mono_id NotTopLevel] $
+                extend_poly_sig $
                 -- Why mono_id in the BinderStack?
                 -- See Note [Relevant bindings and the binder stack]
 
@@ -627,6 +942,14 @@ tcPolyCheck prag_fn
 
 tcPolyCheck _prag_fn sig bind
   = pprPanic "tcPolyCheck" (ppr sig $$ ppr bind)
+
+-- | Use the original name before tcPolyCheck creates the local binding.
+-- A logical declaration can contain a call of funextAt.
+withFunExtHost :: Name -> TcM a -> TcM a
+withFunExtHost name thing_inside
+  | isExternalName name = inDeclaration name $ \host ->
+      updLclCtxt (\ctxt -> ctxt { tcl_funext_host = host }) thing_inside
+  | otherwise = thing_inside
 
 funBindTicks :: SrcSpan -> TcId -> Module -> [LSig GhcRn]
              -> TcM [CoreTickish]
@@ -725,6 +1048,7 @@ tcPolyInfer top_lvl rec_tc prag_fn tc_sig_fn bind_list
              <- pushLevelAndCaptureConstraints  $
                 tcMonoBinds rec_tc tc_sig_fn LetLclBndr bind_list
 
+       ; checkInferredRetainedTypes (const False) imported_retained_rhs mono_infos
        ; apply_mr <- checkMonomorphismRestriction mono_infos bind_list
 
        -- AbsBinds which are PatBinds can't be linear.
@@ -768,6 +1092,37 @@ tcPolyInfer top_lvl rec_tc prag_fn tc_sig_fn bind_list
        ; return ([abs_bind], scaled_poly_ids) }
          -- poly_ids are guaranteed zonked by mkExport
   where
+    -- See Note [Inference of retained types].
+    imported_retained_rhs
+      | NonRecursive <- rec_tc
+      , [lbind@(L _ FunBind { fun_matches = MG { mg_alts = L _ [L _ Match
+            { m_pats = L _ []
+            , m_grhss = GRHSs _ (L _ (GRHS _ [] rhs) :| []) (L _ EmptyLocalBinds{}) }] } })] <- bind_list
+      , Just (target, supplied) <- retained_rhs_head 0 rhs
+      = do { env <- getGblEnv
+           ; let imported name = maybe False (/= tcg_mod env) (nameModule_maybe name)
+           ; if imported target && (supplied == 0 || nameSetAll imported (lHsBindFreeVars lbind))
+             then do { mb_id <- tcLookupIdMaybe target
+                     ; pure $ case mb_id of
+                         Just ident
+                           | let ty = idType ident
+                           , noFreeVarsOfType ty
+                           , (_, [], rho) <- tcSplitSigmaTy ty -> has_retained_prefix supplied rho
+                         _ -> False }
+             else pure False }
+      | otherwise = pure False
+
+    retained_rhs_head :: Int -> LHsExpr GhcRn -> Maybe (Name, Int)
+    retained_rhs_head n expr = case unLoc (stripParensLHsExpr expr) of
+      HsVar _ loc -> Just (unLocWithUserRdr loc, n)
+      HsApp _ fun _ -> retained_rhs_head (n + 1) fun
+      _ -> Nothing
+
+    has_retained_prefix n ty
+      | DepFunTy DepFunVisible _ body <- coreFullView ty
+      = n == 0 || has_retained_prefix (n - 1) body
+      | otherwise = False
+
     manyIfPat (L _ (PatBind{pat_lhs=(L _ (VarPat{}))}))
       = return ()
     manyIfPat (L _ (PatBind {pat_ext=XPatBindTc {patBindMult=mult}}))
@@ -913,7 +1268,7 @@ mkExport prag_fn residual insoluble qtvs theta
         -- NB: we have already done checkValidType, including an ambiguity check,
         --     on the type; either when we checked the sig or in mkInferredPolyId
         ; let poly_ty     = idType poly_id
-              sel_poly_ty = mkInfSigmaTy qtvs theta mono_ty
+              sel_poly_ty = mkInfSigmaTy [(unmatchableDataConTy,tv) | tv <- qtvs] theta mono_ty
                 -- This type is just going into tcSubType,
                 -- so Inferred vs. Specified doesn't matter
 
@@ -957,7 +1312,7 @@ mkInferredPolyId residual insoluble qtvs inferred_theta poly_name mb_sig_inst mo
                    -- a duplicate ambiguity error.  There is a similar
                    -- checkNoErrs for complete type signatures too.
     do { fam_envs <- tcGetFamInstEnvs
-       ; let mono_ty' = reductionReducedType $ normaliseType fam_envs Nominal mono_ty
+       ; let mono_ty' = reductionReducedType $ normaliseTypeWithFuel 2000 fam_envs Nominal mono_ty
                -- Unification may not have normalised the type,
                -- so do it here to make it as uncomplicated as possible.
                -- Example: f :: [F Int] -> Bool
@@ -994,14 +1349,14 @@ chooseInferredQuantifiers :: WantedConstraints  -- residual constraints
                           -> TcTyVarSet    -- tvs free in tau type
                           -> [TcTyVar]     -- inferred quantified tvs
                           -> Maybe TcIdSigInst
-                          -> TcM ([InvisTVBinder], TcThetaType)
+                          -> TcM ([(Matchability, InvisTVBinder)], TcThetaType)
 chooseInferredQuantifiers _residual inferred_theta tau_tvs qtvs Nothing
   = -- No type signature (partial or complete) for this binder,
     do { let free_tvs = closeOverKinds (growThetaTyVars inferred_theta tau_tvs)
                         -- See Note [growThetaTyVars vs closeWrtFunDeps] in GHC.Tc.Solver
                         -- Include kind variables!  #7916
              my_theta = pickCapturedPreds free_tvs inferred_theta
-             binders  = [ mkTyVarBinder InferredSpec tv
+             binders  = [ (unmatchableDataConTy, mkTyVarBinder InferredSpec tv)
                         | tv <- qtvs
                         , tv `elemVarSet` free_tvs ]
        ; return (binders, my_theta) }
@@ -1012,12 +1367,15 @@ chooseInferredQuantifiers residual inferred_theta tau_tvs qtvs
   | TcPartialSig (PSig { psig_name = fn_name, psig_hs_ty = hs_ty }) <- sig
   = -- Choose quantifiers for a partial type signature
     do { let (psig_qtv_nms, psig_qtv_bndrs) = unzip annotated_tvs
-       ; psig_qtv_bndrs <- liftZonkM $ mapM zonkInvisTVBinder psig_qtv_bndrs
-       ; let psig_qtvs    = map binderVar psig_qtv_bndrs
+       ; psig_qtv_bndrs <- liftZonkM $ forM psig_qtv_bndrs $ \(ma,bndr) ->
+           do { ma' <- zonkTcType ma
+              ; bndr' <- zonkInvisTVBinder bndr
+              ; return (ma', bndr') }
+       ; let psig_qtvs    = map (binderVar . snd) psig_qtv_bndrs
              psig_qtv_set = mkVarSet psig_qtvs
              psig_qtv_prs = psig_qtv_nms `zip` psig_qtvs
-             psig_bndr_map :: TyVarEnv InvisTVBinder
-             psig_bndr_map = mkVarEnv [ (binderVar tvb, tvb) | tvb <- psig_qtv_bndrs ]
+             psig_bndr_map :: TyVarEnv (Matchability, InvisTVBinder)
+             psig_bndr_map = mkVarEnv [ (binderVar tvb, (ma,tvb)) | (ma,tvb) <- psig_qtv_bndrs ]
 
             -- Check whether the quantified variables of the
             -- partial signature have been unified together
@@ -1036,9 +1394,13 @@ chooseInferredQuantifiers residual inferred_theta tau_tvs qtvs
        ; (free_tvs, my_theta) <- choose_psig_context psig_qtv_set annotated_theta wcx
                                  -- NB: free_tvs includes tau_tvs
 
-       ; let (_,final_qtvs) = foldr (choose_qtv psig_bndr_map) (free_tvs, []) qtvs
-                              -- Pulling from qtvs maintains original order
-                              -- NB: qtvs is already in dependency order
+       ; let quant_fvs = free_tvs `unionVarSet` tyCoVarsOfTypes (map fst psig_qtv_bndrs)
+             (_, chosen_qtvs) = foldr (choose_qtv psig_bndr_map) (quant_fvs, []) qtvs
+             final_qtvs = scopedSortWith (binderVar . snd)
+                            (\(ma,bndr) -> tyCoVarsOfTypes [ma, varType (binderVar bndr)])
+                            chosen_qtvs
+               -- Keep metadata dependencies even when qtvs only records
+               -- dependency order from variable kinds.
 
        ; traceTc "chooseInferredQuantifiers" $
          vcat [ text "qtvs" <+> pprTyVars qtvs
@@ -1048,21 +1410,24 @@ chooseInferredQuantifiers residual inferred_theta tau_tvs qtvs
 
        ; return (final_qtvs, my_theta) }
   where
-    choose_qtv :: TyVarEnv InvisTVBinder -> TcTyVar
-             -> (TcTyVarSet, [InvisTVBinder]) -> (TcTyVarSet, [InvisTVBinder])
+    choose_qtv :: TyVarEnv (Matchability, InvisTVBinder) -> TcTyVar
+             -> (TcTyVarSet, [(Matchability, InvisTVBinder)])
+             -> (TcTyVarSet, [(Matchability, InvisTVBinder)])
     -- Pick which of the original qtvs should be retained
     -- Keep it if (a) it is mentioned in the body of the type (free_tvs)
     --            (b) it is a forall'd variable of the partial signature (psig_qtv_bndrs)
     --            (c) it is mentioned in the kind of a retained qtv (#22065)
+    --            (d) it is mentioned in a retained binder's matchability
     choose_qtv psig_bndr_map tv (free_tvs, qtvs)
-       | Just psig_bndr <- lookupVarEnv psig_bndr_map tv
-       = (free_tvs', psig_bndr : qtvs)
+       | Just psig_bndr@(ma, _) <- lookupVarEnv psig_bndr_map tv
+       = (free_tvs `unionVarSet` tyCoVarsOfType (tyVarKind tv)
+                   `unionVarSet` tyCoVarsOfType ma,
+          psig_bndr : qtvs)
        | tv `elemVarSet` free_tvs
-       = (free_tvs', mkTyVarBinder InferredSpec tv : qtvs)
+       = (free_tvs `unionVarSet` tyCoVarsOfType (tyVarKind tv),
+          (unmatchableDataConTy, mkTyVarBinder InferredSpec tv) : qtvs)
        | otherwise  -- Do not pick it
        = (free_tvs, qtvs)
-       where
-         free_tvs' = free_tvs `unionVarSet` tyCoVarsOfType (tyVarKind tv)
 
     choose_psig_context :: VarSet -> TcThetaType -> Maybe TcType
                         -> TcM (VarSet, TcThetaType)
@@ -1144,9 +1509,11 @@ warnMissingSignatures id
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 If /any/ of the signatures in the group is a partial type signature
    f :: _ -> Int
-then we *always* use the InferGen plan, and hence tcPolyInfer.
-We do this even for a local binding with -XMonoLocalBinds, when
-we normally use NoGen.
+then we normally use the InferGen plan, and hence tcPolyInfer.
+This includes local bindings with -XMonoLocalBinds. There is an earlier
+exception in decideGeneralisationPlan for a local pattern binding with
+an explicit multiplicity. Its group uses NoGen and cannot postpone calls.
+See Note [Pending calls in partial signatures] in GHC.Tc.Solver.
 
 Reasons:
   * The TcSigInfo for 'f' has a unification variable for the '_',
@@ -1282,6 +1649,157 @@ data MonoBindInfo = MBI { mbi_poly_name :: Name
                         , mbi_sig       :: Maybe TcIdSigInst
                         , mbi_mono_id   :: TcId
                         , mbi_mono_mult :: Mult }
+
+-- | Check inferred retained types before ordinary binding inference.
+-- See Note [Inference of retained types].
+checkInferredRetainedTypes :: (TcType -> Bool) -> TcM Bool -> [MonoBindInfo] -> TcM ()
+checkInferredRetainedTypes local_value check_alias infos
+  | all has_complete_sig infos = return ()
+  | otherwise = do
+      enabled <- xoptM LangExt.DependentTypes
+      when enabled $ mapM_ check_info infos
+  where
+    has_complete_sig (MBI { mbi_sig = Just (TISI { sig_inst_sig = TcCompleteSig{} }) }) = True
+    has_complete_sig _ = False
+
+    check_info info
+      | has_complete_sig info = return ()
+    check_info info@(MBI { mbi_poly_name = name, mbi_mono_id = mono_id })
+      = setSrcSpan (nameSrcSpan name) $
+        do { let raw_ty = idType mono_id
+           ; ty <- if anyFreeVarsOfType isMetaTyVar raw_ty || hasCoercionHole raw_ty
+                   then liftZonkM (zonkTcType raw_ty)
+                   else pure raw_ty
+           ; when (hasNativeDependentExpr (Type ty) && not (closed_package ty)
+                   && not (package_result ty)) $
+               case mbi_sig info of
+                 Nothing
+                   | local_value ty && scoped_type ty -> checkValidType (InfSigCtxt name) ty
+                   | otherwise -> do { is_alias <- check_alias
+                                     ; unless is_alias $ require_signature ty }
+                 Just _ -> require_signature ty }
+      where
+        require_signature ty =
+          failWithTc $ TcRnRetainedQuantificationError (RetainedInference ty)
+
+    closed_package ty
+      | ExistsTy _ binder body <- coreFullView ty
+      = noFreeVarsOfType ty && isFamFreeTy ty
+        && isTauTy (varType binder) && ordinary_schema body
+      | otherwise = False
+
+    -- See Note [Inferred implicit existential results].
+    package_result ty
+      | Just (_, arg, res) <- tcSplitFunTy_maybe ty
+      = ordinary_type (scaledThing arg) && package_result res
+      | ExistsTy ImplicitExists _ _ <- coreFullView ty
+      = isFamFreeTy ty && ordinary_schema ty
+      | otherwise
+      = False
+
+    scoped_type ty
+      | ExistsTy ImplicitExists _ _ <- coreFullView ty
+      = all isTyVar (tyCoVarsOfTypeList ty) && isFamFreeTy ty && ordinary_schema ty
+      | otherwise = isTauTy ty
+
+    -- Check the kinds and final payload inside the whole package's scope.
+    ordinary_schema ty = case coreFullView ty of
+      ExistsTy _ binder body -> ordinary_type (varType binder) && ordinary_schema body
+      TyConApp tc [c, a]
+        | occNameFS (nameOccName (tyConName tc)) == fsLit "/\\"
+        -> ordinary_type c && ordinary_schema a
+      payload                -> ordinary_type payload
+    ordinary_type ty = isTauTy ty && not (hasNativeDependentExpr (Type ty))
+
+{- Note [Inference of retained types]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An unsigned binding can infer a retained type without assigning a metavariable.
+For example, alias = keep can copy the type of a retained function directly
+into an InferResult. The ordinary metavariable escape checks do not reject it.
+Allow a variable RHS that names an imported function with a closed,
+context-free retained telescope. Its application can supply a prefix of
+visible programmatic retained operands if all free names are imported and
+such a binder remains. Application checking already verifies each operand.
+The target's checked type supplies the retained binders. Infer the type
+variables in the usual way and validate the inferred type before export.
+
+Check inferred binder types after tcMonoBinds, before ordinary inference.
+Zonk first to expose native syntax behind filled metavariables. Check NoGen
+bindings too, with the exception in Note [Scoped inferred native values]. Keep
+complete signatures on their checking path, including those in a binding group.
+Ordinary inferred functions whose types contain no native syntax are unchanged.
+See Note [Rigid retained indices] in GHC.Tc.Utils.Unify, and
+Note [Inferred implicit existential results] for a package result.
+
+An inferred existential can have consecutive binders. Check closure on the
+whole package. In `exists n. exists m. Rows Int n m`, the inner package
+refers to n, which the outer package binds. Check each binder kind and
+the final payload for ordinary tau syntax. Keep the family-free check.
+This examines a type that the RHS already synthesized. A metavariable
+assignment has separate requirements. See
+Note [Closed existential packages in type inference] in GHC.Core.Type.
+
+Note [Inferred implicit existential results]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Draft proposal #473 (PR 473, head 72de21d16a, "Type inference" item 6) says:
+"When inferring the type of a lambda-expression or case, we existentially
+quantify over any Witness type in the result that mentions a locally bound
+variable." Its example `f xs = toVec xs` infers
+`f :: [a] -> exists b. Vec b a`. The proposal is not accepted and can change.
+
+This implementation has no Witness types. Application checking does not open
+a package in a result position. See Note [Implicit existential arguments] in
+GHC.Tc.Gen.App. Thus the RHS of f already has the package type, and ordinary
+generalisation gives `forall a. List a -> exists n. Vec n a`. The candidate
+collection in GHC.Tc.Utils.TcMType looks under ExistsTy binders.
+
+Accept an inferred type when an implicit package is the result of zero or
+more visible arrows, each argument is an ordinary tau type, and each package
+has an ordinary schema, as for a closed package. Other inferred types with
+native syntax keep the RetainedInference error.
+
+This passes an unopened result package through. It is not the draft's
+re-quantification of Witness types. When a body opens a package and its
+result mentions the witness more than once, for example
+`\xs -> case fromList xs of v -> (v, v)`, the result has two packages and not
+one shared witness.
+
+Note [Scoped inferred native values]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A single unsigned nonrecursive FunBind infers its RHS before allocating its
+Id. runInferRhoFRR can store an exact native type in an InferResult without
+assigning that type to a meta-variable. For example, in the scope of n :: Nat,
+
+    let action = pure (replicateNative n 7)
+
+can infer f (Vec Int n). The ordinary head f can still be a meta-variable.
+For a local NoGen binding with one zero-argument equation, admit this monotype
+after checkValidType validates every runtime index against its actual lexical
+binding. This also checks the index domain and multiplicity. The binder's
+ordinary FRR and usage checks still apply. No runtime index is evaluated.
+
+A local nonrecursive pattern binding can bind a field whose exact type is
+a dot package. For example, let (yes, no) = partitionVec p xs binds two
+packages. Each field keeps its own existential type. The pattern checker
+still checks the entire pattern against the RHS before these field types
+are validated. Other inferred retained types in patterns require signatures.
+
+Do not generalise the result. Keep the rejection for recursive groups,
+partial signatures and retained function telescopes. isTauTy rejects
+DepFunTy as well as forall and predicate arrows. Existing infer-cell promotion
+and branch joining remain responsible for type-variable and GADT escape.
+
+A local dot package can also refer to an enclosing type variable. For example,
+in the polymorphic filter, `let rest = filterVec p xs in Cons x rest` gives rest
+the type `exists (n :: Nat). Vec n a`. Its witness remains bound in the package.
+Check the ordinary tau kind and payload, and require a family-free schema with
+only type variables free. This path records the exact checked type on the local
+Id. It does not assign the schema to a metavariable or generalise it. The usual
+application check opens rest at its use with a fresh scoped witness.
+
+Agda's lexical let context supplies prior art (Norell, 2007); it does not
+justify transparent Haskell index aliases; see GHC Proposal #378 (§4.6) and #523.
+-}
 
 tcMonoBinds :: RecFlag  -- Whether the binding is recursive for typechecking purposes
                         -- i.e. the binders are mentioned in their RHSs, and
@@ -1564,12 +2082,19 @@ lookupMBI name
 -------------------
 tcLhsSigId :: LetBndrSpec -> (Name, TcIdSig) -> TcM MonoBindInfo
 tcLhsSigId no_gen (name, sig)
-  = do { inst_sig <- tcInstSig sig
+  = do { inst_sig <- tcInstSig call_owner sig
        ; mono_id <- newSigLetBndr no_gen name inst_sig
        ; return (MBI { mbi_poly_name = name
                      , mbi_sig       = Just inst_sig
                      , mbi_mono_id   = mono_id
                      , mbi_mono_mult = idMult mono_id }) }
+
+  where
+    -- InferGen discharges pending calls in simplifyInfer. NoGen has
+    -- no corresponding checkpoint, so reject before making a result meta.
+    call_owner = case no_gen of
+      LetLclBndr -> RetrySigCalls
+      LetGblBndr {} -> RejectSigCalls
 
 ------------
 newSigLetBndr :: LetBndrSpec -> Name -> TcIdSigInst -> TcM TcId
@@ -1635,8 +2160,9 @@ tcExtendTyVarEnvForRhs (Just sig) thing_inside
 tcExtendTyVarEnvFromSig :: TcIdSigInst -> TcM a -> TcM a
 tcExtendTyVarEnvFromSig sig_inst thing_inside
   | TISI { sig_inst_skols = skol_prs, sig_inst_wcs = wcs } <- sig_inst
-  = tcExtendNameTyVarEnv wcs $
-    tcExtendNameTyVarEnv (mapSnd binderVar skol_prs) $
+  = tcWithPartialSigContext sig_inst $
+    tcExtendNameTyVarEnv wcs $
+    tcExtendNameTyVarEnv (mapSnd (binderVar . snd) skol_prs) $
     thing_inside
 
 tcExtendIdBinderStackForRhs :: [MonoBindInfo] -> TcM a -> TcM a
@@ -1872,6 +2398,9 @@ isClosedBndrGroup type_env binds
       = case thing of
           AGlobal {} -> True
           ATyVar {}  -> False  -- In-scope type variables are not closed!
+          ATcTypeLet{} -> False
+          ATcCaseLet{} -> False
+          AFunExtWitness{} -> False
           ATcId { tct_info = info}
             -> case info of
                    LetBound closed -> closed

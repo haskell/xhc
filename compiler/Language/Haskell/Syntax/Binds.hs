@@ -60,7 +60,7 @@ type LHsLocalBinds id = XRec id (HsLocalBinds id)
 data HsLocalBindsLR idL idR
   = HsValBinds
         (XHsValBinds idL idR)
-        (LHsValBindsLR idL idR)
+        (HsValBindsLR idL idR)
       -- ^ Haskell Value Bindings
 
          -- There should be no pattern synonyms in the HsValBindsLR
@@ -84,7 +84,6 @@ type LHsLocalBindsLR idL idR = XRec idL (HsLocalBindsLR idL idR)
 
 -- | Haskell Value Bindings
 type HsValBinds id = HsValBindsLR id id
-type LHsValBindsLR idL idR = XRec idR (HsValBindsLR idL idR)
 
 -- | Haskell Value bindings with separate Left and Right identifier types
 -- (not implicit parameters)
@@ -407,6 +406,59 @@ data Sig pass
   | SCCFunSig  (XSCCFunSig pass)
                (LIdP pass)    -- Function name
                (Maybe (XRec pass (StringLiteral pass)))
+
+        -- | A termination assertion pragma, under DependentTypes
+        --
+        -- > {-# TERMINATING funName #-}
+        --
+        -- The user asserts that the function terminates. GHC then uses the
+        -- equations of the function in types although it cannot prove
+        -- termination.
+  | TerminatingSig (XTerminatingSig pass)
+                   (LIdP pass)    -- Function name
+        -- | A totality assertion pragma, under DependentTypes
+        --
+        -- > {-# TOTAL funName #-}
+        --
+        -- The user requires GHC to verify that the function is total without
+        -- relying on TERMINATING pragmas.
+  | TotalSig (XTotalSig pass)
+             (LIdP pass)          -- Function name
+        -- | An intentional partiality pragma, under DependentTypes
+        --
+        -- > {-# PARTIAL funName #-}
+        --
+        -- The user declares that the function is intentionally partial.
+        -- This suppresses -Wnon-total-bindings on the function while keeping
+        -- it uncertified for type-level reduction and callers.
+  | PartialSig (XPartialSig pass)
+               (LIdP pass)        -- Function name
+        -- | A coinductive datatype pragma, under DependentTypes
+        --
+        -- > {-# COINDUCTIVE TypeName #-}
+        --
+        -- Marks a top-level algebraic datatype as a greatest fixed point
+        -- (coinductive datatype).
+  | CoinductiveSig (XCoinductiveSig pass)
+                   (LIdP pass)    -- Type constructor name
+        -- | A trusted totality or positivity pragma, under DependentTypes
+        --
+        -- > {-# TRUSTED funName #-}
+        -- > {-# TRUSTED TypeCon #-}
+        --
+        -- The user asserts that a function whose body cannot be checked
+        -- (for example FFI or unsafe code) is total, or that a datatype
+        -- whose positivity cannot be established automatically is strictly
+        -- positive. Callers and dependent definitions inherit this
+        -- assumption, and {-# TOTAL #-} rejects any dependency on it.
+  | TrustedSig (XTrustedSig pass)
+               (LIdP pass)        -- Function or type constructor name
+       -- | Exempt a declaration from logical admission. Its signature keeps
+       -- the module's binder defaults and the usual type formation checks.
+       --
+       -- > {-# PROGRAMMATIC name #-}
+  | ProgrammaticSig (XProgrammaticSig pass)
+                    (LIdP pass)
        -- | A complete match pragma
        --
        -- > {-# COMPLETE C, D [:: T] #-}
@@ -451,6 +503,12 @@ isPragLSig (unXRec @p -> SpecSig {})   = True
 isPragLSig (unXRec @p -> SpecSigE {})  = True
 isPragLSig (unXRec @p -> InlineSig {}) = True
 isPragLSig (unXRec @p -> SCCFunSig {}) = True
+isPragLSig (unXRec @p -> TerminatingSig {}) = True
+isPragLSig (unXRec @p -> TotalSig {}) = True
+isPragLSig (unXRec @p -> PartialSig {}) = True
+isPragLSig (unXRec @p -> CoinductiveSig {}) = True
+isPragLSig (unXRec @p -> TrustedSig {}) = True
+isPragLSig (unXRec @p -> ProgrammaticSig {}) = True
 isPragLSig (unXRec @p -> CompleteMatchSig {}) = True
 isPragLSig _                    = False
 

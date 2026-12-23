@@ -1,0 +1,3 @@
+SizedAgda1946ElimFail.hs:15:1: error: [GHC-92844]
+    Binding ‘badElim’ has a TOTAL pragma, but could not be verified as total: recursion does not decrease: ‘badElim’ -> ‘badElim’ at 15:19.
+

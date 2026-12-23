@@ -20,6 +20,7 @@ module GHC.Core.RoughMap
   , lookupRM'
   , insertRM
   , filterRM
+  , lazyFilterRM
   , filterMatchingRM
   , elemsRM
   , sizeRM
@@ -464,6 +465,18 @@ filterRM pred rm =
       rm_empty = filterBag pred (rm_empty rm),
       rm_known = mapDNameEnv (filterRM pred) (rm_known rm),
       rm_wild = filterRM pred (rm_wild rm)
+    }
+
+-- | Keep the elements that satisfy a predicate, as 'filterRM' does. This does the work
+-- for a part of the map only when a lookup reaches that part. So an empty part of the
+-- result is not always 'RMEmpty'.
+lazyFilterRM :: (a -> Bool) -> RoughMap a -> RoughMap a
+lazyFilterRM _ RMEmpty = RMEmpty
+lazyFilterRM pred rm =
+    RM {
+      rm_empty = filterBag pred (rm_empty rm),
+      rm_known = mapDNameEnv (lazyFilterRM pred) (rm_known rm),
+      rm_wild = lazyFilterRM pred (rm_wild rm)
     }
 
 -- | Place a 'RoughMap' in normal form, turning all empty 'RM's into

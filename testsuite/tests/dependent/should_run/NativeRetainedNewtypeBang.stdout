@@ -1,0 +1,18 @@
+ordinary plain returned
+ordinary inner A flag
+ordinary inner B flag
+ordinary outer A flag
+ordinary outer B flag
+retained plain A returned
+retained plain B returned
+retained plain outer returned
+retained inner A flag
+retained inner B flag
+retained outer A flag
+retained outer B flag
+retained wrapped inner A flag
+retained wrapped inner B flag
+retained wrapped outer A flag
+retained wrapped outer B flag
+retained defined returned
+retained end returned

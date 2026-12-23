@@ -1,0 +1,12 @@
+pr (Succ Zero) :: Nat
+= Zero
+half (Succ (Succ Zero)) :: Nat
+= half (Succ (Succ Zero))
+pr (Succ Zero) :: Nat
+= Zero
+half (Succ (Succ Zero)) :: Nat
+= half (Succ (Succ Zero))
+notB True :: Bool
+= notB True
+pr (Succ Zero) :: Nat
+= Zero

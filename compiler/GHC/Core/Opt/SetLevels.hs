@@ -87,6 +87,7 @@ import GHC.Prelude
 
 import GHC.Core
 import GHC.Core.Opt.Monad ( FloatOutSwitches(..) )
+import GHC.Core.Opt.OccurAnal (SimplCoreMode(..))
 import GHC.Core.Utils
 import GHC.Core.Opt.Arity   ( exprBotStrictness_maybe, isOneShotBndr )
 import GHC.Core.FVs     -- all of it
@@ -97,7 +98,9 @@ import GHC.Core.Make    ( sortQuantVars )
 import GHC.Core.Make.Box ( mkCanonicalCo )
 import GHC.Core.Coercion ( MCoercion(..), MCoercionR, mkSymMCo )
 import GHC.Core.DataCon ( DataCon, dataConTyCon )
-import GHC.Core.Type    ( Type, mightBeUnliftedType, typeHasFixedRuntimeRep
+import GHC.Core.Dependent ( mayHaveNativeDepFunType )
+import GHC.Core.TyCo.Rep (Type(DepFunTy, DepDictTy, FunTy))
+import GHC.Core.Type    ( Type, coreFullView, mightBeUnliftedType, typeHasFixedRuntimeRep
                         , mkTyConTy, getRuntimeRep )
 import GHC.Core.Multiplicity     ( pattern ManyTy )
 
@@ -351,6 +354,15 @@ lvlExpr env (_, AnnTick tickish expr) = do
     let tickish' = substTickish (le_subst env) tickish
     return (Tick tickish' expr')
 
+-- See Note [Floating bindings across erased packages].
+lvlExpr env expr@(_, AnnPack{}) = return (keepBindingsInPlace env (deAnnotate expr))
+lvlExpr env (_, AnnUnpack w p pkg body)
+  = do { pkg' <- lvlNonTailMFE env False pkg
+       ; let (body_env, [w', p']) = substBndrsSL NonRecursive env [w, p]
+             lvl                  = le_ctxt_lvl env
+       ; return (Unpack (stayPut lvl w') (stayPut lvl p') pkg'
+                        (keepBindingsInPlace body_env (deAnnotate body))) }
+
 lvlExpr env expr@(_, AnnApp _ _) = lvlApp env expr (collectAnnArgs expr)
 
 -- We don't split adjacent lambdas.  That is, given
@@ -383,8 +395,25 @@ lvlExpr env (_, AnnLet bind body)
        ; return (Let bind' body') }
 
 lvlExpr env (_, AnnCase scrut case_bndr ty alts)
-  = do { scrut' <- lvlNonTailMFE env True scrut
+  = do { scrut' <- if floatCoreMode (le_switches env) == RetainedCore
+                       && any has_proof alts
+                   then return (keepBindingsInPlace env (deAnnotate scrut))
+                   else lvlNonTailMFE env True scrut
+                   -- See Note [Floating native index scrutinees].
        ; lvlCase env (freeVarsOf scrut) scrut' case_bndr ty alts }
+  where
+    has_proof alt = let core_alt = deAnnAlt alt
+                    in isNativeIndexAlt core_alt || isNativeIndexAliasAlt core_alt
+
+{- Note [Floating native index scrutinees]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A native case proof refers to the index of its whole scrutinee. If we float
+the scrutinee S Z as lvl = S Z, the case inspects lvl but its proof still
+refers to 'S 'Z. Floating a constructor argument has the same problem.
+Keep the scrutinee in place and apply the lexical substitution to its
+expressions and annotations. The case alternatives and surrounding
+bindings still participate in the usual float-out transformations.
+-}
 
 lvlNonTailExpr :: LevelEnv             -- Context
                -> CoreExprWithFVs      -- Input expression
@@ -397,6 +426,26 @@ lvlApp :: LevelEnv
        -> CoreExprWithFVs
        -> (CoreExprWithFVs, [CoreExprWithFVs]) -- Input application
        -> LvlM LevelledExpr                    -- Result expression
+lvlApp env _ (fun, args)
+  | floatCoreMode (le_switches env) == RetainedCore
+  , not (isRunRW fun)
+  , let fun_ty = exprType (deAnnotate fun)
+  , mayHaveNativeDepFunType fun_ty
+  = do { fun' <- lvlExpr env fun
+       ; args' <- retainedArgs fun_ty args
+       ; return (foldl' App fun' args') }
+  where
+    isRunRW (_, AnnVar fn) = fn `hasKey` runRWKey
+    isRunRW _ = False
+
+    retainedArgs _ [] = return []
+    retainedArgs ty (arg : rest) = do
+      let expr = deAnnotate arg
+      arg' <- case coreFullView ty of
+        DepFunTy{} -> return (keepBindingsInPlace env expr)
+        _ -> lvlMFE env False arg
+      rest' <- retainedArgs (applyTypeToArgs ty [expr]) rest
+      return (arg' : rest')
 lvlApp env orig_expr ((_,AnnVar fn), args)
   -- Try to ensure that runRW#'s continuation isn't floated out.
   -- See Note [Simplification of runRW#].
@@ -438,6 +487,39 @@ lvlApp env _ (fun, args)
         ; fun'  <- lvlNonTailExpr env fun
         ; return (foldl' App fun' args') }
 
+{- Note [Floating bindings across erased packages]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Unpack introduces a type witness and a lazy payload binder. Floating a
+binding from the body across the witness can take its type out of scope.
+Floating a strict case from the body across the payload can change when the
+package is evaluated. Keep the bindings inside Pack and inside the Unpack
+body in place, and float freely out of the Unpack package operand because it
+lies outside the scope of the witness and payload binders. FloatOut removes
+their level tags. Retained index arguments use the same traversal to preserve
+the expression checked as an index.
+-}
+
+-- | Apply the level environment's substitution and pin each binder at this level.
+keepBindingsInPlace :: LevelEnv -> CoreExpr -> LevelledExpr
+keepBindingsInPlace env = go . substExpr (le_subst env)
+  where
+    tag b = stayPut (le_ctxt_lvl env) b
+    go (Var v) = Var v
+    go (Lit l) = Lit l
+    go (Type t) = Type t
+    go (Coercion c) = Coercion c
+    go (App f a) = App (go f) (go a)
+    go (Cast e co) = Cast (go e) co
+    go (Tick t e) = Tick t (go e)
+    go (Lam b e) = Lam (tag b) (go e)
+    go (Pack schema witness payload) = Pack schema witness (go payload)
+    go (Unpack w p e body) = Unpack (tag w) (tag p) (go e) (go body)
+    go (Let bind e) = Let (tagBind bind) (go e)
+    go (Case e b t alts) = Case (go e) (tag b) t (map tagAlt alts)
+    tagBind (NonRec b rhs) = NonRec (tag b) (go rhs)
+    tagBind (Rec pairs) = Rec [(tag b, go rhs) | (b, rhs) <- pairs]
+    tagAlt (Alt con bs rhs) = Alt con (map tag bs) (go rhs)
+
 -------------------------------------------
 lvlCase :: LevelEnv             -- Level of in-scope names/tyvars
         -> DVarSet              -- Free vars of input scrutinee
@@ -462,7 +544,10 @@ lvlCase env scrut_fvs scrut' case_bndr ty alts
 
   | otherwise     -- Stays put
   = do { let (alts_env1, [case_bndr']) = substAndLvlBndrs NonRecursive env incd_lvl [case_bndr]
-             alts_env = extendCaseBndrEnv alts_env1 case_bndr scrut'
+             keep_case_bndr = floatCoreMode (le_switches env) == RetainedCore
+                              && any (isNativeIndexAliasAlt . deAnnAlt) alts
+             alts_env | keep_case_bndr = alts_env1
+                      | otherwise      = extendCaseBndrEnv alts_env1 case_bndr scrut'
        ; alts' <- mapM (lvl_alt alts_env) alts
        ; return (Case scrut' case_bndr' ty' alts') }
   where
@@ -619,6 +704,8 @@ lvlMFE env strict_ctxt e@(_, AnnCase {})
 lvlMFE env strict_ctxt ann_expr
   |  notWorthFloating expr abs_vars
   || not float_me
+  || hasRuntimeIndexRefs env fvs_ty
+  || hasAbstractedRuntimeIndexRefs env abs_vars
   || floatTopLvlOnly env && not (isTopLvl dest_lvl)
          -- Only floating to the top level is allowed.
   || hasFreeJoin env fvs   -- If there is a free join, don't float
@@ -637,7 +724,7 @@ lvlMFE env strict_ctxt ann_expr
                               is_bot_lam NotJoinPoint ann_expr
                   -- Treat the expr just like a right-hand side
        ; var <- newLvlVar expr1 NotJoinPoint
-       ; let var2 = annotateBotStr var float_n_lams mb_bot_str
+       ; let var2 = markMoved dest_lvl $ annotateBotStr var float_n_lams mb_bot_str
        ; return (Let (NonRec (TB var2 (FloatMe dest_lvl)) expr1)
                      (mkVarApps (Var var2) abs_vars)) }
 
@@ -726,7 +813,7 @@ lvlMFE env strict_ctxt ann_expr
                              Case expr1 (stayPut l1r ubx_bndr) box_ty
                                  [Alt DEFAULT [] (mkConApp box_dc [Var ubx_bndr `mk_cast` canon_co])]
 
-           ; var <- newLvlVar float_rhs NotJoinPoint
+           ; var <- markMoved dest_lvl <$> newLvlVar float_rhs NotJoinPoint
            ; let l1u      = incMinorLvlFrom env
                  use_expr = Case (mkVarApps (Var var) abs_vars)
                                  (stayPut l1u bx_bndr) expr_ty
@@ -1133,6 +1220,13 @@ artificial benchmarks (e.g. integer, queens), but there is no perfect
 answer.
 -}
 
+-- | Record that a local binding is not at its place in the source any more.
+-- See Note [Moved bindings run in their turn].
+markMoved :: Level -> Id -> Id
+markMoved dest_lvl var
+  | isTopLvl dest_lvl = var    -- GHC never evaluates a top-level binding early
+  | otherwise         = var `setIdInfo` setMovedInfo (idInfo var) True
+
 annotateBotStr :: Id -> Arity -> Maybe (Arity, DmdSig, CprSig) -> Id
 -- See Note [Bottoming floats] for why we want to add
 -- bottoming information right now
@@ -1283,6 +1377,11 @@ lvlBind env (AnnNonRec bndr rhs)
   || isCoVar bndr  -- Don't float CoVars: difficult to fix up CoVar occurrences
                    --                     (see extendPolyLvlEnv)
   || not (wantToFloat env NonRecursive dest_lvl is_join is_top_bindable)
+  || hasRuntimeIndexRefs env ty_fvs
+  || hasAbstractedRuntimeIndexRefs env abs_vars
+  || (floatCoreMode (le_switches env) == RetainedCore
+      && not (null abs_vars) && keepIndexBinder env bndr)
+     -- See Note [Floating index binders].
   = -- No float
     do { rhs' <- lvlRhs env NonRecursive is_bot_lam mb_join_arity rhs
        ; let  bind_lvl        = incMinorLvl (le_ctxt_lvl env)
@@ -1295,7 +1394,7 @@ lvlBind env (AnnNonRec bndr rhs)
          rhs' <- lvlFloatRhs [] dest_lvl env NonRecursive
                              is_bot_lam NotJoinPoint rhs
        ; (env', [bndr']) <- cloneLetVars NonRecursive env dest_lvl [bndr]
-       ; let bndr2 = annotateBotStr bndr' 0 mb_bot_str
+       ; let bndr2 = markMoved dest_lvl $ annotateBotStr bndr' 0 mb_bot_str
        ; return (NonRec (TB bndr2 (FloatMe dest_lvl)) rhs', env') }
 
   | otherwise
@@ -1303,7 +1402,7 @@ lvlBind env (AnnNonRec bndr rhs)
          rhs' <- lvlFloatRhs abs_vars dest_lvl env NonRecursive
                              is_bot_lam NotJoinPoint rhs
        ; (env', [bndr']) <- newPolyBndrs dest_lvl env abs_vars [bndr]
-       ; let bndr2 = annotateBotStr bndr' n_extra mb_bot_str
+       ; let bndr2 = markMoved dest_lvl $ annotateBotStr bndr' n_extra mb_bot_str
        ; return (NonRec (TB bndr2 (FloatMe dest_lvl)) rhs', env') }
 
   where
@@ -1329,6 +1428,10 @@ lvlBind env (AnnNonRec bndr rhs)
 
 lvlBind env (AnnRec pairs)
   |  not (wantToFloat env Recursive dest_lvl is_join is_top_bindable)
+  || hasRuntimeIndexRefs env ty_fvs
+  || hasAbstractedRuntimeIndexRefs env abs_vars
+  || (floatCoreMode (le_switches env) == RetainedCore
+      && not (null abs_vars) && any (keepIndexBinder env) bndrs)
   = -- No float
     do { let bind_lvl       = incMinorLvl (le_ctxt_lvl env)
              (env', bndrs') = substAndLvlBndrs Recursive env bind_lvl bndrs
@@ -1340,7 +1443,7 @@ lvlBind env (AnnRec pairs)
   | null abs_vars
   = do { (new_env, new_bndrs) <- cloneLetVars Recursive env dest_lvl bndrs
        ; new_rhss <- mapM (do_rhs new_env) pairs
-       ; return ( Rec ([TB b (FloatMe dest_lvl) | b <- new_bndrs] `zip` new_rhss)
+       ; return ( Rec ([TB (markMoved dest_lvl b) (FloatMe dest_lvl) | b <- new_bndrs] `zip` new_rhss)
                 , new_env) }
 
 -- ToDo: when enabling the floatLambda stuff,
@@ -1378,7 +1481,7 @@ lvlBind env (AnnRec pairs)
   | otherwise  -- Non-null abs_vars
   = do { (new_env, new_bndrs) <- newPolyBndrs dest_lvl env abs_vars bndrs
        ; new_rhss <- mapM (do_rhs new_env) pairs
-       ; return ( Rec ([TB b (FloatMe dest_lvl) | b <- new_bndrs] `zip` new_rhss)
+       ; return ( Rec ([TB (markMoved dest_lvl b) (FloatMe dest_lvl) | b <- new_bndrs] `zip` new_rhss)
                 , new_env) }
 
   where
@@ -1629,6 +1732,91 @@ destLevel env fvs fvs_ty is_function is_bot
 
     as_far_as_poss = maxFvLevel' idsOnly env fvs_ty
                      -- See Note [Floating and kind casts]
+                     `maxLvl` maxFvLevel idsOnly env (filterDVarSet (not . isAbstractable env) fvs)
+
+-- | Keep the lexical binding if type abstraction would change a runtime index.
+-- See Note [Floating index binders].
+keepIndexBinder :: LevelEnv -> Id -> Bool
+keepIndexBinder env b = isRetainedUserUnfolding (realIdUnfolding b)
+                     || b `elemVarSet` le_index_uses env
+
+-- | Collect the local variables in the retained operands of an application spine.
+-- See Note [Fast spine check for retained dependent functions] in GHC.Core.Dependent.
+retainedSpineOperandVars :: CoreExpr -> [CoreExpr] -> VarSet
+retainedSpineOperandVars fun args
+  | not (any isValArg args) = emptyVarSet
+  | not (mayHaveNativeDepFunType fun_ty) = emptyVarSet
+  | otherwise = go fun_ty args
+  where
+    fun_ty = exprType fun
+
+    go _ [] = emptyVarSet
+    go ty (arg : rest)
+      | isTypeArg arg
+      , let (ty_args, rest') = span isTypeArg rest
+      = case rest' of
+          [] -> emptyVarSet
+          _  -> let ty' = applyTypeToArgs ty (arg : ty_args) in
+                if mayHaveNativeDepFunType ty'
+                then go ty' rest'
+                else emptyVarSet
+      | otherwise = case coreFullView ty of
+          DepFunTy _ b body ->
+            (if not (isVacuousRetainedBinder b body) then exprFreeIds arg else emptyVarSet)
+            `unionVarSet` step (applyTypeToArgs ty [arg]) rest
+          DepDictTy{} ->
+            exprFreeIds arg `unionVarSet` step (applyTypeToArgs ty [arg]) rest
+          FunTy _ _ _ _ res_ty ->
+            go res_ty rest
+          _ ->
+            step (applyTypeToArgs ty [arg]) rest
+      where
+        step _   [] = emptyVarSet
+        step ty' rs = go ty' rs
+
+{- Note [Floating index binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A callback used as a retained index must keep its lexical identity.
+Worker/wrapper can replace an absent polymorphic callback with a lazy
+local binding. If full laziness abstracts its free type variables, the
+callback becomes an application such as poly_f @a @r. Core cannot use
+that application as the index of the original call.
+
+Collect the local variables in retained operands and in types and
+coercions, including stable unfoldings, before setting levels. Test the
+original binder before it is cloned. The set is needed only in retained
+Core when floating would abstract variables. Floating without abstraction
+can still rename the binder. See Note [Floating retained user unfoldings]
+and Note [Local indices across Core Tidy] in GHC.Iface.Tidy.
+-}
+
+-- | Keep the binding scope of the free runtime indices in a float's type
+-- or in the types of its abstracted variables.
+-- See Note [Floating a dependent result].
+hasRuntimeIndexRefs :: LevelEnv -> TyCoVarSet -> Bool
+hasRuntimeIndexRefs _ refs =
+    anyVarSet (\v -> isId v && not (isCoVar v)) refs
+
+-- | True when an abstracted variable's type mentions a free runtime Id.
+-- See Note [Floating a dependent result].
+hasAbstractedRuntimeIndexRefs :: LevelEnv -> [OutVar] -> Bool
+hasAbstractedRuntimeIndexRefs env abs_vars =
+    not (null abs_vars)
+    && hasRuntimeIndexRefs env (tyCoVarsOfTypes (map varType abs_vars))
+
+{- Note [Floating a dependent result]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Do not float an expression or binding whose result type contains a free
+runtime Id. Also do not float when an abstracted variable's type contains
+a free runtime Id, such as a coercion variable whose equality mentions a
+local value binder. A new top-level binder cannot name the local Id in its
+type, and abstracting both the value binder and the dependent binder would
+force mkLamType to synthesize a dependent arrow that ordinary floating does
+not support. Keep these bindings in their existing scope until floating
+supports that abstraction. Free coercion variables whose types do not
+mention runtime Ids still use the existing level constraint. A closed
+dependent arrow has no free runtime Id and can float.
+-}
 
 {- Note [Floating and kind casts]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1692,6 +1880,7 @@ countFreeIds = nonDetStrictFoldUDFM add 0 . getUniqDSet
 
 data LevelEnv
   = LE { le_switches :: FloatOutSwitches
+       , le_index_uses :: VarSet        -- Pre-cloned variables; see Note [Floating index binders].
        , le_ctxt_lvl :: Level           -- The current level
        , le_lvl_env  :: VarEnv Level    -- Domain is *post-cloned* TyVars and Ids
 
@@ -1737,6 +1926,9 @@ The domain of the le_lvl_env is the *post-cloned* Ids
 initialEnv :: FloatOutSwitches -> CoreProgram -> LevelEnv
 initialEnv float_lams binds
   = LE { le_switches  = float_lams
+       , le_index_uses = case floatCoreMode float_lams of
+           RetainedCore -> bindsAnnotationVarsWithApps retainedSpineOperandVars binds
+           OrdinaryCore -> emptyVarSet
        , le_ctxt_lvl  = tOP_LEVEL
        , le_lvl_env   = emptyVarEnv
        , le_subst     = mkEmptySubst in_scope_toplvl
@@ -1821,6 +2013,12 @@ maxIn include_tyvars env@(LE { le_subst = subst, le_env = id_env }) in_var lvl
   | otherwise      -- Ignore free tyvars
   = lvl
 
+-- | Can float-out make a parameter from this free variable? A jump needs a join point and not a parameter, and
+-- a moved thunk must not be an argument. See Note [Moved bindings run in their turn].
+isAbstractable :: LevelEnv -> InVar -> Bool
+isAbstractable env v = not (any bad (maybe [v] fst (lookupVarEnv (le_env env) v)))
+  where bad out = isMovedThunk out || isJoinId out
+
 maxOut :: LevelEnv -> OutVar -> Level -> Level
 maxOut (LE { le_lvl_env = lvl_env }) out_var lvl
   = case lookupVarEnv lvl_env out_var of
@@ -1868,6 +2066,16 @@ type LvlM result = UniqSM result
 
 initLvl :: UniqSupply -> UniqSM a -> a
 initLvl = initUs_
+
+{- Note [Floating retained user unfoldings]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Stable user unfoldings can contain retained Core, including references to
+variables in a local binding's scope. Cloning with substitution preserves
+the template and its source tag. Floating with abstraction would replace
+the template with metadata for a new function. Keep a marked binding in
+scope when floating would require abstraction. The simplifier applies the
+same restriction in simplLazyBind in GHC.Core.Opt.Simplify.Iteration.
+-}
 
 newPolyBndrs :: Level -> LevelEnv -> [OutVar] -> [InId]
              -> LvlM (LevelEnv, [OutId])
@@ -1974,6 +2182,77 @@ add_id id_env (v, v1)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 If we are floating a join point, it won't be one anymore, so we zap
 the join point information.
+
+Note [Moved bindings run in their turn]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An unsafe operation can be safe only where the source has it. Consider a read in a loop, behind a match
+that can fail. Only a library knows that the match makes the read safe:
+
+  go m acc = case same m of Refl co -> .. combine acc (indexArray# a i) ..
+
+The read does not mention co, so float-out moves it out of the loop:
+
+  let r = indexArray# a i in
+  letrec go m acc = case same m of Refl co -> .. combine acc r ..
+
+This is harmless, because r is a thunk. But go is strict in r: if same m fails, then go fails too. With a
+strict demand on r, the simplifier would turn the let into a case. Then the read would run before same m,
+and the program would read outside of the array and not report the error of same m.
+
+GHC can evaluate a let-bound thunk at its place in the source. A match that makes its operation safe is
+around this place too. The same holds for the argument of a strict function, which the caller evaluates.
+Only float-out moves the creation of a thunk out of a case alternative or out of a function. The other
+passes move a thunk inwards, copy it, or put a piece of code into a join point that runs in its turn.
+
+The argument of a strict function needs more care, if GHC makes a new parameter from a variable that occurs
+free in the function. Suppose that r is a thunk that moved out of step:
+
+  let step m = case same m of Refl co -> .. r ..  in .. step 1 ..
+
+With r as a parameter, step is strict in r, and the caller evaluates r in front of same m. The source has
+no read at the call. Two passes make a parameter from a free variable, and they do not do it with a moved
+thunk (isMovedThunk):
+
+* Float-out, if it takes a function out of the scope of the variable: a function that always fails, see Note
+  [Bottoming floats], or each function with -ffloat-lam-args. See as_far_as_poss in destLevel.
+* Exitification, if the loop binds the variable. See go_exit in GHC.Core.Opt.Exitify.
+
+The other passes are safe. Worker/wrapper and SpecConstr only take the arguments apart that a call has. A
+join point of the simplifier gets the fields of a match, and their thunks were made after each match that is
+around them. The static argument transformation makes a free variable from a parameter. Lambda lifting in STG
+comes last, and it passes the thunk as it is.
+
+So float-out marks each local binding that it moves (movedInfo), and the demand analysis keeps the demand
+on a moved thunk lazy, see inTurnDmd in GHC.Core.Opt.DmdAnal. A top-level binding needs no mark, because
+GHC never evaluates it early. A thunk that is a value, or that is ok for speculation, cannot fail, so it
+can stay strict. This needs no knowledge about the operation, and it covers a call of an unknown function.
+
+The mark must stay on the binding:
+
+* The simplifier can take a binding out of the right-hand side of a moved binding:
+
+    let r = let s = e in K s in b    ==>    let s = e in let r = K s in b
+
+  Then s has moved too, see movedWith in GHC.Core.Opt.Simplify.Iteration. The worker of a cast gets the
+  mark of its wrapper.
+
+* The simplifier can take a moved binding out of a type lambda:
+
+    let r = /\b. let s = e in K s in ..    ==>    let s' = /\b. e in let r = /\b. K (s' b) in ..
+
+  s' is a new variable, also if e does not mention b. It gets the mark of s, see transferPolyIdInfo in
+  GHC.Types.Id.
+
+* A moved binding can be an overloaded function. The specialiser puts a copy for one dictionary next to
+  it, and this copy can be a thunk:
+
+    let f = \(d :: Num a) -> rhs    ==>    let f_s = rhs[dNumInt]
+
+  So the copy gets the mark. No other pass makes a thunk from a function: worker/wrapper and SpecConstr
+  add a void argument, see needsVoidWorkerArg in GHC.Core.Opt.WorkWrap.Utils.
+
+* An unfolding in an interface can have a moved binding, and another module analyses it again. So the mark
+  is an item of the interface, HsMoved.
 
 Note [Floatifying demand info when floating]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

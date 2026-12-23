@@ -40,7 +40,7 @@ import GHC.Utils.Outputable
 import GHC.Base (Multiplicity(..))
 import GHC.Core.Type
 import GHC.Core.TyCo.Rep
-import GHC.Types.Var( isFUNArg )
+import GHC.Types.Var( funTyTermMode, isFUNArg, pprTerminationMode )
 import {-# SOURCE #-} GHC.Builtin.WiredIn.Types ( multMulTyCon )
 import GHC.Builtin.KnownKeys (multMulTyConKey)
 import GHC.Types.Unique (hasKey)
@@ -390,7 +390,7 @@ pprArrowWithModifiers mods af mult
   = getPprStyle $ \sty ->
     getPprDebug $ \debug ->
     sdocOption sdocLinearTypes $ \ show_linear_types ->
-      hsep (map (text "%" <>) mods)
+      hsep (map (text "%" <>) mods) <+> pprTerminationMode (funTyTermMode af)
         <+> case mult of
           Many -> arrow
           One ->

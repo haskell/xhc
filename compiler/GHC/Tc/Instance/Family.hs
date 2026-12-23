@@ -28,6 +28,7 @@ import GHC.Core.TyCo.FVs
 import GHC.Iface.Load
 
 import GHC.Tc.Errors.Types
+import GHC.Tc.Reuse.State (countedFamInsts)
 import GHC.Tc.Types.CtLoc (CtExplanations, stuckDataFamApp, outOfScopeNT)
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Utils.Monad
@@ -614,8 +615,8 @@ addLocalFamInst (home_fie, my_fis) fam_inst
            -- those instances which are transitively imported
            -- by the current module, rather than every instance
            -- we've ever seen. Fixing this is part of #13102.
-       ; eps <- getEps
-       ; let inst_envs = (eps_fam_inst_env eps, home_fie)
+       ; (pkg_env, _) <- tcGetFamInstEnvs
+       ; let inst_envs = (pkg_env, home_fie)
              home_fie' = extendFamInstEnv home_fie fam_inst
 
            -- Check for conflicting instance decls and injectivity violations
@@ -949,6 +950,7 @@ tcGetFamInstEnvs :: TcM FamInstEnvs
 -- and the home-pkg inst env (includes module being compiled)
 tcGetFamInstEnvs
   = do { eps <- getEps; env <- getGblEnv
-       ; let !pkg_env  = eps_fam_inst_env eps
-             !home_env = tcg_fam_inst_env env
+         -- See Note [Family instances that count for a reused definition] in GHC.Tc.Reuse.State.
+       ; !pkg_env <- liftIO $ countedFamInsts (tcg_reuse env) (eps_fam_inst_env eps)
+       ; let !home_env = tcg_fam_inst_env env
        ; return (pkg_env, home_env) }

@@ -114,6 +114,7 @@ module GHC.Internal.Base(
   ) where
 
 import GHC.Internal.Types hiding (
+  TerminationMode(..),
   Unit#,
   Solo#,
   Tuple0#,
@@ -1652,18 +1653,15 @@ infixl 3 <|>
 -- >>> empty <|> print (2^15)
 -- 32768
 class Applicative f => Alternative f where
-    -- | The identity of '<|>'.
+    -- | The identity of '<|>'
     --
     -- > empty <|> a     == a
     -- > a     <|> empty == a
     empty :: f a
-    -- | An associative binary operation.
+    -- | An associative binary operation
     (<|>) :: f a -> f a -> f a
 
     -- | One or more.
-    --
-    -- For 'some' to be useful, 'x *> x' needs to be meaningfully different to
-    -- 'x *> x *> x', which generally requires some form of state.
     --
     -- ==== __Examples__
     --
@@ -1671,7 +1669,7 @@ class Applicative f => Alternative f where
     -- lalalalalalalalala... * goes on forever *
     --
     -- >>> some Nothing
-    -- Nothing
+    -- nothing
     --
     -- >>> take 5 <$> some (Just 1)
     -- * hangs forever *
@@ -1679,14 +1677,6 @@ class Applicative f => Alternative f where
     -- Note that this function can be used with Parsers based on
     -- Applicatives. In that case @some parser@ will attempt to
     -- parse @parser@ one or more times until it fails.
-    --
-    -- 'ReadP' examples:
-    --
-    -- >>> readP_to_S (some (string "foo")) "foofoobar"
-    -- [(["foo"],"foobar"),(["foo","foo"],"bar")]
-    --
-    -- >>> readP_to_S (some (string "qux")) "foofoobar"
-    -- []
     some :: f a -> f [a]
     some v = some_v
       where
@@ -1694,9 +1684,6 @@ class Applicative f => Alternative f where
         some_v = liftA2 (:) v many_v
 
     -- | Zero or more.
-    --
-    -- For 'many' to be useful, 'x *> x' needs to be meaningfully different to
-    -- 'x *> x *> x', which generally requires some form of state.
     --
     -- ==== __Examples__
     --
@@ -1712,14 +1699,6 @@ class Applicative f => Alternative f where
     -- Note that this function can be used with Parsers based on
     -- Applicatives. In that case @many parser@ will attempt to
     -- parse @parser@ zero or more times until it fails.
-    --
-    -- 'ReadP' examples:
-    --
-    -- >>> readP_to_S (many (string "foo")) "foofoobar"
-    -- [([],"foofoobar"),(["foo"],"foobar"),(["foo","foo"],"bar")]
-    --
-    -- >>> readP_to_S (many (string "qux")) "foofoobar"
-    -- [([],"foofoobar")]
     many :: f a -> f [a]
     many v = many_v
       where

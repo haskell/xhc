@@ -1,0 +1,3 @@
+GAcoDTsLocalObservationType.hs:4:3: [GHC-67213]
+Type declarations inside a codata observation block are not supported.
+Use a top-level type synonym.

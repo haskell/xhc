@@ -25,21 +25,20 @@ module GHC.Tc.Gen.Splice(
      tcTypedSplice, tcTypedBracket, tcUntypedBracket,
      runAnnotation, getUntypedSpliceBody,
 
-     runMetaE, runMetaP, runMetaT, runMetaD, runQinTcM,
+     runMetaE, runMetaP, runMetaT, runMetaTWithIndices, runMetaD, runQinTcM,
      tcTopSpliceExpr, lookupThName_maybe,
      defaultRunMeta, runMeta', runRemoteModFinalizers,
-     finishTH, runTopSplice
+     finishTH, runTopSplice,
+     tcRunClosedCall, tcDecodeClosedCallOperand, rewriteSameModuleClosedExpr
       ) where
 
 import GHC.Prelude
 
-import GHC.Driver.Errors
 import GHC.Driver.Plugins
 import GHC.Driver.Main
 import GHC.Driver.DynFlags
 import GHC.Driver.Env
 import GHC.Driver.Hooks
-import GHC.Driver.Config.Diagnostic
 import GHC.Driver.Config.Finder
 
 import GHC.Hs
@@ -47,10 +46,15 @@ import GHC.Hs
 import GHC.Tc.Errors.Types
 import GHC.Tc.Utils.Monad
 import GHC.Tc.Utils.TcType
+import GHC.Tc.Gen.ClosedEval
+  ( desugarStagedExpr, rewriteSameModuleClosedExpr, tcTopSpliceExprWith )
+import qualified GHC.Tc.Gen.ClosedEval as ClosedEval
+import GHC.Core ( CoreExpr, nativeClassSelectorBinders )
 import GHC.Tc.Gen.Expr
 import GHC.Tc.Utils.Unify
 import GHC.Tc.Utils.Env
 import GHC.Tc.Types.Origin
+import GHC.Tc.Gen.SourceTable (checkOptionalSourceUses)
 import GHC.Tc.Types.LclEnv
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Zonk.Type
@@ -62,7 +66,7 @@ import GHC.Tc.Instance.Family
 import GHC.Tc.Utils.Instantiate
 
 import GHC.Core.Multiplicity
-import GHC.Core.Coercion( etaExpandCoAxBranch )
+import GHC.Core.Coercion (etaExpandCoAxBranch)
 import GHC.Core.Type as Type
 import GHC.Core.TyCo.Rep as TyCoRep
 import GHC.Core.FamInstEnv
@@ -75,8 +79,6 @@ import GHC.Builtin.WiredIn.Types
 
 import GHC.ThToHs
 import GHC.HsToCore.Docs
-import GHC.HsToCore.Expr
-import GHC.HsToCore.Monad
 import GHC.Iface.Load
 
 import GHCi.Message
@@ -90,6 +92,9 @@ import GHC.Rename.Fixity ( lookupFixityRn_help )
 import GHC.Rename.HsType
 
 import GHC.Core.Class
+import GHC.Core.Predicate
+  ( classOpHasExplicitHeader, classOpHeaderBinders, classOpSelectorArgs
+  , getClassPredTys_maybe )
 import GHC.Core.TyCon
 import GHC.Core.Coercion.Axiom
 import GHC.Core.PatSyn
@@ -114,6 +119,7 @@ import GHC.Types.Fixity as Hs
 import GHC.Types.Annotations
 import GHC.Types.Name
 import GHC.Types.Unique.Map
+import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Serialized
 
 import GHC.Unit.Finder
@@ -126,12 +132,12 @@ import GHC.Utils.Panic as Panic
 import GHC.Utils.Lexeme
 import GHC.Utils.Outputable
 import GHC.Utils.Logger
-import GHC.Utils.Exception (throwIO, ErrorCall(..), mask_)
+import GHC.Utils.Exception (throwIO, ErrorCall(..))
 
 import GHC.Utils.TmpFs ( newTempName, TempFileLifetime(..) )
 
 import GHC.Data.FastString
-import GHC.Data.Maybe( MaybeErr(..) )
+import GHC.Data.Maybe (MaybeErr(..))
 import GHC.Data.EnumSet (EnumSet)
 import qualified GHC.Data.EnumSet as EnumSet
 import qualified GHC.LanguageExtensions as LangExt
@@ -159,7 +165,7 @@ import Data.Binary
 import Data.Binary.Get
 import Data.ByteString.Short (ShortByteString)
 import Data.Containers.ListUtils ( nubOrd )
-import Data.List ( sortBy )
+import Data.List ( nubBy, sortBy )
 import Data.Maybe
 import qualified Data.ByteString.Lazy as LB
 import Data.Dynamic  ( fromDynamic, toDyn )
@@ -172,7 +178,6 @@ import Data.IORef
 import GHC.Parser.HaddockLex (lexHsDoc)
 import GHC.Parser (parseIdentifier)
 import GHC.Rename.Doc (rnHsDoc)
-import Data.Function
 
 {-
 Note [Template Haskell state diagram]
@@ -576,7 +581,10 @@ RENAMER (rnTypedSplice): the renamer adds a SplicePointName, spn:
 
 TYPECHECKER (tcTypedBracket):
 
-* Set the ThLevel to (Brack s (TcPending ps_var lie_var quote_wrapper))
+* Set the ThLevel to (Brack s (TcPending ps_var lie_var lexical_givens quote_wrapper))
+  Save the outer lexical native Givens with the outer constraint accumulator.
+  Restore both when checking a nested splice. Evidence parameters introduced
+  inside the quoted body must not enter the emitted splice expression.
 
 * Typecheck the body, and keep the elaborated result (despite never using it!, todo: it should be stored in the AST)
 
@@ -694,6 +702,8 @@ tcTypedBracket rn_expr expr res_ty
                                        -- should get thrown into the constraint set
                                        -- from outside the bracket
 
+       ; lexical_givens <- tcl_lexical_givens . tcl_lcl_ctxt <$> getLclEnv
+
        -- Make a new type variable for the type of the overall quote
        ; m_var <- mkTyVarTy <$> mkMetaTyVar
        -- Make sure the type variable satisfies Quote
@@ -706,7 +716,8 @@ tcTypedBracket rn_expr expr res_ty
        -- The typechecked expression won't be used, so we just discard it
        --   (See Note [The life cycle of a TH quotation] in GHC.Hs.Expr)
        -- We'll typecheck it again when we splice it in somewhere
-       ; (tc_expr, expr_ty) <- setThLevel (Brack cur_lvl (TcPending ps_var lie_var wrapper)) $
+       ; (tc_expr, expr_ty) <- setThLevel
+                                (Brack cur_lvl (TcPending ps_var lie_var lexical_givens wrapper)) $
                                 tcScalingUsage ManyTy $
                                 -- Scale by Many, TH lifting is currently nonlinear (#18465)
                                 tcInferRhoNC expr
@@ -764,7 +775,7 @@ tcUntypedBracket rn_expr brack ps res_ty
 -- | A type variable with kind * -> * named "m"
 mkMetaTyVar :: TcM TyVar
 mkMetaTyVar =
-  newNamedFlexiTyVar (fsLit "m") (mkVisFunTyMany liftedTypeKind liftedTypeKind)
+  newNamedFlexiTyVar (fsLit "m") (mkVisFunTyManyM liftedTypeKind liftedTypeKind)
 
 
 -- | For a type 'm', emit the constraint 'Quote m'.
@@ -946,8 +957,10 @@ tcTypedSplice (HsTypedSpliceNested sp) expr res_ty
     setSrcSpan loc    $ do
       lvl <- getThLevel
       case lvl of
-        Brack _ (TcPending ps_var lie_var q) -> do
-          tc_splice <- setConstraintVar lie_var $ tcPendingSpliceTyped q sp expr res_ty
+        Brack _ (TcPending ps_var lie_var lexical_givens q) -> do
+          tc_splice <- setConstraintVar lie_var $
+                       updLclCtxt (\ctxt -> ctxt { tcl_lexical_givens = lexical_givens }) $
+                       tcPendingSpliceTyped q sp expr res_ty
           updTcRef ps_var (tc_splice : )
           -- stubNestedSplice: the returned expression is ignored; it's in the pending splices.
           --
@@ -1004,23 +1017,7 @@ tcTopSpliceExpr :: SpliceType -> TcM (LHsExpr GhcTc) -> TcM (LHsExpr GhcTc)
 -- The recursive call to tcCheckPolyExpr will simply expand the
 -- inner escape before dealing with the outer one
 
-tcTopSpliceExpr isTypedSplice tc_action
-  = checkNoErrs $  -- checkNoErrs: must not try to run the thing
-                   -- if the type checker fails!
-
-    setThLevel (Splice isTypedSplice Comp) $
-    do {    -- Typecheck the expression
-         (mb_expr', wanted) <- tryCaptureConstraints tc_action
-             -- If tc_action fails (perhaps because of insoluble constraints)
-             -- we want to capture and report those constraints, else we may
-             -- just get a silent failure (#20179). Hence the 'try' part.
-
-       ; const_binds <- simplifyTop wanted
-
-       ; case mb_expr' of
-            Nothing    -> failM   -- In this case simplifyTop should have
-                                  -- reported some errors
-            Just expr' -> return $ mkHsDictLet (EvBinds const_binds) expr' }
+tcTopSpliceExpr = tcTopSpliceExprWith simplifyTop
 
 ------------------
 -- This is called in the zonker
@@ -1148,27 +1145,18 @@ convertAnnotationWrapper fhv = do
 runQinTcM :: TH.Q a -> TcM a
 runQinTcM (TH.Q act) = withRunInIO $ \runInIO -> act (metaHandlersTcM runInIO)
 
-#if defined(HAVE_INTERNAL_INTERPRETER)
--- | Like 'runQinTcM' but forcing methods' arguments, to trigger exceptions
---   originating from the splice.
---
--- See Note [Exceptions in TH]
-runQinTcM' :: TH.Q a -> TcM a
-runQinTcM' (TH.Q act) = withRunInIO $ \runInIO -> act (TH.forceMetaHandlersArgs $ metaHandlersTcM runInIO)
-#endif
-
 runRemoteModFinalizers :: ThModFinalizers -> TcM ()
 runRemoteModFinalizers (ThModFinalizers finRefs) = do
   let withForeignRefs [] f = f []
       withForeignRefs (x : xs) f = withForeignRef x $ \r ->
         withForeignRefs xs $ \rs -> f (r : rs)
-  interp0 <- tcGetInterp
+  interp <- tcGetInterp
 
-  withInterp interp0 $ \interp -> case interpInstance interp of
+  case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
     InternalInterp -> do
       qs <- liftIO (withForeignRefs finRefs $ mapM localRef)
-      runQinTcM' $ sequence_ qs
+      runQinTcM $ sequence_ qs
 #endif
 
     ExternalInterp ext -> withExtInterp ext $ \inst -> do
@@ -1177,12 +1165,11 @@ runRemoteModFinalizers (ThModFinalizers finRefs) = do
       case th_state of
         Nothing -> return () -- TH was not started, nothing to do
         Just fhv -> do
-          qr <- withRunInIO $ \runInIO -> do
-            recovers <- newIORef []
-            withForeignRef fhv $ \st ->
-              withForeignRefs finRefs $ \qrefs ->
-                sendTHComputation inst (\ii -> RunModFinalizers ii st qrefs) $ \restore msg ->
-                  runInIO (runRemoteTH recovers restore msg)
+          r <- liftIO $ withForeignRef fhv $ \st ->
+            withForeignRefs finRefs $ \qrefs ->
+              sendMessageDelayedResponse inst (RunModFinalizers st qrefs)
+          () <- runRemoteTH inst []
+          qr <- liftIO $ receiveDelayedResponse inst r
           checkQResult qr
 
 runQResult
@@ -1205,10 +1192,22 @@ runMeta :: (MetaHook TcM -> LHsExpr GhcTc -> TcM hs_syn)
         -> LHsExpr GhcTc
         -> TcM hs_syn
 runMeta unwrap e = do
+    env <- getGblEnv
+    checkOptionalSourceUses env
     hooks <- getHooks
     case runMetaHook hooks of
         Nothing -> unwrap defaultRunMeta e
         Just h  -> unwrap h e
+
+{- Note [Retained indices in meta hooks]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A nested type splice can refer to a retained binder by its exact Name.
+The renamer records the eligible names for this splice. A runMetaHook
+plugin can inspect the request and delegate it to defaultRunMeta. Put
+the names in the local context for the duration of the hook so both
+paths convert the result with the same binders. Each type splice sets
+its own scope.
+-}
 
 defaultRunMeta :: MetaHook TcM
 defaultRunMeta (MetaE r)
@@ -1216,7 +1215,9 @@ defaultRunMeta (MetaE r)
 defaultRunMeta (MetaP r)
   = fmap r . runMeta' True ppr (runQResult TH.pprint convertToPat runTHPat)
 defaultRunMeta (MetaT r)
-  = fmap r . runMeta' True ppr (runQResult TH.pprint convertToHsType runTHType)
+  = \e -> do
+      indices <- tcl_th_retained_indices . tcl_lcl_ctxt <$> getLclEnv
+      r <$> runMeta' True ppr (runQResult TH.pprint (convertToHsTypeWithIndices indices) runTHType) e
 defaultRunMeta (MetaD r)
   = fmap r . runMeta' True ppr (runQResult TH.pprint convertToHsDecls runTHDec)
 defaultRunMeta (MetaAW r)
@@ -1240,6 +1241,11 @@ runMetaP = runMeta metaRequestP
 runMetaT :: LHsExpr GhcTc          -- Of type (Q Type)
          -> TcM (LHsType GhcPs)
 runMetaT = runMeta metaRequestT
+
+-- | Run a type splice with the scope of a retained signature.
+runMetaTWithIndices :: [Name] -> LHsExpr GhcTc -> TcM (LHsType GhcPs)
+runMetaTWithIndices indices expr =
+  updLclCtxt (\ctxt -> ctxt { tcl_th_retained_indices = indices }) (runMetaT expr)
 
 runMetaD :: LHsExpr GhcTc          -- Of type Q [Dec]
          -> TcM [LHsDecl GhcPs]
@@ -1311,24 +1317,7 @@ runMeta' show_code ppr_hs run_and_convert expr
         ; hsc_env <- getTopEnv
         ; expr' <- withPlugins (hsc_plugins hsc_env) spliceRunAction expr
 
-        -- Desugar
-        ; (ds_msgs, mb_ds_expr) <- initDsTc (dsLExpr expr')
-
-        -- Print any messages (even warnings) eagerly: they might be helpful if anything
-        -- goes wrong. See Note [Errors in desugaring a splice]. This happens in all
-        -- cases.
-        ; logger <- getLogger
-        ; diag_opts <- initDiagOpts <$> getDynFlags
-        ; print_config <- initDsMessageOpts <$> getDynFlags
-        ; liftIO $ printMessages logger print_config diag_opts ds_msgs
-
-        ; ds_expr <- case mb_ds_expr of
-            Nothing      -> failM   -- Case (a) from Note [Errors in desugaring a splice]
-            Just ds_expr ->  -- There still might be a fatal warning or recoverable
-                             -- Cases (b) and (c) from Note [Errors in desugaring a splice]
-              do { when (errorsOrFatalWarningsFound ds_msgs)
-                     failM
-                 ; return ds_expr }
+        ; ds_expr <- desugarStagedExpr expr'
 
         -- Compile and link it; might fail if linking fails
         ; src_span <- getSrcSpanM
@@ -1458,23 +1447,17 @@ like that.  Here's how it's processed:
     (qReport True s) by using addErr to add an error message to the bag of errors.
     The 'fail' in TcM raises an IOEnvFailure exception
 
-  * 'qReport' forces the message to ensure any exception hidden in unevaluated
-    thunk doesn't get into the bag of errors. Otherwise the following splice
-    will trigger panic (#8987):
+ * 'qReport' forces the message to ensure any exception hidden in unevaluated
+   thunk doesn't get into the bag of errors. Otherwise the following splice
+   will trigger panic (#8987):
         $(fail undefined)
-    See also Note [Concealed TH exceptions]
+   See also Note [Concealed TH exceptions]
 
   * So, when running a splice, we catch all exceptions; then for
         - an IOEnvFailure exception, we assume the error is already
                 in the error-bag (above)
         - other errors, we add an error to the bag
     and then fail
-
-  * The 'MetaHandlers' force (to nf where possible) their arguments so any
-    exceptions are caught as part of evaluating the splice rather than deeper
-    into the processing where the compiler's implementation could be throwing
-    exceptions too. We skip this while handling a 'THMessage', because we just
-    deserialized those (the forcing already happened on the sender side).
 
 Note [Concealed TH exceptions]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1495,9 +1478,11 @@ when showing an error message.
 To call runQ in the Tc monad, we need to make TcM an instance of Quasi:
 -}
 
+-- 'msg' is forced to ensure exceptions don't escape,
+-- see Note [Exceptions in TH]
 report :: Bool -> [Char] -> TcM ()
-report True msg  = addErr        $ TcRnTHError $ ReportCustomQuasiError True  msg
-report False msg = addDiagnostic $ TcRnTHError $ ReportCustomQuasiError False msg
+report True msg  = seqList msg $ addErr        $ TcRnTHError $ ReportCustomQuasiError True  msg
+report False msg = seqList msg $ addDiagnostic $ TcRnTHError $ ReportCustomQuasiError False msg
 
 addTopDecls :: [TH.Dec] -> TcM ()
 addTopDecls thds = do
@@ -1759,6 +1744,12 @@ lookupThInstName th_type = do
 
     inst_cls_name (TH.ForallT _ _ _)         = inst_cls_name_err
     inst_cls_name (TH.ForallVisT _ _)        = inst_cls_name_err
+    inst_cls_name TH.ForEachT{}               = inst_cls_name_err
+    inst_cls_name TH.IndexVarT{}              = inst_cls_name_err
+    inst_cls_name TH.CaseT{}                  = inst_cls_name_err
+    inst_cls_name TH.LetT{}                   = inst_cls_name_err
+    inst_cls_name TH.LamT{}                   = inst_cls_name_err
+    inst_cls_name (TH.ForallMatchT _ _)      = inst_cls_name_err
     inst_cls_name (TH.AppKindT _ _)          = inst_cls_name_err
     inst_cls_name (TH.TupleT _)              = inst_cls_name_err
     inst_cls_name (TH.UnboxedTupleT _)       = inst_cls_name_err
@@ -1830,13 +1821,13 @@ runTHDec = runTH THDec
 
 runTH :: Binary a => THResultType -> ForeignHValue -> TcM a
 runTH ty fhv = do
-  interp0 <- tcGetInterp
-  withInterp interp0 $ \ interp -> case interpInstance interp of
+  interp <- tcGetInterp
+  case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
     InternalInterp -> do
        -- Run it in the local TcM
-      hv <- liftIO $ wormhole interp0 fhv
-      r <- runQinTcM' (unsafeCoerce hv :: TH.Q a)
+      hv <- liftIO $ wormhole interp fhv
+      r <- runQinTcM (unsafeCoerce hv :: TH.Q a)
       return r
 #endif
 
@@ -1847,48 +1838,48 @@ runTH ty fhv = do
       rstate <- getTHState inst
       loc <- location
       -- run a remote TH request
-      qr <- withRunInIO $ \runInIO -> do
-        recovers <- newIORef []
+      r <- liftIO $
         withForeignRef rstate $ \state_hv ->
-          withForeignRef fhv $ \q_hv ->
-            sendTHComputation inst (\ii -> RunTH ii state_hv q_hv ty (Just loc)) $ \restore msg ->
-              runInIO (runRemoteTH recovers restore msg)
+        withForeignRef fhv $ \q_hv ->
+          sendMessageDelayedResponse inst (RunTH state_hv q_hv ty (Just loc))
+      -- respond to requests from the interpreter
+      runRemoteTH inst []
+      -- get the final result
+      qr <- liftIO $ receiveDelayedResponse inst r
       bs <- checkQResult qr
       return $! runGet get (LB.fromStrict bs)
 
 
--- | Communicate with a remotely-running TH computation until it finishes.
+-- | communicate with a remotely-running TH computation until it finishes.
 -- See Note [Remote Template Haskell] in libraries/ghci/GHCi/TH.hs.
 runRemoteTH
-  :: Binary a
-  => IORef [Messages TcRnMessage] -- ^ saved from nested calls to qRecover
-  -> (forall a. IO a -> IO a)
-  -> THMessage a
-  -> TcM (Bool, a)
-runRemoteTH recovers restore msg = do
+  :: ExtInterpInstance d
+  -> [Messages TcRnMessage]   --  saved from nested calls to qRecover
+  -> TcM ()
+runRemoteTH inst recovers = do
+  THMsg msg <- liftIO $ receiveTHMessage inst
   case msg of
-    RunTHDone -> return (True, ())
+    RunTHDone -> return ()
     StartRecover -> do -- Note [TH recover with -fexternal-interpreter]
       v <- getErrsVar
       msgs <- readTcRef v
       writeTcRef v emptyMessages
-      modifyIORef recovers (msgs:) & liftIO
-      return (False, ())
+      runRemoteTH inst (msgs : recovers)
     EndRecover caught_error -> do
-      (prev_msgs, rest) <- liftIO $
-        readIORef recovers >>= \case
-          [] -> panic "EndRecover"
-          a : b -> pure (a,b)
+      let (prev_msgs, rest) = case recovers of
+             [] -> panic "EndRecover"
+             a : b -> (a,b)
       v <- getErrsVar
       warn_msgs <- getWarningMessages <$> readTcRef v
       -- keep the warnings only if there were no errors
       writeTcRef v $ if caught_error
         then prev_msgs
         else mkMessages warn_msgs `unionMessages` prev_msgs
-      writeIORef recovers rest & liftIO
-      return (False, ())
+      runRemoteTH inst rest
     _other -> do
-      (False,) <$> handleTHMessage restore msg
+      r <- handleTHMessage msg
+      liftIO $ sendAnyValue inst r
+      runRemoteTH inst recovers
 
 -- | Check a QResult
 checkQResult :: QResult a -> TcM a
@@ -1946,8 +1937,7 @@ getTHState inst = do
     th_state <- readIORef th_state_var
     case th_state of
       Just rhv -> return rhv
-      -- masked so 'rref' will get a finalizer.
-      Nothing -> mask_ $ do
+      Nothing -> do
         rref <- sendMessage inst StartTH
         fhv <- mkForeignRef rref (freeReallyRemoteRef inst rref)
         writeIORef th_state_var (Just fhv)
@@ -1960,12 +1950,8 @@ wrapTHResult tcm = do
     Left e -> return (THException (show e))
     Right a -> return (THComplete a)
 
-handleTHMessage :: (forall a. IO a -> IO a) -> THMessage a -> TcM a
-handleTHMessage restore (AddModFinalizer r) = do
-  interp <- hscInterp <$> getTopEnv
-  fref <- liftIO (mkFinalizedHValue interp r)
-  withRunInIO $ \runInIO -> restore $ runInIO $ wrapTHResult $ addModFinalizerRef fref
-handleTHMessage restore msg = withRunInIO $ \runInIO -> restore $ runInIO $ case msg of
+handleTHMessage :: THMessage a -> TcM a
+handleTHMessage msg = case msg of
   NewName a -> wrapTHResult $ runQinTcM $ TH.newName a
   Report b str -> wrapTHResult $ runQinTcM $ TH.report b str
   LookupName b str -> wrapTHResult $ runQinTcM $ TH.lookupName b str
@@ -1982,6 +1968,9 @@ handleTHMessage restore msg = withRunInIO $ \runInIO -> restore $ runInIO $ case
   AddDependentFile f -> wrapTHResult $ runQinTcM $ TH.addDependentFile f
   AddDependentDirectory d -> wrapTHResult $ runQinTcM $ TH.addDependentDirectory d
   AddTempFile s -> wrapTHResult $ runQinTcM $ TH.addTempFile s
+  AddModFinalizer r -> do
+    interp <- hscInterp <$> getTopEnv
+    wrapTHResult $ liftIO (mkFinalizedHValue interp r) >>= addModFinalizerRef
   AddCorePlugin str -> wrapTHResult $ runQinTcM $ TH.addCorePlugin str
   AddTopDecls decs -> wrapTHResult $ runQinTcM $ TH.addTopDecls decs
   AddForeignFilePath lang str -> wrapTHResult $ runQinTcM $ TH.addForeignFilePath lang str
@@ -2131,7 +2120,12 @@ getThing :: TH.Name -> TcM TcTyThing
 getThing th_name
   = do  { name <- lookupThName th_name
         ; traceIf (text "reify" <+> text (show th_name) <+> brackets (ppr_ns th_name) <+> ppr name)
-        ; tcLookupTh name }
+        ; thing <- tcLookupTh name
+        ; case thing of
+            -- Generated RHS helpers are scoped to checked type-case lifting.
+            ATcCaseLet{} -> failWithTc (notInScope th_name)
+            AFunExtWitness{} -> failWithTc (notInScope th_name)
+            _ -> return thing }
         -- ToDo: this tcLookup could fail, which would give a
         --       rather unhelpful error message
   where
@@ -2171,27 +2165,24 @@ tcLookupTh :: Name -> TcM TcTyThing
 -- This is a specialised version of GHC.Tc.Utils.Env.tcLookup; specialised mainly in that
 -- it gives a reify-related error message on failure, whereas in the normal
 -- tcLookup, failure is a bug.
-tcLookupTh name
-  = do  { (gbl_env, lcl_env) <- getEnvs
-        ; case lookupNameEnv (getLclEnvTypeEnv lcl_env) name of {
-                Just thing -> return thing;
-                Nothing    ->
-
-          case lookupNameEnv (tcg_type_env gbl_env) name of {
-                Just thing -> return (AGlobal thing);
-                Nothing    ->
-
-          -- EZY: I don't think this choice matters, no TH in signatures!
-          if nameIsLocalOrFrom (tcg_semantic_mod gbl_env) name
-          then  -- It's defined in this module
+tcLookupTh name = do
+  (gbl_env, lcl_env) <- getEnvs
+  case lookupNameEnv (getLclEnvTypeEnv lcl_env) name of
+    Just thing -> return thing
+    Nothing -> case lookupNameEnv (tcg_type_env gbl_env) name of
+      Just thing -> return (AGlobal thing)
+      Nothing -> do
+        mb_synth <- lookupPendingSynthTyCon name
+        case mb_synth of
+          Just tc -> return (AGlobal (ATyCon tc))
+          Nothing
+            | nameIsLocalOrFrom (tcg_semantic_mod gbl_env) name ->
                 failWithTc (notInEnv name)
-
-          else
-     do { mb_thing <- tcLookupImported_maybe name
-        ; case mb_thing of
-            Succeeded thing -> return (AGlobal thing)
-            Failed msg      -> failWithTc (TcRnInterfaceError msg)
-    }}}}
+            | otherwise -> do
+                mb_thing <- tcLookupImported_maybe name
+                case mb_thing of
+                  Succeeded thing -> return (AGlobal thing)
+                  Failed msg      -> failWithTc (TcRnInterfaceError msg)
 
 notInScope :: TH.Name -> TcRnMessage
 notInScope th_name =
@@ -2234,7 +2225,7 @@ reifyThing (AGlobal (AConLike (RealDataCon dc)))
 
 reifyThing (AGlobal (AConLike (PatSynCon ps)))
   = do { let name = reifyName ps
-       ; ty <- reifyPatSynType (patSynSigBndr ps)
+       ; ty <- reifyPatSynType ps
        ; return (TH.PatSynI name ty) }
 
 reifyThing (ATcId {tct_id = id})
@@ -2247,6 +2238,10 @@ reifyThing (ATyVar tv tv1)
   = do { ty1 <- liftZonkM $ zonkTcTyVar tv1
        ; ty2 <- reifyType ty1
        ; return (TH.TyVarI (reifyName tv) ty2) }
+
+reifyThing (ATcTypeLet name ty _) = do
+  rhs <- liftZonkM (zonkTcType ty) >>= reifyType
+  pure (TH.TyConI (TH.TySynD (reifyName name) [] rhs))
 
 reifyThing thing = pprPanic "reifyThing" (pprTcTyThingCategory thing)
 
@@ -2327,7 +2322,9 @@ reifyTyCon tc
                        (TH.DataFamilyD (reifyName tc) tvs' kind') instances) }
 
   | Just (_, rhs) <- synTyConDefn_maybe tc  -- Vanilla type synonym
-  = do { rhs' <- reifyType rhs
+  = do { let has_case_fam = any (\t -> take 6 (occNameString (getOccName t)) == "$case:")
+                              (nonDetEltsUniqSet (tyConsOfType rhs))
+       ; rhs' <- reifyTypeInScopeWith (ReifyTypeMode has_case_fam) emptyReifyScope rhs
        ; tvs' <- reifyTyConBinders tc
        ; return (TH.TyConI
                    (TH.TySynD (reifyName tc) tvs' rhs'))
@@ -2362,6 +2359,36 @@ reifyTyCon tc
 
 reifyDataCon :: Bool -> [Type] -> DataCon -> TcM TH.Con
 reifyDataCon isGadtDataCon tys dc
+  -- Named retained record constructor: reify as RecC with IndexVarT referring
+  -- to each witness field's TH.Name. See Note [Reifying retained record constructors].
+  | not (null (dataConRepArgBinders dc)), not (null (dataConFieldLabels dc))
+  = case (isGadtDataCon, dataConTeleBndrs dc, promotedRetainedRecordFields dc,
+          dataConFullSig dc, dataConFieldLabels dc) of
+      (False, [], Just tele,
+       (univ_tvs, [], [], [], fields_tys@(_ : _), _),
+       fields)
+        | univ_tvs `equalLength` tys
+        , fields `equalLength` fields_tys
+        , tele `equalLength` fields
+        -> do { let (srcUnpks, srcStricts) = mapAndUnzip reifySourceBang (dataConSrcBangs dc)
+                    dcdBangs = zipWith TH.Bang srcUnpks srcStricts
+                    inst_tys = map (substTyWith univ_tvs tys . scaledThing) fields_tys
+                    reify_fields _ [] = pure []
+                    reify_fields scope ((fl, (mb_w, _), ty) : rest) = do
+                      r_ty <- reifyTypeWithScope scope ty
+                      let scope' = case mb_w of
+                            Just w -> scope { rs_terms = extendNameEnv (rs_terms scope) (getName w) (reifyFieldLabel fl) }
+                            Nothing -> scope
+                      (r_ty :) <$> reify_fields scope' rest
+              ; r_tys <- reify_fields emptyReifyScope (zip3 fields tele inst_tys)
+              ; pure $ TH.RecC (reifyName dc)
+                         (zip3 (map reifyFieldLabel fields) dcdBangs r_tys) }
+      _ -> noTH NamedRetainedRecordCon (dataConWrapperType dc)
+  -- The Type representation of a telescope suffix has no field bangs.
+  -- See Note [Reifying a constructor telescope].
+  | not (all lazy_bang (teleSuffixBangs dc))
+  = noTH StrictFieldAfterTelescope (dataConWrapperType dc)
+  | otherwise
   = do { let -- used for H98 data constructors
              (ex_tvs, theta, arg_tys)
                  = dataConInstSig dc tys
@@ -2372,6 +2399,7 @@ reifyDataCon isGadtDataCon tys dc
              (srcUnpks, srcStricts)
                  = mapAndUnzip reifySourceBang (dataConSrcBangs dc)
              dcdBangs  = zipWith TH.Bang srcUnpks srcStricts
+             retained  = dataConRepArgBinders dc
              fields    = dataConFieldLabels dc
              name      = reifyName dc
              -- Universal tvs present in eq_spec need to be filtered out, as
@@ -2383,14 +2411,105 @@ reifyDataCon isGadtDataCon tys dc
            <- freshenTyVarBndrs $
               filterOut (`elemVarSet` eq_spec_tvs) g_univ_tvs
        ; let (tvb_subst, g_user_tvs) = subst_tv_binders univ_subst g_user_tvs'
+             (early_tvs, late_tvs)
+               | late_count == 0 = (g_user_tvs, [])
+               | otherwise = splitAt (length g_user_tvs - late_count) g_user_tvs
+             late_count = dataConLateTyVarCount dc
              g_theta   = substTys tvb_subst g_theta'
-             g_arg_tys = substTys tvb_subst (map scaledThing g_arg_tys')
-             g_res_ty  = substTy  tvb_subst g_res_ty'
+             (early_theta, late_theta)
+               | Just (n, _, _) <- ordered_parts = splitAt n g_theta
+               | dataConHasTrailingContext dc = ([], g_theta)
+               | otherwise = (g_theta, [])
+             g_arg_tys = map (substScaledTy tvb_subst) g_arg_tys'
+             g_res_ty  = substTy tvb_subst g_res_ty'
+             explicit_order
+               | OrderedConArgs groups@(_ : ConContextArgs{} : rest) <- dataConSourceOrder dc
+               , any is_type_group (takeWhile (not . is_field) rest)
+               = Just groups
+               -- ForallC can only represent invisible binders. A leading
+               -- required binder still needs explicit TH groups when the
+               -- constructor uses the ordinary runtime layout.
+               | isGadtDataCon, null fields, null retained
+               , any isVisibleForAllTyBinder early_tvs
+               = Just $ case dataConSourceOrder dc of
+                   OrderedConArgs groups -> groups
+                   LegacyConOrder _ ->
+                     ConTypeArgs (length early_tvs) :
+                     [ConContextArgs (length early_theta) | not (null early_theta)] ++
+                     [ConValueArgs (length g_arg_tys) | not (null g_arg_tys)] ++
+                     [ConTypeArgs (length late_tvs) | not (null late_tvs)] ++
+                     [ConContextArgs (length late_theta) | not (null late_theta)]
+               | otherwise = Nothing
+             is_type_group ConTypeArgs{} = True
+             is_type_group _ = False
+             ordered_parts
+               | OrderedConArgs (_ : groups) <- dataConSourceOrder dc
+               , (before, ConValueArgs n : suffix) <- break is_field groups
+               = Just (sum [m | ConContextArgs m <- before], n, suffix)
+               | otherwise = Nothing
+             is_field ConValueArgs{} = True
+             is_field _ = False
+             ordered_args
+               | dataConTerminalOrder dc == 0, isNothing ordered_parts = retained
+               | otherwise = map (const Nothing) g_arg_tys
 
-       ; r_arg_tys <- reifyTypes (if isGadtDataCon then g_arg_tys else arg_tys)
+       ; r_arg_tys <- if null ordered_args
+         then reifyTypes (if isGadtDataCon then map scaledThing g_arg_tys else arg_tys)
+         else pure []
 
        ; main_con <-
-           if | not (null fields) && not isGadtDataCon ->
+           if | Just groups <- explicit_order -> do
+                  { ma <- reifyType unmatchableDataConTy
+                  ; ordered <- reifyOrderedArgs ma groups g_user_tvs g_theta
+                                                (zip dcdBangs g_arg_tys)
+                  ; result <- reifyType g_res_ty
+                  ; pure (TH.RetainedGadtC [name] ordered result) }
+              | Just (_, n, remaining) <- ordered_parts
+              , (prefix, suffix) <- splitAt n g_arg_tys -> do
+                  { (args, result) <- reifyRetainedGadtArgs (replicate n Nothing)
+                      (take n dcdBangs) prefix g_res_ty
+                  ; ma <- reifyType unmatchableDataConTy
+                  ; let late_bangs = drop n dcdBangs
+                  -- Keep the fields explicit so type data splices can
+                  -- recover plain arrows without a multiplicity annotation.
+                  ; if isTypeDataCon dc ||
+                       any (/= TH.Bang TH.NoSourceUnpackedness TH.NoSourceStrictness) late_bangs
+                    then do
+                      ordered <- reifyOrderedArgs ma remaining late_tvs late_theta
+                                                  (zip late_bangs suffix)
+                      pure (TH.RetainedGadtC [name] (args ++ ordered) result)
+                    else do
+                      body <- foldConSourceGroups
+                        (reify_group ma (\m tvs -> TH.ForallMatchT m . TH.ForallVisT tvs)
+                                     (\m tvs -> TH.ForallMatchT m . TH.ForallT tvs []))
+                        (reify_context (TH.ForallT [])) (flip (foldr reify_field))
+                        remaining late_tvs late_theta suffix (pure result)
+                      pure (TH.RetainedGadtC [name] args body) }
+              -- See Note [Reifying a constructor telescope].
+              | not (null ordered_args), Just p0 <- teleSuffixStart dc -> do
+                  { ma <- reifyType unmatchableDataConTy
+                  ; (args, result) <- reify_retained_args
+                      (take p0 ordered_args) (take p0 dcdBangs) (take p0 g_arg_tys)
+                      (\scope -> reifyTeleSuffix ma tvb_subst scope p0 (dataConTeleBndrs dc)
+                                    (drop p0 ordered_args) (drop p0 g_arg_tys) g_res_ty)
+                  ; pure (TH.RetainedGadtC [name] args result) }
+              | not (null ordered_args) -> do
+                  { (args, result) <- reifyRetainedGadtArgs ordered_args dcdBangs g_arg_tys g_res_ty
+                  ; result' <- case late_tvs of
+                      [] -> do { ctxt <- reifyCxt late_theta
+                               ; pure (if null ctxt then result else TH.ForallT [] ctxt result) }
+                      -- Keep the whole group in one forall node.
+                      -- See Note [Terminal constructor foralls in TH] in GHC.ThToHs.
+                      _ -> do { ma <- reifyType unmatchableDataConTy
+                              ; group <- if dataConHasTrailingContext dc
+                                  then do { tvs <- reifyTyVarBndrs [Bndr (binderVar tv) SpecifiedSpec | tv <- late_tvs]
+                                          ; ctxt <- reifyCxt late_theta
+                                          ; pure (TH.ForallT tvs ctxt result) }
+                                  else do { tvs <- reifyTyVarBndrs [Bndr (binderVar tv) () | tv <- late_tvs]
+                                          ; pure (TH.ForallVisT tvs result) }
+                              ; pure (TH.ForallMatchT ma group) }
+                  ; pure (TH.RetainedGadtC [name] args result') }
+              | not (null fields) && not isGadtDataCon ->
                   return $ TH.RecC name (zip3 (map reifyFieldLabel fields)
                                          dcdBangs r_arg_tys)
               | not (null fields) -> do
@@ -2413,27 +2532,71 @@ reifyDataCon isGadtDataCon tys dc
               | otherwise ->
                   return $ TH.NormalC name (dcdBangs `zip` r_arg_tys)
 
-       ; let (ex_tvs', theta') | isGadtDataCon = (g_user_tvs, g_theta)
+       ; let (ex_tvs', theta') | isGadtDataCon = (early_tvs, early_theta)
                                | otherwise     = assert (all isTyVar ex_tvs)
                                                  -- no covars for haskell syntax
                                                  (map mk_specified ex_tvs, theta)
-             ret_con | null ex_tvs' && null theta' = return main_con
+             ret_con | isJust explicit_order       = return main_con
+                     | null ex_tvs' && null theta' = return main_con
                      | otherwise                   = do
                          { cxt <- reifyCxt theta'
                          ; ex_tvs'' <- case to_invis_bndrs ex_tvs' of
                              Nothing  -> noTH DataConVisibleForall (dataConWrapperType dc)
                              Just tvs -> reifyTyVarBndrs tvs
+                         -- No ForallMatchC: see Note [Reifying forall matchability].
                          ; return (TH.ForallC ex_tvs'' cxt main_con) }
-       ; assert (r_arg_tys `equalLength` dcdBangs)
+       ; assert (not (null ordered_args) || r_arg_tys `equalLength` dcdBangs)
          ret_con }
   where
+    -- The first source group counts both the outer invisible binders and
+    -- the leading required binders. Its TH representation uses one group
+    -- for each consecutive run of binders with the same visibility.
+    reifyOrderedArgs ma groups tvs theta fields =
+      foldConSourceGroups reify_groups
+        (reify_context (\ctxt rest -> TH.GadtContextArgs ctxt : rest))
+        (flip (foldr reify_arg)) groups tvs theta fields (pure [])
+      where
+        reify_groups [] rest = rest
+        reify_groups (b : bs) rest =
+          let (group, remaining) =
+                span ((== isVisibleForAllTyBinder b) . isVisibleForAllTyBinder) bs
+          in reify_group ma (\m tvs rest -> TH.GadtRequiredArgs m tvs : rest)
+                            (\m tvs rest -> TH.GadtInvisibleArgs m tvs : rest)
+                            (b : group) (reify_groups remaining rest)
+
+    reify_group :: TH.Type -> (TH.Type -> [TH.TyVarBndr ()] -> a -> a)
+                -> (TH.Type -> [TH.TyVarBndr TH.Specificity] -> a -> a)
+                -> [TyVarBinder] -> TcM a -> TcM a
+    reify_group ma required invisible bs rest
+      | all isVisibleForAllTyBinder bs = do
+          tvs <- reifyTyVarBndrs [Bndr (binderVar tv) () | tv <- bs]
+          required ma tvs <$> rest
+      | Just invis <- to_invis_bndrs bs = do
+          tvs <- reifyTyVarBndrs invis
+          invisible ma tvs <$> rest
+      | otherwise = panic "reifyDataCon: mixed visibility in constructor group"
+
+    reify_context context ps rest = do
+      ctxt <- reifyCxt ps
+      context ctxt <$> rest
+
+    reify_field (Scaled mult ty) rest = do
+      multiplicity <- reifyType mult
+      domain <- reifyType ty
+      TH.AppT (TH.AppT (TH.AppT TH.MulArrowT multiplicity) domain) <$> rest
+
+    reify_arg (bang, Scaled mult ty) rest = do
+      multiplicity <- reifyType mult
+      domain <- reifyType ty
+      (TH.GadtValueArg bang multiplicity domain :) <$> rest
+
     mk_specified tv = Bndr tv Specified
 
     to_invis_bndrs :: [TyVarBinder] -> Maybe [InvisTVBinder]
     to_invis_bndrs = traverse $ \(Bndr tv vis) ->
       case vis of
         Invisible spec -> Just (Bndr tv spec)
-        Required -> Nothing
+        _ -> Nothing
 
     subst_tv_binders subst tv_bndrs =
       let tvs            = binderVars tv_bndrs
@@ -2442,13 +2605,250 @@ reifyDataCon isGadtDataCon tys dc
           tv_bndrs'      = map (\(tv,fl) -> Bndr tv fl) (zip tvs' flags)
       in (subst', tv_bndrs')
 
+-- | Reify the actual field binders. The wrapper type can omit a vacuous
+-- retained binder even when the constructor's field metadata retains it.
+reifyRetainedGadtArgs :: [Maybe Id] -> [TH.Bang] -> [Scaled Type] -> Type
+                     -> TcM ([TH.RetainedGadtArg], TH.Type)
+reifyRetainedGadtArgs binders bangs fields result
+  = reify_retained_args binders bangs fields (\scope -> reifyTypeInScope scope result)
+
+-- | Reify retained constructor fields as arguments. The continuation reifies
+-- the rest of the type with the retained fields in scope.
+reify_retained_args :: [Maybe Id] -> [TH.Bang] -> [Scaled Type] -> (NameSet -> TcM TH.Type)
+                    -> TcM ([TH.RetainedGadtArg], TH.Type)
+reify_retained_args binders bangs fields reify_rest =
+  assert (binders `equalLength` bangs && binders `equalLength` fields) $
+    go emptyNameSet (zip3 binders bangs fields)
+  where
+    go scope [] = ([],) <$> reify_rest scope
+    go scope ((binder, bang, Scaled mult ty) : rest) = do
+      field_ty <- reifyTypeInScope scope ty
+      (arg, rest_scope) <- case binder of
+        Nothing -> do
+          mult' <- reifyTypeInScope scope mult
+          pure (TH.GadtValueArg bang mult' field_ty, scope)
+        Just index
+          | not (isManyTy mult) || isInvisibleRetainedBinder index
+          -> noTH RetainedFunctionType (mkDepFunTy index ty)
+          | otherwise
+          -> pure (TH.GadtIndexArg (reifyName index) field_ty,
+                   extendNameSet scope (getName index))
+      (args, result') <- go rest_scope rest
+      pure (arg : args, result')
+
+{- Note [Reifying a constructor telescope]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A constructor with a retained field can bind telescope binders between or
+after its fields: type variables and equality coercions. See Note
+[Constructor telescope after the fields] in GHC.Core.DataCon. Reify it as a
+quote of the same declaration represents it: the fields before the first
+telescope binder are RetainedGadtC arguments, and the rest is one TH Type,
+with ForEachT for a retained field, a forall for a group of type binders,
+ForallT [] for a group of coercions and an arrow for an ordinary field.
+Then a splice of the reified constructor uses the same conversion as a
+splice of a quote (GHC.ThToHs.cvtRetainedGadtArgs). Equalities after the
+last field are a ForallT [] context on the result. The scope of the fields
+makes each occurrence of a field an IndexVarT.
+
+A TH Type has no field bangs. A strict or unpacked field after the first
+telescope binder is not reified (StrictFieldAfterTelescope).
+-}
+
+-- | The number of fields before the first telescope binder, if the
+-- constructor has one. See Note [Reifying a constructor telescope].
+teleSuffixStart :: DataCon -> Maybe Int
+teleSuffixStart dc = case dataConTeleBndrs dc of
+  b : _ -> Just (ctb_after b)
+  []    -> Nothing
+
+-- | The source bangs of the fields in the reified telescope suffix.
+teleSuffixBangs :: DataCon -> [HsSrcBang]
+teleSuffixBangs dc = maybe [] (\p0 -> drop p0 (dataConSrcBangs dc)) (teleSuffixStart dc)
+
+lazy_bang :: HsSrcBang -> Bool
+lazy_bang (HsSrcBang _ unpack strict) = not (isSrcUnpacked unpack) && not (isSrcStrict strict)
+
+-- | Reify the fields and telescope binders from position n on as one TH
+-- Type. The first argument is the matchability of a forall group.
+-- See Note [Reifying a constructor telescope].
+reifyTeleSuffix :: TH.Type -> Subst -> NameSet -> Int -> [ConTeleBndr] -> [Maybe Id]
+                -> [Scaled Type] -> Type -> TcM TH.Type
+reifyTeleSuffix ma subst = go
+  where
+    go scope n tele binders fields result
+      | (here@(b : _), later) <- span ((<= n) . ctb_after) tele
+      , (grp, rest_here) <- span (same_sort b) here
+      = do { rest <- go scope n (rest_here ++ later) binders fields result
+           ; reify_group scope grp rest }
+    go scope _ [] [] [] result = reifyTypeInScope scope result
+    go scope n tele (Just index : bs) (Scaled mult ty : fs) result
+      | not (isManyTy mult) || isInvisibleRetainedBinder index
+      = noTH RetainedFunctionType (mkDepFunTy index result)
+      | otherwise = do
+      domain <- reifyTypeInScope scope ty
+      TH.ForEachT Nothing (reifyName index) (TH.PromotedT TH.manyName) domain
+        <$> go (extendNameSet scope (getName index)) (n + 1) tele bs fs result
+    go scope n tele (Nothing : bs) (Scaled mult ty : fs) result = do
+      mult' <- reifyTypeInScope scope mult
+      domain <- reifyTypeInScope scope ty
+      TH.AppT (TH.AppT (TH.AppT TH.MulArrowT mult') domain)
+        <$> go scope (n + 1) tele bs fs result
+    go _ _ _ _ _ _ = panic "reifyTeleSuffix: misaligned telescope"
+
+    sort_of b | not (isTyVar (ctb_var b))         = 0 :: Int
+              | isVisibleForAllTyFlag (ctb_vis b) = 1
+              | otherwise                         = 2
+    same_sort b1 b2 = sort_of b1 == sort_of b2
+
+    reify_group scope grp@(b : _) rest
+      | not (isTyVar (ctb_var b))
+      = do { ctxt <- mapM (reifyTypeInScope scope . substTy subst . varType . ctb_var) grp
+           ; pure (TH.ForallT [] ctxt rest) }
+      | isVisibleForAllTyFlag (ctb_vis b)
+      = do { tvs <- mapM (tv_bndr scope ()) grp
+           ; pure (TH.ForallMatchT ma (TH.ForallVisT tvs rest)) }
+      | otherwise
+      = do { tvs <- mapM (tv_bndr scope TH.SpecifiedSpec) grp
+           ; pure (TH.ForallMatchT ma (TH.ForallT tvs [] rest)) }
+    reify_group _ [] _ = panic "reifyTeleSuffix: empty group"
+
+    tv_bndr :: NameSet -> flag -> ConTeleBndr -> TcM (TH.TyVarBndr flag)
+    tv_bndr scope flag b
+      = TH.KindedTV (reifyName (ctb_var b)) flag
+          <$> reifyKindInScope scope (substTy subst (tyVarKind (ctb_var b)))
+
 mkDataConI :: DataCon -> TcM TH.Info
 mkDataConI dc
   = do  { let name = dataConName dc
-        ; ty <- reifyType (idType (dataConWrapId dc))
+        -- Pack quotes can retain its name. Its marker type is private.
+        ; pack <- isExistsPackName name
+        ; when pack $ failWithTc (TcRnExistsPack ExistsPackInvalidContext)
+        ; ty <- reifyDataConWrapType dc
         ; return (TH.DataConI (reifyName name) ty
                               (reifyName (dataConOrigTyCon dc)))
         }
+
+{- Note [Preserving retained binders in DataConI reification]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+'dataConWrapperType' builds constructor fields with 'mkDepFunTyWithVis'.
+When a visible retained binder does not occur in later fields or the result
+type, 'mkDepFunTyWithVis' collapses it to an ordinary visible 'FunTy'.
+Reifying the type constructor ('reifyDataCon') reads 'dataConRepArgBinders'
+directly and keeps the binder, whereas calling 'reifyType' on the wrapper
+type alone loses 'ForEachT' for such vacuous retained binders.
+
+'reifyDataConWrapType' walks the wrapper type in lockstep with
+'dataConRepArgBinders'. Type quantifiers ('ForAllTy') and constraint arrows
+(invisible 'FunTy') do not consume a field entry. Each 'DepFunTy' or visible
+'FunTy' consumes one entry and reifies a 'Just' binder as 'TH.ForEachT',
+extending the in-scope retained binder set. Constructors with no retained
+binders take the existing 'reifyType' fast path unchanged.
+-}
+
+-- | Reify a constructor's wrapper type while preserving vacuous retained
+-- field binders from 'dataConRepArgBinders'.
+-- See Note [Preserving retained binders in DataConI reification].
+reifyDataConWrapType :: DataCon -> TcM TH.Type
+reifyDataConWrapType dc
+  | not (any isJust (dataConRepArgBinders dc))
+  = reifyType (idType (dataConWrapId dc))
+  | otherwise
+  = go emptyReifyScope (dataConRepArgBinders dc) (idType (dataConWrapId dc))
+  where
+    mode = ReifyTypeMode False
+    def_ma = reifyModeDefaultMa mode
+
+    go :: ReifyScope -> [Maybe Id] -> TyCoRep.Type -> TcM TH.Type
+    go scope [] ty = reifyTypeInScopeWith mode scope ty
+    go scope bs (CastTy t _) = go scope bs t
+    go scope (_ : bs) (DepFunTy vis v body)
+      = do { mult'   <- reifyKindWithScope scope (idMult v)
+           ; domain' <- reifyTypeInScopeWith (reifyModeArg mode) scope (idType v)
+           ; body'   <- go (extendReifyTerm scope (getName v)) bs body
+           ; pure (TH.ForEachT specificity (reifyName v) mult' domain' body') }
+      where
+        specificity
+          | DepFunVisible <- vis = Nothing
+          | isInferredDepFunFlag vis || isInferredRetainedBinder v = Just TH.InferredSpec
+          | otherwise = Just TH.SpecifiedSpec
+    go scope bs ty0@(ForAllTy ma (Bndr tv argf) body)
+      | ma `eqType` def_ma
+      = case argf of
+          Required -> do
+            { tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) [Bndr tv ()]
+            ; body' <- go scope bs body
+            ; pure (TH.ForallVisT tvs body') }
+          Invisible _ -> do
+            { let (invis_bndrs, after_foralls) = split_default_invis ty0
+                  (cxt, dicts, tau) = splitReifyPhi after_foralls
+            ; tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) invis_bndrs
+            ; cxt' <- mapM (reifyTypeWithScope scope) cxt
+            ; tau' <- go (extendReifyContext scope cxt dicts) bs tau
+            ; pure (TH.ForallT tvs cxt' tau') }
+      | otherwise
+      = do { ma' <- reifyTypeWithScope scope ma
+           ; body' <- go scope bs body
+           ; group <- case argf of
+               Required -> do { tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) [Bndr tv ()]
+                              ; pure (TH.ForallVisT tvs body') }
+               Invisible spec -> do
+                 { tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) [Bndr tv spec]
+                 ; pure (TH.ForallT tvs [] body') }
+           ; pure (TH.ForallMatchT ma' group) }
+    go scope bs ty@DepDictTy{}
+      = do { let (cxt, dicts, tau) = splitReifyPhi ty
+           ; cxt' <- mapM (reifyTypeWithScope scope) cxt
+           ; tau' <- go (extendReifyContext scope cxt dicts) bs tau
+           ; pure (TH.ForallT [] cxt' tau') }
+    go scope bs ty@(FunTy { ft_af = af, ft_mult = mult })
+      | isInvisibleFunArg af
+      = if isManyTy mult
+          then do { let (cxt, dicts, tau) = splitReifyPhi ty
+                  ; cxt' <- mapM (reifyTypeWithScope scope) cxt
+                  ; tau' <- go (extendReifyContext scope cxt dicts) bs tau
+                  ; pure (TH.ForallT [] cxt' tau') }
+          else noTH LinearInvisibleArgument ty
+    go scope (Just index : bs) (FunTy { ft_mult = mult, ft_arg = arg, ft_res = res })
+      = do { mult'   <- reifyKindWithScope scope mult
+           ; domain' <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+           ; body'   <- go (extendReifyTerm scope (getName index)) bs res
+           ; pure (TH.ForEachT specificity (reifyName index) mult' domain' body') }
+      where
+        specificity
+          | not (isInvisibleRetainedBinder index) = Nothing
+          | isInferredRetainedBinder index = Just TH.InferredSpec
+          | otherwise = Just TH.SpecifiedSpec
+    go scope (Nothing : bs) (FunTy { ft_af = FTF_T_T, ft_ma = ma, ft_mult = mult, ft_arg = arg, ft_res = res })
+      | ma `eqType` def_ma
+      = if isManyTy mult
+          then do { r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+                  ; r2 <- go scope bs res
+                  ; pure (TH.ArrowT `TH.AppT` r1 `TH.AppT` r2) }
+          else do { rm <- reifyTypeWithScope scope mult
+                  ; r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+                  ; r2 <- go scope bs res
+                  ; pure (TH.MulArrowT `TH.AppT` rm `TH.AppT` r1 `TH.AppT` r2) }
+      | otherwise
+      = do { [ma', mult'] <- mapM (reifyTypeWithScope scope) [ma, mult]
+           ; arg' <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+           ; res' <- go scope bs res
+           ; let fun = TH.AppKindT (TH.ConT (reifyName (funTyFlagTyCon FTF_T_T))) ma'
+           ; pure (mkThAppTs fun [mult', arg', res']) }
+    go scope (Nothing : bs) (FunTy { ft_mult = mult, ft_arg = arg, ft_res = res })
+      = if isManyTy mult
+          then do { r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+                  ; r2 <- go scope bs res
+                  ; pure (TH.ArrowT `TH.AppT` r1 `TH.AppT` r2) }
+          else do { rm <- reifyTypeWithScope scope mult
+                  ; r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+                  ; r2 <- go scope bs res
+                  ; pure (TH.MulArrowT `TH.AppT` rm `TH.AppT` r1 `TH.AppT` r2) }
+    go scope _ ty = reifyTypeInScopeWith mode scope ty
+
+    split_default_invis (ForAllTy m (Bndr v (Invisible sp)) rest)
+      | m `eqType` def_ma
+      = let (bs, r) = split_default_invis rest in (Bndr v sp : bs, r)
+    split_default_invis t = ([], t)
 
 {-
 Note [Freshen reified GADT constructors' universal tyvars]
@@ -2489,6 +2889,7 @@ reifyClass cls
   where
     (_, fds, theta, _, ats, op_stuff) = classExtraBigSig cls
     fds' = map reifyFunDep fds
+    in_scope_cls_tvs = closeOverKinds (mkVarSet (tyConVisibleTyVars (classTyCon cls)))
     reify_op (op, def_meth)
       = do { let (_, _, ty) = tcSplitMethodTy (idType op)
                -- Use tcSplitMethodTy to get rid of the extraneous class
@@ -2496,11 +2897,25 @@ reifyClass cls
                -- (see #15551).
            ; ty' <- reifyType ty
            ; let nm' = reifyName op
+                 cls_tvs = classTyVars cls
+                 -- 'reifyTyConBinders' emits kind annotations on visible class
+                 -- variables, so every kind variable in their kinds becomes an
+                 -- explicit variable in the reified class header and must
+                 -- appear in 'ClassMethodHeaderD' for round-trip splicing.
+                 th_hdr
+                   | classOpHasExplicitHeader cls op
+                   = [ (if isVisibleForAllTyFlag flag then TH.BndrReq else TH.BndrInvis, reifyName tv)
+                     | (idx, flag) <- classOpHeaderBinders cls op
+                     , let tv = cls_tvs !! idx
+                     , tv `elemVarSet` in_scope_cls_tvs ]
+                   | otherwise
+                   = []
+                 wrap_hdr = if null th_hdr then id else TH.ClassMethodHeaderD th_hdr
            ; case def_meth of
                 Just (_, GenericDM gdm_ty) ->
                   do { gdm_ty' <- reifyType gdm_ty
-                     ; return [TH.SigD nm' ty', TH.DefaultSigD nm' gdm_ty'] }
-                _ -> return [TH.SigD nm' ty'] }
+                     ; return [wrap_hdr (TH.SigD nm' ty'), wrap_hdr (TH.DefaultSigD nm' gdm_ty')] }
+                _ -> return [wrap_hdr (TH.SigD nm' ty')] }
 
     reifyAT :: ClassATItem -> TcM [TH.Dec]
     reifyAT (ATI tycon def) = do
@@ -2566,7 +2981,8 @@ tyConArgsPolyKinded tc =
     tc_vis_tvs = tyConVisibleTyVars tc
 
     tc_res_kind_vis_bndrs :: [PiTyBinder]
-    tc_res_kind_vis_bndrs = filter isVisiblePiTyBinder $ fst $ splitPiTys $ tyConResKind tc
+    tc_res_kind_vis_bndrs = let (_, bndrs, _) = splitPiTys (tyConResKind tc)
+                            in filter isVisiblePiTyBinder bndrs
 
 {-
 Note [Reified instances and explicit kind signatures]
@@ -2733,21 +3149,201 @@ reifyFamilyInstance is_poly_tvs (FamInst { fi_flavor = flavor
            }
 
 ------------------------------
+data ReifyMode
+  = ReifyTypeMode !Bool
+  | ReifyKindMode Matchability
+
+reifyModeDefaultMa :: ReifyMode -> Matchability
+reifyModeDefaultMa (ReifyTypeMode _)  = unmatchableDataConTy
+reifyModeDefaultMa (ReifyKindMode ma) = ma
+
+reifyModePreservesExplicit :: ReifyMode -> Bool
+reifyModePreservesExplicit (ReifyTypeMode p) = p
+reifyModePreservesExplicit (ReifyKindMode _) = False
+
+reifyModeArg :: ReifyMode -> ReifyMode
+reifyModeArg (ReifyKindMode _) = ReifyKindMode matchableDataConTy
+reifyModeArg m                 = m
+
+-- | Lexical retained term binders and scoped dictionaries in scope during reification.
+-- See Note [Reifying scoped dictionaries and term applications].
+data ReifyScope = ReifyScope
+  { rs_terms :: !(NameEnv TH.Name)
+  , rs_dicts :: ![Id]
+  , rs_preds :: ![PredType]
+  }
+
+emptyReifyScope :: ReifyScope
+emptyReifyScope = ReifyScope emptyNameEnv [] []
+
+extendReifyTerm :: ReifyScope -> Name -> ReifyScope
+extendReifyTerm rs n = rs { rs_terms = extendNameEnv (rs_terms rs) n (reifyName n) }
+
+extendReifyContext :: ReifyScope -> [PredType] -> [Id] -> ReifyScope
+extendReifyContext rs preds ds =
+  rs { rs_dicts = ds ++ rs_dicts rs
+     , rs_preds = preds ++ rs_preds rs }
+
+-- | Peel consecutive constraint arrows and 'DepDictTy' binders in source order.
+splitReifyPhi :: TyCoRep.Type -> ([PredType], [Id], TyCoRep.Type)
+splitReifyPhi = go [] []
+  where
+    go preds dicts ty
+      | Just ty' <- coreView ty = go preds dicts ty'
+    go preds dicts (DepDictTy d body)
+      = go (varType d : preds) (d : dicts) body
+    go preds dicts (FunTy { ft_af = af, ft_mult = ManyTy, ft_arg = pred_ty, ft_res = body })
+      | isInvisibleFunArg af
+      = go (pred_ty : preds) dicts body
+    go preds dicts ty
+      = (reverse preds, reverse dicts, ty)
+
+{- Note [Reifying scoped dictionaries and term applications]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Dependent Core types can contain four retained application forms:
+
+1. 'DepDictTy d body' binds a class dictionary for method calls in 'body'.
+   'splitReifyPhi' collects both 'DepDictTy' and ordinary predicate arrows into
+   one 'TH.ForallT' context in source order, and records each bound dictionary
+   Id in 'rs_dicts'.
+
+2. 'ClassAppTy sel insts (TermVarTy dict) operand _' applies a class method
+   selector to a dictionary bound in 'rs_dicts'. We reify it to source method
+   application syntax headed by 'TH.VarT (reifyName sel)'. Required type
+   arguments from '-XClassMethodHeaders' become 'TH.AppT'. Specified type
+   arguments are omitted when the applied operands or the unique matching
+   dictionary in 'rs_dicts' already determine them, so reified signatures do not
+   require '-XTypeApplications' in the common case. Otherwise we emit
+   'TH.AppKindT' up to the last needed specified binder so splicing resolves
+   the exact same instantiation unambiguously.
+
+3. 'TermAppTy fun arg' applies either a local retained function binder in
+   'rs_terms' (reified as 'TH.AppT (TH.IndexVarT (reifyName fun)) arg\'') or a
+   closed external opaque function ('isNativeNamedOpaqueFunctionId', reified
+   with an explicit kind signature 'TH.SigT (TH.VarT (reifyName fun)) fun_ki'
+   so splicing preserves the opaque 'TermAppTy' head instead of evaluating it).
+
+4. 'TermVarTy v' reifies to 'TH.IndexVarT' for a binder in 'rs_terms', and to
+   'TH.VarT (reifyName v)' for a closed external named opaque value or function.
+-}
+
+{- Note [Reifying retained record constructors]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A Haskell98 dependent record constructor binds each retained witness field
+over all strictly later field types. 'reifyDataCon' represents it as 'TH.RecC'
+with the record's field names and bangs. Reify fields left-to-right starting
+from 'emptyReifyScope': after each witness field, extend 'rs_terms' to map the
+witness Id 'Name' to that field's 'TH.Name' ('reifyFieldLabel'). Occurrences of
+any earlier witness Id in later field types then become 'TH.IndexVarT' naming
+that field, matching declaration quotations and round-tripping through
+'GHC.ThToHs.cvtConstr'.
+-}
+
 reifyType :: TyCoRep.Type -> TcM TH.Type
 -- Monadic only because of failure
-reifyType ty                | tcIsLiftedTypeKind ty = return TH.StarT
+reifyType = reifyTypeWithScope emptyReifyScope
+
+-- | Keep the scope of retained term binders while reifying their result types.
+reifyTypeInScope :: NameSet -> TyCoRep.Type -> TcM TH.Type
+reifyTypeInScope terms = reifyTypeWithScope (ReifyScope term_env [] [])
+  where
+    term_env = mkNameEnv [(n, reifyName n) | n <- nonDetEltsUniqSet terms]
+
+reifyKindInScope :: NameSet -> Kind -> TcM TH.Kind
+reifyKindInScope terms = reifyKindWithScope (ReifyScope term_env [] [])
+  where
+    term_env = mkNameEnv [(n, reifyName n) | n <- nonDetEltsUniqSet terms]
+
+reifyTypeWithScope :: ReifyScope -> TyCoRep.Type -> TcM TH.Type
+reifyTypeWithScope = reifyTypeInScopeWith (ReifyTypeMode False)
+
+reifyKindWithScope :: ReifyScope -> Kind -> TcM TH.Kind
+reifyKindWithScope = reifyTypeInScopeWith (ReifyKindMode matchableDataConTy)
+
+reifyTypeInScopeWith :: ReifyMode -> ReifyScope -> TyCoRep.Type -> TcM TH.Type
+reifyTypeInScopeWith _ _ ty | tcIsLiftedTypeKind ty = return TH.StarT
   -- Make sure to use tcIsLiftedTypeKind here, since we don't want to confuse it
   -- with Constraint (#14869).
-reifyType ty@(ForAllTy (Bndr _ argf) _)
-                            = reify_for_all argf ty
-reifyType (LitTy t)         = do { r <- reifyTyLit t; return (TH.LitT r) }
-reifyType (TyVarTy tv)      = return (TH.VarT (reifyName tv))
-reifyType (TyConApp tc tys) = reify_tc_app tc tys   -- Do not expand type synonyms here
-reifyType ty@(AppTy {})     = do
+reifyTypeInScopeWith mode scope ty@(TermAppTy fun arg)
+  | Just th_nm <- lookupNameEnv (rs_terms scope) (getName fun)
+  = do { arg' <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+       ; pure (TH.AppT (TH.IndexVarT th_nm) arg') }
+  | isExternalName (getName fun)
+  , isNativeNamedOpaqueFunctionId fun
+  = do { fun_ki <- reifyKindWithScope scope (varType fun)
+       ; arg' <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+       ; pure (TH.AppT (TH.SigT (TH.VarT (reifyName fun)) fun_ki) arg') }
+  | otherwise = noTH RetainedRuntimeIndex ty
+reifyTypeInScopeWith mode scope ty@DepDictTy{} = reify_context mode scope ty
+reifyTypeInScopeWith mode scope ty@(ClassAppTy selector insts dict operand _)
+  = reify_class_app mode scope selector insts dict operand [] ty
+reifyTypeInScopeWith _ scope ty@(TermVarTy v)
+  | Just th_nm <- lookupNameEnv (rs_terms scope) (getName v) = pure (TH.IndexVarT th_nm)
+  | isExternalName (getName v)
+  , isNativeNamedOpaqueValueId v || isNativeNamedOpaqueFunctionId v
+  = pure (TH.VarT (reifyName v))
+  | otherwise = noTH RetainedRuntimeIndex ty
+reifyTypeInScopeWith _ _ ty@(DepFunTy vis _ _)
+  | depFunTermMode vis == LogicalMode = noTH LogicalBinder ty
+reifyTypeInScopeWith mode scope (DepFunTy vis v body)
+  = do { mult'   <- reifyKindWithScope scope (idMult v)
+       ; domain' <- reifyTypeInScopeWith (reifyModeArg mode) scope (idType v)
+       ; body' <- reifyTypeInScopeWith mode (extendReifyTerm scope (getName v)) body
+       ; pure (TH.ForEachT specificity (reifyName v) mult' domain' body') }
+  where
+    specificity
+      | DepFunVisible <- vis = Nothing
+      | isInferredDepFunFlag vis || isInferredRetainedBinder v = Just TH.InferredSpec
+      | otherwise = Just TH.SpecifiedSpec
+reifyTypeInScopeWith _ _ ty@ExistsTy{} = noTH FirstClassExistential ty
+reifyTypeInScopeWith mode scope ty0@(ForAllTy ma (Bndr tv argf) body)
+  | forAllTermMode argf == LogicalMode
+  = noTH LogicalBinder ty0
+  | not (reifyModePreservesExplicit mode)
+  , ma `eqType` reifyModeDefaultMa mode
+  = case argf of
+      RequiredForAll _ -> do
+        { tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) [Bndr tv ()]
+        ; body' <- reifyTypeInScopeWith mode scope body
+        ; pure (TH.ForallVisT tvs body') }
+      InvisibleForAll _ _ -> do
+        { let (invis_bndrs, after_foralls) = split_default_invis ty0
+              (cxt, dicts, tau) = case mode of
+                ReifyTypeMode _ -> splitReifyPhi after_foralls
+                ReifyKindMode _ -> ([], [], after_foralls)
+        ; tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) invis_bndrs
+        ; cxt' <- mapM (reifyTypeWithScope scope) cxt
+        ; tau' <- reifyTypeInScopeWith mode (extendReifyContext scope cxt dicts) tau
+        ; pure (TH.ForallT tvs cxt' tau') }
+  -- See Note [Reifying forall matchability].
+  | otherwise
+  = do { ma' <- reifyTypeWithScope scope ma
+       ; body' <- reifyTypeInScopeWith mode scope body
+       ; group <- case argf of
+           RequiredForAll _ -> do { tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) [Bndr tv ()]
+                          ; pure (TH.ForallVisT tvs body') }
+           InvisibleForAll _ spec -> do
+             { tvs <- reifyTyVarBndrsWith (reifyKindWithScope scope) [Bndr tv spec]
+             ; pure (TH.ForallT tvs [] body') }
+       ; pure (TH.ForallMatchT ma' group) }
+  where
+    def_ma = reifyModeDefaultMa mode
+    split_default_invis (ForAllTy m (Bndr v (Invisible sp)) rest)
+      | m `eqType` def_ma
+      = let (bs, r) = split_default_invis rest in (Bndr v sp : bs, r)
+    split_default_invis t = ([], t)
+reifyTypeInScopeWith _ _ (LitTy t)         = do { r <- reifyTyLit t; return (TH.LitT r) }
+reifyTypeInScopeWith _ _ (TyVarTy tv)      = return (TH.VarT (reifyName tv))
+reifyTypeInScopeWith mode scope (TyConApp tc tys) = reify_tc_app_with (reifyModeArg mode) scope tc tys   -- Do not expand type synonyms here
+reifyTypeInScopeWith mode scope ty@AppTy{}     = do
   let (ty_head, ty_args) = splitAppTys ty
-  ty_head' <- reifyType ty_head
-  ty_args' <- reifyTypes (filter_out_invisible_args ty_head ty_args)
-  pure $ mkThAppTs ty_head' ty_args'
+  case ty_head of
+    ClassAppTy selector insts dict operand _ ->
+      reify_class_app mode scope selector insts dict operand ty_args ty
+    _ -> do
+      ty_head' <- reifyTypeInScopeWith mode scope ty_head
+      ty_args' <- mapM (reifyTypeInScopeWith (reifyModeArg mode) scope) (filter_out_invisible_args ty_head ty_args)
+      pure $ mkThAppTs ty_head' ty_args'
   where
     -- Make sure to filter out any invisible arguments. For instance, if you
     -- reify the following:
@@ -2760,57 +3356,251 @@ reifyType ty@(AppTy {})     = do
     filter_out_invisible_args ty_head ty_args =
       filterByList (map isVisibleForAllTyFlag $ appTyForAllTyFlags ty_head ty_args)
                    ty_args
-reifyType ty@(FunTy { ft_af = af, ft_mult = ManyTy, ft_arg = t1, ft_res = t2 })
-  | isInvisibleFunArg af = reify_for_all Inferred ty  -- Types like ((?x::Int) => Char -> Char)
-  | otherwise            = do { [r1,r2] <- reifyTypes [t1,t2]
-                              ; return (TH.ArrowT `TH.AppT` r1 `TH.AppT` r2) }
-reifyType ty@(FunTy { ft_af = af, ft_mult = tm, ft_arg = t1, ft_res = t2 })
-  | isInvisibleFunArg af = noTH LinearInvisibleArgument ty
-  | otherwise            = do { [rm,r1,r2] <- reifyTypes [tm,t1,t2]
-                              ; return (TH.MulArrowT `TH.AppT` rm `TH.AppT` r1 `TH.AppT` r2) }
-reifyType (CastTy t _)      = reifyType t -- Casts are ignored in TH
-reifyType ty@(CoercionTy {})= noTH CoercionsInTypes ty
-
-reify_for_all :: TyCoRep.ForAllTyFlag -> TyCoRep.Type -> TcM TH.Type
--- Arg of reify_for_all is always ForAllTy or a predicate FunTy
-reify_for_all argf ty
-  | isVisibleForAllTyFlag argf
-  = do let (req_bndrs, phi) = tcSplitForAllReqTVBinders ty
-       tvbndrs' <- reifyTyVarBndrs req_bndrs
-       phi' <- reifyType phi
-       pure $ TH.ForallVisT tvbndrs' phi'
+-- Explicit metadata preserves non-default arrows while standard arrows reify to ArrowT/MulArrowT.
+reifyTypeInScopeWith _ _ ty@(FunTy { ft_af = FTF_Logical }) = noTH LogicalBinder ty
+reifyTypeInScopeWith mode scope (FunTy { ft_af = FTF_T_T, ft_ma = ma, ft_mult = mult, ft_arg = arg, ft_res = res })
+  | not (reifyModePreservesExplicit mode)
+  , ma `eqType` reifyModeDefaultMa mode
+  = if isManyTy mult
+      then do { r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+              ; r2 <- reifyTypeInScopeWith mode scope res
+              ; return (TH.ArrowT `TH.AppT` r1 `TH.AppT` r2) }
+      else do { rm <- reifyTypeWithScope scope mult
+              ; r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+              ; r2 <- reifyTypeInScopeWith mode scope res
+              ; return (TH.MulArrowT `TH.AppT` rm `TH.AppT` r1 `TH.AppT` r2) }
   | otherwise
-  = do let (inv_bndrs, phi) = tcSplitForAllInvisTVBinders ty
-       tvbndrs' <- reifyTyVarBndrs inv_bndrs
-       let (cxt, tau) = tcSplitPhiTy phi
-       cxt' <- reifyCxt cxt
-       tau' <- reifyType tau
-       pure $ TH.ForallT tvbndrs' cxt' tau'
+  = do { [ma',mult'] <- mapM (reifyTypeWithScope scope) [ma,mult]
+       ; arg' <- reifyTypeInScopeWith (reifyModeArg mode) scope arg
+       ; res' <- reifyTypeInScopeWith mode scope res
+       ; let fun = TH.AppKindT (TH.ConT (reifyName (funTyFlagTyCon FTF_T_T))) ma'
+       ; return (mkThAppTs fun [mult',arg',res']) }
+reifyTypeInScopeWith mode scope ty@(FunTy { ft_af = af, ft_mult = ManyTy, ft_arg = t1, ft_res = t2 })
+  | isInvisibleFunArg af = reify_context mode scope ty  -- Types like ((?x::Int) => Char -> Char)
+  | otherwise            = do { r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope t1
+                              ; r2 <- reifyTypeInScopeWith mode scope t2
+                              ; return (TH.ArrowT `TH.AppT` r1 `TH.AppT` r2) }
+reifyTypeInScopeWith mode scope ty@(FunTy { ft_af = af, ft_mult = tm, ft_arg = t1, ft_res = t2 })
+  | isInvisibleFunArg af = noTH LinearInvisibleArgument ty
+  | otherwise            = do { rm <- reifyTypeWithScope scope tm
+                              ; r1 <- reifyTypeInScopeWith (reifyModeArg mode) scope t1
+                              ; r2 <- reifyTypeInScopeWith mode scope t2
+                              ; return (TH.MulArrowT `TH.AppT` rm `TH.AppT` r1 `TH.AppT` r2) }
+reifyTypeInScopeWith mode scope (CastTy t _) = reifyTypeInScopeWith mode scope t -- Casts are ignored in TH
+reifyTypeInScopeWith _ _ ty@CoercionTy{} = noTH CoercionsInTypes ty
+
+-- | Reify a scoped class method application to source method application syntax.
+-- See Note [Reifying scoped dictionaries and term applications].
+reify_class_app :: ReifyMode -> ReifyScope -> Id -> [Type] -> Type -> Type
+                -> [Type] -> TyCoRep.Type -> TcM TH.Type
+reify_class_app mode scope selector insts (TermVarTy dict) operand extra_args orig_ty
+  | any ((== getName dict) . getName) (rs_dicts scope)
+  , Just cls <- isClassOpId_maybe selector
+  , Just (class_bndrs, method_bndrs, _, method_ty) <- nativeClassSelectorBinders selector
+  , let bndrs = class_bndrs ++ method_bndrs
+  , equalLength bndrs insts
+  = do { let operands = operand : extra_args
+             req_tvs  = mkVarSet [binderVar b | b <- bndrs, isVisibleForAllTyBinder b]
+             dom_tvs  = case value_domains operands method_ty of
+                          Just doms | all isFamFreeTy doms -> tyCoVarsOfTypes doms
+                          _                                -> emptyVarSet
+             known_tvs = req_tvs `unionVarSet` dom_tvs
+             missing_spec =
+               [ tv
+               | Bndr tv (Invisible SpecifiedSpec) <- bndrs
+               , not (tv `elemVarSet` known_tvs)
+               ]
+             class_tvs = map binderVar class_bndrs
+             class_insts = take (length class_bndrs) insts
+             unique_from_dicts =
+               all (`elem` class_tvs) missing_spec &&
+               case nubBy eqTypes
+                      [ cand
+                      | pred_args <- reachable_pred_args cls (rs_preds scope)
+                      , let cand = classOpSelectorArgs cls selector pred_args
+                      , equalLength class_insts cand
+                      , and [ eqType ci c
+                            | (tv, ci, c) <- zip3 class_tvs class_insts cand
+                            , tv `elemVarSet` known_tvs ]
+                      ] of
+                 [_] -> True
+                 _   -> False
+             needed_spec
+               | null missing_spec || unique_from_dicts = emptyVarSet
+               | otherwise = mkVarSet missing_spec
+             last_needed_idx = foldl' max (-1)
+               [ i
+               | (i, Bndr tv (Invisible SpecifiedSpec)) <- zip [0 :: Int ..] bndrs
+               , tv `elemVarSet` needed_spec
+               ]
+             arg_mode = reifyModeArg mode
+             apply_inst acc (i, Bndr _ flag, inst_ty) = case flag of
+               Required -> do
+                 inst' <- reifyTypeInScopeWith arg_mode scope inst_ty
+                 pure (TH.AppT acc inst')
+               Invisible SpecifiedSpec | i <= last_needed_idx -> do
+                 inst' <- reifyTypeInScopeWith arg_mode scope inst_ty
+                 pure (TH.AppKindT acc inst')
+               _ -> pure acc
+       ; head_ty <- foldM apply_inst (TH.VarT (reifyName selector)) (zip3 [0 :: Int ..] bndrs insts)
+       ; operands' <- mapM (reifyTypeInScopeWith arg_mode scope) operands
+       ; pure (mkThAppTs head_ty operands') }
+  where
+    value_domains [] _ = Just []
+    value_domains (_ : rest) mty = do
+      (FTF_T_T, _, _, dom, res) <- splitFunTy_maybe mty
+      (dom :) <$> value_domains rest res
+
+    reachable_pred_args target_cls preds =
+      [ tys
+      | p0 <- preds
+      , pred_ty <- p0 : super_preds [p0] p0
+      , Just (c, tys) <- [getClassPredTys_maybe pred_ty]
+      , c == target_cls ]
+
+    super_preds visited pred_ty
+      | Just (c, tys) <- getClassPredTys_maybe pred_ty
+      , let sc_preds = map (substTyWith (classTyVars c) tys) (classSCTheta c)
+      = concat
+          [ sc_pred : super_preds (sc_pred : visited) sc_pred
+          | sc_pred <- sc_preds
+          , isJust (getClassPredTys_maybe sc_pred)
+          , not (any (eqType sc_pred) visited) ]
+      | otherwise = []
+reify_class_app _ _ _ _ _ _ _ orig_ty = noTH RetainedRuntimeIndex orig_ty
+
+-- | Reify predicate arrows and scoped dictionaries without introducing a quantified group.
+reify_context :: ReifyMode -> ReifyScope -> TyCoRep.Type -> TcM TH.Type
+-- The argument is a predicate FunTy or DepDictTy. Context-only nodes have no metadata.
+reify_context mode scope ty
+  = do let (cxt, dicts, tau) = splitReifyPhi ty
+       cxt' <- mapM (reifyTypeWithScope scope) cxt
+       tau' <- reifyTypeInScopeWith mode (extendReifyContext scope cxt dicts) tau
+       pure $ TH.ForallT [] cxt' tau'
+
+{- Note [Reifying forall matchability]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Reify each Core forall as a separate annotated group. Metadata can refer to
+an earlier binder. A larger group would put that binder outside its scope.
+Reify the actual metadata type. Do not replace an alias or a variable with a
+default. See Note [Forall matchability wrappers] in GHC.Internal.TH.Syntax.
+
+Data constructor and pattern synonym binders describe runtime abstractions.
+These binders always have U metadata, and a splice gives an unannotated
+group of these binders U. U is also the default of an ordinary type (see
+'reifyModeDefaultMa'). Thus a ForallC and the groups of a pattern synonym
+type have no ForallMatchC or ForallMatchT wrapper. This is the Template
+Haskell output of GHC without the fork, which a program without
+-XDependentTypes must see. The groups of a RetainedGadtC have no such
+counterpart. They keep their U annotation.
+
+Empty context-only groups have no binder to annotate. Preserve those groups
+in pattern synonym signatures to separate required and provided contexts.
+-}
 
 reifyTyLit :: TyCoRep.TyLit -> TcM TH.TyLit
 reifyTyLit (NumTyLit n) = return (TH.NumTyLit n)
+reifyTyLit lit@IntPrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@WordPrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Int8PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Int16PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Int32PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Int64PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Word8PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Word16PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Word32PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@Word64PrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@BigNatPrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@FloatPrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
+reifyTyLit lit@DoublePrimTyLit{} = noTH MachineIntTypeLiteral (LitTy lit)
 reifyTyLit (StrTyLit s) = return (TH.StrTyLit (unpackFS s))
 reifyTyLit (CharTyLit c) = return (TH.CharTyLit c)
 
 reifyTypes :: [Type] -> TcM [TH.Type]
 reifyTypes = mapM reifyType
 
-reifyPatSynType
-  :: ([InvisTVBinder], ThetaType, [InvisTVBinder], ThetaType, [Scaled Type], Type) -> TcM TH.Type
+reifyPatSynType :: PatSyn -> TcM TH.Type
 -- reifies a pattern synonym's type and returns its *complete* type
 -- signature; see Note [Pattern synonym type signatures and Template
 -- Haskell] in GHC.ThToHs
-reifyPatSynType (univTyVars, req, exTyVars, prov, argTys, resTy)
-  = do { univTyVars' <- reifyTyVarBndrs univTyVars
-       ; req'        <- reifyCxt req
-       ; exTyVars'   <- reifyTyVarBndrs exTyVars
-       ; prov'       <- reifyCxt prov
-       ; tau'        <- reifyType (mkScaledFunTys argTys resTy)
-       ; return $ TH.ForallT univTyVars' req'
-                $ TH.ForallT exTyVars' prov' tau' }
+reifyPatSynType patsyn
+  = do { req'  <- reifyCxt req
+       ; prov' <- reifyCxt earlyProv
+       ; tau'  <- foldPatSynSteps reify_values reify_late reify_late reify_late_prov lateSteps
+                    (map scaledThing argTys) lateTyVars lateExVars lateProv reify_result
+         -- No ForallMatchT: see Note [Reifying forall matchability].
+       ; inner <- reify_group False earlyExVars prov' tau'
+       ; reify_group True earlyTyVars req' inner }
+  where
+    (univTyVars, req, exTyVars, prov, argTys, resTy) = patSynSigBndr patsyn
+    lateSteps = psLateSteps patsyn
+    (earlyTyVars, lateTyVars) = splitPatSynUniversals   lateSteps univTyVars
+    (earlyExVars, lateExVars) = splitPatSynExistentials lateSteps exTyVars
+    (earlyProv,   lateProv)   = splitPatSynProvided     lateSteps prov
+
+    reify_values args body = do
+      tys <- reifyTypes args
+      res <- body
+      pure (foldr (TH.AppT . TH.AppT TH.ArrowT) res tys)
+
+    reify_late bndrs body = body >>= reify_runs False bndrs Nothing
+
+    reify_late_prov preds body = do
+      cxt <- reifyCxt preds
+      res <- body
+      pure (TH.ForallT [] cxt res)
+
+    -- Parentheses distinguish a higher-rank result from late quantifiers.
+    reify_result
+      | not (null argTys)
+      , has_visible_forall resTy || (not (null lateSteps) && has_late_spine_head resTy)
+      = TH.ParensT <$> reifyType resTy
+      | otherwise = reifyType resTy
+
+    has_late_spine_head ty =
+      isJust (tcSplitForAllTyVarBinder_maybe ty)
+      || not (null (fst (tcSplitPhiTy ty)))
+
+    has_visible_forall ty
+      | Just (_, bndr, rest) <- tcSplitForAllTyVarBinder_maybe ty =
+          isVisibleForAllTyBinder bndr || has_visible_forall rest
+      | Just (_, _, rest) <- tcSplitFunTy_maybe ty = has_visible_forall rest
+      | (_ : _, rest) <- tcSplitPhiTy ty = has_visible_forall rest
+      | otherwise = False
+
+    to_invis_bndr (Bndr tv (Invisible spec)) = Just (Bndr tv spec)
+    to_invis_bndr _                           = Nothing
+
+    reify_group :: Bool -> [TyVarBinder] -> TH.Cxt -> TH.Type -> TcM TH.Type
+    reify_group is_univ tvbs cxt body
+      | Just invis <- traverse to_invis_bndr tvbs
+      = do { tvbs' <- reifyTyVarBndrs invis
+           ; return (TH.ForallT tvbs' cxt body) }
+      | otherwise
+      = reify_runs is_univ tvbs (Just cxt) body
+
+    reify_runs :: Bool -> [TyVarBinder] -> Maybe TH.Cxt -> TH.Type -> TcM TH.Type
+    reify_runs _ [] Nothing body = pure body
+    reify_runs _ [] (Just cxt) body
+      = return (TH.ForallT [] cxt body)
+    reify_runs is_univ (b : bs) context body
+      | isVisibleForAllTyBinder b
+      = let (req_bs, rest) = span isVisibleForAllTyBinder (b : bs)
+        in do { tvs'  <- reifyTyVarBndrs [Bndr (binderVar tvb) () | tvb <- req_bs]
+              ; body' <- reify_runs is_univ rest context body
+              ; return (TH.ForallVisT tvs' body') }
+      | otherwise
+      = let (inv_bs, rest) = span (not . isVisibleForAllTyBinder) (b : bs)
+            invis = [Bndr tv spec | Bndr tv (Invisible spec) <- inv_bs]
+            cxt = fromMaybe [] context
+        in do { tvs' <- reifyTyVarBndrs invis
+              ; if null rest && not (is_univ && null cxt)
+                then return (TH.ForallT tvs' cxt body)
+                else do { body' <- reify_runs is_univ rest context body
+                        ; return (TH.ForallT tvs' [] body') } }
 
 reifyKind :: Kind -> TcM TH.Kind
-reifyKind = reifyType
+reifyKind = reifyKindInScope emptyNameSet
 
 reifyCxt :: [PredType] -> TcM [TH.Pred]
 reifyCxt   = mapM reifyType
@@ -2829,16 +3619,22 @@ instance ReifyFlag Specificity TH.Specificity where
     reifyFlag InferredSpec  = TH.InferredSpec
 
 instance ReifyFlag TyConBndrVis (Maybe TH.BndrVis) where
-    reifyFlag AnonTCB              = Just TH.BndrReq
-    reifyFlag (NamedTCB Required)  = Just TH.BndrReq
-    reifyFlag (NamedTCB (Invisible _)) =
+    reifyFlag AnonTCB = Just TH.BndrReq
+    reifyFlag (NamedTCB (RequiredForAll _)) = Just TH.BndrReq
+    reifyFlag (NamedTCB (InvisibleForAll _ _)) =
       Nothing -- See Note [Reifying invisible type variable binders] and #22828.
 
 -- Currently does not return invisible type variable binders (@k-binders).
 -- See Note [Reifying invisible type variable binders] and #22828.
 reifyTyConBinders :: TyCon -> TcM [TH.TyVarBndr TH.BndrVis]
-reifyTyConBinders tc = fmap (mapMaybe get_bndr) (reifyTyVarBndrs (tyConBinders tc))
+reifyTyConBinders tc
+  | any logical bndrs = noTH LogicalBinder (tyConKind tc)
+  | otherwise = fmap (mapMaybe get_bndr) (reifyTyVarBndrs bndrs)
   where
+    bndrs = tyConBinders tc
+    logical (Bndr _ (NamedTCB flag)) = forAllTermMode flag == LogicalMode
+    logical _ = False
+
     get_bndr :: TH.TyVarBndr (Maybe flag) -> Maybe (TH.TyVarBndr flag)
     get_bndr = sequenceA
 
@@ -2872,22 +3668,34 @@ reifyTyVars = reifyTyVarBndrs . map mk_bndr
 
 reifyTyVarBndrs :: ReifyFlag flag flag'
                 => [VarBndr TyVar flag] -> TcM [TH.TyVarBndr flag']
-reifyTyVarBndrs = mapM reify_tvbndr
+reifyTyVarBndrs = reifyTyVarBndrsWith reifyKind
+
+-- | Reify binder kinds in the caller's scope.
+reifyTyVarBndrsWith :: ReifyFlag flag flag'
+                   => (Kind -> TcM TH.Kind) -> [VarBndr TyVar flag] -> TcM [TH.TyVarBndr flag']
+reifyTyVarBndrsWith reify_kind = mapM reify_tvbndr
   where
     -- even if the kind is *, we need to include a kind annotation,
     -- in case a poly-kind would be inferred without the annotation.
     -- See #8953 or test th/T8953
     reify_tvbndr (Bndr tv fl) = TH.KindedTV (reifyName tv)
                                             (reifyFlag fl)
-                                            <$> reifyKind (tyVarKind tv)
+                                            <$> reify_kind (tyVarKind tv)
 
 reifyTyVarsToMaybe :: [TyVar] -> TcM (Maybe [TH.TyVarBndr ()])
 reifyTyVarsToMaybe []  = pure Nothing
 reifyTyVarsToMaybe tys = Just <$> reifyTyVars tys
 
-reify_tc_app :: TyCon -> [Type.Type] -> TcM TH.Type
-reify_tc_app tc tys
-  = do { tys' <- reifyTypes (filterOutInvisibleTypes tc tys)
+reify_tc_app_with :: ReifyMode -> ReifyScope -> TyCon -> [Type.Type] -> TcM TH.Type
+reify_tc_app_with mode scope tc tys
+  | tc `hasKey` logicalFunTyConKey = noTH LogicalBinder (TyCoRep.TyConApp tc tys)
+  | tc `hasKey` fUNTyConKey
+  , ma : _ <- tys
+  = do { ma' <- reifyTypeWithScope scope ma
+       ; tys' <- mapM (reifyTypeInScopeWith mode scope) (filterOutInvisibleTypes tc tys)
+       ; maybe_sig_t (mkThAppTs (TH.AppKindT (TH.ConT (reifyName tc)) ma') tys') }
+  | otherwise
+  = do { tys' <- mapM (reifyTypeInScopeWith mode scope) (filterOutInvisibleTypes tc tys)
        ; maybe_sig_t (mkThAppTs r_tc tys') }
   where
     arity       = tyConArity tc
@@ -2920,7 +3728,7 @@ reify_tc_app tc tys
                 -- injective positions in the kind of the tycon.
           tc (length tys)
       = do { let full_kind = typeKind (mkTyConApp tc tys)
-           ; th_full_kind <- reifyKind full_kind
+           ; th_full_kind <- reifyKindWithScope scope full_kind
            ; return (TH.SigT th_type th_full_kind) }
       | otherwise
       = return th_type
@@ -2987,13 +3795,23 @@ reifyTypeOfThing th_name = do
   thing <- getThing th_name
   case thing of
     AGlobal (AnId id) -> reifyType (idType id)
-    AGlobal (ATyCon tc) -> reifyKind (tyConKind tc)
+    AGlobal (ATyCon tc) -> do
+      dependent_types <- xoptM LangExt.DependentTypes
+      if dependent_types
+        -- A standalone kind signature can use a different arrow default
+        -- from the reified declaration. Keep unmatchable arrows explicit.
+        then reifyKind (tyConKind tc)
+        else reifyTypeInScopeWith (ReifyKindMode (tyConFlavourMatchability (tyConFlavour tc)))
+                                 emptyReifyScope (tyConKind tc)
     AGlobal (AConLike (RealDataCon dc)) ->
-      reifyType (idType (dataConWrapId dc))
+      reifyDataConWrapType dc
     AGlobal (AConLike (PatSynCon ps)) ->
-      reifyPatSynType (patSynSigBndr ps)
+      reifyPatSynType ps
     ATcId{tct_id = id} -> liftZonkM (zonkTcType (idType id)) >>= reifyType
     ATyVar _ tctv -> liftZonkM (zonkTcTyVar tctv) >>= reifyType
+    ATcTypeLet _ _ kind -> liftZonkM (zonkTcType kind) >>= reifyKind
+    ATcCaseLet{} -> failWithTc (notInScope th_name)
+    AFunExtWitness{} -> failWithTc (notInScope th_name)
     -- Impossible cases, supposedly:
     AGlobal (ACoAxiom _) -> panic "reifyTypeOfThing: ACoAxiom"
     ATcTyCon _ -> panic "reifyTypeOfThing: ATcTyCon"
@@ -3054,7 +3872,7 @@ mkThAppTs fun_ty arg_tys = foldl' TH.AppT fun_ty arg_tys
 noTH :: UnrepresentableTypeDescr -> Type -> TcM a
 noTH s d = failWithTc $ TcRnTHError $ THReifyError $ CannotRepresentType s d
 
-tcGetInterp :: TcM SafeInterp
+tcGetInterp :: TcM Interp
 tcGetInterp = do
    hsc_env <- getTopEnv
    case hsc_interp hsc_env of
@@ -3177,3 +3995,9 @@ tcGetInterp = do
 -- against another `ghc-internal` library in which, e.g., `varE` was moved into a
 -- different module. So effectively, GHC is hard-wired against the in-tree
 -- `ghc-internal` library.
+
+tcDecodeClosedCallOperand :: Name -> Type -> TcM (Maybe CoreExpr)
+tcDecodeClosedCallOperand = ClosedEval.tcDecodeClosedCallOperand
+
+tcRunClosedCall :: Id -> CoreExpr -> Type -> TcM Type
+tcRunClosedCall = ClosedEval.tcRunClosedCall

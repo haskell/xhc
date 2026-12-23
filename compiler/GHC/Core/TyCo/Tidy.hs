@@ -117,7 +117,8 @@ tidyVarBndr tidy_env@(occ_env, subst) var
       (occ_env', occ') -> ((occ_env', subst'), var')
         where
           subst' = extendVarEnv subst var var'
-          var'   = updateVarType (tidyType tidy_env) (setVarName var name')
+          var'   | isId var  = updateIdTypeAndMult (tidyType tidy_env) (setVarName var name')
+                 | otherwise = updateVarType (tidyType tidy_env) (setVarName var name')
           name'  = tidyNameOcc name occ'
           name   = varName var
 
@@ -191,7 +192,9 @@ tidyFreeTyCoVarX env@(_, subst) tyvar
 tidyTyCoVarOcc :: TidyEnv -> TyCoVar -> TyCoVar
 tidyTyCoVarOcc env@(_, subst) tcv
   = case lookupVarEnv subst tcv of
-        Nothing   -> updateVarType (tidyType env) tcv
+        Nothing
+          | isId tcv  -> updateIdTypeAndMult (tidyType env) tcv
+          | otherwise -> updateVarType (tidyType env) tcv
         Just tcv' -> tcv'
 
 ---------------
@@ -232,39 +235,47 @@ tidyTypes env tys = strictMap (tidyType env) tys
 tidyType :: TidyEnv -> Type -> Type
 tidyType _   t@(LitTy {})           = t -- Preserve sharing
 tidyType env (TyVarTy tv)           = TyVarTy $! tidyTyCoVarOcc env tv
+tidyType env (TermVarTy var)        = TermVarTy $! tidyTyCoVarOcc env var
+tidyType env (TermAppTy fun arg)    = (TermAppTy $! tidyTyCoVarOcc env fun) $! tidyType env arg
+tidyType env (ClassAppTy f insts dict operand kind)
+  = ClassAppTy f (map (tidyType env) insts) (tidyType env dict) (tidyType env operand) (tidyType env kind)
+tidyType env (DepDictTy var res) = (DepDictTy $! var') $! tidyType body_env res
+  where
+    (body_env, var') = tidyVarBndr env var
+tidyType env (ExistsTy flag var body) = (ExistsTy flag $! var') $! tidyType body_env body
+  where
+    (body_env, var') = tidyVarBndr env var
+tidyType env (DepFunTy vis var res) = (DepFunTy vis $! var') $! tidyType body_env res
+  where
+    (body_env, var') = tidyVarBndr env var
 tidyType _   t@(TyConApp _ [])      = t -- Preserve sharing if possible
 tidyType env (TyConApp tycon tys)   = TyConApp tycon $! tidyTypes env tys
 tidyType env (AppTy fun arg)        = (AppTy $! (tidyType env fun)) $! (tidyType env arg)
 tidyType env (CastTy ty co)         = (CastTy $! tidyType env ty) $! (tidyCo env co)
 tidyType env (CoercionTy co)        = CoercionTy $! (tidyCo env co)
-tidyType env ty@(FunTy _ w arg res) = let { !w'   = tidyType env w
-                                          ; !arg' = tidyType env arg
-                                          ; !res' = tidyType env res }
-                                      in ty { ft_mult = w', ft_arg = arg', ft_res = res' }
-tidyType env (ty@(ForAllTy{}))      = tidyForAllType env ty
+tidyType env ty@(FunTy _ ma w arg res)
+  = let { !ma'  = tidyType env ma
+        ; !w'   = tidyType env w
+        ; !arg' = tidyType env arg
+        ; !res' = tidyType env res }
+    in ty { ft_ma = ma', ft_mult = w', ft_arg = arg', ft_res = res' }
+tidyType env ty@(ForAllTy {})      = tidyForAllType env ty
 
-
+-- | Tidy a whole telescope of 'ForAllTy' binders at once. Then binders
+-- with the same name all get a number.
+-- See Note [Tidying multiple names at once] in GHC.Types.Name.Occurrence.
 tidyForAllType :: TidyEnv -> Type -> Type
-tidyForAllType env ty
-   = (mkForAllTys' $! (zip tcvs' vis)) $! tidyType body_env body_ty
+tidyForAllType env ty = go (avoidNameClashes (telescope ty) env) ty
   where
-    (tcvs, vis, body_ty) = splitForAllTyCoVars' ty
-    (body_env, tcvs') = tidyVarBndrs env tcvs
+    telescope (ForAllTy _ (Bndr tv _) body) = tv : telescope body
+    telescope _                             = []
 
--- The following two functions differ from mkForAllTys and splitForAllTyCoVars in that
--- they expect/preserve the ForAllTyFlag argument. These belong to "GHC.Core.Type", but
--- how should they be named?
-mkForAllTys' :: [(TyCoVar, ForAllTyFlag)] -> Type -> Type
-mkForAllTys' tvvs ty = foldr strictMkForAllTy ty tvvs
-  where
-    strictMkForAllTy (tv,vis) ty = (ForAllTy $! ((Bndr $! tv) $! vis)) $! ty
-
-splitForAllTyCoVars' :: Type -> ([TyCoVar], [ForAllTyFlag], Type)
-splitForAllTyCoVars' ty = go ty [] []
-  where
-    go (ForAllTy (Bndr tv vis) ty) tvs viss = go ty (tv:tvs) (vis:viss)
-    go ty                          tvs viss = (reverse tvs, reverse viss, ty)
-
+    -- See Note [Forall matchability metadata] in GHC.Core.TyCo.Rep.
+    go env (ForAllTy ma (Bndr tv vis) body)
+      = let !ma' = tidyType env ma
+            (body_env, tv') = tidyVarBndr env tv
+        in mkTyCoForAllTy ma' tv' vis (go body_env body)
+    go env body = tidyType env body
 
 ---------------
 tidyAvoiding :: [OccName]
@@ -335,12 +346,17 @@ tidyCo env co
     go (GRefl r ty mco)      = (GRefl r $! tidyType env ty) $! go_mco mco
     go (TyConAppCo r tc cos) = TyConAppCo r tc $! strictMap go cos
     go (AppCo co1 co2)       = (AppCo $! go co1) $! go co2
-    go (ForAllCo tv visL visR h co)
-      = ((((ForAllCo $! tvp) $! visL) $! visR) $! (go_mco h)) $! (tidyCo envp co)
+    go (TermAppCo fun co)    = (TermAppCo $! tidyTyCoVarOcc env fun) $! go co
+    go (DepFunCo visL visR var domain co)
+      = ((DepFunCo visL visR $! var') $! go_mco domain) $! tidyCo body_env co
+      where (body_env, var') = tidyVarBndr env var
+    go (ForAllCo tv visL visR ma h co)
+      = (((((ForAllCo $! tvp) $! visL) $! visR) $! go ma) $! go_mco h) $! tidyCo envp co
       where (envp, tvp) = tidyVarBndr env tv
             -- the case above duplicates a bit of work in tidying h and the kind
             -- of tv. But the alternative is to use coercionKind, which seems worse.
-    go (FunCo r afl afr w co1 co2) = ((FunCo r afl afr $! go w) $! go co1) $! go co2
+    go (FunCo r afl afr ma w co1 co2)
+      = (((FunCo r afl afr $! go ma) $! go w) $! go co1) $! go co2
     go (CoVarCo cv)          = CoVarCo $! go_cv cv
     go (HoleCo h)            = HoleCo $! go_hole h
     go (AxiomCo ax cos)      = AxiomCo ax $ strictMap go cos
@@ -365,7 +381,10 @@ tidyCo env co
 
     go_cv cv = tidyTyCoVarOcc env cv
 
-    go_hole (CH cv r) = (CH $! go_cv cv) r
+    go_hole (CH nm r lhs rhs ref)
+      = let !lhs' = tidyType env lhs
+            !rhs' = tidyType env rhs
+        in CH nm r lhs' rhs' ref
     -- Tidy even the holes; tidied types should have tidied kinds
 
 tidyCos :: TidyEnv -> [Coercion] -> [Coercion]

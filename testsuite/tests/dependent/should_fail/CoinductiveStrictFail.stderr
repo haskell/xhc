@@ -1,0 +1,9 @@
+CoinductiveStrictFail.hs:5:23: error: [GHC-92847]
+    Recursive field 2 of constructor ‘SCons’ of coinductive datatype ‘StrictStream’ must be lazy.
+    Field type: StrictStream a
+    Remove '!' or add '~' on the recursive field under StrictData.
+
+CoinductiveStrictFail.hs:9:18: error: [GHC-92847]
+    Recursive field 2 of constructor ‘ECons’ of coinductive datatype ‘EvenBad’ must be lazy.
+    Field type: OddBad a
+    Remove '!' or add '~' on the recursive field under StrictData.

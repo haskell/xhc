@@ -12,6 +12,8 @@
 -- | Typecheck type and class declarations
 module GHC.Tc.TyCl (
         tcTyAndClassDecls,
+        checkCoinductiveDatatypes,
+        checkSizedDatatypes,
 
         -- Functions used by GHC.Tc.TyCl.Instance to check
         -- data/type family instance declarations
@@ -33,10 +35,12 @@ import GHC.Driver.DynFlags
 import GHC.Driver.Config.HsToCore
 
 import GHC.Hs
+import qualified GHC.Hs.Decls as HsDecls
 
 import GHC.Tc.Errors.Types
 import GHC.Tc.TyCl.Build
-import GHC.Tc.Solver( pushLevelAndSolveEqualities, pushLevelAndSolveEqualitiesX
+import GHC.Tc.Solver( pushLevelAndSolveEqualities
+                    , pushLevelAndSolveKindArrows, pushLevelAndSolveKindArrowsX, inferSynonymMatchabilities
                     , reportUnsolvedEqualities )
 import GHC.Tc.Utils.Monad
 import GHC.Tc.Utils.Env
@@ -50,6 +54,7 @@ import GHC.Tc.TyCl.Class
 import {-# SOURCE #-} GHC.Tc.TyCl.Instance( tcInstDecls1 )
 import {-# SOURCE #-} GHC.Tc.Module( checkBootDeclM )
 import GHC.Tc.Deriv (DerivInfo(..))
+import GHC.Tc.Gen.SourceTable (withSourceProofSignature, sourceProofRulesFor, takeSourceProofRulesFor)
 import GHC.Tc.Gen.HsType
 import GHC.Tc.Instance.Class( AssocInstInfo(..) )
 import GHC.Tc.Utils.TcMType
@@ -60,18 +65,41 @@ import GHC.Tc.Types.LclEnv
 import GHC.Tc.Types.Origin
 import GHC.Tc.Types.ErrCtxt( ReportRedundantConstraints(..) )
 
-import GHC.Builtin.WiredIn.Types ( oneDataConTy,  unitTy, makeRecoveryTyCon, manyDataConTy )
+import GHC.Builtin.Modules ( gHC_INTERNAL_TYPENATS )
+import GHC.Builtin.WiredIn.Size ( isAnySizeKind )
+import GHC.Builtin.WiredIn.Types ( oneDataConTy, unitTy, makeRecoveryTyCon
+                               , boolTy, promotedTrueDataCon, promotedFalseDataCon
+                               , consDataCon, nilDataCon, tupleDataCon
+                               , manyDataConTy, matchableDataConTy, unmatchableDataConTy, matchabilityTy
+                               , eqTyCon, heqTyCon
+                               , liftedTypeKindTyConName, constraintKindTyConName
+                               , listTyConName, tYPETyConName )
 
 import GHC.Rename.Env( lookupConstructorFields )
 
+import GHC.Core ( varToCoreExpr )
 import GHC.Core.Multiplicity
-import GHC.Core.FamInstEnv ( mkBranchedCoAxiom, mkCoAxBranch )
+import GHC.Core.FamInstEnv ( mkBranchedCoAxiom, mkCoAxBranch, reduceTyFamApp_maybe )
+import GHC.Core.Reduction ( Reduction(..) )
 import GHC.Core.Coercion
 import GHC.Core.Type
+import GHC.Core.Predicate ( Pred(..), classifyPredType, getClassPredTys_maybe, getEqPredTys_maybe, mkNomEqPred )
+import GHC.Core.Size ( checkSizedDatatypeRecDecrease, inferSizeVariances )
 import GHC.Core.TyCo.Rep   -- for checkValidRoles
+import GHC.Core.TyCo.Subst ( extendSubstInScopeSetFromSource, mkIdSubst, substNativeIndexBndr )
 import GHC.Core.TyCo.Ppr( pprTyVars )
 import GHC.Core.Class
 import GHC.Core.Coercion.Axiom
+import GHC.Core.Positivity
+  ( PosFamEnv (..)
+  , coinductiveStrictRecFields
+  , compareSpanAndName
+  , computeDatatypeSccs
+  , defaultPosFamEnv
+  , findNonPositiveDatatypes
+  , isAlgDataTyCon
+  , mkFamReachCache
+  )
 import GHC.Core.TyCon
 import GHC.Core.DataCon
 import GHC.Core.Unify
@@ -83,6 +111,7 @@ import GHC.Types.Var
 import GHC.Types.Var.Env
 import GHC.Types.Var.Set
 import GHC.Types.Name
+import GHC.Types.Name.Reader (WithUserRdr(..), lookupGRE_Name)
 import GHC.Types.Name.Set
 import GHC.Types.Name.Env
 import GHC.Types.SrcLoc
@@ -93,6 +122,7 @@ import GHC.Types.Basic
 import GHC.Types.Error
 import qualified GHC.LanguageExtensions as LangExt
 
+import GHC.Data.Graph.Directed (Node(..), flattenSCC, stronglyConnCompFromEdgedVerticesUniq)
 import GHC.Data.FastString
 import GHC.Data.Maybe
 import GHC.Data.List.SetOps( minusList, equivClasses )
@@ -101,6 +131,7 @@ import GHC.Data.OrdList
 import GHC.Unit
 import GHC.Unit.Module.ModDetails
 
+import GHC.Utils.Encoding (zEncodeString)
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 import GHC.Utils.Constants (debugIsOn)
@@ -109,7 +140,8 @@ import GHC.Utils.Misc
 import Control.Monad
 import Data.Foldable ( toList, traverse_ )
 import GHC.Utils.Monad.StrictIdentity
-import Data.List ( partition)
+import qualified Data.List as List
+import Data.List ( nub, partition)
 import Data.List.NonEmpty ( NonEmpty(..) )
 import qualified Data.List.NonEmpty as NE
 import Data.Traversable ( for )
@@ -361,6 +393,8 @@ tcTyAndClassDecls tyclds_s
   -- Type check each group in dependency order folding the global env
   = checkNoErrs $ go mempty tyclds_s
   where
+    open_indices = openFamilyMatchabilityCandidates tyclds_s
+
     go :: TcTyClGroupsAccum
        -> [TyClGroup GhcRn]
        -> TcM (TcGblEnv, [InstInfo GhcRn], [DerivInfo], ThBindEnv)
@@ -372,11 +406,11 @@ tcTyAndClassDecls tyclds_s
           th_bndrs   = ttcga_th_bndrs acc
       return (tcg_env, inst_info, deriv_info, th_bndrs)
     go acc gs =
-      tcTyClGroupsPass gs $ \acc' n gs' ->
+      tcTyClGroupsPass open_indices gs $ \acc' n gs' ->
         if n == 0 then
           -- Case (3b) of the algorithm in Note [Retrying TyClGroups]
           -- The pass made no progress. We are stuck. Report errors and exit.
-          tcFailedTyClGroups gs'
+          tcFailedTyClGroups open_indices gs'
         else
           -- Case (3b) of the algorithm in Note [Retrying TyClGroups]
           -- The pass made some progress. Iterate.
@@ -385,27 +419,28 @@ tcTyAndClassDecls tyclds_s
 -- Check the remaining TyClGroups that are known to fail,
 -- extending the environment with fake tycons to report more errors.
 -- See Note [Recover from validity error]
-tcFailedTyClGroups :: [TyClGroup GhcRn] -> TcM a
-tcFailedTyClGroups [] = failM
-tcFailedTyClGroups (g:gs) = do
+tcFailedTyClGroups :: OpenFamilyCandidates -> [TyClGroup GhcRn] -> TcM a
+tcFailedTyClGroups _ [] = failM
+tcFailedTyClGroups open_indices (g:gs) = do
   tcg_env <- getGblEnv
   m_result <-
     if isReadyTyClGroup tcg_env g
-    then attemptM (tcTyClGroup g)
+    then attemptM (tcTyClGroup open_indices g)
     else return Nothing
   let tcg_env' = maybe tcg_env fst m_result
-  setGblEnv tcg_env' $ tcFailedTyClGroups gs
+  setGblEnv tcg_env' $ tcFailedTyClGroups open_indices gs
 
 -- Type check as many TyClGroups as possible, skipping any failures.
 -- thing_inside runs in the extended environment.
 tcTyClGroupsPass :: forall a.
-     [TyClGroup GhcRn]     -- Mutually-recursive groups in lexical dependency order
+     OpenFamilyCandidates
+  -> [TyClGroup GhcRn]     -- Mutually-recursive groups in lexical dependency order
   -> (TcTyClGroupsAccum
       -> Int               -- Number of successfully checked groups
       -> [TyClGroup GhcRn] -- Remaining groups in lexical dependency order
       -> TcM a)
   -> TcM a
-tcTyClGroupsPass all_gs thing_inside = go True ttcgs_zero mempty nilOL all_gs
+tcTyClGroupsPass open_indices all_gs thing_inside = go True ttcgs_zero mempty nilOL all_gs
   where
     go :: Bool                -- Strict pass, True <=> fail on unusable {-# UNPACK #-}
        -> TcTyClGroupsStats
@@ -461,7 +496,7 @@ tcTyClGroupsPass all_gs thing_inside = go True ttcgs_zero mempty nilOL all_gs
         tryTcDiscardingErrs' validate
                              (return on_flawed)
                              (return on_failed)
-                             (on_success <$> set_opts (tcTyClGroup g))
+                             (on_success <$> set_opts (tcTyClGroup open_indices g))
 
 data TcTyClGroupsStats =
   TcTyClGroupsStats
@@ -521,30 +556,32 @@ isReadyTyClGroup :: TcGblEnv -> TyClGroup GhcRn -> Bool
 isReadyTyClGroup tcg_env TyClGroup{group_ext = deps} =
   nameSetAll (\n -> n `elemNameEnv` tcg_type_env tcg_env) deps
 
-tcTyClGroup :: TyClGroup GhcRn
+tcTyClGroup :: OpenFamilyCandidates -> TyClGroup GhcRn
             -> TcM (TcGblEnv, TcTyClGroupsAccum)
 -- Typecheck one strongly-connected component of type, class, and instance decls
 -- See Note [TyClGroups and dependency analysis] in GHC.Hs.Decls
-tcTyClGroup (TyClGroup { group_tyclds = tyclds
+tcTyClGroup open_indices (TyClGroup { group_tyclds = tyclds
                        , group_roles  = roles
                        , group_kisigs = kisigs
                        , group_instds = instds })
-  = do { let role_annots = mkRoleAnnotEnv roles
+  = withRollbackSynthTypeState $
+    do { let role_annots = mkRoleAnnotEnv roles
 
            -- Step 1: Typecheck the standalone kind signatures and type/class declarations
        ; traceTc "---- tcTyClGroup ---- {" empty
        ; traceTc "Decls for" (ppr (map (tcdName . unLoc) tyclds))
-       ; (tyclss_with_validity_infos, data_deriv_info, kindless) <-
+       ; (tyclss_with_validity_infos, data_deriv_info, kindless, (case_axioms, decision_helpers)) <-
            tcExtendKindEnv (mkPromotionErrorEnv tyclds) $ -- See Note [Type environment evolution]
-           do { kisig_env <- mkNameEnv <$> traverse tcStandaloneKindSig kisigs
-              ; tcTyClDecls tyclds kisig_env role_annots }
+           do { let decl_env = mkNameEnv [ (tcdName decl, decl)
+                                         | L _ decl <- tyclds ]
+                    check_kisig kisig@(L _ (StandaloneKindSig _ (L _ name) _))
+                      = tcStandaloneKindSigWithDomain (lookupNameEnv_NF decl_env name) kisig
+              ; checked_kisigs <- traverse check_kisig kisigs
+              ; let kisig_env  = mkNameEnv [ (n, ki)  | (n, ki, _)       <- checked_kisigs ]
+                    domain_env = mkNameEnv [ (n, cki) | (n, _, Just cki) <- checked_kisigs ]
+              ; tcTyClDecls open_indices tyclds kisig_env domain_env role_annots }
        ; let tyclss = map fst tyclss_with_validity_infos
-           -- Step 1.5: Make sure we don't have any type synonym cycles
-
-       ; traceTc "Starting synonym cycle check" (ppr tyclss)
-       ; home_unit <- hsc_home_unit <$> getTopEnv
-       ; checkSynCycles (homeUnitAsUnit home_unit) tyclss tyclds
-       ; traceTc "Done synonym cycle check" (ppr tyclss)
+             cases = caseHelperOwners tyclss_with_validity_infos
 
            -- Step 2: Perform the validity check on those types/classes
            -- We can do this now because we are done with the recursive knot
@@ -555,17 +592,29 @@ tcTyClGroup (TyClGroup { group_tyclds = tyclds
            -- NB: put the TyCons in the environment for validity checking,
            -- as we might look them up in checkTyConConsistentWithBoot.
            -- See Note [TyCon boot consistency checking].
-          fmap concat . for tyclss_with_validity_infos $ \ (tycls, ax_validity_infos) ->
+          do { runPendingSynthChecks
+             ; fmap concat . for tyclss_with_validity_infos $ \ (tycls, ax_validity_infos) ->
           do { let inst_flav =
                      TyConInstFlavour
                        { tyConInstFlavour = tyConFlavour tycls
                        , tyConInstIsDefault = False
                        }
-             ; tcAddFamInstCtxt inst_flav (tyConName tycls) $
-               addErrCtxt (ClosedFamEqnCtxt tycls) $
-                 mapM_ (checkTyFamEqnValidityInfo tycls) ax_validity_infos
-             ; checkValidTyCl tycls }
+             ; let ordered_case = tyConName tycls `elemNameEnv` case_axioms
+             ; unless ordered_case $
+                 tcAddFamInstCtxt inst_flav (tyConName tycls) $
+                   addErrCtxt (ClosedFamEqnCtxt tycls) $
+                     mapM_ (checkTyFamEqnValidityInfo tycls) ax_validity_infos
+             ; if ordered_case
+               then do { forM_ ax_validity_infos $ \case
+                           VI{vi_loc = loc, vi_pats = pats, vi_rhs = rhs} ->
+                             setSrcSpan loc $ checkValidTyFamEqn tycls pats rhs
+                           NoVI -> pure ()
+                       ; setXOptM LangExt.UndecidableInstances (checkValidTyCl emptyNameEnv tycls) }
+               else checkValidTyCl (mkNameEnv [(helper, rows) | (owner, helper, rows) <- cases
+                                                             , owner == tyConName tycls]) tycls } }
 
+       ; setXOptM LangExt.UndecidableInstances (mapM_ (checkValidTyCl emptyNameEnv) decision_helpers)
+       ; let tyclss_and_helpers = tyclss ++ decision_helpers
        ; traceTc "Done validity check" (ppr tyclss)
        ; mapM_ (recoverM (return ()) . checkValidRoleAnnots role_annots) tyclss
            -- See Note [Check role annotations in a second pass]
@@ -575,12 +624,12 @@ tcTyClGroup (TyClGroup { group_tyclds = tyclds
            -- Step 3: Add the implicit things;
            -- we want them in the environment because
            -- they may be mentioned in interface files
-       ; (gbl_env, th_bndrs) <- addTyConsToGblEnv tyclss
+       ; (gbl_env, th_bndrs) <- addTyConsToGblEnv tyclss_and_helpers
 
            -- Step 4: check instance declarations
        ; (gbl_env', inst_info, datafam_deriv_info, th_bndrs') <-
          setGblEnv gbl_env $
-         tcInstDecls1 instds
+         tcInstDecls1 (explicit_from_natural open_indices) instds
 
        ; let deriv_info = datafam_deriv_info ++ data_deriv_info
        ; let gbl_env'' = gbl_env'
@@ -594,21 +643,40 @@ tcTyClGroup (TyClGroup { group_tyclds = tyclds
 type KindSigEnv = NameEnv Kind
 
 tcTyClDecls
-  :: [LTyClDecl GhcRn]
+  :: OpenFamilyCandidates
+  -> [LTyClDecl GhcRn]
+  -> KindSigEnv
   -> KindSigEnv
   -> RoleAnnotEnv
-  -> TcM ([(TyCon, [TyFamEqnValidityInfo])], [DerivInfo], NameSet)
-tcTyClDecls tyclds kisig_env role_annots
+  -> TcM ([(TyCon, [TyFamEqnValidityInfo])], [DerivInfo], NameSet, (NameEnv (CoAxiom Branched), [TyCon]))
+tcTyClDecls open_indices tyclds kisig_env domain_env role_annots
   = do {    -- Step 1: kind-check this group and returns the final
             -- (possibly-polymorphic) kind of each TyCon and Class
             -- See Note [Kind checking for type and class decls]
-         (tc_tycons, kindless) <- checkNoErrs $
-                                  kcTyClGroup kisig_env tyclds
+         (tc_tycons, kindless, metadata) <- checkNoErrs $
+                                  kcTyClGroup open_indices kisig_env tyclds
             -- checkNoErrs: If the TyCons are ill-kinded, stop now.  Else we
             -- can get follow-on errors. Example: #23252, where the TyCon
             -- had an ill-scoped kind forall (d::k) k (a::k). blah
             -- and that ill-scoped kind made role inference fall over.
 
+       ; let inferred = mkNameEnv [(tyConName tc, tc) | tc <- tc_tycons]
+       ; forM_ tyclds $ \(L loc decl) -> case decl of
+           SynDecl{tcdLName = L _ name, tcdRhs = rhs}
+             | "$case-let-rhs:" `List.isPrefixOf` occNameString (nameOccName name)
+             , Just tc <- lookupNameEnv inferred name
+             , not (all (determinedCaseLetBinder (tyConBinders tc)) (tyConBinders tc)) ->
+                 setSrcSpanA (getLoc rhs) $
+                   failWithTc (mkTcRnUnknownMessage (mkPlainError []
+                     (text "A type let used in a case body cannot generalize the kind of its right-hand side.")))
+           FamDecl{tcdFam = FamilyDecl{fdLName = L _ name}}
+             | isDependentCaseFamily name
+             , Just tc <- lookupNameEnv inferred name
+             , not (tyCoVarsOfType (tyConResKind tc) `subVarSet` mkVarSet (tyConVisibleTyVars tc)) ->
+                 setSrcSpanA loc $
+                   failWithTc (mkTcRnUnknownMessage (mkPlainError []
+                     (text "The result kind of this type case needs an explicit kind annotation.")))
+           _ -> pure ()
        ; traceTc "tcTyAndCl generalized kinds" (vcat (map ppr_tc_tycon tc_tycons))
 
             -- Step 2: type-check all groups together, returning
@@ -617,29 +685,73 @@ tcTyClDecls tyclds kisig_env role_annots
             -- NB: We have to be careful here to NOT eagerly unfold
             -- type synonyms, as we have not tested for type synonym
             -- loops yet and could fall into a black hole.
-       ; fixM $ \ ~(rec_tyclss_with_validity_infos, _, _) -> do
-           { tcg_env <- getGblEnv
-                 -- Forced so we don't retain a reference to the TcGblEnv
-           ; let !src  = tcg_src tcg_env
-                 rec_tyclss = map fst rec_tyclss_with_validity_infos
-                 roles = inferRoles src role_annots rec_tyclss
+            -- See Note [Publishing ordered type cases].
+       ; edt <- xoptM LangExt.DependentTypes
+       ; let check_declarations rec_case_axioms =
+               fixM $ \ ~(rec_tyclss_with_validity_infos, _) -> do
+               { tcg_env <- getGblEnv
+                     -- Forced so we don't retain a reference to the TcGblEnv
+               ; let !src  = tcg_src tcg_env
+                     rec_tyclss = map fst rec_tyclss_with_validity_infos
+                     roles = inferRoles src role_annots rec_tyclss
+                     size_vars = inferSizeVariances rec_tyclss
 
-                 -- Populate environment with knot-tied ATyCon for TyCons
-                 -- NB: if the decls mention any ill-staged data cons
-                 -- (see Note [Recursion and promoting data constructors])
-                 -- we will have failed already in kcTyClGroup, so no worries here
-           ; (tycons, data_deriv_infos) <-
-             tcExtendRecEnv (zipRecTyClss tc_tycons rec_tyclss) $
+                     -- Populate environment with knot-tied ATyCon for TyCons
+                     -- NB: if the decls mention any ill-staged data cons
+                     -- (see Note [Recursion and promoting data constructors])
+                     -- we will have failed already in kcTyClGroup, so no worries here
+               ; (tycons, data_deriv_infos) <-
+                 tcExtendRecEnv (zipRecTyClss tc_tycons rec_tyclss) $
 
-                 -- Also extend the local type envt with bindings giving
-                 -- a TcTyCon for each knot-tied TyCon or Class
-                 -- See Note [Type checking recursive type and class declarations]
-                 -- and Note [Type environment evolution]
-             tcExtendKindEnvWithTyCons tc_tycons $
-
-                 -- Kind and type check declarations for this group
-               mapAndUnzipM (tcTyClDecl roles) tyclds
-           ; return (tycons, concat data_deriv_infos, kindless)
+                     -- Also extend the local type envt with bindings giving
+                     -- a TcTyCon for each knot-tied TyCon or Class
+                     -- See Note [Type checking recursive type and class declarations]
+                     -- and Note [Type environment evolution]
+                 tcExtendKindEnvWithTyCons tc_tycons $ do
+                   let (helpers, remaining) = partition isCaseLet tyclds
+                       check = tcTyClDecl rec_case_axioms domain_env metadata roles size_vars
+                       checked ((tc, _), _) =
+                         [(tyConName tc, ATcCaseLet (binderVars (tyConBinders tc))
+                             rhs (tyConResKind tc) (Just tc))
+                         | Just rhs <- [synTyConRhs_maybe tc]]
+                   withCaseLets check checked helpers $ \checked_helpers -> do
+                     (other_tcs, other_derivs) <- mapAndUnzipM check remaining
+                     let (helper_tcs, helper_derivs) = unzip checked_helpers
+                     pure (helper_tcs ++ other_tcs, helper_derivs ++ other_derivs)
+               ; pure (tycons, data_deriv_infos) }
+             check_syn_cycles tycons = do
+               home_unit <- hsc_home_unit <$> getTopEnv
+               synth_payloads <- pendingSynthSigmaPayloads
+               let scoped = mkNameSet
+                     [ unLoc name
+                     | L _ (FamDecl _ FamilyDecl{fdLName = name,
+                           fdInfo = ClosedTypeFamily (_, Just _) _}) <- tyclds ]
+                   payloads = mkNameEnv
+                     [ (name, [rhs | VI{vi_rhs = rhs} <- infos])
+                     | (tc, infos) <- tycons
+                     , let name = tyConName tc
+                     , name `elemNameSet` scoped ] `plusNameEnv` synth_payloads
+               checkSynCyclesWithPayloads payloads (homeUnitAsUnit home_unit) (map fst tycons) tyclds
+       ; if not edt
+         then do { (tycons, derives) <- check_declarations emptyNameEnv
+                 ; check_syn_cycles tycons
+                 ; pure (tycons, concat derives, kindless, (emptyNameEnv, [])) }
+         else fixM $ \ ~(_, _, _, ~(rec_case_axioms, _)) -> do
+         { (tycons, data_deriv_infos) <- check_declarations rec_case_axioms
+           ; check_syn_cycles tycons
+           ; decisions <- fmap catMaybes $ forM tycons $
+                 \(root, infos) -> do
+                   ordered <- needsOrderedCase root infos
+                   if not ordered then pure Nothing else do
+                     let flavour = TyConInstFlavour (tyConFlavour root) False
+                     checkNoErrs $
+                       tcAddFamInstCtxt flavour (tyConName root) $
+                         addErrCtxt (ClosedFamEqnCtxt root) $
+                           mapM_ (checkTyFamEqnValidityInfo root) infos
+                     (ax, helpers) <- buildOrderedTypeCase root infos
+                     pure (Just ((tyConName root, ax), helpers))
+           ; let (axioms, ordered_helpers) = unzip decisions
+           ; return (tycons, concat data_deriv_infos, kindless, (mkNameEnv axioms, concat ordered_helpers))
            } }
   where
     ppr_tc_tycon tc = parens (sep [ ppr (tyConName tc) <> comma
@@ -730,8 +842,10 @@ A TcTyCon is one of the variants of TyCon.  First, here are its invariants:
     unification variables.
 
   - tyConKind: the Monomorphic Recursion Principle:
-       a MonoTcTyCon has a /monomorphic kind/.
+       a MonoTcTyCon has a /monomorphic kind/, except for the visible
+       dependencies of a generated sum payload family.
     See Note [No polymorphic recursion in type decls].
+    See also Note [Provisional kinds of sum payloads].
     But the tyConKind may contain free unification variables.
 
   - tyConScopedTyVars is important; maps a Name to a TyVarTv unification variable
@@ -755,8 +869,8 @@ A TcTyCon is one of the variants of TyCon.  First, here are its invariants:
         tyConScopedTyVars.
       * at construction time (mkTcTyCon) for a MonoTcTyCon (the call to mkTcTyCon
         in GHC.Tc.Gen.HsType.kcInferDeclHeader) the tyConBinders are used to
-        construct the tyConKind; all must have AnonTCB visiblity so we we get
-        a monokind.
+        construct the tyConKind. Ordinary declarations use AnonTCB visibility
+        for a monokind.
 
 * PolyTcTyCon: a form of TcTyCon
   - Flag tcTyConIsPoly = True; this is used only to short-cut zonking
@@ -936,6 +1050,33 @@ But notice that (#16344 comment:3)
      data T3 ka (a::ka) = forall b. MkT3 (T3 Type b)
   although T3 is really polymorphic-recursive too.
   Perhaps we should somehow reject that.
+
+Note [Provisional kinds of sum payloads]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The renamer lifts the payload of `some` to a private family. An inner
+payload family can capture the same variables as its enclosing family:
+
+  type Keep a (n :: N) (m :: N) (v :: Vec a (Add n m)) =
+    some (left :: Vec a n) | (some (right :: Vec a m) | v :~: v)
+
+The inner header binds a, n, m, v, and left, in that order. If its
+provisional kind has only anonymous binders, the inner application in
+the outer equation checks v against a kind containing the inner
+header's n and m. The solver cannot identify those variables from
+Add n m because Add is non-injective.
+
+Keep visible binders that the checked header uses in later kinds.
+Then each helper application substitutes a, n, and m before it checks
+v. As with Agda's telescopes, each domain refers to the binders that
+precede it. For the lowering of dependent sum payloads, see
+Note [Post-renaming lowering of lambdas, sums, and cases] in GHC.Tc.Gen.HsType.
+
+Use the renamer's sum payload provenance to select this path. The
+generated applications pass the same lexical captures in order. Their
+visible dependencies come from the header, before the body can
+constrain its metas. The normal kind generalizer still determines
+which remaining variables to quantify. Ordinary declarations keep
+the monomorphic recursion principle.
 
 Note [No inference for invisible binders in type decls]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1210,7 +1351,7 @@ been generalized.
 
 -}
 
-kcTyClGroup :: KindSigEnv -> [LTyClDecl GhcRn] -> TcM ([PolyTcTyCon], NameSet)
+kcTyClGroup :: OpenFamilyCandidates -> KindSigEnv -> [LTyClDecl GhcRn] -> TcM ([PolyTcTyCon], NameSet, NameEnv SynonymMetadata)
 
 -- Kind check this group, kind generalize, and return the resulting local env
 -- This binds the TyCons and Classes of the group, but not the DataCons
@@ -1218,7 +1359,7 @@ kcTyClGroup :: KindSigEnv -> [LTyClDecl GhcRn] -> TcM ([PolyTcTyCon], NameSet)
 -- and Note [Inferring kinds for type declarations]
 --
 -- The NameSet returned contains kindless tycon names, without CUSK or SAKS.
-kcTyClGroup kisig_env decls
+kcTyClGroup open_indices kisig_env decls
   = do  { mod <- getModule
         ; traceTc "---- kcTyClGroup ---- {"
                   (text "module" <+> ppr mod $$ vcat (map ppr decls))
@@ -1252,9 +1393,9 @@ kcTyClGroup kisig_env decls
                          -- knock-on errors if we have tycons with
                          -- malformed kinds
 
-        ; inferred_tcs
+        ; (inferred_tcs, metadata0, case_lets)
             <- tcExtendKindEnvWithTyCons checked_tcs  $
-               pushLevelAndSolveEqualities unkSkolAnon [] $
+               pushLevelAndSolveKindArrows unkSkolAnon [] $
                      -- We are going to kind-generalise, so unification
                      -- variables in here must be one level in
                do {  -- Step 1: Bind kind variables for all decls
@@ -1267,11 +1408,26 @@ kcTyClGroup kisig_env decls
                     -- NB: the environment extension overrides the tycon
                     --     promotion-errors bindings
                     --     See Note [Type environment evolution]
-                  ; checkNoErrs $
-                    tcExtendKindEnvWithTyCons mono_tcs $
-                    mapM_ kcLTyClDecl kindless_decls
+                  ; (metadata, case_lets) <- checkNoErrs $
+                    tcExtendKindEnvWithTyCons mono_tcs $ do
+                      let (helpers, remaining) = partition isCaseLet kindless_decls
+                          checked (_, name, params, rhs, kind) =
+                            [(name, ATcCaseLet params rhs kind Nothing)]
+                      withCaseLets kcCaseLet checked helpers $ \case_lets -> do
+                        results <- mapM (kcLTyClDecl (isSingleton decls)) remaining
+                        pure (results, case_lets)
 
-                  ; return mono_tcs }
+                  ; return (mono_tcs, mkNameEnv (catMaybes metadata), case_lets) }
+
+        ; forM_ case_lets $ \(loc, _, params, rhs, kind) -> do
+            (params', rhs', kind') <- liftZonkM $
+              (,,) <$> mapM (zonkTcType . mkTyVarTy) params <*> zonkTcType rhs <*> zonkTcType kind
+            let captured = tyCoVarsOfTypes params'
+                owned = tyCoVarsOfTypes [rhs', kind']
+            unless (owned `subVarSet` captured) $
+              setSrcSpanA loc $
+                failWithTc (mkTcRnUnknownMessage (mkPlainError []
+                  (text "A type let used in a case body cannot generalize the kind of its right-hand side.")))
 
         -- Step 3: generalisation
         -- Finally, go through each tycon and give it its final kind,
@@ -1279,15 +1435,716 @@ kcTyClGroup kisig_env decls
         -- in order.
         ; let inferred_tc_env = mkNameEnv $
                                 map (\tc -> (tyConName tc, tc)) inferred_tcs
-        ; generalized_tcs <- concatMapM (generaliseTyClDecl inferred_tc_env)
+        ; generalized_tcs0 <- concatMapM (generaliseTyClDecl inferred_tc_env)
                                         kindless_decls
 
-        ; let poly_tcs = checked_tcs ++ generalized_tcs
+        ; with_metadata <- traverse (inferArrowIndices metadata0 kindless_decls . prefixFamilyMetadata)
+                                    generalized_tcs0
+        ; let (generalized_tcs, plans) = unzip with_metadata
+              metadata = mkNameEnv [(tyConName tc, plan)
+                                   | (tc, Just plan) <- zip generalized_tcs plans]
+          -- A standalone kind signature does not change the meaning of the
+          -- arrows and foralls in a synonym RHS.
+          -- See Note [Inferred matchability for ordinary kind-arrow synonyms].
+        ; let index_signed_synonym tc
+                | TypeSynonymFlavour <- tyConFlavour tc
+                = fst <$> inferArrowIndices emptyNameEnv (map fst kinded_decls) tc
+                | otherwise = pure tc
+        ; signed_tcs <- traverse index_signed_synonym checked_tcs
+        ; poly_tcs <- traverse (inferOpenMatchability open_indices kisig_env)
+                    (signed_tcs ++ generalized_tcs)
+        ; whenWOptM Opt_WarnCusks $ do
+            dflags <- getDynFlags
+            rdr_env <- getGlobalRdrEnv
+            name_ctx <- getNamePprCtx
+            let cusk_decls = mkNameEnv [(get_name decl, unLoc decl) | (decl, CUSK) <- kinded_decls]
+                missing_extensions = filter (not . (`xopt` dflags))
+                  [LangExt.StandaloneKindSignatures, LangExt.ExplicitForAll]
+                in_scope name =
+                  isExternalName name && isJust (lookupGRE_Name rdr_env name) &&
+                  case queryQualifyName name_ctx (nameModule name) Nothing (nameOccName name) of
+                    NameUnqual -> True
+                    NameQual _ -> True
+                    _ -> False
+            forM_ poly_tcs $ \tc -> do
+              let name = tyConName tc
+              case lookupNameEnv cusk_decls name of
+                Just decl | any isNamedTyConBinder (tyConBinders tc) ->
+                  addDiagnosticAt (getSrcSpan name) (TcRnCusk tc
+                    (if cuskCanSuggest decl tc && sourceCuskKind dflags in_scope (tyConKind tc)
+                     then Just missing_extensions else Nothing))
+                _ -> pure ()
         ; traceTc "---- kcTyClGroup end ---- }" (ppr_tc_kinds poly_tcs)
-        ; return (poly_tcs, kindless_names) }
+        ; return (poly_tcs, kindless_names, metadata) }
   where
     ppr_tc_kinds tcs = vcat (map pp_tc tcs)
     pp_tc tc = ppr (tyConName tc) <+> dcolon <+> ppr (tyConKind tc)
+
+-- | Limit edits to declarations whose explicit kind can describe their arity.
+-- For example, adding @type F :: forall k. k@ to @type family F :: k@
+-- can change how many arguments the family must consume.
+cuskCanSuggest :: TyClDecl GhcRn -> TyCon -> Bool
+cuskCanSuggest DataDecl{} _ = True
+cuskCanSuggest FamDecl{tcdFam = FamilyDecl{fdInfo = ClosedTypeFamily{}}} tc =
+  any isVisibleTyConBinder (tyConBinders tc)
+cuskCanSuggest _ _ = False
+
+-- | Check the source forms supported by the CUSK warning's suggested edit.
+-- The warning prints the current kind for forms outside this subset.
+sourceCuskKind :: DynFlags -> (Name -> Bool) -> Kind -> Bool
+sourceCuskKind dflags in_scope kind =
+    not (any (`gopt` dflags) [Opt_PrintExplicitKinds, Opt_PrintExplicitMatchabilities,
+                            Opt_PrintExplicitRuntimeReps, Opt_PrintExpandedSynonyms]) &&
+    go kind
+  where
+    enabled ext = xopt ext dflags
+    ordinary ma = eqType ma unmatchableDataConTy ||
+      (not (enabled LangExt.Modifiers) && eqType ma matchableDataConTy)
+
+    go (TyVarTy _) = True
+    go (AppTy fun arg) = go fun && go arg
+    go (ForAllTy ma (Bndr tv _) body) =
+      isTyVar tv && ordinary ma && go (tyVarKind tv) && go body
+    go (FunTy af ma mult arg res) =
+      isFUNArg af && ordinary ma && isManyTy mult && go arg && go res
+    go ty@(TyConApp tc args)
+      | name == liftedTypeKindTyConName ||
+        (name == tYPETyConName && isLiftedTypeKind ty)
+      = enabled LangExt.StarIsType || in_scope liftedTypeKindTyConName
+      | name == listTyConName, enabled LangExt.ListTuplePuns = all go args
+      | otherwise = isTyConName name && in_scope name &&
+          (not (isSymOcc (nameOccName name)) || enabled LangExt.TypeOperators) &&
+          all isVisibleTyConBinder (take (length args) (tyConBinders tc)) && all go args
+      where name = tyConName tc
+    go _ = False
+
+{- Note [Checked RHSs for cases in type lets]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Check a lifted let RHS before checking the other declarations in its
+owning SCC. An inner helper can refer to an earlier helper. Use the
+renamed free names to check in dependency order and extend the local
+environment after each check. These dependencies point only from an
+inner let to an enclosing let. During kind checking, each row receives
+the checked RHS with its original metas. Instantiate only the
+explicit lexical captures. All rows can then constrain the same
+inferred kind. After the solver runs, reject any RHS variable
+outside that capture scope.
+
+During final checking, check the private synonyms first by the
+ordinary synonym rules. Make their returned RHSs available to the
+other declarations in this pass. This uses the checked synonyms
+directly without forcing the recursive type environment. The local
+environment is keyed by the generated Name. Nothing in this
+environment persists beyond the pass.
+-}
+
+-- | Check each lifted RHS once, with its enclosing let helpers in scope.
+-- See Note [Checked RHSs for cases in type lets].
+withCaseLets :: (LTyClDecl GhcRn -> TcM a) -> (a -> [(Name, TcTyThing)])
+             -> [LTyClDecl GhcRn] -> ([a] -> TcM b) -> TcM b
+withCaseLets check binding helpers body =
+  foldr extend (body . reverse) ordered []
+  where
+    edges = [DigraphNode h (tcdName decl) (nameSetElemsStable fvs)
+            | h@(L _ decl@SynDecl{tcdSExt = fvs}) <- helpers]
+    ordered = concatMap flattenSCC (stronglyConnCompFromEdgedVerticesUniq edges)
+    extend helper rest checked = do
+      rhs <- check helper
+      updLclCtxt (tcExtendLocalTypeEnv (binding rhs)) $
+        rest (rhs : checked)
+
+-- | Select the private RHS synonyms generated by the case lifter.
+isCaseLet :: LTyClDecl GhcRn -> Bool
+isCaseLet (L _ SynDecl{tcdLName = L _ name}) =
+  "$case-let-rhs:" `List.isPrefixOf` occNameString (nameOccName name)
+isCaseLet _ = False
+
+{- Note [Result kinds of dependent type cases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When a private family generalizes before its owner, its kind inference
+can add a parameter that the source case does not bind. For example, a
+branch of kind TYPE r can make ordinary family inference add an
+invisible representation parameter. The owner's arrow can default that
+parameter to LiftedRep, independently of the captured r.
+
+Require the result kind to depend only on visible captures. A written
+case annotation supplies that kind, and the normal family checker
+checks each equation against it.
+-}
+-- | The private family for a case with a dependent forall capture.
+isDependentCaseFamily :: Name -> Bool
+isDependentCaseFamily name =
+  "$case:" `List.isPrefixOf` occ && "-forall" `List.isSuffixOf` occ
+  where occ = occNameString (nameOccName name)
+
+-- | An inferred parameter may be the kind of an explicit capture.
+-- The checked argument determines this kind at each helper application.
+determinedCaseLetBinder :: [TyConBinder] -> TyConBinder -> Bool
+determinedCaseLetBinder binders binder
+  | isVisibleTyConBinder binder = True
+  | isInferredTyConBinder binder =
+      any (\p -> isVisibleTyConBinder p &&
+                varType (binderVar p) `tcEqType` mkTyVarTy (binderVar binder)) binders
+  | otherwise = False
+
+-- | Keep the checked RHS in the owning kind-checking scope.
+-- See Note [Checked RHSs for cases in type lets].
+kcCaseLet :: LTyClDecl GhcRn -> TcM (SrcSpanAnnA, Name, [TyVar], TcType, TcKind)
+kcCaseLet (L _ SynDecl{tcdLName = L _ name, tcdRhs = source}) =
+  setSrcSpanA (getLoc source) $ do
+    tc <- tcLookupTcTyCon name
+    let kind = tyConResKind tc
+    rhs <- tcExtendNameTyVarEnv (tcTyConScopedTyVars tc) $
+             tcCheckLHsTypeInContext source (TheKind kind)
+    pure (getLoc source, name, binderVars (tyConBinders tc), rhs, kind)
+kcCaseLet _ = panic "kcCaseLet: not a synonym"
+
+{- Note [Inferred synonym matchability]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An indexed family can occur below an ordinary type constructor. Do not
+default its omitted metadata while checking a synonym RHS. The result
+kind may be Type and need not mention any of the choices in the RHS.
+
+The initial kind check records each checked instantiation. First solve
+its ordinary constraints, including justified choices for opaque
+family applications. Add the remaining variables to the inferred
+TyCon prefix. The final synonym check consumes the same plan. It
+checks the resolved head and the number of arguments at each site.
+Explicit visible arguments still use the ordinary application checker.
+
+This inference currently applies to a synonym without a complete kind
+signature in a singleton SCC. A mutually dependent kind check would
+have to make its schemes available to other declarations before
+checking their uses. The closed-family index similarly requires a
+definition in the current declaration. An open family cannot inspect
+the equations in other modules before its kind is published.
+
+A nullary closed family with one bare-arrow equation can use the same
+index. The checked equation binds that index in its LHS. This lets
+`Kind` reduce to a matchable arrow in a kind and an unmatchable arrow in
+a term signature. Preserve any written matchability on the RHS.
+-}
+
+-- Checked application sites and their metadata, in application order.
+type SynonymMetadata = [(Name, [Type])]
+
+-- | Add the still-unconstrained RHS indices to the inferred prefix.
+-- See Note [Inferred synonym matchability] and
+-- Note [Inferred matchability for ordinary kind-arrow synonyms].
+inferArrowIndices :: NameEnv SynonymMetadata -> [LTyClDecl GhcRn]
+                  -> PolyTcTyCon -> TcM (PolyTcTyCon, Maybe SynonymMetadata)
+inferArrowIndices metadata decls tc
+  | isLiftedTypeKind (tyConResKind tc)
+  , not (any inferredMatchabilityIndex (tyConBinders tc))
+  , [SynDecl { tcdTyVars = tvs, tcdRhs = rhs }] <- [d | L _ d <- decls, tcdName d == tyConName tc]
+  , (tyConArity tc == 0 && null (tyConBinders tc) && legacyKindArrowTree rhs)
+    || pureKindArrowChain (hsExplicitLTyVarNames tvs) rhs
+    || kindForAllRhs (hsExplicitLTyVarNames tvs) rhs
+  , can_share_legacy_index rhs (lookupNameEnv metadata (tyConName tc)) = do
+      unsat <- unsaturatedTypeFamiliesEnabled
+      mods  <- xoptM LangExt.Modifiers
+      if unsat || mods
+        then infer_default
+        else do
+          ma <- newFlexiTyVar matchabilityTy
+          pure (prefix [mkTyVar (getName ma) matchabilityTy], Nothing)
+  | otherwise = infer_default
+  where
+    can_share_legacy_index _ Nothing = True
+    can_share_legacy_index _ (Just []) = True
+    can_share_legacy_index rhs (Just [(head_tc, [_])]) =
+      app_head rhs == Just head_tc
+    can_share_legacy_index _ _ = False
+
+    app_head ty = case unLoc (ignoreParens ty) of
+      HsAppTy _ f _ -> app_head f
+      HsAppKindTy _ f _ -> app_head f
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) -> Just name
+      _ -> Nothing
+
+    infer_default
+      | Just raw <- lookupNameEnv metadata (tyConName tc), not (null raw) = do
+          choices <- traverse (\(name, tys) -> (name,) <$> liftZonkM (zonkTcTypes tys)) raw
+          let params = map (\v -> mkTyVar (getName v) matchabilityTy)
+                       $ nub [v | (_, tys) <- choices, ty <- tys, Just v <- [getTyVar_maybe ty]
+                                , isMetaTyVar v]
+              subst ty
+                | Just v <- getTyVar_maybe ty
+                , Just var <- lookupNameEnv (mkNameEnv [(getName a, a) | a <- params]) (getName v) =
+                    mkTyVarTy var
+                | otherwise = ty
+          pure (prefix params, Just [(name, map subst tys) | (name, tys) <- choices])
+      | isLiftedTypeKind (tyConResKind tc)
+      , not (any inferredMatchabilityIndex (tyConBinders tc))
+      , [FamDecl { tcdFam = FamilyDecl
+           { fdInfo = ClosedTypeFamily _ (Just eqns), fdInjectivityAnn = injectivity } }] <-
+          [d | L _ d <- decls, tcdName d == tyConName tc]
+      , not (null (tyConVisibleTyVars tc)) || (tyConArity tc == 0 && isSingleton eqns)
+      , isNothing injectivity ||
+          (isSingleton (tyConVisibleTyVars tc) &&
+           all (structuralKindResult (tyConName tc) . caseAliasBody . feqn_rhs . unLoc) eqns)
+      , any (matchabilityArrow . caseAliasBody . feqn_rhs . unLoc) eqns = do
+          ma <- newFlexiTyVar matchabilityTy
+          pure (prefix [mkTyVar (getName ma) matchabilityTy], Nothing)
+      | otherwise = pure (tc, Nothing)
+
+    prefix [] = tc
+    prefix indices = mkTcTyCon (tyConName tc)
+      (foldr (\v -> mkForAllTy unmatchableDataConTy (Bndr v Inferred)) (tyConKind tc) indices)
+      (mkNamedTyConBinders Inferred indices ++ tyConBinders tc)
+      0 (tyConResKind tc) (tcTyConScopedTyVars tc) True (tyConFlavour tc)
+
+-- | Recognize a quantifier-free synonym RHS over Type that contains at least
+-- one bare standard arrow (at the root or nested in a constructor application
+-- such as @TyFun (Type -> Type) (Maybe Type)@).
+-- See Note [Inferred matchability for ordinary kind-arrow synonyms].
+legacyKindArrowTree :: LHsType GhcRn -> Bool
+legacyKindArrowTree rhs =
+    let (has_arrow, has_star, ok) = go rhs
+    in ok && has_arrow && has_star
+  where
+    combine (a1, s1, ok1) (a2, s2, ok2) = (a1 || a2, s1 || s2, ok1 && ok2)
+    go ty
+      | L _ (HsFunTy _ arr domain result) <- ignoreParens ty
+      = case arr of
+          HsModifiedFunArr _ [] HsStandardArr{} ->
+            let (a1, s1, ok1) = go domain
+                (a2, s2, ok2) = go result
+            in (True || a1 || a2, s1 || s2, ok1 && ok2)
+          _ -> combine (go domain) (go result)
+      | otherwise = case unLoc (ignoreParens ty) of
+          HsStarTy{} -> (False, True, True)
+          HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) ->
+            (False, name == liftedTypeKindTyConName, True)
+          HsAppTy _ f a -> combine (go f) (go a)
+          HsAppKindTy _ f k -> combine (go f) (go k)
+          HsOpTy _ l _ r -> combine (go l) (go r)
+          HsTupleTy _ _ ts -> foldr (combine . go) (False, False, True) ts
+          HsListTy _ t -> go t
+          HsKindSig _ t k -> combine (go t) (go k)
+          HsForAllTy{} -> (False, False, False)
+          HsQualTy{} -> (False, False, False)
+          _ -> (False, False, True)
+
+-- | Recognize a parameterized synonym RHS consisting solely of bare standard
+-- arrows over type variables, Type, and Constraint, mentioning at least one
+-- sort (*, Type, or Constraint) and ending in a sort or in a parameter of
+-- the synonym (such as @a -> b -> Type@ or @(k -> Constraint) -> k -> k@).
+pureKindArrowChain :: [Name] -> LHsType GhcRn -> Bool
+pureKindArrowChain params rhs = matchabilityArrow rhs && go False False rhs
+  where
+    go seen_arr seen_sort ty
+      | L _ (HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) dom res) <- ignoreParens ty
+      , (ok, dom_sort) <- leaf dom
+      = ok && go True (seen_sort || dom_sort) res
+      | otherwise = seen_arr && end_ok seen_sort ty
+    leaf ty
+      | L _ (HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) dom res) <- ignoreParens ty
+      = let (ok1, s1) = leaf dom
+            (ok2, s2) = leaf res
+        in (ok1 && ok2, s1 || s2)
+      | otherwise = case unLoc (ignoreParens ty) of
+          HsStarTy{} -> (True, True)
+          HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) -> (True, is_sort_name name)
+          _ -> (False, False)
+    end_ok seen_sort ty = case unLoc (ignoreParens ty) of
+      HsStarTy{} -> True
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) ->
+        is_sort_name name || (seen_sort && name `elem` params)
+      _ -> False
+    is_sort_name name =
+      name == liftedTypeKindTyConName || name == constraintKindTyConName
+
+-- | Recognize a synonym RHS that starts with an unannotated forall and whose
+-- body is a bare kind-arrow chain ending in Type, Constraint, a non-shadowed
+-- synonym parameter, or a visibly quantified variable (such as
+-- @forall k. k -> res@, @forall k. k -> Type@, or @forall k -> k -> k@).
+kindForAllRhs :: [Name] -> LHsType GhcRn -> Bool
+kindForAllRhs params rhs = case unLoc (ignoreParens rhs) of
+  HsForAllTy { hst_tele = tele, hst_body = body }
+    | isNothing (hsf_matchability tele) ->
+        let (vis_b, all_b) = tele_names tele
+        in go_teles vis_b all_b body
+  _ -> False
+  where
+    tele_names tele = case tele of
+      HsForAllVis _ _ bs   -> let ns = hsLTyVarNames bs in (ns, ns)
+      HsForAllInvis _ _ bs -> ([], hsLTyVarNames bs)
+
+    go_teles vis_b all_b ty = case unLoc (ignoreParens ty) of
+      HsForAllTy { hst_tele = tele, hst_body = body }
+        | isNothing (hsf_matchability tele) ->
+            let (v', a') = tele_names tele
+            in go_teles (vis_b ++ v') (all_b ++ a') body
+        | otherwise -> False
+      _ -> go_arrows False ty
+      where
+        go_arrows seen_arr t
+          | L _ (HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) dom res) <- ignoreParens t
+          = leaf dom && go_arrows True res
+          | otherwise = seen_arr && end_ok t
+        leaf t
+          | L _ (HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) dom res) <- ignoreParens t
+          = leaf dom && leaf res
+          | otherwise = case unLoc (ignoreParens t) of
+              HsStarTy{} -> True
+              HsTyVar _ NotPromoted _ -> True
+              _ -> False
+        end_ok t = case unLoc (ignoreParens t) of
+          HsStarTy{} -> True
+          HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) ->
+            name == liftedTypeKindTyConName
+            || name == constraintKindTyConName
+            || (name `elem` params && name `notElem` all_b)
+            || name `elem` vis_b
+          _ -> False
+
+-- | Recognize foralls without a written matchability around Type or
+-- Constraint, such as @forall (b :: Bool). Type@.
+-- See Note [Inferred matchability for ordinary kind-arrow synonyms].
+sortForAllRhs :: LHsType GhcRn -> Bool
+sortForAllRhs rhs = case unLoc (ignoreParens rhs) of
+  HsForAllTy { hst_tele = tele, hst_body = body } ->
+    isNothing (hsf_matchability tele) && (sortForAllRhs body || is_sort body)
+  _ -> False
+  where
+    is_sort ty = case unLoc (ignoreParens ty) of
+      HsStarTy{} -> True
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) ->
+        name == liftedTypeKindTyConName || name == constraintKindTyConName
+      _ -> False
+
+{- Note [Inferred matchability for ordinary kind-arrow synonyms]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In ordinary Haskell modules (where neither UnsaturatedTypeFamilies nor
+DependentTypes is enabled), programs often declare higher-order kind synonyms
+with bare arrows, such as:
+
+  type MTrans = (Type -> Type) -> (Type -> Type)
+  type TyFun a b = a -> b -> Type
+  type Pred = TyFun (Type -> Type) (Maybe Type)
+
+Proposal #242 defaults bare arrows on a synonym RHS to Unmatchable (U)
+when unsaturation is active. In an ordinary module, fixing MTrans or TyFun to U
+rejects standard class and datatype kind signatures such as
+`class LiftingMonad (trans :: MTrans)` and `class GLens (pred :: Pred)`.
+Conversely, fixing these synonyms unconditionally to Matchable (M) would reject
+an ordinary runtime function signature whose type is `Type -> Type`.
+
+Give an unannotated synonym whose RHS is a tree of bare arrows over Type one
+inferred Matchability binder, just as `inferArrowIndices` already does for a
+closed family equation. `tcCheckMatchabilitySynRhs` applies that binder to
+every bare arrow in the tree and forwards it to a single indexed head when
+present. Kind-level uses then select M and type-level uses select U. Modules
+that enable UnsaturatedTypeFamilies or DependentTypes retain Proposal #242's
+fixed U default on synonym RHSs.
+
+The same problem occurs for a forall in a synonym RHS, and for an arrow
+chain that ends in a parameter of the synonym:
+
+  type HRank1 ty = forall k1. k1 -> ty
+  type FREE k = (k -> Constraint) -> (k -> k)
+  data HREFL11 :: HRank1 (HRank1 Type)
+  data family Free k :: FREE k
+
+A datatype kind needs a matchable forall and matchable arrows, but a fixed U
+default gives an unmatchable forall and unmatchable arrows. Thus such a
+synonym also gets the binder. `forAllMatchabilities` gives the binder to each
+forall in the RHS that has no written matchability, and `tc_fun_type` gives it
+to each arrow. A standalone kind signature for the synonym does not change
+this rule: the signature fixes the visible kind, and the binder is inferred.
+
+A forall around Type or Constraint, as in
+
+  type C k = forall (x :: k). Type           -- dependent/should_fail/T15825
+
+classifies only type-level things in such a module, because no term computes
+a type. Its forall is M, as `sortForAllRhs` finds, so the synonym does not get
+the binder. The binder would show in a message that prints inferred arguments,
+as C @{M} k.
+-}
+
+{- Note [Defunctionalization kind-arrow synonyms]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Defunctionalization libraries declare an empty data type and a parameterized
+synonym that pairs it with an arrow to Type:
+
+  data TyFun :: Type -> Type -> Type
+  type (~>) :: Type -> Type -> Type
+  type a ~> b = TyFun a b -> Type
+
+Unlike `type Exp a = a -> Type`, a standalone kind signature often fixes the
+kind of `(~>)` to `Type -> Type -> Type`. Adding an inferred Matchability
+binder to `(~>)` would violate that standalone kind signature, break injectivity
+of type families such as `type Demote (k1 ~> k2) = Demote k1 -> Demote k2`, and
+mismatch `TypeLevel` class heads (`instance SingKind (k1 ~> k2)`) against
+`KindLevel` indices (`SLambda :: (k1 ~> k2) -> Type`).
+
+Because `TyFun` is an empty algebraic data type with no runtime constructors,
+`TyFun a b -> Type` encodes a defunctionalized kind arrow rather than an
+inhabited runtime function type. When DataKinds is enabled and neither
+UnsaturatedTypeFamilies, DependentTypes, nor Modifiers is active,
+`isDefunKindSynRhs` recognizes a bare standard arrow chain to Type whose
+domains are headed by empty algebraic data types. `tcTySynRhs` checks those
+arrows as Matchable (M).
+-}
+
+-- | Test whether a synonym RHS is a defunctionalization kind arrow over an
+-- empty algebraic data type (such as @TyFun a b -> Type@).
+-- See Note [Defunctionalization kind-arrow synonyms].
+isDefunKindSynRhs :: LHsType GhcRn -> TcM Bool
+isDefunKindSynRhs rhs = do
+  unsat      <- unsaturatedTypeFamiliesEnabled
+  mods       <- xoptM LangExt.Modifiers
+  data_kinds <- xoptM LangExt.DataKinds
+  if unsat || mods || not data_kinds
+    then pure False
+    else check_chain False rhs
+  where
+    check_chain seen_arr ty
+      | L _ (HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) dom res) <- ignoreParens ty
+      = do { ok_dom <- is_empty_data_app dom
+           ; if ok_dom
+             then check_chain True res
+             else pure False }
+      | otherwise
+      = pure (seen_arr && is_star ty)
+
+    is_star ty = case unLoc (ignoreParens ty) of
+      HsStarTy{} -> True
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ nm)) -> nm == liftedTypeKindTyConName
+      _ -> False
+
+    app_head ty = case unLoc (ignoreParens ty) of
+      HsAppTy _ f _ -> app_head f
+      HsAppKindTy _ f _ -> app_head f
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ nm)) -> Just nm
+      _ -> Nothing
+
+    is_empty_data_app ty
+      | Just nm <- app_head ty
+      , isTyConName nm
+      = do { thing <- tcLookup nm
+           ; pure $ case thing of
+               AGlobal (ATyCon head_tc) ->
+                 isAlgTyCon head_tc
+                 && not (isNewTyCon head_tc)
+                 && not (isClassTyCon head_tc)
+                 && not (isTypeDataTyCon head_tc)
+                 && not (isDataFamInstTyCon head_tc)
+                 && not (isAbstractTyCon head_tc)
+                 && null (tyConDataCons head_tc)
+               _ -> False }
+      | otherwise = pure False
+
+-- | Select results whose constructor shape is independent of matchability.
+-- See Note [Inferred injective kind family results].
+structuralKindResult :: Name -> LHsType GhcRn -> Bool
+structuralKindResult owner rhs
+  | L _ (HsFunTy _ (HsModifiedFunArr _ [] HsStandardArr{}) domain result) <- ignoreParens rhs
+  = operand domain && operand result
+  | otherwise = liftedType rhs
+  where
+    operand ty
+      | L _ (HsAppTy _ f arg) <- ignoreParens ty
+      , L _ (HsTyVar _ NotPromoted (L _ (WithUserRdr _ name))) <- ignoreParens f
+      , L _ (HsTyVar _ NotPromoted (L _ (WithUserRdr _ var))) <- ignoreParens arg
+      = name == owner && isTyVarName var
+      | otherwise = liftedType ty
+
+    liftedType ty = case unLoc (ignoreParens ty) of
+      HsStarTy{} -> True
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) -> name == liftedTypeKindTyConName
+      _ -> False
+
+{- Note [Inferred injective kind family results]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An injective closed family can use arrow matchability to distinguish
+equations. For example:
+
+  Select False = Bool -> Bool
+  Select True  = Bool %M -> Bool
+
+The first ordinary RHS has U. Adding an index would let that branch
+also return M and violate the written injectivity.
+
+Infer an index only for Type leaves and bare arrows whose operands
+are Type or recursive applications to pattern variables. Type is
+apart from every arrow. Every produced arrow uses the same index at
+its root, so changing the index preserves the structural distinctions
+between results. A caller's kind or type can then constrain that
+index. The ordinary injectivity checker still verifies the variables
+named by the user. No annotation names the new index.
+-}
+
+{- Note [Matchability schemes for open families]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An open family's arity is fixed before its instances are checked. If a
+local family declaration uses it as its result kind, an inferred index
+lets a later instance interpret a written bare arrow both as an ordinary
+function type and as a kind for an applicable type constructor:
+
+  type family Demote (k :: Type) :: Type
+  type family DemoteX (a :: k) :: Demote k
+  $(return [])
+  type instance Demote (TyFun a b %M -> Type) = DemoteX a -> DemoteX b
+  type instance DemoteX (TyCon1 (Either a)) = Either (DemoteX a)
+
+The declaration pass collects the resolved family heads before checking
+the SCCs. This lets a later declaration select a scheme for an earlier
+family. Also inspect bare arrows in the owner's type instances, as for
+closed family equations. A later declaration group can then use the
+exported result as a kind. An importer cannot change a family's arity.
+An owner can declare the index in a standalone signature when its
+declarations provide neither use. Preserve explicit signatures and
+injectivity annotations.
+
+Do not add the index when the family is only the kind of a binder. A
+kind-level occurrence selects M and a type-level occurrence selects U, so
+the two occurrences of Rep k in
+
+  class Generic a where type Rep a :: Type
+  class PGeneric a where type PTo (x :: Rep a) :: a
+  sTo :: forall (a :: Rep k). Sing a -> Sing (PTo a :: k)
+  genericToSing :: (SingKind (Rep k), ...) => ...
+
+become different types for a rigid k (typecheck/should_compile/T16204a).
+A binder kind does not make the result of the family a kind for a type
+constructor, so the index has no use there.
+
+An equation can return an application of the same family that appears in
+its result kind. For example:
+  type family DX (a :: k) :: D k
+  type instance DX (a :: Type) = D a
+Suppose D has an inferred matchability argument and D Type reduces to Type.
+The argument to D a controls the returned type. The argument to D k
+controls its kind. Give DX a separate result selector so its equation
+can return D @{m} a at kind D @{n} Type. A caller can use a two-argument
+constructor at matchable arrows or a runtime callback at unmatchable arrows.
+Using one selector for both positions wrongly equates them at a rigid k.
+-}
+
+-- | Uses that can establish a result selector before checking instances.
+data OpenFamilyCandidates = OpenFamilyCandidates
+  { arrow_candidates :: NameSet
+  , result_aliases :: NameEnv Name
+  , explicit_from_natural :: Maybe NameSet
+  }
+
+-- | Collect local family heads that need an inferred result selector.
+-- Imported families keep the scheme that their owner has published.
+openFamilyMatchabilityCandidates :: [TyClGroup GhcRn] -> OpenFamilyCandidates
+openFamilyMatchabilityCandidates groups =
+  OpenFamilyCandidates
+    (intersectNameSet local_open_families (result_kind_families `unionNameSet` arrow_equations))
+    (mkNameEnv [(family, head_name) | (family, rhs) <- equations_rhs,
+                 Just head_name <- [lookupNameEnv result_heads family],
+                 kindHead rhs == Just head_name])
+    explicit_from_nat
+  where
+    all_equations = concatMap groupEquations groups
+    nullary_syns = mkNameEnv
+      [ (name, target)
+      | tg <- groups
+      , L _ SynDecl{tcdLName = L _ name, tcdTyVars = HsQTvs{hsq_explicit = []}, tcdRhs = rhs} <- group_tyclds tg
+      , Just target <- [kindHead rhs] ]
+    resolve_syn :: Int -> Name -> Name
+    resolve_syn 0 n = n
+    resolve_syn k n = case lookupNameEnv nullary_syns n of
+      Just next | next /= n -> resolve_syn (k - 1) next
+      _ -> n
+    explicit_from_nat = fmap unionNameSets $ sequence
+      [ case [pat | HsValArg _ pat <- pats] of
+          pat1 : _ | Just tc_name <- kindHead pat1, isTyConName tc_name ->
+            Just (mkNameSet [tc_name, resolve_syn 8 tc_name])
+          _ -> Nothing
+      | FamEqn{feqn_tycon = L _ family, feqn_pats = pats} <- all_equations
+      , nameOccName family == mkTcOcc "FromNatural"
+      , nameModule_maybe family == Just gHC_INTERNAL_TYPENATS ]
+    declarations = [fam | tg <- groups, L _ decl <- group_tyclds tg, fam <- families decl]
+    local_open_families = mkNameSet
+      [unLoc name | FamilyDecl{fdInfo = OpenTypeFamily{}, fdLName = name,
+                                fdInjectivityAnn = Nothing} <- declarations]
+
+    equations_rhs = [(family, caseAliasBody rhs) | group <- groups,
+                      FamEqn{feqn_tycon = L _ family, feqn_rhs = rhs} <- groupEquations group]
+    arrow_equations = mkNameSet [family | (family, rhs) <- equations_rhs, matchabilityArrow rhs]
+    result_kind_families = mkNameSet
+      [ name | FamilyDecl{fdResultSig = L _ result} <- declarations
+             , Just kind <- [famResultKindSignature result]
+             , Just name <- [kindHead kind] ]
+    result_heads = mkNameEnv [(name, head_name) | FamilyDecl{fdLName = L _ name,
+                                fdResultSig = L _ result} <- declarations,
+                              name `elemNameSet` local_open_families,
+                              Just kind <- [famResultKindSignature result], Just head_name <- [kindHead kind]]
+
+    groupEquations :: TyClGroup GhcRn -> [TyFamInstEqn GhcRn]
+    groupEquations group =
+      concatMap (equations . unLoc) (group_instds group) ++
+      concat [associated nested | L _ ClassDecl{tcdCExt = (nested, _)} <- group_tyclds group]
+
+    equations :: InstDecl GhcRn -> [TyFamInstEqn GhcRn]
+    equations (TyFamInstD{tfid_inst = inst}) = [tfid_eqn inst]
+    equations (ClsInstD{cid_inst = ClsInstDecl{cid_ext = (_, nested)}}) = associated nested
+    equations _ = []
+
+    associated :: HsNestedGroup GhcRn -> [TyFamInstEqn GhcRn]
+    associated nested = map (tfid_eqn . unLoc) (ng_tyfam_insts nested)
+
+    families (FamDecl{tcdFam = f}) = [f]
+    families (ClassDecl{tcdCExt = (HsNestedGroup{ng_ats = ats}, _)}) = map unLoc ats
+    families _ = []
+
+    kindHead kind = case unLoc (ignoreParens kind) of
+      HsAppTy _ f _ -> kindHead f
+      HsAppKindTy _ f _ -> kindHead f
+      HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)) -> Just name
+      _ -> Nothing
+
+-- | The inferred indices have closed kinds. Keep them ahead of the
+-- other inferred binders so equations can instantiate the checked prefix.
+prefixFamilyMetadata :: PolyTcTyCon -> PolyTcTyCon
+prefixFamilyMetadata tc
+  | OpenFamilyFlavour _ _ <- tyConFlavour tc
+  , (indices@(_:_), rest) <- partition inferredMatchabilityIndex (tyConBinders tc)
+  = let binders = indices ++ rest
+        ma = tyConFlavourMatchability (tyConFlavour tc)
+    in mkTcTyCon (tyConName tc) (mkTyConKindWithMatchability ma binders (tyConResKind tc))
+         binders 0 (tyConResKind tc) (tcTyConScopedTyVars tc) True (tyConFlavour tc)
+  | otherwise = tc
+
+-- | Install one inferred index when the local family will be used as a kind.
+inferOpenMatchability :: OpenFamilyCandidates -> KindSigEnv -> PolyTcTyCon -> TcM PolyTcTyCon
+inferOpenMatchability candidates signatures tc
+  | not (tyConName tc `elemNameEnv` signatures)
+  , OpenFamilyFlavour IAmType _ <- tyConFlavour tc
+  , needs_result_selector
+  , not (null (tyConVisibleTyVars tc))
+  , not (any reserves_matchability (tyConBinders tc)) = do
+      ma <- newFlexiTyVar matchabilityTy
+      let index = mkTyVar (getName ma) matchabilityTy
+      pure (mkTcTyCon (tyConName tc)
+              (mkForAllTy unmatchableDataConTy (Bndr index Inferred) (tyConKind tc))
+              (mkNamedTyConBinders Inferred [index] ++ tyConBinders tc)
+              0 (tyConResKind tc) (tcTyConScopedTyVars tc) True (tyConFlavour tc))
+  | otherwise = pure tc
+  where
+    needs_result_selector
+      | tyConResKind tc `eqType` liftedTypeKind =
+          tyConName tc `elemNameSet` arrow_candidates candidates
+      | Just name <- lookupNameEnv (result_aliases candidates) (tyConName tc)
+      , Just (owner, _) <- tcSplitTyConApp_maybe (tyConResKind tc)
+      , isTypeFamilyTyCon owner
+      , tyConName owner == name
+      , b : _ <- tyConBinders owner =
+          inferredMatchabilityIndex b && not (familyKindUsesMatchability owner b)
+      | otherwise = False
+
+    -- A receiver index used in its telescope is independent of the selector
+    -- for the result arrow. Explicit metadata takes precedence.
+    reserves_matchability b =
+      tyVarKind (binderVar b) `eqType` matchabilityTy &&
+      not (inferredMatchabilityIndex b && familyKindUsesMatchability tc b)
 
 type ScopedPairs = [(Name, TcTyVar)]
   -- The ScopedPairs for a TcTyCon are precisely
@@ -1389,6 +2246,8 @@ swizzleTcTyConBndrs tc_infos
 
     swizzleMapper :: TyCoMapper StrictIdentity
     swizzleMapper = TyCoMapper { tcm_tyvar = swizzle_tv
+                               , tcm_termvar = \v -> pprPanic "swizzleMapper: native term index not implemented" (ppr v)
+                               , tcm_termbinder = \v _ -> pprPanic "swizzleMapper: native dependent binder not implemented" (ppr v)
                                , tcm_covar = swizzle_cv
                                , tcm_hole  = swizzle_hole
                                , tcm_tycobinder = swizzle_bndr
@@ -1445,13 +2304,33 @@ generaliseTcTyCon (tc, tc_kind, skol_info, scoped_prs, tc_res_kind)
                  --     Maintain the L-R order of scoped_tvs
 
        -- Step 2a: find all the Inferred variables we want to quantify over
-       ; dvs1 <- candidateQTyVarsOfKinds $
-                 (tc_res_kind : map tyVarKind spec_req_tvs)
+       ; let arg_kinds = map tyVarKind spec_req_tvs
+       ; dvs1 <- candidateQTyVarsOfKinds (tc_res_kind : arg_kinds)
        ; let dvs2 = dvs1 `delCandidates` spec_req_tvs
+             callback_indices
+               | TypeSynonymFlavour <- tyConFlavour tc
+               = [tv | tv <- tyCoVarsOfTypesList arg_kinds
+                     , tv `elemVarSet` candidateKindVars dvs2
+                     , tyVarKind tv `eqType` matchabilityTy
+                     , any (synonymCallbackIndex tv) arg_kinds]
+               | otherwise = []
 
        -- Step 2b: quantify, mainly meaning skolemise the free variables
        -- Returned 'inferred' are scope-sorted and skolemised
-       ; inferred <- quantifyTyVars skol_info DefaultNonStandardTyVars dvs2
+       -- See Note [Callback arrows in inferred synonym kinds].
+       ; inferred_indices <- liftZonkM $
+           mapM (skolemiseQuantifiedTyVar skol_info) callback_indices
+       ; quantified <- quantifyTyVars skol_info DefaultNonStandardTyVars
+                         (dvs2 `delCandidates` callback_indices)
+       -- Matchability has a closed kind, so its inferred binders have no
+       -- predecessors. Keep them together for tcInferredMatchabilityFamPats.
+       -- The relative order of other inferred binders and of all written
+       -- binders stays the same.
+       ; let inferred = case tyConFlavour tc of
+               ClosedTypeFamilyFlavour ->
+                 let (metadata, others) = partition ((`eqType` matchabilityTy) . tyVarKind) quantified
+                 in metadata ++ others
+               _ -> inferred_indices ++ quantified
 
        ; traceTc "generaliseTcTyCon: pre zonk"
            (vcat [ text "tycon =" <+> ppr tc
@@ -1490,6 +2369,7 @@ generaliseTcTyCon (tc, tc_kind, skol_info, scoped_prs, tc_res_kind)
 
              user_kind =
                generaliseTcTyConKind
+                 (tyConFlavourMatchability flav)
                  inferred sorted_spec_tvs required_tcbs
                  tc_kind
 
@@ -1525,16 +2405,17 @@ generaliseTcTyCon (tc, tc_kind, skol_info, scoped_prs, tc_res_kind)
 -- | Generalise the kind of a 'TyCon', by inserting the appropriate
 -- inferred/specified/required foralls.
 generaliseTcTyConKind
-  :: [TcTyCoVar]   -- ^ inferred binders
+  :: Matchability -- ^ generated declaration-prefix quantifiers
+  -> [TcTyCoVar]   -- ^ inferred binders
   -> [TcTyCoVar]   -- ^ specified binders
   -> [TyConBinder] -- ^ required binders
   -> TcKind        -- ^ pre-generalisation monomorphic 'TyCon' kind
   -> TcKind
-generaliseTcTyConKind inferred_tvs sorted_spec_tvs req_bndrs0 ki0 =
+generaliseTcTyConKind ma inferred_tvs sorted_spec_tvs req_bndrs0 ki0 =
   mkForAllTys
-    ( mkForAllTyBinders Inferred inferred_tvs
+    ( map (ma,) (mkForAllTyBinders Inferred inferred_tvs)
         ++
-      mkForAllTyBinders Specified sorted_spec_tvs
+      map (ma,) (mkForAllTyBinders Specified sorted_spec_tvs)
     ) $ mk_req_foralls req_bndrs0 ki0
   where
 
@@ -1550,13 +2431,13 @@ generaliseTcTyConKind inferred_tvs sorted_spec_tvs req_bndrs0 ki0 =
       = ty
     mk_req_foralls (Bndr tv vis:bndrs) ty =
       case ty of
-        FunTy af w arg res ->
+        FunTy af ma w arg res ->
           case vis of
             NamedTCB ftf ->
-              mkForAllTy (Bndr tv ftf) $ mk_req_foralls bndrs res
-            _ -> mkFunTy af w arg $ mk_req_foralls bndrs res
-        ForAllTy bndr' ty' ->
-          mkForAllTy bndr' $ mk_req_foralls bndrs ty'
+              mkForAllTy ma (Bndr tv ftf) $ mk_req_foralls bndrs res
+            _ -> mkFunTy af ma w arg $ mk_req_foralls bndrs res
+        ForAllTy ma' bndr' ty' ->
+          mkForAllTy ma' bndr' $ mk_req_foralls bndrs ty'
         _ ->
           pprPanic "generaliseTcTyConKind" $
             vcat [ text "ki:" <+> ppr ki0
@@ -2020,19 +2901,67 @@ get_fam_decl_initial_kind mb_parent_tycon
                , fdTyVars    = ktvs
                , fdResultSig = L _ resultSig
                , fdInfo      = info }
-  = kcDeclHeader InitialKindInfer name flav ktvs $
+  = kc_header $
     case resultSig of
-      KindSig _ ki                          -> TheKind <$> tcLHsKindSig ctxt ki
+      KindSig _ ki                          -> TheKind <$> result_kind ki
       TyVarSig _ (L _ tvb) | HsTvb { tvb_kind = HsBndrKind _ ki } <- tvb
-                                            -> TheKind <$> tcLHsKindSig ctxt ki
+                                            -> TheKind <$> result_kind ki
       _ -- open type families have * return kind by default
         | tcFlavourIsOpen flav              -> return (TheKind liftedTypeKind)
                -- closed type families have their return kind inferred
                -- by default
         | otherwise                         -> return AnyKind
   where
+    kc_header = case info of
+      -- See Note [Provisional kinds of sum payloads].
+      ClosedTypeFamily (_, Just (_, True)) _ -> kcInferSumPayloadHeader name ktvs
+      _ -> kcDeclHeader InitialKindInfer name flav ktvs
     flav = familyInfoTyConFlavour mb_parent_tycon info
     ctxt = TyFamResKindCtxt name
+
+    -- See Note [Matchable result kinds of data families].
+    result_kind ki = do
+      kind <- tcLHsFamilyResultKindSig ctxt ki
+      opted_in <- unsaturatedTypeFamiliesEnabled
+      case flav of
+        OpenFamilyFlavour IAmData{} _ -> do
+          matchable_prefix True kind
+          liftZonkM (zonkTcType kind)
+        OpenFamilyFlavour IAmType _ | not opted_in -> do
+          matchable_prefix True kind
+          liftZonkM (zonkTcType kind)
+        _ -> pure kind
+
+    matchable_prefix only_flexi kind
+      | Just (ma, _, rest) <- tcSplitPiTy_maybe kind
+      = do { ma' <- liftZonkM (zonkTcType ma)
+           ; let should_unify
+                   | not only_flexi = True
+                   | Just tv <- getTyVar_maybe ma' = isMetaTyVar tv && not (isTyVarTyVar tv)
+                   | otherwise = False
+           ; when should_unify $ void $ unifyType Nothing ma' matchableDataConTy
+           ; matchable_prefix only_flexi rest }
+      | otherwise = pure ()
+
+{- Note [Matchable result kinds of data families]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A data family instance can bind each binder of the result kind of its
+family, so each of these binders is matchable (GHC Proposal #242: the kind
+arrows of data families are matchable). An arrow written in the result kind
+is at KindLevel and is M. But a synonym in the result kind gives its arrows
+and foralls an inferred index (see Note [Inferred matchability for ordinary
+kind-arrow synonyms]), and tcLHsFamilyResultKindSig gives that index a
+variable, which the family can generalise:
+
+  type Varianced = forall (var :: Var). Type
+  data family Parser :: Varianced          -- polykinds/T15874
+  data instance Parser = P
+
+Then Parser has the kind forall {m}. Varianced @{m}, and the instance cannot
+show that its forall is M. Thus unify the matchability of each binder of the
+result kind of a data family with M. A synonym index in the kind of a binder
+(as in `data family StaticRep :: Effect -> Type`) is not affected.
+-}
 
 -- See Note [Standalone kind signatures for associated types]
 check_initial_kind_assoc_fam
@@ -2136,18 +3065,97 @@ However, there are two twists:
 
 -}
 
+{- Note [Callback arrows in inferred synonym kinds]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Consider `type S f = (f Bool, D (Type %U -> Type) f)`, where D's
+second argument has the kind given by its first argument. Checking
+`f Bool` needs an arrow shape before the enclosing kind solver can
+use the second occurrence of `f` to fix its matchability.
+
+Give the missing arrow a matchability variable. Register it with the
+enclosing kind solver, which solves the constraints on the inferred
+binder kinds and defaults an unresolved kind arrow to M. The nested
+synonym solver still handles RHS metadata separately. An arrow whose
+shape is already known needs no variable. Rechecking the RHS uses the
+inferred kind, including the selected matchability.
+
+A synonym `type Apply f a = f a` can accept either a constructor or a
+type family. Proposal #242 generalises an unresolved matchability in an
+inferred higher-order argument kind. Do this in every module. Stock GHC
+also accepts a type family as a synonym argument when the expansion
+saturates it, without LiberalTypeSynonyms (indexed-types/should_compile/T15664):
+
+  type family Apply (kind) (f :: kind) :: Type
+  type f ~> g = forall xx. f xx -> g xx
+  unravel :: ApplyT k ~> Apply k
+
+These indices have the closed kind Matchability, independent of
+PolyKinds. Quantify them before the other inferred kind variables.
+At a use site, kind-check the argument against the instantiated kind.
+Written kind signatures and TypeLevel defaults keep their own rules.
+
+This rule is for the kinds of the parameters of the synonym. A head in the
+RHS can also have a callback index, as UnEndo and 'Endo in
+dependent/should_compile/PromotedConCallbackMatchability:
+
+  type FoldrDefault_ f y xs =
+    Eval (UnEndo (Eval (FoldMap (Pure1 'Endo <=< Pure1 f) xs)) y)
+
+Such an index need not occur in the kind of a parameter. If the synonym
+quantified it, a use site could not determine it, and its default would
+not agree with the rest of the expansion. So without UnsaturatedTypeFamilies,
+DependentTypes and LiberalTypeSynonyms, the enclosing kind solver defaults
+a head callback index to M, as before.
+-}
+
+-- | Leave the callback indices of the heads in a synonym RHS to synonym
+-- generalisation. See Note [Callback arrows in inferred synonym kinds].
+generaliseSynonymHeadCallbacks :: TcM Bool
+generaliseSynonymHeadCallbacks =
+  unsaturatedTypeFamiliesEnabled <||> xoptM LangExt.LiberalTypeSynonyms
+
 ------------------------------------------------------------------------
-kcLTyClDecl :: LTyClDecl GhcRn -> TcM ()
+kcLTyClDecl :: Bool -> LTyClDecl GhcRn -> TcM (Maybe (Name, SynonymMetadata))
   -- See Note [Kind checking for type and class decls]
   -- Called only for declarations without a signature (no CUSKs or SAKs here)
-kcLTyClDecl (L loc decl)
+kcLTyClDecl collect_metadata (L loc decl)
   = setSrcSpanA loc $
     do { tycon <- tcLookupTcTyCon tc_name   -- Always a MonoTcTyCon
        ; traceTc "kcTyClDecl {" (ppr tc_name)
-       ; addVDQNote tycon $   -- See Note [Inferring visible dependent quantification]
+       ; metadata <- addVDQNote tycon $   -- See Note [Inferring visible dependent quantification]
          addErrCtxt (tcMkDeclCtxt decl) $
-         kcTyClDecl decl tycon
-       ; traceTc "kcTyClDecl done }" (ppr tc_name) }
+         case decl of
+           SynDecl{tcdRhs = rhs} | collect_metadata -> do
+             is_defun <- isDefunKindSynRhs rhs
+             if is_defun
+               then kcTyClDecl decl tycon >> pure Nothing
+               else tcExtendNameTyVarEnv (tcTyConScopedTyVars tycon) $ do
+                 outer_owner <- tcl_kind_arrow_defaults <$> getLclEnv
+                 generalise_heads <- generaliseSynonymHeadCallbacks
+                 -- See Note [Callback arrows in inferred synonym kinds]
+                 let callback_arrow = fmap (\(defaults, _) level -> do
+                       ma <- newFlexiTyVar matchabilityTy
+                       unless (level == KindLevel) $
+                         updTcRef defaults ((ma, level) :)
+                       pure (mkTyVarTy ma)) outer_owner
+                 inferSynonymMatchabilities $ do
+                   ref <- newTcRef []
+                   let choose name callbacks = do
+                         indices <- mapM (const (newFlexiTyVar matchabilityTy)) callbacks
+                         owner <- tcl_kind_arrow_defaults <$> getLclEnv
+                         forM_ (zip callbacks indices) $ \(callback, ma) -> do
+                           let (default_owner, level)
+                                 | callback && not generalise_heads = (outer_owner, KindLevel)
+                                 | otherwise = (owner, TypeLevel)
+                           forM_ default_owner $ \(defaults, _) -> updTcRef defaults ((ma, level) :)
+                         let vars = mkTyVarTys indices
+                         updTcRef ref ((name, vars) :)
+                         pure vars
+                   _ <- tcCheckSynonymMetadata Nothing choose callback_arrow rhs (tyConResKind tycon)
+                   Just . (tc_name,) . reverse <$> readTcRef ref
+           _ -> kcTyClDecl decl tycon >> pure Nothing
+       ; traceTc "kcTyClDecl done }" (ppr tc_name)
+       ; return metadata }
   where
     tc_name = tcdName decl
 
@@ -2173,7 +3181,13 @@ kcTyClDecl (DataDecl { tcdLName    = (L _ _name)
        -- (conceivably) shadowed.
     do { traceTc "kcTyClDecl" (ppr tycon $$ ppr (tyConTyVars tycon) $$ ppr (tyConResKind tycon))
        ; _ <- tcHsContext ctxt
-       ; kcConDecls (tyConResKind tycon) cons
+       ; enabled <- unsaturatedTypeFamiliesEnabled
+       ; poly_kinds <- xoptM LangExt.PolyKinds
+       ; let callback_params
+               | enabled && poly_kinds =
+                   Just (mkNameSet (map fst (tcTyConScopedTyVars tycon)))
+               | otherwise = Nothing
+       ; kcConDeclsWith callback_params (tyConResKind tycon) cons
        }
 
 kcTyClDecl (SynDecl { tcdLName = L _ _name, tcdRhs = rhs }) tycon
@@ -2205,23 +3219,26 @@ kcTyClDecl (FamDecl _ (FamilyDecl { fdInfo   = fd_info })) fam_tc
 -- This includes doing kind unification if the type is a newtype.
 -- See Note [Implementation of UnliftedNewtypes] for why we need
 -- the first two arguments.
-kcConArgTys :: ConArgKind                      -- Expected kind of the argument(s)
+kcConArgTys :: (LHsType GhcRn -> ContextKind -> TcM TcType)
+            -> ConArgKind                      -- Expected kind of the argument(s)
+            -> IsPrefixConGADT
             -> [HsConDeclField GhcRn]          -- User-written argument types
             -> TcM ()
-kcConArgTys exp_kind arg_tys
+kcConArgTys check_field exp_kind con_form arg_tys
   = forM_ arg_tys $ \(CDF { cdf_multiplicity, cdf_type }) ->
-    do { _ <- tcCheckLHsTypeInContext cdf_type exp_kind
-       ; void $ tcMult cdf_multiplicity }
+    do { _ <- check_field cdf_type exp_kind
+       ; void $ tcFieldModifiers con_form cdf_multiplicity }
     -- See Note [Implementation of UnliftedNewtypes], STEP 2
 
 -- Kind-check the types of arguments to a Haskell98 data constructor.
-kcConH98Args :: ConArgKind                       -- Expected kind of the argument(s)
+kcConH98Args :: (LHsType GhcRn -> ContextKind -> TcM TcType)
+             -> ConArgKind                       -- Expected kind of the argument(s)
              -> HsConDeclH98Details GhcRn
              -> TcM ()
-kcConH98Args exp_kind con_args = case con_args of
-  PrefixCon _ tys     -> kcConArgTys exp_kind tys
-  InfixCon _ ty1 ty2  -> kcConArgTys exp_kind [ty1, ty2]
-  RecCon _ (L _ flds) -> kcConArgTys exp_kind $
+kcConH98Args check_field exp_kind con_args = case con_args of
+  PrefixCon _ tys     -> kcConArgTys check_field exp_kind IsNotPrefixConGADT tys
+  InfixCon _ ty1 ty2  -> kcConArgTys check_field exp_kind IsNotPrefixConGADT [ty1, ty2]
+  RecCon _ (L _ flds) -> kcConArgTys check_field exp_kind IsNotPrefixConGADT $
                          map (cdrf_spec . unLoc) flds
 
 -- Kind-check the types of arguments to a GADT data constructor.
@@ -2229,16 +3246,19 @@ kcConGADTArgs :: ConArgKind                       -- Expected kind of the argume
               -> HsConDeclGADTDetails GhcRn
               -> TcM ()
 kcConGADTArgs exp_kind con_args = case con_args of
-  PrefixConGADT _ tys     -> kcConArgTys exp_kind tys
-  RecConGADT _ (L _ flds) -> kcConArgTys exp_kind $
+  PrefixConGADT _ tys     -> kcConArgTys tcCheckLHsTypeInContext exp_kind IsPrefixConGADT tys
+  RecConGADT _ (L _ flds) -> kcConArgTys tcCheckLHsTypeInContext exp_kind IsNotPrefixConGADT $
                              map (cdrf_spec . unLoc) flds
 
 kcConDecls :: TcKind  -- Result kind of tycon
                       -- Used only in H98 case
            -> DataDefnCons (LConDecl GhcRn) -> TcM ()
 -- See Note [kcConDecls: kind-checking data type decls]
-kcConDecls tc_res_kind cons
-  = traverse_ (wrapLocMA_ (kcConDecl new_or_data tc_res_kind)) cons
+kcConDecls = kcConDeclsWith Nothing
+
+kcConDeclsWith :: Maybe NameSet -> TcKind -> DataDefnCons (LConDecl GhcRn) -> TcM ()
+kcConDeclsWith callback_params tc_res_kind cons
+  = traverse_ (wrapLocMA_ (kcConDecl callback_params new_or_data tc_res_kind)) cons
   where
     new_or_data = dataDefnConsNewOrData cons
 
@@ -2247,40 +3267,73 @@ kcConDecls tc_res_kind cons
 -- declared with data or newtype, and we need to know the result kind of
 -- this type. See Note [Implementation of UnliftedNewtypes] for why
 -- we need the first two arguments.
-kcConDecl :: NewOrData -> TcKind -> ConDecl GhcRn -> TcM ()
-kcConDecl new_or_data tc_res_kind
-          (ConDeclH98 { con_name = name, con_ex_tvs = ex_tvs
-                      , con_mb_cxt = ex_ctxt, con_args = args })
+kcConDecl :: Maybe NameSet -> NewOrData -> TcKind -> ConDecl GhcRn -> TcM ()
+kcConDecl callback_params _ _ (ConDeclH98 { con_name = name, con_ext = Just sig })
   = addErrCtxt (DataConDefCtxt (NE.singleton name)) $
-    discardResult                   $
-    bindExplicitTKBndrs_Tv ex_tvs $
-    do { _ <- tcHsContext ex_ctxt
-       ; let arg_exp_kind = getArgExpKind new_or_data tc_res_kind
+    void (tcCheckRetainedConType callback_params False False False
+          (tcDataConMult IsNotPrefixConGADT) sig)
+
+kcConDecl callback_params new_or_data tc_res_kind
+          (ConDeclH98 { con_name = name, con_telescope = teles
+                      , con_args = args })
+  = addErrCtxt (DataConDefCtxt (NE.singleton name)) $
+    kcRuntimeConTelescope teles $
+    do { let arg_exp_kind = getArgExpKind new_or_data tc_res_kind
              -- getArgExpKind: for newtypes, check that the argument kind
              -- is the same as the tc_res_kind.  See (KCD1)
              -- in Note [kcConDecls: kind-checking data type decls]
-       ; kcConH98Args arg_exp_kind args
+       ; let check_field = maybe tcCheckLHsTypeInContext tcCheckDatatypeField callback_params
+       ; kcConH98Args check_field arg_exp_kind args
          -- We don't need to check the telescope here,
          -- because that's done in tcConDecl
        }
 
-kcConDecl new_or_data _tc_res_kind
+kcConDecl _ new_or_data _
+          (ConDeclGADT { con_names = names
+                       , con_outer_bndrs = L _ outer_bndrs
+                       , con_telescope = inner_bndrs
+                       , con_g_args = args
+                       , con_res_ty = res_ty })
+  | hsHasForEachTy (unLoc res_ty)
+  = addErrCtxt (DataConDefCtxt names) $
+    kcRuntimeGadtConBndrs outer_bndrs inner_bndrs $
+    do { checkRetainedConShape new_or_data inner_bndrs args res_ty
+       ; case args of
+           PrefixConGADT _ _ -> do
+             { _ <- kcConGADTArgs (TheKind liftedTypeKind) args
+             ; _ <- tcCheckRetainedConType Nothing False
+                      (retainedResultAllowed outer_bndrs inner_bndrs args) True
+                      (tcDataConMult IsPrefixConGADT) res_ty
+             ; return () }
+           _ -> failWithTc $ TcRnRetainedQuantificationError RetainedPackageDeclaration }
+
+kcConDecl _ new_or_data _tc_res_kind
                       -- NB: _tc_res_kind is unused.   See (KCD3) in
                       -- Note [kcConDecls: kind-checking data type decls]
           (ConDeclGADT { con_names = names
                        , con_outer_bndrs = L _ outer_bndrs
-                       , con_inner_bndrs = inner_bndrs
-                       , con_cxts = cxts
+                       , con_telescope = inner_bndrs
                        , con_g_args = args
                        , con_res_ty = res_ty })
   = -- See Note [kcConDecls: kind-checking data type decls]
     addErrCtxt (DataConDefCtxt names) $
     -- Not sure this is right, should just extend rather than skolemise but no test
-    bind_con_tvbs outer_bndrs inner_bndrs $
-    do { _ <- tcHsContext cxts
-       ; traceTc "kcConDecl:GADT {" (ppr names $$ ppr res_ty)
+    kcRuntimeGadtConBndrs outer_bndrs inner_bndrs $
+    do { traceTc "kcConDecl:GADT {" (ppr names $$ ppr res_ty)
        ; con_res_kind <- newOpenTypeKind
-       ; _ <- tcCheckLHsTypeInContext res_ty (TheKind con_res_kind)
+       ; case HsDecls.splitGadtTerminal args res_ty of
+           Nothing
+             | Just (groups, result) <- HsDecls.splitGadtInterior args res_ty ->
+               let check_group (Left group) rest = kcRuntimeConTelescope [group] rest
+                   check_group (Right field) rest =
+                     do { discardResult $ tcConArg (getArgExpKind new_or_data con_res_kind) IsPrefixConGADT field
+                        ; rest }
+               in foldr check_group
+                    (discardResult $ tcCheckLHsTypeInContext result (TheKind con_res_kind)) groups
+             | otherwise -> discardResult $ tcCheckLHsTypeInContext res_ty (TheKind con_res_kind)
+           Just (nodes, _, result) ->
+             kcRuntimeConTelescope nodes $
+             discardResult $ tcCheckLHsTypeInContext result (TheKind con_res_kind)
 
        ; let arg_exp_kind = getArgExpKind new_or_data con_res_kind
              -- getArgExpKind: for newtypes, check that the argument kind
@@ -2290,12 +3343,31 @@ kcConDecl new_or_data _tc_res_kind
 
        ; traceTc "kcConDecl:GADT }" (ppr names $$ ppr arg_exp_kind)
        ; return () }
-  where
-    bind_con_tvbs outer_bndrs inner_bndrs thing_inside
-      -- Why "_Tv"? See Note [Using TyVarTvs for kind-checking GADTs]
-      = discardResult $ bindOuterSigTKBndrs_Tv outer_bndrs $
-                        bindExplicitTKBndrs_Tv (gadtTelescopeBndrs inner_bndrs) $
-                        thing_inside
+
+-- | Keep constructor contexts and annotations in their lexical scopes.
+kcRuntimeGadtConBndrs :: HsOuterSigTyVarBndrs GhcRn
+                     -> [LHsGadtTelescope GhcRn] -> TcM () -> TcM ()
+kcRuntimeGadtConBndrs outer inner inside =
+  do { tcCheckRuntimeForAllMatchability (hsOuterMatchability outer)
+     ; discardResult $ bindOuterSigTKBndrs_Tv outer $
+         kcRuntimeConTelescope inner inside }
+
+-- | Infer a constructor prefix in source order.
+-- See Note [Constructor telescope contexts] in GHC.Hs.Decls.
+kcRuntimeConTelescope :: [LHsGadtTelescope GhcRn] -> TcM () -> TcM ()
+kcRuntimeConTelescope [] action = action
+kcRuntimeConTelescope (L _ HsGadtPar{} : rest) action =
+  kcRuntimeConTelescope rest action
+kcRuntimeConTelescope (L _ (HsGadtContext ctxt) : rest) action =
+  do { _ <- tcHsContext (Just ctxt)
+     ; kcRuntimeConTelescope rest action }
+kcRuntimeConTelescope (L _ (HsGadtForAll _ tele) : rest) action =
+  do { tcCheckRuntimeForAllMatchability (hsf_matchability tele)
+     ; case tele of
+         HsForAllInvis{hsf_invis_bndrs = bndrs} ->
+           discardResult $ bindExplicitTKBndrs_Tv bndrs (kcRuntimeConTelescope rest action)
+         HsForAllVis{hsf_vis_bndrs = bndrs} ->
+           discardResult $ bindExplicitTKBndrs_Tv bndrs (kcRuntimeConTelescope rest action) }
 
 {- Note [kcConDecls: kind-checking data type decls]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2988,8 +4060,10 @@ The IRs are already well-equipped to handle unlifted types, and unlifted
 datatypes are just a new sub-class thereof.
 -}
 
-tcTyClDecl :: RolesInfo -> LTyClDecl GhcRn -> TcM ((TyCon, [TyFamEqnValidityInfo]), [DerivInfo])
-tcTyClDecl roles_info (L loc decl)
+type SizeVarInfo = Name -> [SizeVariance]
+
+tcTyClDecl :: NameEnv (CoAxiom Branched) -> KindSigEnv -> NameEnv SynonymMetadata -> RolesInfo -> SizeVarInfo -> LTyClDecl GhcRn -> TcM ((TyCon, [TyFamEqnValidityInfo]), [DerivInfo])
+tcTyClDecl case_axioms domain_env metadata roles_info size_vars_info (L loc decl)
   | Just thing <- wiredInNameTyThing_maybe (tcdName decl)
   = case thing of -- See Note [Declarations for wired-in things]
       ATyCon tc -> return ((tc, []), wiredInDerivInfo tc decl)
@@ -2998,7 +4072,11 @@ tcTyClDecl roles_info (L loc decl)
   | otherwise
   = setSrcSpanA loc $ tcAddDeclCtxt decl $
     do { traceTc "---- tcTyClDecl ---- {" (ppr decl)
-       ; (tc_vi@(tc, _), deriv_infos) <- tcTyClDecl1 Nothing roles_info decl
+       ; (tc_vi@(tc, _), deriv_infos) <-
+           tcTyClDecl1 case_axioms
+             (lookupNameEnv domain_env (tcdName decl))
+             (lookupNameEnv metadata (tcdName decl))
+             roles_info size_vars_info decl
        ; traceTc "---- tcTyClDecl end ---- }" (ppr tc)
        ; return (tc_vi, deriv_infos) }
 
@@ -3022,28 +4100,27 @@ wiredInDerivInfo tycon decl
 wiredInDerivInfo _ _ = []
 
   -- "type family" declarations
-tcTyClDecl1 :: Maybe Class -> RolesInfo -> TyClDecl GhcRn -> TcM ((TyCon, [TyFamEqnValidityInfo]), [DerivInfo])
-tcTyClDecl1 parent _roles_info (FamDecl { tcdFam = fd })
+tcTyClDecl1 :: NameEnv (CoAxiom Branched) -> Maybe Kind -> Maybe SynonymMetadata -> RolesInfo -> SizeVarInfo -> TyClDecl GhcRn -> TcM ((TyCon, [TyFamEqnValidityInfo]), [DerivInfo])
+tcTyClDecl1 case_axioms mb_domain _ _roles_info _size_vars_info (FamDecl { tcdFam = fd })
   = fmap noDerivInfos $
-    tcFamDecl1 parent fd
+    tcFamDecl1 case_axioms mb_domain Nothing fd
 
   -- "type" synonym declaration
-tcTyClDecl1 _parent roles_info
+tcTyClDecl1 _ _ metadata roles_info _size_vars_info
             (SynDecl { tcdLName = L _ tc_name
                      , tcdRhs   = rhs })
-  = assert (isNothing _parent )
-    fmap ( noDerivInfos . noEqnValidityInfos ) $
-    tcTySynRhs roles_info tc_name rhs
+  = fmap ( noDerivInfos . noEqnValidityInfos ) $
+    tcTySynRhs metadata roles_info tc_name rhs
 
   -- "data/newtype" declaration
-tcTyClDecl1 _parent roles_info
+tcTyClDecl1 _ _ _parent roles_info size_vars_info
             decl@(DataDecl { tcdLName = L _ tc_name
                            , tcdDataDefn = defn })
   = assert (isNothing _parent) $
     fmap (\(tc, deriv_info) -> ((tc, []), deriv_info)) $
-    tcDataDefn (tcMkDeclCtxt decl) roles_info tc_name defn
+    tcDataDefn (tcMkDeclCtxt decl) roles_info size_vars_info tc_name defn
 
-tcTyClDecl1 _parent roles_info
+tcTyClDecl1 _ _ _parent roles_info _size_vars_info
             (ClassDecl { tcdLName = L _ class_name
                        , tcdCtxt = hs_ctxt
                        , tcdFDs = fundeps
@@ -3082,7 +4159,7 @@ tcClassDecl1 roles_info class_name hs_ctxt meths fundeps sigs ats at_defs
                -- skolems bound by the class decl header (#17841)
                do { ctxt <- tcHsContext hs_ctxt
                   ; fds  <- mapM (addLocM tc_fundep) fundeps
-                  ; sig_stuff <- tcClassSigs class_name sigs meths
+                  ; sig_stuff <- tcClassSigs class_name tc_bndrs sigs meths
                   ; at_stuff  <- tcClassATs class_name clas ats at_defs
                   ; return (ctxt, fds, sig_stuff, at_stuff) }
 
@@ -3126,7 +4203,7 @@ tcClassDecl1 roles_info class_name hs_ctxt meths fundeps sigs ats at_defs
                   -- to be able to declare such empty classes in hs-boot files.
                   -- See #20661.
 
-             unary_class = case ctxt ++ map sndOf3 sig_stuff of
+             unary_class = case ctxt ++ [ty | (_, ty, _, _) <- sig_stuff] of
                               [ty] -> isBoxedType ty
                               _    -> False
                 -- Use a unary class if the data constructor
@@ -3194,7 +4271,7 @@ tcClassATs class_name cls ats at_defs
                                           (at_def_tycon at_def) [at_def])
                         emptyNameEnv at_defs
 
-    tc_at at = do { (fam_tc, val_infos) <- addLocM (tcFamDecl1 (Just cls)) at
+    tc_at at = do { (fam_tc, val_infos) <- addLocM (tcFamDecl1 emptyNameEnv Nothing (Just cls)) at
                   ; mapM_ (checkTyFamEqnValidityInfo fam_tc) val_infos
                   ; let at_defs = lookupNameEnv at_defs_map (at_fam_name at)
                                   `orElse` []
@@ -3252,7 +4329,7 @@ tcDefaultAssocDecl fam_tc
        -- at an associated type. But this would be wrong, because an associated
        -- type default LHS can mention *different* type variables than the
        -- enclosing class. So it's treated more as a freestanding beast.
-       ; (qtvs, non_user_tvs, pats, rhs_ty)
+       ; (qtvs, _qcvs, non_user_tvs, pats, rhs_ty)
            <- tcTyFamInstEqnGuts fam_tc NotAssociated
                 outer_bndrs hs_pats hs_rhs_ty
 
@@ -3279,6 +4356,7 @@ tcDefaultAssocDecl fam_tc
                           , vi_qtvs         = qtvs
                           , vi_non_user_tvs = non_user_tvs
                           , vi_pats         = pats
+                          , vi_case_pattern = Nothing
                           , vi_rhs          = rhs_ty } )
            -- We perform checks for well-formedness and validity later, in
            -- GHC.Tc.Validity.checkValidAssocTyFamDeflt.
@@ -3382,8 +4460,8 @@ any damage is done.
 *                                                                      *
 ********************************************************************* -}
 
-tcFamDecl1 :: Maybe Class -> FamilyDecl GhcRn -> TcM (TyCon, [TyFamEqnValidityInfo])
-tcFamDecl1 parent (FamilyDecl { fdInfo = fam_info
+tcFamDecl1 :: NameEnv (CoAxiom Branched) -> Maybe Kind -> Maybe Class -> FamilyDecl GhcRn -> TcM (TyCon, [TyFamEqnValidityInfo])
+tcFamDecl1 case_axioms mb_domain parent (FamilyDecl { fdInfo = fam_info
                               , fdLName = tc_lname@(L _ tc_name)
                               , fdResultSig = L _ sig
                               , fdInjectivityAnn = inj })
@@ -3419,12 +4497,16 @@ tcFamDecl1 parent (FamilyDecl { fdInfo = fam_info
   ; checkFamFlag tc_name
   ; inj' <- tcInjectivity tc_bndrs inj
   ; checkResultSigFlag tc_name sig  -- check after injectivity for better errors
-  ; let tycon = mkFamilyTyCon tc_name kind tc_bndrs 0 res_kind
-                               (resultVariableName sig) OpenTypeFamilyTyCon
-                               parent inj'
+  ; enabled <- xoptM LangExt.DependentTypes
+  ; let flav
+          | enabled, Just _ <- parent = ConstrainedTypeFamilyTyCon
+          | otherwise = OpenTypeFamilyTyCon
+        effective_kind = fromMaybe kind mb_domain
+        tycon = mkFamilyTyCon tc_name effective_kind tc_bndrs 0 res_kind
+                               (resultVariableName sig) flav parent inj'
   ; return (tycon, []) }
 
-  | ClosedTypeFamily _ mb_eqns <- fam_info
+  | ClosedTypeFamily (_, scope) mb_eqns <- fam_info
   = -- Closed type families are a little tricky, because they contain the definition
     -- of both the type family and the equations for a CoAxiom.
     do { traceTc "tcFamDecl1 Closed type family:" (ppr tc_name)
@@ -3437,17 +4519,18 @@ tcFamDecl1 parent (FamilyDecl { fdInfo = fam_info
 
        ; checkFamFlag tc_name -- make sure we have -XTypeFamilies
        ; checkResultSigFlag tc_name sig
+       ; let effective_kind = fromMaybe kind mb_domain
 
          -- If Nothing, this is an abstract family in a hs-boot file;
          -- but eqns might be empty in the Just case as well
        ; case mb_eqns of
-           Nothing   ->
-              let tc = mkFamilyTyCon tc_name kind tc_bndrs 0 res_kind
+           Nothing   -> do
+              let tc = mkFamilyTyCon tc_name effective_kind tc_bndrs 0 res_kind
                                      (resultVariableName sig)
                                      (ClosedTypeFamilyTyCon CTF_Abstract)
                                      parent
                                      inj'
-              in return (tc, [])
+              return (tc, [])
            Just eqns -> do {
 
          -- Process the equations, creating CoAxBranches
@@ -3456,23 +4539,44 @@ tcFamDecl1 parent (FamilyDecl { fdInfo = fam_info
                                    False {- this doesn't matter here -}
                                    ClosedTypeFamilyFlavour
 
-       ; (branches, axiom_validity_infos) <-
-           unzip <$> mapAndReportM (tcTyFamInstEqn tc_fam_tc NotAssociated) eqns
+       ; co_ax_name <- newFamInstAxiomName tc_lname []
+       ; let check_equation = tcTyFamInstEqn tc_fam_tc NotAssociated
+       ; track_proofs <- xoptM LangExt.DependentTypes
+       ; checked <- mapAndReportM (\eqn ->
+           if track_proofs
+           then do result <- withSourceProofSignature (Just co_ax_name) (check_equation eqn)
+                   deps <- takeSourceProofRulesFor co_ax_name
+                   return (result, deps)
+           else (, []) <$> check_equation eqn) eqns
+       ; let (results, deps_by_branch) = unzip checked
+             (branches, axiom_validity_infos) = unzip results
+             -- Use the same order as mkBranchedCoAxiom and chooseBranch.
+             proof_rules = [(index, deps) | (index, deps@(_ : _)) <- zip [0..] deps_by_branch]
          -- Do not attempt to drop equations dominated by earlier
          -- ones here; in the case of mutual recursion with a data
          -- type, we get a knot-tying failure.  Instead we check
          -- for this afterwards, in GHC.Tc.Validity.checkValidCoAxiom
          -- Example: tc265
 
-         -- Create a CoAxiom, with the correct src location.
-       ; co_ax_name <- newFamInstAxiomName tc_lname []
-
        ; let mb_co_ax
+              | any hasCasePattern axiom_validity_infos
+              , Just ax <- lookupNameEnv case_axioms tc_name
+              = Just ax
               | null eqns = Nothing   -- mkBranchedCoAxiom fails on empty list
-              | otherwise = Just (mkBranchedCoAxiom Nominal co_ax_name fam_tc branches)
+              | otherwise = Just ((mkBranchedCoAxiom Nominal co_ax_name fam_tc branches)
+                                  { co_ax_source_proof_rules = proof_rules })
 
-             fam_tc = mkFamilyTyCon tc_name kind tc_bndrs 0 res_kind (resultVariableName sig)
-                      (ClosedTypeFamilyTyCon $ CTF mb_co_ax) parent inj'
+             fam_tc = mkFamilyTyCon tc_name effective_kind tc_bndrs 0 res_kind (resultVariableName sig)
+                      (ClosedTypeFamilyTyCon closed) parent inj'
+
+             closed
+               | Just (owner, is_sum) <- scope, Just ax <- mb_co_ax
+               = CTF_Scoped owner is_sum ax
+               | Just ax <- mb_co_ax
+               , let ordered = isJust (lookupNameEnv case_axioms tc_name)
+               , Just owner <- signatureCaseOwner ordered axiom_validity_infos
+               = CTF_Scoped owner False ax
+               | otherwise = CTF mb_co_ax
 
          -- We check for instance validity later, when doing validity
          -- checking for the tycon. Exception: checking equations
@@ -3525,14 +4629,44 @@ tcInjectivity tcbs (Just (L loc (InjectivityAnn _ _ lInjNames)))
                                        , ppr inj_ktvs, ppr inj_bools ])
        ; return $ Injective inj_bools }
 
-tcTySynRhs :: RolesInfo -> Name
+tcTySynRhs :: Maybe SynonymMetadata -> RolesInfo -> Name
            -> LHsType GhcRn -> TcM TyCon
-tcTySynRhs roles_info tc_name hs_ty
+tcTySynRhs metadata roles_info tc_name hs_ty
   = bindTyClTyVars tc_name $ \ kind tc_bndrs _nb_eta res_kind ->
     do { env <- getLclEnv
        ; traceTc "tc-syn" (ppr tc_name $$ ppr (getLclEnvRdrEnv env))
-       ; rhs_ty <- pushLevelAndSolveEqualities skol_info tc_bndrs $
-                   tcCheckLHsTypeInContext hs_ty (TheKind res_kind)
+       ; rhs_ty <- withSourceProofSignature (Just tc_name) $
+                   pushLevelAndSolveKindArrows skol_info tc_bndrs $
+                   case metadata of
+                     Just plan -> do
+                       ref <- newTcRef plan
+                       let choose name callbacks = do
+                             rest <- readTcRef ref
+                             case rest of
+                               (owner, tys) : next | owner == name, equalLength tys callbacks ->
+                                 writeTcRef ref next >> pure tys
+                               _ -> pprPanic "synonym metadata sites changed" (ppr name)
+                       ty <- tcCheckSynonymMetadata (Just tc_name) choose Nothing hs_ty res_kind
+                       rest <- readTcRef ref
+                       unless (null rest) $ pprPanic "unused synonym metadata sites" (ppr tc_name)
+                       pure ty
+                     Nothing -> case tc_bndrs of
+                       b : rest
+                         | inferredMatchabilityIndex b
+                         , not (binderVar b `elemVarSet`
+                                  tyCoVarsOfTypes (res_kind : map (tyVarKind . binderVar) rest)) ->
+                           tcCheckMatchabilitySynRhs (mkTyVarTy (binderVar b)) hs_ty res_kind
+                       _ -> do
+                         -- See Note [Defunctionalization kind-arrow synonyms].
+                         is_defun <- if isLiftedTypeKind res_kind
+                                     then isDefunKindSynRhs hs_ty
+                                     else pure False
+                         -- See Note [Inferred matchability for ordinary kind-arrow synonyms].
+                         opted_in <- unsaturatedTypeFamiliesEnabled <||> xoptM LangExt.Modifiers
+                         let sort_forall = not opted_in && sortForAllRhs hs_ty
+                         if is_defun || sort_forall
+                           then tcCheckMatchabilitySynRhs matchableDataConTy hs_ty res_kind
+                           else tcCheckSynonymRhs tc_name hs_ty res_kind
 
          -- See Note [Error on unconstrained meta-variables] in GHC.Tc.Utils.TcMType
          -- Example: (typecheck/should_fail/T17567)
@@ -3549,14 +4683,16 @@ tcTySynRhs roles_info tc_name hs_ty
            do { rhs_ty <- zonkTcTypeToTypeX rhs_ty
               ; return (kind, bndrs, rhs_ty) }
        ; let roles = roles_info tc_name
-       ; return (buildSynTyCon tc_name kind bndrs res_kind roles rhs_ty) }
+             syn = buildSynTyCon tc_name kind bndrs res_kind roles rhs_ty
+       ; deps <- sourceProofRulesFor tc_name
+       ; return (setSynTyConSourceProofRules syn deps) }
   where
     skol_info = TyConSkol TypeSynonymFlavour tc_name
 
-tcDataDefn :: HsCtxt -> RolesInfo -> Name
+tcDataDefn :: HsCtxt -> RolesInfo -> SizeVarInfo -> Name
            -> HsDataDefn GhcRn -> TcM (TyCon, [DerivInfo])
   -- NB: not used for newtype/data instances (whether associated or not)
-tcDataDefn err_ctxt roles_info tc_name
+tcDataDefn err_ctxt roles_info size_vars_info tc_name
            (HsDataDefn { dd_cType = cType
                        , dd_ctxt = ctxt
                        , dd_kindSig = mb_ksig  -- Already in tc's kind
@@ -3605,18 +4741,29 @@ tcDataDefn err_ctxt roles_info tc_name
                    ; res_kind       <- zonkTcTypeToTypeX   res_kind
                    ; return (kind, bndrs, stupid_theta, res_kind) }
 
+       ; coind_env <- readTcRef (tcg_coinductive tcg_env)
+       ; let coinductive = lookupNameEnv coind_env tc_name
+             fixpoint = case coinductive of
+               Just _ | DataTypeCons False _ <- cons -> CoinductiveData
+               _                                     -> InductiveData
+             observations = case coinductive of
+               Just (_, _, CodataDeclaration names) -> names
+               _                                    -> []
+
        ; tycon <- fixM $ \ rec_tycon -> do
              { data_cons <- tcConDecls DDataType rec_tycon tc_bndrs res_kind cons
              ; tc_rhs    <- mk_tc_rhs hsc_src rec_tycon data_cons
              ; tc_rep_nm <- newTyConRepName tc_name
-             ; return (mkAlgTyCon tc_name kind
-                                  bndrs nb_eta
-                                  res_kind
-                                  (roles_info tc_name)
-                                  (fmap (typeCheckCType . unLoc) cType)
-                                  stupid_theta tc_rhs
-                                  (VanillaAlgTyCon tc_rep_nm)
-                                  gadt_syntax)
+             ; return (mkAlgTyConWithSizeInfo tc_name kind
+                                              bndrs nb_eta
+                                              res_kind
+                                              (roles_info tc_name)
+                                              (fmap (typeCheckCType . unLoc) cType)
+                                              stupid_theta (setNamedCodataObservations observations tc_rhs)
+                                              (VanillaAlgTyCon tc_rep_nm)
+                                              gadt_syntax
+                                              fixpoint
+                                              (size_vars_info tc_name))
          }
 
        ; let scoped_tvs = mkTyVarNamePairs (binderVars tc_bndrs)
@@ -3656,6 +4803,33 @@ tcDataDefn err_ctxt roles_info tc_name
                           data_cons
           NewTypeCon data_con -> mkNewTyConRhs tc_name tycon data_con
 
+-- | Expose the written RHS for checks which inspect its outer syntax.
+caseAliasBody :: LHsType GhcRn -> LHsType GhcRn
+caseAliasBody (L _ (XHsType (HsTypeCaseAliasRn _ body))) = body
+caseAliasBody rhs = rhs
+
+-- | Bind the checked scrutinee in its branch. See Note [Type case aliases].
+withCaseAlias :: TyCon -> TcType -> LHsType GhcRn -> (LHsType GhcRn -> TcM a) -> TcM a
+withCaseAlias owner lhs (L _ (XHsType (HsTypeCaseAliasRn (_, index, Just (L _ name)) body))) check
+  | Just (tc, args) <- tcSplitTyConApp_maybe lhs
+  , tc == owner
+  , arg : _ <- drop index [arg | (b, arg) <- zip (tyConBinders tc) args
+                               , isVisibleTyConBinder b]
+  = updLclCtxt (tcExtendLocalTypeEnv [(name, ATcTypeLet name arg (typeKind arg))]) $
+      check body
+  | otherwise = pprPanic "withCaseAlias" (ppr lhs)
+withCaseAlias _ _ rhs check = check (caseAliasBody rhs)
+
+{- Note [Type case aliases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A generated family equation checks the constructor pattern as an argument
+to its family. Keep that checked Type, including its inferred kind
+arguments, as the whole scrutinee in the branch RHS. Rechecking a source
+constructor can infer independent kind arguments even when it has no
+fields. The alias scopes over one RHS and never enters the family axiom
+as a separate argument. A branch field with the same name shadows it.
+-}
+
 -------------------------
 kcTyFamInstEqn :: TcTyCon -> LTyFamInstEqn GhcRn -> TcM ()
 -- Used for the equations of a closed type family only
@@ -3674,10 +4848,12 @@ kcTyFamInstEqn tc_fam_tc
 
        ; checkTyFamInstEqn tc_fam_tc eqn_tc_name hs_pats
 
+       ; raw_kinds <- primFamilyPatKinds tc_fam_tc hs_pats
        ; discardResult $
-         bindOuterFamEqnTKBndrs_Q_Tv outer_bndrs $
-         do { (_fam_app, res_kind) <- tcFamTyPats tc_fam_tc hs_pats
-            ; tcCheckLHsTypeInContext hs_rhs_ty (TheKind res_kind) }
+         bindOuterFamEqnTKBndrs_Q_Tv raw_kinds outer_bndrs $
+         do { (fam_app, res_kind) <- tcFamTyPats tc_fam_tc hs_pats
+            ; withCaseAlias tc_fam_tc fam_app hs_rhs_ty $ \rhs ->
+                tcCheckInferredFamilyRhs rhs res_kind }
              -- Why "_Tv" here?  Consider (#14066)
              --  type family Bar x y where
              --      Bar (x :: a) (y :: b) = Int
@@ -3706,22 +4882,624 @@ tcTyFamInstEqn fam_tc mb_clsinfo
 
        ; checkTyFamInstEqn fam_tc eqn_tc_name hs_pats
 
-       ; (qtvs, non_user_tvs, pats, rhs_ty)
+       ; (qtvs, qcvs, non_user_tvs, pats, rhs_ty)
            <- tcTyFamInstEqnGuts fam_tc mb_clsinfo
                 outer_bndrs hs_pats hs_rhs_ty
        -- Don't print results they may be knot-tied
        -- (tcFamInstEqnGuts zonks to Type)
 
-       ; let ax = mkCoAxBranch qtvs [] [] pats rhs_ty
+       ; let ax = mkCoAxBranch qtvs [] qcvs pats rhs_ty
                     (map (const Nominal) qtvs)
                     (locA loc)
              vi = VI { vi_loc          = locA loc
                      , vi_qtvs         = qtvs
                      , vi_non_user_tvs = non_user_tvs
                      , vi_pats         = pats
+                     , vi_case_pattern = typeCasePattern fam_tc hs_pats hs_rhs_ty pats
                      , vi_rhs          = rhs_ty }
 
        ; return (ax, vi) }
+
+-- | Keep the source location of the scrutinee pattern until validity checking.
+-- See Note [Constructor heads in type cases] in GHC.Tc.Validity.
+typeCasePattern :: TyCon -> [LHsTypeArg GhcRn] -> LHsType GhcRn -> [Type]
+                -> Maybe (Name, Int, TypeCasePattern, Type)
+typeCasePattern tc source_args rhs checked_args
+  | L _ (XHsType (HsTypeCaseAliasRn (owner, index, _) _)) <- rhs
+  , pat:_ <- drop index [p | HsValArg _ p <- source_args]
+  = let column = visible_positions !! index
+    in Just (owner, column, source_case_pattern pat, checked_args !! column)
+  | otherwise = Nothing
+  where
+    visible_positions = [i | (i,b) <- zip [0..] (tyConBinders tc)
+                           , isVisibleTyConBinder b]
+    source_case_pattern original = go [] original
+      where
+        sp = getLocA original
+        go args (L _ (HsParTy _ pat)) = go args pat
+        go args (L _ (HsAppTy _ con field)) = go (field:args) con
+        go args (L _ (HsAppKindTy _ con _)) = go args con
+        go []   (L _ (HsOpTy _ lhs tyop rhs)) = go [lhs, rhs] tyop
+        go []   (L _ (HsExplicitListTy _ _ tys)) =
+          foldr (\hd acc -> CasePatternConstructor sp (dataConName consDataCon) [source_case_pattern hd, acc])
+                (CasePatternConstructor sp (dataConName nilDataCon) [])
+                tys
+        go []   (L _ (HsExplicitTupleTy _ _ tys))
+          | length tys /= 1 =
+              CasePatternConstructor sp (dataConName (tupleDataCon Boxed (length tys))) (map source_case_pattern tys)
+        go args (L _ (HsTyVar _ _ (L _ (WithUserRdr _ name))))
+          | not (isTvOcc (nameOccName name)) =
+              CasePatternConstructor sp name (map source_case_pattern args)
+        go _ _ = CasePatternField
+
+-- | Does the equation retain a source case pattern?
+hasCasePattern :: TyFamEqnValidityInfo -> Bool
+hasCasePattern VI{vi_case_pattern = Just _} = True
+hasCasePattern _ = False
+
+{- Note [Termination of lifted case selectors]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A closed type family equation can dispatch through a fresh case helper.
+The helper can repeat a capture as its scrutinee, so the call can fail
+the size check even when each alternative is just a constructor type.
+
+Use the original checked rows, before any ordered case decision nodes
+replace them. Every row must have the same source owner and scrutinee
+column. A selector's branch results must contain only constructor
+types, variables and literals. Its actual arguments can also contain
+saturated selectors of the same owner in the same checking group.
+For example, a type let can pass one case result to a second case.
+
+Check each nested call in the argument syntax. Each selector can
+reuse parts of an argument, but its checked branches introduce no
+family calls of their own. Thus the nested calls come from the
+finite argument expression. Require a constructor-headed result
+kind at each call, so a later argument cannot apply a returned function.
+
+For a direct recursive result, specialize the original LHS and all
+the helper arguments to each case pattern. Use those arguments to
+instantiate the checked branch. Then compare its recursive call
+with the specialized source LHS. For example, refining the LHS of
+`F ('S n) = case n of { S _ -> F ('S n); ... }` gives another `S`
+in the LHS. The call must receive that same refinement through the
+captured `n`. Its size stays equal to the LHS.
+
+Use a source LHS variable of closed kind as the scrutinee. Match
+a flat promoted constructor pattern or a variable pattern. The
+recursive check requires constructor-only actuals and reuses the
+normal Paterson checks for the source and generated equations.
+See 'refineCaseCall' in GHC.Tc.Validity.
+-}
+
+-- | Collect original checked case rows by source owner and private Name.
+-- See Note [Termination of lifted case selectors].
+caseHelperOwners :: [(TyCon, [TyFamEqnValidityInfo])]
+                 -> [(Name, Name, [TyFamEqnValidityInfo])]
+caseHelperOwners declarations =
+  [ (owner, tyConName helper, rows)
+  | (helper, rows) <- declarations
+  , Just (owner, column) : rest <- [map caseRow rows]
+  , all (== Just (owner, column)) rest ]
+  where
+    caseRow VI{vi_case_pattern = Just (owner, column, _, _)} = Just (owner, column)
+    caseRow _ = Nothing
+
+-- | Keep the owner of an elaborated retained signature case.
+-- See Note [Equality of retained case trees] in GHC.Builtin.CoercionRules.
+signatureCaseOwner :: Bool -> [TyFamEqnValidityInfo] -> Maybe Name
+signatureCaseOwner ordered infos = do
+  ((owner, column) : rest) <- traverse case_owner infos
+  guard ("$signature-case:" `List.isPrefixOf` occNameString (nameOccName owner))
+  guard (all (== (owner, column)) rest)
+  pure owner
+  where
+    case_owner VI{vi_case_pattern = Just (owner, column, pat, _)}
+      | ordered = Just (owner, column)
+      | CasePatternConstructor{} <- pat
+      , not (nestedTypeCasePattern pat) = Just (owner, column)
+    case_owner _ = Nothing
+
+hasOrderedPattern :: TyFamEqnValidityInfo -> Bool
+hasOrderedPattern VI{vi_case_pattern = Just (_, _, CasePatternField, _)} = True
+hasOrderedPattern VI{vi_case_pattern = Just (_, _, pat, _)} = nestedTypeCasePattern pat
+hasOrderedPattern _ = False
+
+-- | Decide after the synonym cycle check. An alias can add a test even
+-- when every written row appears to test only one constructor.
+needsOrderedCase :: TyCon -> [TyFamEqnValidityInfo] -> TcM Bool
+needsOrderedCase root infos
+  | any hasOrderedPattern infos = pure True
+  | _:_:_ <- infos = or <$> mapM has_expanded_test infos
+  | otherwise = pure False
+  where
+    has_expanded_test vi@VI{vi_case_pattern = Just (_, _, pat, ty)}
+      | may_expand ty
+      = do checkNoErrs (checkTyFamEqnValidityInfo root vi)
+           checked <- checkedCasePattern [] pat ty
+           pure $ case checked of
+             CheckedCaseConstructor _ _ _ fields -> any is_test fields
+             CheckedCaseField -> False
+    has_expanded_test _ = pure False
+
+    may_expand (CastTy ty _) = may_expand ty
+    may_expand ty = maybe False (isTypeSynonymTyCon . fst) (splitTyConAppNoView_maybe ty)
+
+    is_test CheckedCaseConstructor{} = True
+    is_test CheckedCaseField = False
+
+{- Note [Publishing ordered type cases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Keep each source row through renaming, kind checking and validity checking.
+The rows contain full patterns and branch kinds. Their flat family equations
+could skip earlier constructor demands, so never publish those equations.
+
+The ordinary declaration knot gives a lifted case its final TyCon identity.
+Use a separate axiom knot so the node builder can read the zonked source
+rows after the ordinary knot returns. Add the private decision families
+to the normal interface environment with the root.
+
+A node tests one constructor column. Its equations use distinct actual
+constructors, including a constructor reached through a wildcard row.
+The first surviving row determines the next test and the order of its
+fields. Every synthetic edge consumes a test. Check the written RHSs for
+ordinary family termination and check the generated axiom shapes without
+retesting the syntactic termination condition on those finite edges.
+
+An alias can put a written field in a different constructor slot.
+Store the checked canonical slot and the written path separately. Use
+the latter to choose the next test in the first surviving row. A
+discarded field cannot supply a test or an RHS binding. Also inspect
+aliases after synonym cycle checking. An alias can introduce a test
+even when the written pattern is flat. Such a case must use ordered
+nodes whenever it has a fallback. Assign an added layer its canonical
+field path. Expand a copy of the alias with a distinct marker for each
+visible argument to distinguish written subpatterns from equal types
+introduced by the alias. With extra layers, use canonical order only
+when it visits surviving written tests at most once and in source order. A lone flat row can
+keep its ordinary axiom because no alternative can bypass its tests.
+
+A Type column has no finite set of constructors. Test one checked
+constructor at a time through a classifier with distinct Boolean results.
+A decision family branches on that result. Its successful branch also
+matches the exact tested constructor to bind its fields. The classifier
+default cannot bypass a test on an unknown input with a compatible RHS.
+
+Use the same test for an ordinary constructor of a datatype with a
+family index. A wildcard can cover a different constructor even when
+its index is stuck. Enumerating that constructor can require an unsolved
+equality or place a family application in the generated LHS. Give the
+classifier the captured variables of the scrutinee kind. The checked
+constructor pattern must have that kind without refining the captures.
+
+A promoted constructor result kind can contain a closed type family.
+After ordinary unification fails, try one checked reduction at each
+index of the same nominally generative kind constructor. Use only a
+completed family's axiom. Build the nodes after leaving
+`tcExtendRecEnv`, so the global type environment contains local
+families from completed groups. A family from the current group may
+depend on the new decision families. Its axiom is still unavailable.
+
+Use the ordinary closed-family branch matcher for this step. Unify the
+reduced kind with the scrutinee kind. This can refine another index of
+the same constructor, including an index that occurs in a field kind.
+Check the kinds of the reduced arguments against the constructor kind
+before unification. A reduction can change the kind expected by a later
+argument. Lift each binder kind with the nominal proofs for the arguments
+before it. Cast the argument with that proof and extend the lifting
+context with the argument's reduction and cast. This is the same
+transport as in Note [extendLiftingContextEx] in GHC.Core.Coercion.
+Apply that refinement and the field renaming to the nominal kind
+coercion before casting the constructor. A reduced index can also
+establish apartness when its kind agrees with the scrutinee index kind.
+The case still tests the constructor when the indices agree. The source
+pattern can carry a kind cast from ordinary kind checking. Read the constructor
+under that cast, including casts reached by expanding an alias. The
+generated branch constructs its own evidence. The checked source
+pattern, with its casts, still determines the substitution for the RHS.
+
+A family index can need a refinement from another index of the same
+constructor. For example, the result kind Gate (Index tag) seed tag
+can match Gate Bool seed 'True when Index 'True reduces to Bool.
+The indices of the nominally generative Gate head must agree in this
+branch. Use the family-free pairs of indices to find a substitution.
+Apply it to both kinds before retrying the closed-family steps. Only
+a complete unification proves the equality needed for the branch.
+This substitution is local to this constructor and its nested tests.
+The retry starts from the original arguments and still takes only one
+family step per index. It never reduces the result of a previous step.
+-}
+
+data CheckedCasePattern
+  = CheckedCaseField
+  | CheckedCaseConstructor [Int] SrcSpan TyCon [CheckedCasePattern]
+
+-- | Compile all checked rows of one lifted case. A node has one distinct
+-- branch per constructor. A failed test does not examine later columns.
+buildOrderedTypeCase :: TyCon -> [TyFamEqnValidityInfo]
+                     -> TcM (CoAxiom Branched, [TyCon])
+buildOrderedTypeCase root infos = do
+  let vars = binderVars (tyConBinders root)
+      args = mkTyVarTys vars
+      res = tyConResKind root
+      loc = case infos of
+        VI{vi_loc = span} : _ -> span
+        _ -> getSrcSpan root
+      unsupported :: TcM a
+      unsupported = setSrcSpan loc $
+        failWithTc (mkTcRnUnknownMessage (mkPlainError []
+          (text "This nested type case needs an unsupported constructor telescope.")))
+  checked_rows <- forM infos $ \case
+    vi@VI{vi_case_pattern = Just (owner, i, pat, ty)} -> do
+      checked <- checkedCasePattern [] pat ty
+      pure ((owner, i), (vi, [checked]))
+    _ -> unsupported
+  ((owner, column), rows) <- case unzip checked_rows of
+    (first:rest, rows) | all (== first) rest -> pure (first, rows)
+    _ -> unsupported
+  scrutinee <- case drop column args of
+    scrutinee:_ -> pure scrutinee
+    _ -> unsupported
+  next <- newTcRef (0 :: Int)
+  let fresh kind = flip mkTyVar kind <$> newSysName (mkTyVarOcc "field")
+      axiom base family branches = do
+        name <- newImplicitBinder base mkInstTyCoOcc
+        pure (mkBranchedCoAxiom Nominal name family branches)
+      makeFamily bs result branches = do
+        i <- readTcRef next
+        writeTcRef next (i+1)
+        let suffix = zEncodeString (occNameString (nameOccName (tyConName root))) ++ "." ++ show i
+        name <- newImplicitBinder owner $ \occ ->
+          mkTcOcc ("$case-node:" ++ occNameString occ ++ ":" ++ suffix)
+        let kind = mkTyConKindWithMatchability unmatchableDataConTy bs result
+        ax_name <- newImplicitBinder name mkInstTyCoOcc
+        let fam = mkFamilyTyCon name kind bs 0 result Nothing
+                    (ClosedTypeFamilyTyCon closed) Nothing NotInjective
+            closed
+              | Just (owner, _) <- closedFamilyScope_maybe root = CTF_Scoped owner False ax
+              | otherwise = CTF (Just ax)
+            ax = mkBranchedCoAxiom Nominal ax_name fam branches
+        pure fam
+
+      bindersFor = mkNamedTyConBinders (Invisible InferredSpec)
+      -- A child takes the variables needed to reconstruct the source patterns.
+      makeChild sourceArgs slots result liveRows = do
+        let ts = scopedSort (tyCoVarsOfTypesList (result : sourceArgs ++ slots))
+        unless (all isTyVar ts) unsupported
+        (branches, helpers) <- build sourceArgs ts slots result liveRows
+        fam <- makeFamily (bindersFor ts) result branches
+        pure (mkTyConApp fam (mkTyVarTys ts), fam : helpers)
+
+      true = mkTyConTy promotedTrueDataCon
+      false = mkTyConTy promotedFalseDataCon
+
+      branch lhs rhs =
+        let ts = scopedSort (tyCoVarsOfTypesList lhs)
+        in mkCoAxBranch ts [] [] lhs rhs (replicate (length ts) Nominal) loc
+
+      -- Test the current column before choosing a branch.
+      build sourceArgs variables slots result
+        liveRows@((VI{vi_loc = row_loc, vi_pats = row_pats, vi_rhs = row_rhs}, first):_) =
+        case [(path, (field, span, con))
+             | (field, CheckedCaseConstructor path span con _) <- zip [0..] first] of
+          [] -> do
+            case tcMatchTyKis row_pats sourceArgs of
+              Just subst
+                | let rhs = substTyUnchecked subst row_rhs
+                , typeKind rhs `eqType` result ->
+                    pure ([branch (mkTyVarTys variables) rhs], [])
+              _ -> unsupported
+          demands -> do
+            let (_, (field, span, con)) =
+                  List.minimumBy (\(p, _) (q, _) -> compare p q) demands
+            case drop field slots of
+              slot:_ | Just scrut <- getTyVar_maybe slot ->
+                if varType scrut `eqType` liftedTypeKind
+                  then classifyColumn sourceArgs variables slots result liveRows row_loc span field scrut con
+                  else closedColumn sourceArgs variables slots result liveRows row_loc span field scrut con
+              _ -> unsupported
+        where
+          specialize field con (row, pats) = case splitAt field pats of
+            (prefix, CheckedCaseField : suffix) ->
+              Just (row, prefix ++ replicate arity CheckedCaseField ++ suffix)
+            (prefix, CheckedCaseConstructor _ _ expected fields : suffix)
+              | expected == con, length fields == arity ->
+                  Just (row, prefix ++ fields ++ suffix)
+            _ -> Nothing
+            where arity = count isVisibleTyConBinder (tyConBinders con)
+
+          closedColumn sourceArgs variables slots result liveRows row_loc span field scrut con = do
+            (parent, _) <- maybe unsupported pure (tcSplitTyConApp_maybe (varType scrut))
+            cs <- maybe unsupported pure (tyConDataCons_maybe parent)
+            case isPromotedDataCon_maybe con of
+              Just dc
+                | isVanillaDataCon dc, null (dataConRepArgBinders dc)
+                , any (not . isFamFreeTy . dataConOrigResTy) cs ->
+                    classifyColumn sourceArgs variables slots result liveRows row_loc span field scrut con
+              _ -> do
+                let promotable dc = case dataConFullSig dc of
+                      (_, _, _, theta, _, _) -> null theta
+                    supported_retained dc =
+                      null (dataConRepArgBinders dc)
+                      || dataConHasPromotedRetainedCon dc
+                    is_wildcard_at (_, pats) = case drop field pats of
+                      CheckedCaseField : _ -> True
+                      _ -> False
+                results <- forM (filter promotable cs) $ \dc ->
+                  if not (supported_retained dc)
+                    then if any is_wildcard_at liveRows
+                           then unsupported
+                           else pure Nothing
+                    else do
+                      let promoted = promoteDataCon dc
+                          selected = mapMaybe (specialize field promoted) liveRows
+                      if null selected then pure Nothing else do
+                        unless (all (isTyVar . binderVar) (tyConBinders promoted)) unsupported
+                        onConstructor sourceArgs variables slots result row_loc field scrut promoted selected
+                let branches = catMaybes results
+                if null branches then unsupported else
+                  pure ([branch lhs rhs | (_, lhs, rhs, _) <- branches],
+                        concat [helpers | (_, _, _, helpers) <- branches])
+
+          -- The classifier returns distinct Bool constructors. In particular
+          -- its default cannot become compatible with its test even if both
+          -- branches of the original case return an identical value.
+          classifyColumn sourceArgs variables slots result liveRows row_loc span field scrut con = do
+            unless (isGenerativeTyCon con Nominal && not (isTypeFamilyTyCon con)) $
+              setSrcSpan span $ failWithTc (TcRnNestedTypeCasePattern (mkTyVarTy scrut))
+            let matchRows = mapMaybe (specialize field con) liveRows
+                missRow (_, pats) = case drop field pats of
+                  CheckedCaseConstructor _ _ expected _ : _ -> expected /= con
+                  _ -> True
+                missRows = filter missRow liveRows
+                args = mkTyVarTys variables
+                kind = varType scrut
+                kindVars = scopedSort (tyCoVarsOfTypesList [kind])
+                testArgs arg = mkTyVarTys kindVars ++ [arg]
+            unless (all isTyVar kindVars) unsupported
+            matched <- onConstructor sourceArgs variables slots result row_loc field scrut con matchRows
+            (pattern, lhs, matchedRhs, matchedHelpers) <- maybe unsupported pure matched
+            unless (typeKind pattern `eqType` kind) unsupported
+            testArg <- fresh kind
+            classify <- makeFamily (bindersFor kindVars ++ [mkAnonTyConBinder testArg]) boolTy
+              [branch (testArgs pattern) true, branch (testArgs (mkTyVarTy testArg)) false]
+            (missBranches, missHelpers) <- if null missRows then pure ([], []) else do
+              (missRhs, helpers) <- makeChild sourceArgs slots result missRows
+              pure ([branch (false : args) missRhs], helpers)
+            selector <- fresh boolTy
+            decision <- makeFamily (mkAnonTyConBinder selector : bindersFor variables) result
+              (branch (true : lhs) matchedRhs : missBranches)
+            pure ([branch args (mkTyConApp decision (mkTyConApp classify (testArgs (mkTyVarTy scrut)) : args))],
+                  classify : decision : matchedHelpers ++ missHelpers)
+
+      build _ _ _ _ _ = unsupported
+
+      onConstructor sourceArgs variables slots result row_loc field scrut con selected = do
+        let bndrs = tyConBinders con
+        binders <- map snd <$> foldM (freshBinder fresh) [] bndrs
+        let instantiated = substTyWith (binderVars bndrs) (mkTyVarTys binders)
+            con_kind = instantiated (tyConResKind con)
+        let scrut_kind = varType scrut
+        refinement <- case tcUnifyTy con_kind scrut_kind of
+          Just refine -> pure (Just (refine, Nothing))
+          Nothing
+            | typeListsAreApart [con_kind] [scrut_kind] -> pure Nothing
+            | otherwise -> do
+                (reduced_refinement, apart) <- checkedCaseKindRefinement con_kind scrut_kind
+                case reduced_refinement of
+                  Just (refine, co) -> pure (Just (refine, Just co))
+                  Nothing
+                    | apart -> pure Nothing
+                    | otherwise -> setSrcSpan row_loc $
+                        failWithTc (TcRnTypeCaseIndexApartness scrut_kind)
+        case refinement of
+          Nothing -> pure Nothing
+          Just (refine, kind_co) -> do
+            (before, after) <- case splitAt field slots of
+              (before, _:after) -> pure (before, after)
+              _ -> unsupported
+            let refineTy = substTyUnchecked refine
+                extras = result : sourceArgs ++ slots ++ mkTyVarTys binders
+                liveVars = scopedSort (tyCoVarsOfTypesList (map refineTy extras))
+                renameVar subst v
+                  | v == scrut = pure subst
+                  | otherwise =
+                      let newKind = substTyUnchecked subst (refineTy (varType v))
+                      in if newKind `eqType` varType v then pure subst
+                         else do v' <- fresh newKind
+                                 pure (extendTvSubstAndInScope subst v (mkTyVarTy v'))
+                initial = mkEmptySubst (mkInScopeSet (mkVarSet liveVars))
+            renaming <- foldM renameVar initial liveVars
+            let retag = substTyUnchecked renaming . refineTy
+                con_pat = mkTyConApp con (map (retag . mkTyVarTy) binders)
+                pat = case kind_co of
+                  Nothing -> con_pat
+                  Just co -> mkCastTy con_pat (substCo renaming (substCo refine co))
+                -- Re-kind variables whose kind mentions the specialized scrutinee
+                -- (for example, a later field of a retained constructor).
+                pat_sub = substTyWith [scrut] [pat]
+                apply_pat = pat_sub . retag
+                post_extras = result : sourceArgs ++ slots ++ mkTyVarTys variables ++ mkTyVarTys binders
+                post_live = scopedSort (tyCoVarsOfTypesList (map apply_pat post_extras))
+                rekind_scrut s v
+                  | v == scrut = pure s
+                  | otherwise =
+                      let nk = substTyUnchecked s (pat_sub (varType v))
+                      in if nk `eqType` varType v then pure s
+                         else do v' <- fresh nk
+                                 pure (extendTvSubstAndInScope s v (mkTyVarTy v'))
+            rekinded <- foldM rekind_scrut (mkEmptySubst (mkInScopeSet (mkVarSet post_live))) post_live
+            let replace = substTyUnchecked rekinded . apply_pat
+                fields = [replace (mkTyVarTy v) | (b, v) <- zip bndrs binders
+                                               , isVisibleTyConBinder b]
+                source = map replace sourceArgs
+                child_slots = map replace before ++ fields ++ map replace after
+                lhs = map (replace . mkTyVarTy) variables
+            (rhs, helpers) <- makeChild source child_slots (replace result) selected
+            pure (Just (pat, lhs, rhs, helpers))
+  (branches, helpers) <- build args vars [scrutinee] res rows
+  ax <- axiom (tyConName root) root branches
+  pure (ax, helpers)
+  where
+    freshBinder fresh previous (Bndr var _) = do
+      let subst = substTyWith (map fst previous) (mkTyVarTys (map snd previous))
+      field <- fresh (subst (varType var))
+      pure (previous ++ [(var, field)])
+
+-- | Try one checked closed-family step per index. The refinement
+-- makes the nominal coercion prove equality with the scrutinee kind.
+-- See Note [Publishing ordered type cases].
+checkedCaseKindRefinement :: Kind -> Kind -> TcM (Maybe (Subst, CoercionN), Bool)
+checkedCaseKindRefinement actual expected
+  | Just (tc, as) <- tcSplitTyConApp_maybe actual
+  , Just (tc', bs) <- tcSplitTyConApp_maybe expected
+  , tc == tc'
+  , isGenerativeTyCon tc Nominal
+  , as `equalLength` bs
+  = do env <- getGblEnv
+       fams <- tcGetFamInstEnvs
+       let index_step a b
+             | not (a `eqType` b)
+             , Just (family, args) <- tcSplitTyConApp_maybe a
+             , let name = tyConName family
+             , not (nameIsLocalOrFrom (tcg_mod env) name)
+               || name `elemNameEnv` tcg_type_env env
+             , Just _ <- closedFamilyTyConCoAxiom_maybe family
+             , Just redn <- reduceTyFamApp_maybe fams Nominal family args
+             = redn
+             | otherwise = Reduction (mkNomReflCo a) a
+           binders = binderVars (tyConBinders tc)
+           check_indices prior actual_args expected_args =
+             let index_steps = zipWith index_step actual_args expected_args
+                 redns
+                   | binders `equalLength` index_steps, all isTyVar binders
+                   = snd (List.mapAccumL transport (emptyLiftingContext emptyInScopeSet)
+                                         (zip binders index_steps))
+                   | otherwise = index_steps
+                 reduced = map reductionReducedType redns
+                 refinement = do
+                   guard (kinded_args (tyConKind tc) reduced)
+                   tcUnifyTy (mkTyConApp tc reduced) (mkTyConApp tc expected_args)
+             in case refinement of
+               Just refine ->
+                 let co = mkTyConAppCo Nominal tc (map reductionCoercion redns)
+                     complete = maybe refine (composeTCvSubst refine) prior
+                     -- A reduction can discard an argument that is still in its proof.
+                     scoped = extendSubstInScopeSetFromSource complete (tyCoVarsOfCo co)
+                 in (Just (scoped, co), False)
+               Nothing -> (Nothing, or (zipWith index_apart reduced expected_args))
+
+           transport lc (binder, Reduction co arg) =
+             let kind_co = liftCoSubst Nominal lc (varType binder)
+                 arg_co = co `mkTransCo` mkGReflRightMCo Nominal arg (MCo kind_co)
+                 lc' = extendLiftingContextAndInScope lc binder arg_co
+             in (lc', Reduction arg_co (mkCastTy arg kind_co))
+           index_apart a b = typeKind a `eqType` typeKind b && typesAreApart a b
+           kinded_args _ [] = True
+           kinded_args kind (arg:args)
+             | Just (_, bndr, _) <- splitPiTy_maybe kind
+             , typeKind arg `eqType` piTyBinderType bndr
+             = kinded_args (piResultTy kind arg) args
+             | otherwise = False
+           structural_pair (a, b) =
+             isFamFreeTy a && isFamFreeTy b && typeKind a `eqType` typeKind b
+
+       pure $ case check_indices Nothing as bs of
+         (Nothing, False)
+           | let (lhs, rhs) = unzip (filter structural_pair (zip as bs))
+           , Just prior <- tcUnifyTys alwaysBindTv lhs rhs
+           , not (isEmptySubst prior)
+           -> check_indices (Just prior) (substTys prior as) (substTys prior bs)
+         result -> result
+  | otherwise = pure (Nothing, False)
+
+-- | Align nominal fields with the checked arguments written at the alias.
+-- See Note [Publishing ordered type cases].
+checkedCasePattern :: [Int] -> TypeCasePattern -> Type -> TcM CheckedCasePattern
+checkedCasePattern _ CasePatternField _ = pure CheckedCaseField
+checkedCasePattern path pat (CastTy ty _) = checkedCasePattern path pat ty
+checkedCasePattern path (CasePatternConstructor span _ fields) ty =
+  setSrcSpan span $ case (splitTyConAppNoView_maybe ty, split_pattern ty) of
+    (Just (written, original), Just (resolved, canonical))
+      | let old = visible written original
+            new = visible resolved canonical
+      , length fields == length old
+      , isGenerativeTyCon resolved Nominal
+      , not (isTypeFamilyTyCon resolved)
+      -> do
+          children <- if written == resolved
+            then sequence [checkedCasePattern (path ++ [i]) field arg
+                          | (i, field, arg) <- zip3 [0..] fields old]
+            else synonym_fields written original resolved new
+          pure (CheckedCaseConstructor path span resolved children)
+    (_, Nothing) -> failWithTc (TcRnTypeCasePattern (Just ty))
+    _ -> failWithTc (TcRnNestedTypeCasePattern ty)
+
+  where
+    -- Expand a copy with markers for the visible arguments. A marker
+    -- identifies a source occurrence even when its checked argument is
+    -- equal to a constant elsewhere in the expansion.
+    synonym_fields written original resolved new = do
+      markers <- forM (visible written original) $ \arg ->
+        flip mkTyVar (typeKind arg) <$> newSysName (mkTyVarOcc "case_argument")
+      let marker_args [] args = map snd args
+          marker_args _ [] = []
+          marker_args pending ((binder, arg):args)
+            | isVisibleTyConBinder binder, marker:more <- pending =
+                mkTyVarTy marker : marker_args more args
+            | otherwise = arg : marker_args pending args
+          expanded = mkTyConApp written
+            (marker_args markers (zip (tyConBinders written) original))
+          marked = zip markers (zip [0..] fields)
+      case split_pattern expanded of
+        Just (head_tc, args)
+          | head_tc == resolved
+          , let shape = visible head_tc args
+          , length shape == length new ->
+            case traverse (find_marker marked) shape of
+              Just aligned
+                | let used = [i | (i, field) <- aligned, is_test field]
+                , length used == length (nub used) ->
+                    sequence [checkedCasePattern (path ++ [i]) field actual
+                             | ((i, field), actual) <- zip aligned new]
+              _ -> do
+                aligned <- sequence [expand_field marked (path ++ [i]) shape actual
+                                    | (i, shape, actual) <- zip3 [0..] shape new]
+                let used = concatMap snd aligned
+                unless (used == List.sort (nub used)) unsupported
+                pure (map fst aligned)
+        _ -> unsupported
+
+    is_test CasePatternField = False
+    is_test CasePatternConstructor{} = True
+
+    find_marker marked shape = do
+      var <- getTyVar_maybe (typeCasePatternView shape)
+      lookup var marked
+
+    expand_field marked position shape actual
+      | Just (i, field) <- find_marker marked shape = do
+          checked <- checkedCasePattern position field actual
+          pure (checked, [i | is_test field])
+      | Just (con, shape_args) <- split_pattern shape
+      , Just (actual_con, actual_args) <- split_pattern actual
+      , actual_con == con
+      , isGenerativeTyCon con Nominal
+      , not (isTypeFamilyTyCon con)
+      , let shape_fields = visible con shape_args
+            actual_fields = visible con actual_args
+      , length shape_fields == length actual_fields = do
+          children <- sequence
+            [expand_field marked (position ++ [i]) field arg
+            | (i, field, arg) <- zip3 [0..] shape_fields actual_fields]
+          pure (CheckedCaseConstructor position span con (map fst children),
+                concatMap snd children)
+      | otherwise = unsupported
+
+    split_pattern = tcSplitTyConApp_maybe . typeCasePatternView
+    visible tc args = [a | (b, a) <- zip (tyConBinders tc) args
+                         , isVisibleTyConBinder b]
+    unsupported :: TcM a
+    unsupported = failWithTc (TcRnNestedTypeCasePattern ty)
 
 checkTyFamInstEqn :: TcTyCon -> Name -> [HsArg p tm ty] -> TcM ()
 checkTyFamInstEqn tc_fam_tc eqn_tc_name hs_pats =
@@ -3810,8 +5588,8 @@ tcTyFamInstEqnGuts :: TyCon -> AssocInstInfo
                    -> HsOuterFamEqnTyVarBndrs GhcRn     -- Implicit and explicit binders
                    -> HsFamEqnPats GhcRn                -- Patterns
                    -> LHsType GhcRn                     -- RHS
-                   -> TcM ([TyVar], TyVarSet, [TcType], TcType)
-                       -- (tyvars, non_user_tvs, pats, rhs)
+                   -> TcM ([TyVar], [CoVar], TyVarSet, [TcType], TcType)
+                       -- (tyvars, covars, non_user_tvs, pats, rhs)
 -- Used only for type families, not data families
 tcTyFamInstEqnGuts fam_tc mb_clsinfo outer_hs_bndrs hs_pats hs_rhs_ty
   = do { traceTc "tcTyFamInstEqnGuts {" (ppr fam_tc $$ ppr outer_hs_bndrs $$ ppr hs_pats)
@@ -3819,17 +5597,33 @@ tcTyFamInstEqnGuts fam_tc mb_clsinfo outer_hs_bndrs hs_pats hs_rhs_ty
        -- By now, for type families (but not data families) we should
        -- have checked that the number of patterns matches tyConArity
        ; skol_info <- mkSkolemInfo FamInstSkol
+       ; raw_kinds <- primFamilyPatKinds fam_tc hs_pats
 
        -- This code is closely related to the code
        -- in GHC.Tc.Gen.HsType.kcCheckDeclHeader_cusk
        ; (tclvl, wanted, (outer_bndrs, (lhs_ty, rhs_ty)))
-               <- pushLevelAndSolveEqualitiesX "tcTyFamInstEqnGuts" $
-                  bindOuterFamEqnTKBndrs skol_info outer_hs_bndrs   $
-                  do { (lhs_ty, rhs_kind) <- tcFamTyPats fam_tc hs_pats
+               <- pushLevelAndSolveKindArrowsX "tcTyFamInstEqnGuts" $
+                  bindOuterFamEqnTKBndrs skol_info raw_kinds outer_hs_bndrs $
+                  do { (lhs_ty, rhs_kind, index) <- case tyConBinders fam_tc of
+                           b : _ | inferredMatchabilityIndex b -> do
+                             (lhs, kind, mas) <- tcInferredMatchabilityFamPats fam_tc hs_pats
+                             let output = [ma | (bv, ma) <- zip (tyConBinders fam_tc) mas
+                                              , not (familyKindUsesMatchability fam_tc bv)]
+                             pure (lhs, kind, listToMaybe output)
+                           _ -> do
+                             (lhs, kind) <- tcFamTyPats fam_tc hs_pats
+                             pure (lhs, kind, Nothing)
                        -- Ensure that the instance is consistent with its
                        -- parent class (#16008)
                      ; addConsistencyConstraints mb_clsinfo lhs_ty
-                     ; rhs_ty <- tcCheckLHsTypeInContext hs_rhs_ty (TheKind rhs_kind)
+                     ; rhs_ty <- withCaseAlias fam_tc lhs_ty hs_rhs_ty $ \rhs -> case index of
+                           Just ma -> tcCheckMatchabilitySynRhs ma rhs rhs_kind
+                           Nothing
+                             | ClosedTypeFamilyFlavour <- tyConFlavour fam_tc
+                             , b : _ <- tyConBinders fam_tc
+                             , inferredMatchabilityIndex b
+                             -> tcCheckInferredFamilyRhs rhs rhs_kind
+                             | otherwise -> tcCheckFamilyRhs rhs rhs_kind
                      ; return (lhs_ty, rhs_ty) }
 
        ; outer_bndrs <- scopedSortOuter outer_bndrs
@@ -3865,12 +5659,15 @@ tcTyFamInstEqnGuts fam_tc mb_clsinfo outer_hs_bndrs hs_pats hs_rhs_ty
                     ; return (tidy_env2, UninfTyCtx_TyFamRhs rhs_ty) }
        ; doNotQuantifyTyVars dvs_rhs err_ctx
 
-       ; (final_tvs, non_user_tvs, lhs_ty, rhs_ty) <- initZonkEnv NoFlexi $
+       ; lhs_pat_fvs <- liftZonkM $ tyCoVarsOfTypeList <$> zonkTcType lhs_ty
+       ; let pat_cvs = filter isCoVar lhs_pat_fvs
+       ; (final_tvs, final_cvs, non_user_tvs, lhs_ty, rhs_ty) <- initZonkEnv NoFlexi $
          runZonkBndrT (zonkTyBndrsX final_tvs) $ \ final_tvs ->
+         runZonkBndrT (zonkEvBndrsX pat_cvs) $ \ final_cvs ->
            do { lhs_ty       <- zonkTcTypeToTypeX lhs_ty
               ; rhs_ty       <- zonkTcTypeToTypeX rhs_ty
               ; non_user_tvs <- traverse lookupTyVarX qtvs
-              ; return (final_tvs, non_user_tvs, lhs_ty, rhs_ty) }
+              ; return (final_tvs, final_cvs, non_user_tvs, lhs_ty, rhs_ty) }
 
        ; let pats = unravelFamInstPats lhs_ty
              -- Note that we do this after solveEqualities
@@ -3881,7 +5678,7 @@ tcTyFamInstEqnGuts fam_tc mb_clsinfo outer_hs_bndrs hs_pats hs_rhs_ty
                  -- Don't try to print 'pats' here, because lhs_ty involves
                  -- a knot-tied type constructor, so we get a black hole
 
-       ; return (final_tvs, mkVarSet non_user_tvs, pats, rhs_ty) }
+       ; return (final_tvs, final_cvs, mkVarSet non_user_tvs, pats, rhs_ty) }
 
 checkFamTelescope :: TcLevel
                   -> HsOuterFamEqnTyVarBndrs GhcRn
@@ -4080,10 +5877,38 @@ tcConDecl :: NewOrData
           -> ConDecl GhcRn
           -> TcM (NonEmpty DataCon)
 
+tcConDecl _ dd_info rep_tycon tc_bndrs _ tag_map
+          (ConDeclH98 { con_name = lname@(L _ name), con_ext = Just sig })
+  = addErrCtxt (DataConDefCtxt (NE.singleton lname)) $
+    do { case dd_info of
+           DDataType | all (isValidRetainedRecordParamKind . varType) (binderVars tc_bndrs)
+                     -> pure ()
+           _ -> failWithTc (TcRnRetainedQuantificationError RetainedPackageDeclaration)
+       ; skol_info <- mkSkolemInfo (DataConSkol name)
+       ; (tclvl, wanted, (retained, bangs, full_ty)) <-
+           -- See Note [Inferred datatype callback arrows] in GHC.Tc.Gen.HsType.
+           pushLevelAndSolveKindArrowsX "tcConDecl:retained record" $
+             tcCheckRetainedConType Nothing True False False (tcDataConMult IsNotPrefixConGADT) sig
+       ; reportUnsolvedEqualities skol_info (binderVars tc_bndrs) tclvl wanted
+       ; (parameters, zonked) <- initZonkEnv NoFlexi $
+           runZonkBndrT (zonkTyVarBindersX tc_bndrs) $ \parameters ->
+             (parameters,) <$> zonkTcTypeToTypeX full_ty
+       ; let (retained', arg_tys, res_ty) = splitRetainedConFields retained zonked
+             univs = binderVars parameters
+             user_tvbs = tyVarSpecToBinders (tyConInvisTVBinders parameters)
+       ; field_lbls <- lookupConstructorFields (noUserRdr name)
+       ; rep_nm <- newTyConRepName name
+       ; fam_envs <- tcGetFamInstEnvs
+       ; dflags <- getDynFlags
+       ; con <- buildDataConWithTelescope (LegacyConOrder 0) retained' [] fam_envs
+                   (SrcBangOpts (initBangOpts dflags)) name False rep_nm
+                   bangs field_lbls univs [] user_tvbs [] []
+                   arg_tys res_ty rep_tycon tag_map
+       ; pure (NE.singleton con) }
+
 tcConDecl new_or_data dd_info rep_tycon tc_bndrs res_kind tag_map
           (ConDeclH98 { con_name = lname@(L _ name)
-                      , con_ex_tvs = explicit_tkv_nms
-                      , con_mb_cxt = hs_ctxt
+                      , con_telescope = explicit_teles
                       , con_args = hs_args })
   = addErrCtxt (DataConDefCtxt (NE.singleton lname)) $
     do { -- NB: the tyvars from the declaration header are in scope
@@ -4094,28 +5919,29 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs res_kind tag_map
          --      hs_qvars = HsQTvs { hsq_implicit = {k}
          --                        , hsq_explicit = {f,b} }
 
+       ; let explicit_tkv_nms = concatMap invis_bndrs (gadtArgTelescopes explicit_teles)
        ; traceTc "tcConDecl 1" (vcat [ ppr name
                                      , text "explicit_tkv_nms" <+> ppr explicit_tkv_nms
                                      , text "tc_bndrs" <+> ppr tc_bndrs ])
        ; skol_info <- mkSkolemInfo (ForAllSkol (HsTyVarBndrsRn (unLoc <$> explicit_tkv_nms)))
 
-       ; (tclvl, wanted, (exp_tvbndrs, (ctxt, arg_tys, field_lbls, stricts)))
-           <- pushLevelAndSolveEqualitiesX "tcConDecl:H98"  $
-              tcExplicitTKBndrs skol_info explicit_tkv_nms  $
-              do { ctxt <- tcHsContext hs_ctxt
-                 ; let exp_kind = getArgExpKind new_or_data res_kind
+       ; (tclvl, wanted, (exp_tvbs, ctxt, (arg_tys, field_lbls, stricts)))
+           <- pushLevelAndSolveKindArrowsX "tcConDecl:H98"  $
+              tcConDeclTelescope skol_info explicit_teles $
+              do { let exp_kind = getArgExpKind new_or_data res_kind
                  ; btys <- tcConH98Args exp_kind hs_args
                  ; field_lbls <- lookupConstructorFields $ noUserRdr name
                  ; let (arg_tys, stricts) = unzip btys
-                 ; return (ctxt, arg_tys, field_lbls, stricts)
+                 ; return (arg_tys, field_lbls, stricts)
                  }
 
 
-       ; let tc_tvs   = binderVars tc_bndrs
-             fake_ty  = mkSpecForAllTys  tc_tvs      $
-                        mkInvisForAllTys exp_tvbndrs $
+       ; let exp_tvbndrs = map invis_bndr exp_tvbs
+             tc_tvs   = binderVars tc_bndrs
+             fake_ty  = mkSpecForAllTys (map (unmatchableDataConTy,) tc_tvs) $
+                        mkInvisForAllTys (map (unmatchableDataConTy,) exp_tvbndrs) $
                         tcMkPhiTy ctxt               $
-                        tcMkScaledFunTys arg_tys     $
+                        tcMkScaledFunTysU arg_tys     $
                         unitTy
              -- That type is a lie, of course. (It shouldn't end in ()!)
              -- And we could construct a proper result type from the info
@@ -4175,14 +6001,108 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs res_kind tag_map
                   --      that way checkValidDataCon can complain if it's wrong.
 
        ; return (NE.singleton dc) }
+  where
+    invis_bndrs :: HsForAllTelescope GhcRn -> [LHsTyVarBndr Specificity GhcRn]
+    invis_bndrs HsForAllInvis{hsf_invis_bndrs = bndrs} = bndrs
+    invis_bndrs HsForAllVis{} = pprPanic "tcConDecl: visible H98 group" empty
+    invis_bndr (Bndr tv (Invisible spec)) = Bndr tv spec
+    invis_bndr bndr = pprPanic "tcConDecl: visible H98 binder" (ppr bndr)
+
+tcConDecl new_or_data dd_info rep_tycon tc_bndrs _ tag_map
+          (ConDeclGADT { con_names = names
+                       , con_outer_bndrs = L _ outer_bndrs
+                       , con_telescope = inner_bndrs
+                       , con_g_args = args
+                       , con_res_ty = hs_res_ty })
+  | hsHasForEachTy (unLoc hs_res_ty)
+  = addErrCtxt (DataConDefCtxt names) $
+    do { let L _ name :| _ = names
+       ; checkRetainedConShape new_or_data inner_bndrs args hs_res_ty
+       ; skol_info <- mkSkolemInfo (DataConSkol name)
+       ; tcCheckRuntimeForAllMatchability (hsOuterMatchability outer_bndrs)
+       ; (tclvl, wanted, (tc_outer, (inner_tvbs, ctxt, (retained, bangs, tele_shape, full_ty)))) <-
+           -- See Note [Inferred datatype callback arrows] in GHC.Tc.Gen.HsType.
+           pushLevelAndSolveKindArrowsX "tcConDecl:retained" $
+           tcOuterTKBndrs skol_info outer_bndrs $
+           tcConDeclTelescope skol_info inner_bndrs $
+           do { prefix <- tcConGADTArgs (TheKind liftedTypeKind) args
+              ; (retained, suffix_bangs, suffix_ty) <-
+                  tcCheckRetainedConType Nothing True
+                    (retainedResultAllowed outer_bndrs inner_bndrs args) True
+                    (tcDataConMult IsPrefixConGADT) hs_res_ty
+              ; let -- The result still mentions the TcTyCon here, so this walk is safe.
+                    shape = [(pos + length prefix, mb_vis) | (pos, mb_vis) <- conTeleShape retained suffix_ty]
+              ; return (replicate (length prefix) Nothing ++ retained,
+                        map snd prefix ++ suffix_bangs,
+                        shape,
+                        tcMkScaledFunTysU (map fst prefix) suffix_ty) }
+       -- Sort outer binders after solving equalities (#28135).
+       ; tc_outer <- scopedSortOuter tc_outer
+       ; let outer_tvbs = tyVarSpecToBinders (outerTyVarBndrs tc_outer)
+             tvbs       = outer_tvbs ++ inner_tvbs
+       ; inf_tkvs <- kindGeneralizeAll skol_info $
+           mkForAllTys (map (unmatchableDataConTy,) tvbs) (tcMkPhiTy ctxt full_ty)
+       ; reportUnsolvedEqualities skol_info inf_tkvs tclvl wanted
+       ; let inf_bndrs = mkTyVarBinders Inferred inf_tkvs
+       ; (inf_bndrs, tvbs, ctxt, full_ty) <- initZonkEnv NoFlexi $
+           runZonkBndrT (zonkTyVarBindersX inf_bndrs) $ \ inf_bndrs ->
+           runZonkBndrT (zonkTyVarBindersX tvbs) $ \ tvbs ->
+             do { ctxt <- zonkTcTypesToTypesX ctxt
+                ; full_ty <- zonkTcTypeToTypeX full_ty
+                ; return (inf_bndrs, tvbs, ctxt, full_ty) }
+       ; let -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+             (retained_zonked, arg_tys, tele_entries, res_ty)
+               = splitRetainedConTele retained tele_shape full_ty
+             res_tmpl = mkDDHeaderTy dd_info rep_tycon tc_bndrs
+             late_tvs = mkVarSet [tv | Left tv <- tele_entries]
+             (univ_tvs, ex_tvs, user_bndrs, eq_preds, arg_subst)
+               = rejigConRes tc_bndrs res_tmpl inf_bndrs tvbs late_tvs res_ty
+             -- Substitute universal and existential renamings in telescope order
+             -- across retained binders, field types, and post-field entries so
+             -- retained binder types and TermVarTy references stay consistent.
+             (retained', arg_tys', tele_entries', tele_subst)
+               = substRetainedConTele arg_subst retained_zonked arg_tys tele_shape tele_entries
+             retained_id_subst
+               = mkIdSubst (substInScopeSet tele_subst)
+                   (mkVarEnv [ (b, varToCoreExpr b')
+                             | (Just b, Just b') <- zip retained_zonked retained' ])
+             eq_subst = extendTvSubstList retained_id_subst
+                          [ (tv, mkTyVarTy tv')
+                          | (Left tv, Left tv') <- zip tele_entries tele_entries' ]
+             eq_preds' = [ mkEqSpec tv (substTy eq_subst ty)
+                         | spec <- eq_preds
+                         , let (tv, ty) = eqSpecPair spec ]
+             ctxt' = substTys arg_subst ctxt
+             res_ty' = substTy tele_subst res_ty
+       -- The zonked type mentions the knot-tied TyCon. Do not force anything
+       -- that comes from it here: count the binders on the unzonked type, and
+       -- take the spine of the list from the names.
+       ; co_names <- mapM (const (newSysName (mkVarOcc "co"))) tele_shape
+       ; let tele = [ ConTeleBndr pos (tele_var co_name (tele_entries' !! i)) (fromMaybe Inferred mb_vis)
+                    | (co_name, (pos, mb_vis), i) <- zip3 co_names tele_shape [0 :: Int ..] ]
+             tele_var _ (Left tv) = tv
+             tele_var ev_name (Right pred_ty) = case fieldEqPrimPred_maybe pred_ty of
+               Just prim_pred -> mkCoVar ev_name prim_pred
+               Nothing        -> mkLocalId ev_name ManyTy pred_ty
+             -- Keep the field list spine independent of the knot-tied rejig.
+             -- See Note [Source retained constructor declarations].
+       ; fam_envs <- tcGetFamInstEnvs
+       ; dflags <- getDynFlags
+       ; let build_one (L loc con_name) = setSrcSpanA loc $
+               do { rep_nm <- newTyConRepName con_name
+                  ; buildDataConWithTelescope (LegacyConOrder 0) retained' tele fam_envs
+                      (SrcBangOpts (initBangOpts dflags)) con_name False rep_nm
+                      bangs
+                      [] univ_tvs ex_tvs user_bndrs eq_preds' ctxt' arg_tys' res_ty' rep_tycon tag_map }
+       ; mapM build_one names }
 
 tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
   -- NB: don't use res_kind here, as it's ill-scoped. Instead,
   -- we get the res_kind by typechecking the result type.
           (ConDeclGADT { con_names = names
                        , con_outer_bndrs = L _ outer_bndrs
-                       , con_inner_bndrs = inner_bndrs
-                       , con_cxts = cxts, con_g_args = hs_args
+                       , con_telescope = inner_bndrs
+                       , con_g_args = hs_args
                        , con_res_ty = hs_res_ty })
   = addErrCtxt (DataConDefCtxt names) $
     do { traceTc "tcConDecl 1 gadt" $
@@ -4190,13 +6110,48 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
               , text "outer_bndrs:" <+> ppr outer_bndrs
               , text "inner_bndrs:" <+> ppr inner_bndrs ]
        ; let L _ name :| _ = names
+       ; let is_context (L _ HsGadtContext{}) = True
+             is_context _ = False
+             is_required (L _ (HsGadtForAll _ HsForAllVis{})) = True
+             is_required _ = False
+             (terminal, terminal_order, remaining, hs_result)
+               = case HsDecls.splitGadtInterior hs_args hs_res_ty of
+                   Just (groups, result) -> ([g | Left g <- groups], 0, groups, result)
+                   Nothing -> case HsDecls.splitGadtTerminal hs_args hs_res_ty of
+                     Nothing -> ([], 0, [], hs_res_ty)
+                     Just (groups, count, result)
+                       -- The historical layout stores one context position.
+                       -- For a required group it stores the context first.
+                       | any is_context groups
+                       , any is_context inner_bndrs || any is_required groups
+                       -> (groups, 0, map Left groups, result)
+                       | otherwise -> (groups, count, [], result)
+             suffix = map source_group
+                        [group | group <- remaining, not (empty_source_group group)]
+             -- See Note [Empty groups in prefix constructor signatures].
+             ordered = case hs_args of
+               PrefixConGADT _ [] ->
+                 let (leading, after_first_field) = break is_field suffix
+                 in any is_type_group (dropWhile (not . is_context_group) leading) ||
+                    any (not . is_field) after_first_field
+               _ -> any (not . is_field) suffix
+             is_forall (L _ HsGadtForAll{}) = True
+             is_forall _ = False
+             fields = case hs_args of
+               PrefixConGADT ann prefix -> PrefixConGADT ann (prefix ++ [f | Right f <- remaining])
+               _ -> hs_args
+             semantic_prefix = [g | g@(L _ group) <- inner_bndrs
+                                  , not (HsDecls.isEmptyGadtGroup group)]
+       ; when (ordered && any is_forall (dropWhile (not . is_context) semantic_prefix)) $
+           setSrcSpanA (getLoc hs_res_ty) $
+           failWithTc (TcRnNestedForallsContexts NFC_GadtConSig)
        ; skol_info <- mkSkolemInfo (DataConSkol name)
-       ; (tclvl, wanted, (tc_outer, (inner_tvbs, (ctxt, arg_tys, res_ty, field_lbls, stricts))))
-           <- pushLevelAndSolveEqualitiesX "tcConDecl:GADT"                $
-              tcOuterTKBndrs skol_info outer_bndrs                         $
-              tcExplicitTKBndrs skol_info (gadtTelescopeBndrs inner_bndrs) $
-              do { ctxt <- tcHsContext cxts
-                 ; (res_ty, res_kind) <- tcInferLHsTypeKind hs_res_ty
+       ; tcCheckRuntimeForAllMatchability (hsOuterMatchability outer_bndrs)
+       ; (tclvl, wanted, (tc_outer, (inner_tvbs, ctxt, (arg_tys, res_ty, field_lbls, stricts))))
+           <- pushLevelAndSolveKindArrowsX "tcConDecl:GADT" $
+              tcOuterTKBndrs skol_info outer_bndrs $
+              tcConDeclTelescope skol_info (inner_bndrs ++ terminal) $
+              do { (res_ty, res_kind) <- tcInferLHsTypeKind hs_result
                          -- See Note [GADT return kinds]
 
                  -- For data instances (only), ensure that the return type,
@@ -4214,11 +6169,11 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
 
                    -- See Note [Datatype return kinds]
                  ; let exp_kind = getArgExpKind new_or_data res_kind
-                 ; btys <- tcConGADTArgs exp_kind hs_args
+                 ; btys <- tcConGADTArgs exp_kind fields
 
                  ; let (arg_tys, stricts) = unzip btys
                  ; field_lbls <- lookupConstructorFields $ noUserRdr name
-                 ; return (ctxt, arg_tys, res_ty, field_lbls, stricts)
+                 ; return (arg_tys, res_ty, field_lbls, stricts)
                  }
 
        -- Must do this scopedSortOut /after/ solving the equalities (#28135)
@@ -4227,10 +6182,10 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
              tvbs       = outer_tvbs ++ inner_tvbs
 
        ; inf_tkvs <- kindGeneralizeAll skol_info
-                     (mkForAllTys tvbs         $
-                      tcMkPhiTy ctxt           $
-                      tcMkScaledFunTys arg_tys $
-                      res_ty)
+                    (mkForAllTys (map (unmatchableDataConTy,) tvbs) $
+                     tcMkPhiTy ctxt           $
+                     tcMkScaledFunTysU arg_tys $
+                     res_ty)
        ; traceTc "tcConDecl:GADT" (ppr names $$ ppr res_ty $$ ppr inf_tkvs)
        ; reportUnsolvedEqualities skol_info inf_tkvs tclvl wanted
 
@@ -4247,7 +6202,7 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
 
        ; let res_tmpl = mkDDHeaderTy dd_info rep_tycon tc_bndrs
              (univ_tvs, ex_tvs, tvbndrs', eq_preds, arg_subst)
-               = rejigConRes tc_bndrs res_tmpl inf_bndrs tvbs res_ty
+               = rejigConRes tc_bndrs res_tmpl inf_bndrs tvbs emptyVarSet res_ty
              -- See Note [rejigConRes]
 
              ctxt'      = substTys arg_subst ctxt
@@ -4260,11 +6215,31 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
        ; dflags <- getDynFlags
        ; let
            buildOneDataCon (L _ name) = do
-             { is_infix <- tcConIsInfixGADT name hs_args
+             { is_infix <- tcConIsInfixGADT name fields
              ; rep_nm   <- newTyConRepName name
 
              ; let bang_opts = SrcBangOpts (initBangOpts dflags)
-             ; buildDataCon fam_envs bang_opts name is_infix
+             ; let order
+                     -- The legacy terminal forall layout is restricted to
+                     -- constructors without existential binders. A terminal
+                     -- context alone already supports existential types.
+                     -- Use the ordered layout for refined results as well.
+                     -- See Note [Result equalities of ordered constructors]
+                     -- in GHC.Tc.Gen.Pat.
+                     | ordered || (terminal_order /= 0 &&
+                                   (new_or_data == NewType || not (null eq_preds) ||
+                                    (terminal_order > 0 && not (null ex_tvs)))) =
+                         let encoded_suffix = if ordered then suffix else map (source_group . Left) terminal
+                             late_count = sum [n | ConTypeArgs n <- encoded_suffix]
+                             leading_context = sum [length (hsConDeclTheta (Just ctxt))
+                                                    | L _ (HsGadtContext ctxt) <- inner_bndrs]
+                             initial = ConTypeArgs (length tvbndrs' - late_count) :
+                               [ConContextArgs leading_context | leading_context /= 0]
+                             (leading_types, rest) = span is_type_group
+                               (initial ++ prefix_group hs_args ++ encoded_suffix)
+                         in OrderedConArgs (ConTypeArgs (sum [n | ConTypeArgs n <- leading_types]) : rest)
+                     | otherwise = LegacyConOrder terminal_order
+             ; buildDataConWithTelescope order [] [] fam_envs bang_opts name is_infix
                             rep_nm stricts field_lbls
                             univ_tvs ex_tvs tvbndrs' eq_preds
                             ctxt' arg_tys' res_ty' rep_tycon tag_map
@@ -4273,6 +6248,238 @@ tcConDecl new_or_data dd_info rep_tycon tc_bndrs _res_kind tag_map
                   --      that way checkValidDataCon can complain if it's wrong.
              }
        ; mapM buildOneDataCon names }
+  where
+    empty_source_group (Left (L _ group)) = HsDecls.isEmptyGadtGroup group
+    empty_source_group _ = False
+
+    is_field ConValueArgs{} = True
+    is_field _ = False
+
+    is_context_group ConContextArgs{} = True
+    is_context_group _ = False
+
+    is_type_group ConTypeArgs{} = True
+    is_type_group _ = False
+
+    prefix_group (PrefixConGADT _ fields@(_ : _)) = [ConValueArgs (length fields)]
+    prefix_group _ = []
+
+    source_group (Right _) = ConValueArgs 1
+    source_group (Left (L _ (HsGadtContext ctxt))) =
+      ConContextArgs (length (hsConDeclTheta (Just ctxt)))
+    source_group (Left (L _ (HsGadtForAll _ HsForAllInvis { hsf_invis_bndrs = bs }))) =
+      ConTypeArgs (length bs)
+    source_group (Left (L _ (HsGadtForAll _ HsForAllVis { hsf_vis_bndrs = bs }))) =
+      ConTypeArgs (length bs)
+    source_group _ = panic "tcConDecl: invalid interior telescope group"
+
+{- Note [Empty groups in prefix constructor signatures]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A nested forall can bind no variables, and a context can have no
+predicates. Keep those groups in the source telescope. They consume no
+arguments, so the quoted and compiled constructor omit them. If only
+fields remain after omitting empty groups, use the ordinary worker. A real group after a field, or a real binder after
+a leading context, still needs the ordered constructor layout. An empty
+leading context can leave adjacent type groups. Combine those groups in
+the initial binder count so that the interface starts its ordered groups
+at the first field or real context.
+-}
+
+-- | Check the syntax admitted for a retained constructor field telescope.
+checkRetainedConShape :: NewOrData -> [LHsGadtTelescope GhcRn]
+                      -> HsConDeclGADTDetails GhcRn -> LHsType GhcRn -> TcM ()
+checkRetainedConShape new_or_data telescope args res_ty
+  = setSrcSpanA (getLoc res_ty) $
+    unless (new_or_data /= NewType
+            && not (any is_forall (dropWhile (not . has_context) telescope))
+            && plain_prefix args) $
+      failWithTc $ TcRnRetainedQuantificationError RetainedPackageDeclaration
+  where
+    has_context (L _ (HsGadtContext (L _ (HsContext _ ctxt)))) = not (null ctxt)
+    has_context _ = False
+
+    is_forall (L _ HsGadtForAll{}) = True
+    is_forall _ = False
+
+    plain_prefix PrefixConGADT{} = True
+    plain_prefix _ = False
+
+-- | A retained result permits prefix GADT constructors with outer quantifiers,
+-- leading existentials, and leading contexts.
+retainedResultAllowed :: HsOuterSigTyVarBndrs GhcRn
+                      -> [LHsGadtTelescope GhcRn] -> HsConDeclGADTDetails GhcRn
+                      -> Bool
+retainedResultAllowed _ _ PrefixConGADT{} = True
+retainedResultAllowed _ _ _ = False
+
+-- | The primitive equality of a homogeneous boxed equality in a context after
+-- the fields. Heterogeneous @(~~)@ remains a boxed dictionary binder instead of
+-- producing an ill-kinded homogeneous @(~#)@ coercion variable.
+-- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+fieldEqPrimPred_maybe :: PredType -> Maybe PredType
+fieldEqPrimPred_maybe pred
+  | Just (cls, tys) <- getClassPredTys_maybe pred
+  , classTyCon cls == eqTyCon
+  , [_, ty1, ty2] <- tys
+  = Just (mkNomEqPred ty1 ty2)
+  | Just (cls, tys) <- getClassPredTys_maybe pred
+  , classTyCon cls == heqTyCon
+  , [k1, k2, ty1, ty2] <- tys
+  , k1 `eqType` k2
+  = Just (mkNomEqPred ty1 ty2)
+  | otherwise = Nothing
+
+-- | The user type of a constructor, with the boxed equalities of the source
+-- in place of the primitive equalities after its fields. The validity check
+-- takes this type, so it sees the constraints that the user wrote.
+-- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+boxFieldEqualities :: [PredType] -> Type -> Type
+boxFieldEqualities [] ty = ty
+boxFieldEqualities preds ty = go ty
+  where
+    go (ForAllTy ma b body) = ForAllTy ma b (go body)
+    go (DepFunTy vis b body) = DepFunTy vis b (go body)
+    go fun@(FunTy { ft_af = af, ft_arg = arg, ft_res = res })
+      | isInvisibleFunArg af, any (eqType arg) preds = fun { ft_arg = box arg, ft_res = go res }
+      | otherwise = fun { ft_res = go res }
+    go other = other
+    box pred
+      | Just (_, ty1, ty2) <- getEqPredTys_maybe pred
+      , let k1 = typeKind ty1
+            k2 = typeKind ty2
+      = if k1 `eqType` k2 then mkTyConApp eqTyCon [k1, ty1, ty2]
+                          else mkTyConApp heqTyCon [k1, k2, ty1, ty2]
+      | otherwise = pred
+
+-- | The telescope binders of a retained constructor type, in order: the
+-- number of fields before each one, and the visibility of a type variable
+-- binder (or Nothing for a predicate). The type is unzonked: it still
+-- mentions the TcTyCon.
+-- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+conTeleShape :: [Maybe Id] -> TcType -> [(Int, Maybe ForAllTyFlag)]
+conTeleShape = go 0
+  where
+    go n bs (FunTy { ft_af = af, ft_res = res })
+      | isInvisibleFunArg af = (n, Nothing) : go n bs res
+    go n bs (ForAllTy _ (Bndr _ vis) body) = (n, Just vis) : go n bs body
+    go n (_ : bs) ty = case coreFullView ty of
+      DepFunTy _ _ body       -> go (n + 1) bs body
+      FunTy { ft_res = body } -> go (n + 1) bs body
+      _ -> pprPanic "conTeleShape" (ppr ty)
+    go _ [] _ = []
+
+-- | Split a zonked retained constructor telescope into its zonked retained
+-- binders, its fields, the telescope binders of the given shape, and the
+-- result. Do not look through synonyms: the result mentions the knot-tied TyCon.
+splitRetainedConTele :: [Maybe Id] -> [(Int, Maybe ForAllTyFlag)] -> Type
+                     -> ([Maybe Id], [Scaled Type], [Either TyVar PredType], Type)
+splitRetainedConTele = go 0
+  where
+    go n bs ((p, Nothing) : ps) (FunTy { ft_arg = arg, ft_res = res })
+      | p == n, (zbs, fields, tele, body) <- go n bs ps res
+      = (zbs, fields, Right arg : tele, body)
+    go n bs ((p, Just _) : ps) (ForAllTy _ (Bndr tv _) body)
+      | p == n, (zbs, fields, tele, body') <- go n bs ps body
+      = (zbs, fields, Left tv : tele, body')
+    go n (mb : bs) ps ty = case (mb, ty) of
+      (Just b, DepFunTy _ b' body)
+        | b == b' -> add (Just b') (Scaled (idMult b') (varType b')) body
+      (Just b, FunTy { ft_mult = mult, ft_arg = arg, ft_res = body })
+        -> add (Just (setIdMult (setVarType b arg) mult)) (Scaled mult arg) body
+      (Nothing, FunTy { ft_mult = mult, ft_arg = arg, ft_res = body })
+        -> add Nothing (Scaled mult arg) body
+      _ -> pprPanic "splitRetainedConTele" (ppr ty)
+      where
+        add zb field body = let (zbs, fields, preds, result) = go (n + 1) bs ps body
+                            in (zb : zbs, field : fields, preds, result)
+    go _ [] [] ty = ([], [], [], ty)
+    go _ _ _ ty = pprPanic "splitRetainedConTele" (ppr ty)
+
+-- | Substitute universal and existential renamings in telescope order across
+-- retained binders, field types, and post-field telescope entries. Keep the
+-- list spines and 'Nothing'/'Just' tags lazy in the knot-tied 'Subst' so
+-- 'buildDataConWithTelescope' can inspect the field shape before the parent
+-- 'TyCon' knot closes.
+substRetainedConTele :: Subst
+                     -> [Maybe Id]
+                     -> [Scaled Type]
+                     -> [(Int, Maybe ForAllTyFlag)]
+                     -> [Either TyVar PredType]
+                     -> ([Maybe Id], [Scaled Type], [Either TyVar PredType], Subst)
+substRetainedConTele = go 0
+  where
+    go n s bs args ((p, _) : ps) (e : es)
+      | p == n
+      = let ~(s', e') = subst_entry s e
+            ~(bs', args', es', s_final) = go n s' bs args ps es
+        in (bs', args', e' : es', s_final)
+    go n s (mb : bs) (arg : args) ps es
+      = case mb of
+          Nothing ->
+            let arg' = substScaledTy s arg
+                ~(bs', args', es', s_final) = go (n + 1) s bs args ps es
+            in (Nothing : bs', arg' : args', es', s_final)
+          Just b ->
+            let ~(s', b') = substNativeIndexBndr s b
+                arg' = Scaled (idMult b') (varType b')
+                ~(bs', args', es', s_final) = go (n + 1) s' bs args ps es
+            in (Just b' : bs', arg' : args', es', s_final)
+    go _ s [] [] [] [] = ([], [], [], s)
+    go _ _ _ _ _ _     = pprPanic "substRetainedConTele" empty
+
+    subst_entry s (Left tv)  = let (s', tv') = substTyVarBndr s tv in (s', Left tv')
+    subst_entry s (Right eq) = (s, Right (substTy s eq))
+
+-- | Split fields with their explicit zonked metadata, including vacuous binders.
+splitRetainedConFields :: [Maybe Id] -> Type -> ([Maybe Id], [Scaled Type], Type)
+splitRetainedConFields [] ty = ([], [], ty)
+splitRetainedConFields (mb : rest) ty
+  = case (mb, coreFullView ty) of
+      (Just b, DepFunTy _ b' body)
+        | b == b' -> add (Just b') (Scaled (idMult b') (varType b')) body
+      (Just b, FunTy { ft_mult = mult, ft_arg = arg, ft_res = body })
+        -> add (Just (setIdMult (setVarType b arg) mult)) (Scaled mult arg) body
+      (Nothing, FunTy { ft_mult = mult, ft_arg = arg, ft_res = body })
+        -> add Nothing (Scaled mult arg) body
+      _ -> pprPanic "splitRetainedConFields" (ppr ty)
+  where
+    add zb arg body = let (zbs, args, result) = splitRetainedConFields rest body
+                      in (zb : zbs, arg : args, result)
+
+{- Note [Source retained constructor declarations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The parser leaves a foreach suffix intact in con_res_ty. Check that suffix
+as a telescope, not as the constructor result. Keep explicit field metadata:
+mkDepFunTy turns an unused retained binder into an ordinary arrow. Carry the
+full telescope through generalisation and zonking. Native domains are closed
+and zonked before metadata allocation, so zonking preserves each metadata Id
+and its domain.
+
+Split the zonked telescope before applying the result substitution. Map that
+substitution lazily over the field types. Field counts and list spines must
+not force rejigConRes while the parent TyCon is still knot-tied.
+rejigConRes substitutes only erased type variables. It cannot rename or
+capture a retained field Id. Keep its existential and equality metadata until
+checkValidDataCon can check it after the parent knot is complete.
+
+For an Haskell98 retained record, keep the same lazy field spine.
+Splitting an arrow can inspect the kind of its result, which still refers
+to the unfinished parent. Check the record's payload shape in
+checkValidDataCon after the parent TyCon is available.
+
+Kind inference checks domain kinds without inspecting unfinished datatype
+constructor graphs. Final checking validates the fixed native index domain.
+Erased outer quantifiers keep their ordinary GADT scope. The retained Ids
+are fields. An ordinary retained package has no EqSpec and can carry erased
+existential binders and class contexts. A retained result gets one EqSpec per
+result argument that uses a retained field, with no existential binders or
+class contexts.
+See Note [Retained constructor result equality] in GHC.Core.DataCon.
+Neither form permits newtypes. Strict fields and StrictData are accepted;
+see Note [Unpacked ordinary fields in retained constructors] in
+GHC.Core.DataCon. See also Note [Retained constructor field telescopes] in
+GHC.Core.DataCon and Note [Source retained signatures] in GHC.Tc.Gen.HsType.
+-}
 
 {- Note [GADT return types]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -4455,7 +6662,14 @@ unannotatedMultIsLinear isPrefixConGADT = do
 tcDataConMult :: IsPrefixConGADT -> HsModifiedFunArr GhcRn -> TcM Mult
 tcDataConMult isPrefixConGADT mult = do
   isLinear <- unannotatedMultIsLinear isPrefixConGADT
-  tcMultDefault (if isLinear then oneDataConTy else manyDataConTy) mult
+  annotation <- tcFieldModifiers isPrefixConGADT mult
+  pure (fromMaybe (if isLinear then oneDataConTy else manyDataConTy) annotation)
+
+-- | A prefix GADT declaration attaches its modifiers to an arrow.
+-- Record declarations attach theirs to the field name.
+tcFieldModifiers :: IsPrefixConGADT -> HsModifiedFunArr GhcRn -> TcM (Maybe Mult)
+tcFieldModifiers IsPrefixConGADT    = tcConArrowMult
+tcFieldModifiers IsNotPrefixConGADT = tcMult
 
 {-
 Note [Function arrows in GADT constructors]
@@ -4522,6 +6736,7 @@ rejigConRes :: [KnotTied TyConBinder]  -- Template for result type; e.g.
                                        --      gives template ([a,b,c], T [a] b c)
             -> [TyVarBinder]      -- Inferred type variables of the constructor
             -> [TyVarBinder]      -- User-written type variables of the constructor
+            -> VarSet             -- Type variables bound after a field
             -> KnotTied Type      -- res_ty
             -> ([TyVar],          -- Universal
                 [TyVar],          -- Existential (distinct OccNames from univs)
@@ -4532,7 +6747,7 @@ rejigConRes :: [KnotTied TyConBinder]  -- Template for result type; e.g.
         -- We don't check that the TyCon given in the ResTy is
         -- the same as the parent tycon, because checkValidDataCon will do it
 -- NB: All arguments may potentially be knot-tied
-rejigConRes tc_tvbndrs res_tmpl dc_inf_bndrs dc_user_bndrs res_ty
+rejigConRes tc_tvbndrs res_tmpl dc_inf_bndrs dc_user_bndrs late_tvs res_ty
         -- E.g.  data T [a] b c where
         --         MkT :: forall x y z. T [(x,y)] z z
         -- The {a,b,c} are the tc_tvs, and the {x,y,z} are the dc_tvs
@@ -4550,7 +6765,8 @@ rejigConRes tc_tvbndrs res_tmpl dc_inf_bndrs dc_user_bndrs res_ty
         --              , [], [x,y,z]
         --              , [a~(x,y),b~z], <arg-subst> )
   | Just subst <- tcMatchTy res_tmpl res_ty
-  = let (univ_tvs, raw_eqs, kind_subst) = mkGADTVars tc_tvs (binderVars dc_inf_bndrs) (binderVars dc_user_bndrs) subst
+  = let (univ_tvs, raw_eqs, kind_subst) =
+          mkGADTVars tc_tvs (binderVars dc_inf_bndrs) (binderVars dc_user_bndrs) late_tvs subst
         raw_ex_tvs = dc_tvs `minusList` univ_tvs
         (arg_subst, substed_ex_tvs) = substTyVarBndrs kind_subst raw_ex_tvs
 
@@ -4728,6 +6944,7 @@ certainly degrade error messages a bit, though.
 mkGADTVars :: [TyVar]    -- ^ The tycon tyvars
            -> [TyVar]    -- ^ Inferred datacon tyvars
            -> [TyVar]    -- ^ User-written datacon tyvars
+           -> VarSet     -- ^ Type variables bound after a field
            -> Subst   -- ^ The matching between the template result type
                          -- and the actual result type
            -> ( [TyVar]
@@ -4735,7 +6952,7 @@ mkGADTVars :: [TyVar]    -- ^ The tycon tyvars
               , Subst ) -- ^ The univ. variables, the GADT equalities,
                            -- and a subst to apply to the GADT equalities
                            -- and existentials.
-mkGADTVars tmpl_tvs inf_dc_tvs user_dc_tvs subst
+mkGADTVars tmpl_tvs inf_dc_tvs user_dc_tvs late_tvs subst
   = choose [] [] empty_subst empty_subst tmpl_tvs
   where
     inf_tvs = mkVarSet inf_dc_tvs
@@ -4759,6 +6976,8 @@ mkGADTVars tmpl_tvs inf_dc_tvs user_dc_tvs subst
       = case getTyVar_maybe r_ty of
           Just r_tv
             |  not (r_tv `elem` univs)
+            ,  not (r_tv `elemVarSet` late_tvs)
+               -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
             ,  tyVarKind r_tv `eqType` (substTy t_sub (tyVarKind t_tv))
             -> -- simple, well-kinded variable substitution.
                -- the name of the universal comes from the result of the ctor
@@ -4860,18 +7079,19 @@ Validity checking is done once the mutually-recursive knot has been
 tied, so we can look at things freely.
 -}
 
-checkValidTyCl :: TyCon -> TcM [TyCon]
+checkValidTyCl :: NameEnv [TyFamEqnValidityInfo] -> TyCon -> TcM [TyCon]
 -- The returned list is either a singleton (if valid)
 -- or a list of "fake tycons" (if not); the fake tycons
 -- include any implicits, like promoted data constructors
 -- See Note [Recover from validity error]
-checkValidTyCl tc
+checkValidTyCl selectors tc
   = setSrcSpan (getSrcSpan tc) $
     addTyConCtxt tc            $
     recoverM recovery_code     $
     checkNoErrs                $
     do { traceTc "Starting validity for tycon" (ppr tc)
-       ; checkValidTyCon tc
+       ; checkValidTyConWithSelectors selectors tc
+       ; checkStandaloneFamilyCoverage tc
        ; checkTyConConsistentWithBoot tc -- See Note [TyCon boot consistency checking]
        ; traceTc "Done validity for tycon" (ppr tc)
        ; return [tc] }
@@ -4885,7 +7105,12 @@ checkValidTyCl tc
       | isClassTyCon tc = tc   -- Ugh! Note [Recover from validity error]
       | otherwise       = makeRecoveryTyCon tc
 
-    child_tycons tc = tyConATs tc ++ map promoteDataCon (tyConDataCons tc)
+    child_tycons tc = tyConATs tc ++
+                      [ promoteDataCon dc
+                      | dc <- tyConDataCons tc
+                      , null (dataConRepArgBinders dc) ]
+      -- Retained fields have no promoted TyCon, including during recovery.
+      -- See Note [Retained constructor field telescopes] in GHC.Core.DataCon.
 
 {- Note [Recover from validity error]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -4996,7 +7221,10 @@ are validity checking, so they need to be in the environment.
 -}
 
 checkValidTyCon :: TyCon -> TcM ()
-checkValidTyCon tc
+checkValidTyCon = checkValidTyConWithSelectors emptyNameEnv
+
+checkValidTyConWithSelectors :: NameEnv [TyFamEqnValidityInfo] -> TyCon -> TcM ()
+checkValidTyConWithSelectors selectors tc
   | isPrimTyCon tc   -- Happens when Haddock'ing GHC.Prim
   = return ()
 
@@ -5019,15 +7247,15 @@ checkValidTyCon tc
               -> case fam_flav of
                { ClosedTypeFamilyTyCon ctf ->
                  case ctf of
-                   { CTF (Just ax) ->
-                       addErrCtxt (ClosedFamEqnCtxt tc) $ checkValidCoAxiom ax
-                   ; CTF Nothing -> return ()
+                   { _ | Just ax <- closedTyFamCoAxiom_maybe ctf ->
+                       addErrCtxt (ClosedFamEqnCtxt tc) $ checkValidCoAxiom selectors ax
                    ; CTF_Abstract ->
                      do { hsBoot <- tcIsHsBootOrSig
                         ; checkTc hsBoot $ TcRnAbstractClosedTyFamDecl }
-                   ; CTF_BuiltIn {} -> return () }
+                   ; _ -> return () }
                ; DataFamilyTyCon {}  -> return ()
-               ; OpenTypeFamilyTyCon -> return () }
+               ; OpenTypeFamilyTyCon -> return ()
+               ; ConstrainedTypeFamilyTyCon -> return () }
 
              | otherwise -> do
                { -- Check the context on the data decl
@@ -5042,6 +7270,33 @@ checkValidTyCon tc
                ; let ex_ok = existential_ok || gadt_ok
                      -- Data cons can have existential context
                ; mapM_ (checkValidDataCon dflags ex_ok tc) data_cons
+               -- Every constructor must carry every shared witness field.
+               -- See Note [Ordinary constructors in retained records] in GHC.Core.Type.
+               ; let has_retained_rec con =
+                       not (null (dataConRepArgBinders con)) && not (null (dataConFieldLabels con))
+                     witness_labels con =
+                       [ flLabel fl
+                       | (fl, Just _) <- zip (dataConFieldLabels con) (dataConRepArgBinders con) ]
+                     all_witness_labels = nub (concatMap witness_labels data_cons)
+                     has_all_witness_fields con =
+                       let fls = map flLabel (dataConFieldLabels con)
+                       in all (`elem` fls) all_witness_labels
+                     same_witness_set con =
+                       isJust (promotedRetainedRecordFields con)
+                       && let ws = witness_labels con
+                          in length ws == length all_witness_labels
+                             && all (`elem` ws) all_witness_labels
+                     all_lazy = all (all (not . isBanged) . dataConImplBangs) data_cons
+                     shared_witness_ok =
+                       not (null all_witness_labels)
+                       && all (\con -> isJust (promotedRetainedRecordFields con)
+                                       && has_all_witness_fields con) data_cons
+                       && (all_lazy || all same_witness_set data_cons)
+                     mixed_witness_ok = isMixedRetainedRecordTyCon tc && all_lazy
+               ; when (lengthExceeds data_cons 1
+                       && any has_retained_rec data_cons
+                       && not (shared_witness_ok || mixed_witness_ok)) $
+                   failWithTc (TcRnRetainedQuantificationError RetainedRecordDeclaration)
                ; mapM_ (checkPartialRecordField data_cons) (tyConFieldLabels tc)
 
                ; warn_implicit_strictness <- woptM Opt_WarnImplicitFieldStrictness
@@ -5153,12 +7408,22 @@ checkFieldCompat :: FieldLabelString -> DataCon -> DataCon
                  -> Type -> Type -> Type -> Type -> Maybe TcRnMessage
 checkFieldCompat fld con1 con2 res1 res2 fty1 fty2
   | Just subst_res <- tcMatchTy res1 res2        -- Result types  match
-  = if isJust (tcMatchTyX subst_res fty1 fty2)   -- Match field types under `subst_res`
+  = if isJust (tcMatchTyX subst_res fty1' fty2)   -- Match field types under `subst_res`
     then Nothing   -- Success!
     else  -- Field types don't match
           Just $ TcRnCommonFieldTypeMismatch con1 con2 fld
   | otherwise -- Result types don't match
   = Just $ TcRnCommonFieldResultTypeMismatch con1 con2 fld
+  where
+    -- Equate distinct per-constructor witness binders for every shared witness field.
+    fty1' = case (promotedRetainedRecordFields con1, promotedRetainedRecordFields con2) of
+              (Just tele1, Just tele2)
+                | let ws1 = [(flLabel fl, w) | (fl, (Just w, _)) <- zip (dataConFieldLabels con1) tele1]
+                      ws2 = [(flLabel fl, w) | (fl, (Just w, _)) <- zip (dataConFieldLabels con2) tele2]
+                      pairs = [(w1, TermVarTy w2) | (lbl, w1) <- ws1, Just w2 <- [lookup lbl ws2]]
+                , not (null pairs)
+                -> instRetainedFieldType pairs fty1
+              _ -> fty1
 
 -------------------------------
 checkValidDataCon :: DynFlags -> Bool -> TyCon -> DataCon -> TcM ()
@@ -5169,6 +7434,77 @@ checkValidDataCon dflags existential_ok tc con
               res_ty_tmpl = mkFamilyTyConApp tc (mkTyVarTys tc_tvs)
               arg_tys     = dataConOrigArgTys con
               orig_res_ty = dataConOrigResTy  con
+
+        ; is_codata <- if isCoinductiveTyCon tc
+            then do { coinductive <- readTcRef . tcg_coinductive =<< getGblEnv
+                    ; pure (isCodataDecl coinductive (tyConName tc)) }
+            else pure False
+        ; when is_codata $ do
+            unless (isLiftedTypeKind (tyConResKind tc)) $
+              addErrTc (TcRnInvalidGAcoDT (text "A codata type must be lifted."))
+            forM_ arg_tys $ \arg -> do
+              let arg_ty = scaledThing arg
+              unless (isLiftedTypeKind (typeKind arg_ty)) $
+                addErrTc (TcRnInvalidGAcoDT
+                  (text "A codata observation must return a lifted type." $$ nest 2 (ppr arg_ty)))
+
+        ; unless (null (dataConRepArgBinders con)) $
+          do { let univ_tvs = dataConUnivTyVars con
+                   ex_tvs   = dataConExTyCoVars con
+                   user_tvbs = dataConUserTyVarBinders con
+                   user_tvs = binderVars user_tvbs
+                   (_, _, eq_spec, theta, _, _) = dataConFullSig con
+                   expected_user_tvs = filter (`notElem` map eqSpecTyVar eq_spec) univ_tvs ++ ex_tvs
+                   retained_fields = [field | Just field <- dataConRepArgBinders con]
+                   late_tvs = mkVarSet [tv | ConTeleBndr _ tv _ <- tele, isTyVar tv]
+                   valid_eq_spec = null eq_spec ||
+                     validRetainedResultEqSpec family_inst univ_tvs retained_fields late_tvs eq_spec
+                   tele = dataConTeleBndrs con
+                   family_inst = isDataFamInstTyCon tc
+                   valid_theta = if family_inst then validRetainedFamilyConTheta theta
+                                                else validRetainedConTheta theta
+                   -- See Note [Retained constructor field telescopes] in GHC.Core.DataCon.
+                   valid_user_order = (null theta && (null ex_tvs || (not family_inst && null eq_spec)))
+                                   || user_tvs == expected_user_tvs || not (null tele)
+                   valid_user_tvs = checkDataConTyVars con
+                                 && sizeVarSet (mkVarSet user_tvs) == length user_tvs
+                   names = map getName expected_user_tvs
+                   -- A list of names cannot show inferred binders or dependencies
+                   -- between binder kinds. Give the list only for plain foralls.
+                   named_order
+                     | all ((== EQ) . cmpForAllTyFlagExactly Specified . binderFlag) user_tvbs
+                     , all (noFreeVarsOfType . tyVarKind) expected_user_tvs
+                     , not (any isSystemName names)
+                     , length (nub (map nameOccName names)) == length names = names
+                     | otherwise = []
+                   reason
+                     | not valid_user_order, valid_eq_spec, valid_user_tvs
+                     , not family_inst, null theta, null (dataConFieldLabels con)
+                     = RetainedConQuantifierOrder named_order
+                     | valid_user_order, not valid_eq_spec
+                     , ma : _ <- [ ma | spec <- eq_spec, let ma = eqSpecType spec
+                                      , tyVarKind (eqSpecTyVar spec) `eqType` matchabilityTy
+                                      , any (eqType ma) [matchableDataConTy, unmatchableDataConTy] ]
+                     = RetainedConMatchabilityResult ma
+                     | otherwise = RetainedPackageDeclaration
+             -- The late binder and its result proofs stay in the telescope.
+             ; unless (disjointVarSet late_tvs (mkVarSet univ_tvs)
+                       && (disjointVarSet late_tvs (tyCoVarsOfType orig_res_ty) || valid_eq_spec)) $
+                 failWithTc $ TcRnRetainedQuantificationError RetainedConLateResultBinder
+             ; unless (null tele || validConTeleBndrs (univ_tvs ++ ex_tvs) (dataConRepArgBinders con) tele) $
+                 failWithTc $ TcRnRetainedQuantificationError RetainedPackageDeclaration
+             ; unless (isBoxedDataTyCon tc && isLiftedAlgTyCon tc
+                       && (isVanillaAlgTyCon tc ||
+                           (family_inst && null (dataConFieldLabels con)))
+                       && not (isTypeDataTyCon tc)
+                       && all isTyVar ex_tvs
+                       && valid_theta) $
+                 failWithTc $ TcRnRetainedQuantificationError RetainedPackageDeclaration
+             ; unless (valid_user_order && valid_eq_spec && valid_user_tvs) $
+                 failWithTc $ TcRnRetainedQuantificationError reason
+             ; unless (null (dataConFieldLabels con) ||
+                       validRetainedRecordFields (dataConRepArgBinders con) arg_tys) $
+                 failWithTc $ TcRnRetainedQuantificationError RetainedRecordDeclaration }
 
         ; traceTc "checkValidDataCon" (vcat
               [ ppr con, ppr tc, ppr tc_tvs
@@ -5199,12 +7535,40 @@ checkValidDataCon dflags existential_ok tc con
             --    type family Star where Star = Type
             --    newtype T :: Type where MkT :: Int -> (T :: Star)
 
+        ; let is_ordered = case dataConSourceOrder con of
+                 OrderedConArgs _ -> True
+                 LegacyConOrder _ -> False
+        ; when (dataConTerminalOrder con /= 0 || is_ordered) $
+            do { let (early, late) = dataConUserTyVarGroups con
+                     (_, ex_tvs, eq_spec, theta, _, _) = dataConFullSig con
+                     res_kind = tyConResKind tc
+                     valid_res_kind
+                       | isNewTyCon tc = True
+                       | otherwise = maybe False isBoxedRuntimeRep (kindRep_maybe res_kind)
+                     prefix_theta = if dataConHasTrailingContext con then [] else theta
+                     prefix_types = map (varType . binderVar) early ++ prefix_theta ++
+                       concatMap (\(Scaled mult ty) -> [mult, ty]) arg_tys
+                     scope_ok
+                       | OrderedConArgs groups <- dataConSourceOrder con
+                       = orderedConArgsHaveScope groups (early ++ late) theta arg_tys
+                       | otherwise = disjointVarSet (mkVarSet (binderVars late)) (tyCoVarsOfTypes prefix_types)
+               ; checkTc ((null ex_tvs ||
+                            ((dataConTerminalOrder con == gadtTrailingContextOnly || is_ordered) &&
+                             all isTyVar ex_tvs))
+                          && (is_ordered || null eq_spec)
+                          && null (dataConStupidTheta con)
+                          && valid_res_kind
+                          && scope_ok)
+                         (TcRnNestedForallsContexts NFC_GadtConSig) }
         ; traceTc "checkValidDataCon 2" $ ppr (dataConWrapperType con)
 
           -- Check that the result type is a *monotype*
           --  e.g. reject this:   MkT :: T (forall a. a->a)
           -- Reason: it's really the argument of an equality constraint
-        ; checkValidMonoType orig_res_ty
+        ; unless (dataConHasRetainedResult con) $
+            checkValidMonoType orig_res_ty
+            -- Check the retained result in the wrapper type where the field
+            -- and the unchanged erased arguments are bound.
         ; checkEscapingKind (dataConWrapperType con)
 
         -- For /data/ types check that each argument has a fixed runtime rep
@@ -5228,8 +7592,14 @@ checkValidDataCon dflags existential_ok tc con
           -- confuse GHC to the point of panicking. See #17955 for an example.
         ; when (isNewTyCon tc) (checkNewDataCon con)
 
-          -- Check all argument types for validity
-        ; checkValidType ctxt (dataConWrapperType con)
+          -- The storage for a refined observation can contain an extra
+          -- forall. Check the user-written observer signature separately
+          -- with the source extensions.
+          -- See Note [Index refinements in codata observations] in GHC.Rename.Codata.
+        ; let check_fields = checkValidType ctxt
+                (boxFieldEqualities (map (varType . ctb_var) (dataConTeleBndrs con))
+                                    (dataConWrapperType con))
+        ; if is_codata then setXOptM LangExt.RankNTypes check_fields else check_fields
 
           -- Check that existentials are allowed if they are used
         ; unless (existential_ok || isVanillaDataCon con) $
@@ -5248,6 +7618,9 @@ checkValidDataCon dflags existential_ok tc con
               check_bang orig_arg_ty bang rep_bang n
                | HsSrcBang _  _ SrcLazy <- bang
                , not (xopt LangExt.LazyFieldAnnotations dflags)
+               , not is_codata
+               -- Retained constructors already accept an explicit lazy prefix.
+               , null (dataConRepArgBinders con)
                = addErrTc (bad_bang n LazyFieldsDisabled)
 
                -- Warn about UNPACK without "!"
@@ -5405,8 +7778,9 @@ checkValidClass cls
         -- Check the class operations.
         -- But only if there have been no earlier errors
         -- See Note [Abort when superclass cycle is detected]
-        ; whenNoErrs $
-          mapM_ (check_op constrained_class_methods) op_stuff
+        ; whenNoErrs $ do
+            forM_ at_stuff $ \(ATI fam_tc _) -> checkAssociatedFamilyCoverage cls fam_tc
+            mapM_ (check_op constrained_class_methods) op_stuff
 
         -- Check the associated type defaults are well-formed and instantiated
         ; mapM_ check_at at_stuff  }
@@ -5498,7 +7872,7 @@ checkValidClass cls
     -- Note [TyVars and TcTyVars during type checking] in GHC.Tc.Utils.TcType
     -- Hence the mkDefaultMethodType to close the type.
     check_dm ctxt sel_id vanilla_cls_pred vanilla_tau
-             (Just (dm_name, dm_spec@(GenericDM dm_ty)))
+             (Just (dm_name, GenericDM dm_ty))
       = setSrcSpan (getSrcSpan dm_name) $ do
             -- We have carefully set the SrcSpan on the generic
             -- default-method Name to be that of the generic
@@ -5554,13 +7928,20 @@ checkValidClass cls
           --
           --    foo2         :: a -> Int
           --    default foo2 :: a -> b
-          unless (isJust (tcMatchTy dm_phi_ty vanilla_phi_ty) &&
-                  isJust (tcMatchTy vanilla_phi_ty dm_phi_ty)) $
+          unless (let in_scope = mkInScopeSet (tyCoVarsOfTypes [dm_phi_ty, vanilla_phi_ty])
+                      init_sub = mkEmptySubst in_scope
+                  in isJust (tcMatchRetainedTyX_BM alwaysBindTv init_sub dm_phi_ty vanilla_phi_ty) &&
+                     isJust (tcMatchRetainedTyX_BM alwaysBindTv init_sub vanilla_phi_ty dm_phi_ty)) $
             addErrTc $
             TcRnDefaultSigMismatch sel_id dm_ty
 
-          -- Now do an ambiguity check on the default type signature.
-          checkValidType ctxt (mkDefaultMethodType cls sel_id dm_spec)
+          -- Now do an ambiguity check on the default type signature, using the
+          -- method selector's header binders so visible class variables are
+          -- not falsely flagged as ambiguous.
+          let (sel_bndrs, _) = splitForAllForAllTyBinders (idType sel_id)
+              dm_check_ty = mkForAllTys (take (length tyvars) sel_bndrs)
+                                        (mkPhiTy [cls_pred] dm_ty)
+          checkValidType ctxt dm_check_ty
     check_dm _ _ _ _ _ = return ()
 
 checkFamFlag :: Name -> TcM ()
@@ -5569,7 +7950,12 @@ checkFamFlag :: Name -> TcM ()
 -- client might have a go!
 checkFamFlag tc_name
   = do { idx_tys <- xoptM LangExt.TypeFamilies
-       ; unless idx_tys $ addErrTc (TcRnTyFamsDisabled (TyFamsDisabledFamily tc_name)) }
+       ; lifted_lambda <- if any (`List.isPrefixOf` occNameString (nameOccName tc_name))
+                                  ["$lambda:", "$case:"]
+                          then xoptM LangExt.DependentTypes
+                          else pure False
+       ; unless (idx_tys || lifted_lambda) $
+           addErrTc (TcRnTyFamsDisabled (TyFamsDisabledFamily tc_name)) }
 
 checkResultSigFlag :: Name -> FamilyResultSig GhcRn -> TcM ()
 checkResultSigFlag tc_name (TyVarSig _ tvb)
@@ -5891,20 +8277,76 @@ checkValidRoles tc
   where
     check_dc_roles datacon
       = do { traceTc "check_dc_roles" (ppr datacon <+> ppr (tyConRoles tc))
-           ; mapM_ (check_ty_roles role_env Representational) $
-             eqSpecPreds eq_spec ++ theta ++ map scaledThing arg_tys }
+           ; mapM_ (check_ty_roles result_env Representational) (dataConEqSpecPreds datacon)
+           ; mapM_ (check_ty_roles result_env Nominal . tyVarKind) late_tvs
+           ; mapM_ (check_ty_roles result_env Representational . varType)
+                   [v | ConTeleBndr _ v _ <- tele, not (isTyVar v)]
+           ; mapM_ (check_ty_roles role_env Representational) theta
+           ; if null field_binders
+             then mapM_ (check_ty_roles role_env Representational) (map scaledThing arg_tys)
+             else check_fields local_env field_binders arg_tys }
                     -- See Note [Role-checking data constructor arguments] in GHC.Tc.TyCl.Utils
       where
-        (univ_tvs, ex_tvs, eq_spec, theta, arg_tys, _res_ty)
+        (univ_tvs, ex_tvs, _, theta, arg_tys, _res_ty)
           = dataConFullSig datacon
         univ_roles = zipVarEnv univ_tvs (tyConRoles tc)
               -- zipVarEnv uses zipEqual, but we don't want that for ex_tvs
         ex_roles   = mkVarEnv (map (, Nominal) ex_tvs)
         role_env   = univ_roles `plusVarEnv` ex_roles
+        tele       = dataConTeleBndrs datacon
+        late_tvs   = [v | ConTeleBndr _ v _ <- tele, isTyVar v]
+        -- Telescope validity checks the lexical positions. Role checking
+        -- treats the late type variables as local, as role inference does.
+        local_env  = foldl' (\env tv -> extendVarEnv env tv Nominal) role_env late_tvs
+        field_binders = dataConRepArgBinders datacon
+        result_env = foldl' (\env field -> extendVarEnv env field Nominal)
+                            local_env [field | Just field <- field_binders]
+
+    -- See Note [Roles of retained constructor fields] in GHC.Tc.TyCl.Utils.
+    check_fields _ [] [] = return ()
+    check_fields env (binder : binders) (Scaled mult ty : tys)
+      = do { check_ty_roles env Nominal mult
+           ; check_ty_roles env Representational ty
+           ; let env' = maybe env (\v -> extendVarEnv env v Nominal) binder
+           ; check_fields env' binders tys }
+    check_fields _ _ _ = pprPanic "checkValidRoles: misaligned retained fields" (ppr tc)
 
     check_ty_roles env role ty
       | Just ty' <- coreView ty -- #14101
       = check_ty_roles env role ty'
+
+    check_ty_roles env _ ty@(TermAppTy f arg)
+      | isNativeIndexFunctionId f || isNativeDepFunctionId f
+      , isNativeNamedOpaqueFunctionId f || lookupVarEnv env f == Just Nominal
+      = check_ty_roles env Nominal (varType f) >> check_ty_roles env Nominal arg
+      | otherwise = pprPanic "check_ty_roles: invalid native call scope" (ppr ty)
+    check_ty_roles env _ ty@(TermVarTy v)
+      | isNativeNamedOpaqueFunctionId v || isNativeNamedOpaqueValueId v = pure ()
+      | Just Nominal <- lookupVarEnv env v, isNativeRetainedBinder v
+      = check_ty_roles env Nominal (varType v) >> check_ty_roles env Nominal (idMult v)
+      | otherwise = pprPanic "check_ty_roles: invalid runtime index scope" (ppr ty)
+    check_ty_roles env role ty@(DepFunTy _ v body)
+      | isNativeRetainedBinder v
+      = check_ty_roles env Nominal (varType v) >>
+          check_ty_roles env Nominal (idMult v) >>
+          check_ty_roles (extendVarEnv env v Nominal) role body
+      | otherwise = pprPanic "check_ty_roles: invalid retained binder" (ppr ty)
+
+    check_ty_roles env role (ExistsTy _ v body)
+      | typeKind (varType v) `eqType` liftedTypeKind
+      , typeKind body `eqType` liftedTypeKind
+      = check_ty_roles env Nominal (varType v)
+      >> check_ty_roles (extendVarEnv env v Nominal) role body
+      | otherwise
+      = check_ty_roles env Nominal (varType v)
+      >> check_ty_roles (extendVarEnv env v Nominal) Nominal body
+
+    check_ty_roles env role (DepDictTy d body)
+      = check_ty_roles env Nominal (varType d)
+      >> check_ty_roles (extendVarEnv env d Nominal) role body
+
+    check_ty_roles env _ (ClassAppTy sel insts dict operand kind)
+      = mapM_ (check_ty_roles env Nominal) (varType sel : insts ++ [dict, operand, kind])
 
     check_ty_roles env role (TyVarTy tv)
       = case lookupVarEnv env tv of
@@ -5926,13 +8368,15 @@ checkValidRoles tc
       =  check_ty_roles env role    ty1
       >> check_ty_roles env Nominal ty2
 
-    check_ty_roles env role (FunTy _ w ty1 ty2)
-      =  check_ty_roles env Nominal w
+    check_ty_roles env role (FunTy _ ma w ty1 ty2)
+      =  check_ty_roles env Nominal ma
+      >> check_ty_roles env Nominal w
       >> check_ty_roles env role ty1
       >> check_ty_roles env role ty2
 
-    check_ty_roles env role (ForAllTy (Bndr tv _) ty)
-      =  check_ty_roles env Nominal (tyVarKind tv)
+    check_ty_roles env role (ForAllTy ma (Bndr tv _) ty)
+      =  check_ty_roles env Nominal ma
+      >> check_ty_roles env Nominal (tyVarKind tv)
       >> check_ty_roles (extendVarEnv env tv Nominal) role ty
 
     check_ty_roles _   _    (LitTy {}) = return ()
@@ -5969,6 +8413,7 @@ addVDQNote :: TcTyCon -> TcM a -> TcM a
 addVDQNote tycon thing_inside
   | assertPpr (isMonoTcTyCon tycon) (ppr tycon $$ ppr tc_kind)
     has_vdq
+  , not (isDependentCaseFamily (tyConName tycon))
   = addErrCtxt (VDQWarningCtxt tycon) thing_inside
   | otherwise
   = thing_inside
@@ -5976,9 +8421,9 @@ addVDQNote tycon thing_inside
       -- Check whether a tycon has visible dependent quantification.
       -- This will *always* be a TcTyCon. Furthermore, it will *always*
       -- be an ungeneralised TcTyCon, straight out of kcInferDeclHeader.
-      -- Thus, all the TyConBinders will be anonymous. Thus, the
-      -- free variables of the tycon's kind will be the same as the free
-      -- variables from all the binders.
+      -- Look for dependencies still expressed as free variables. This
+      -- excludes the visible dependencies bound in private sum payloads.
+      -- See Note [Provisional kinds of sum payloads].
     has_vdq  = any is_vdq_tcb (tyConBinders tycon)
     tc_kind  = tyConKind tycon
     kind_fvs = tyCoVarsOfType tc_kind
@@ -6027,6 +8472,162 @@ illegalRoleAnnotDecl (L loc role)
   = setErrCtxt [] $
     setSrcSpanA loc $
     addErrTc $ TcRnIllegalRoleAnnotation role
+
+-- | Validate pending @{-# COINDUCTIVE T #-}@ pragmas for the current
+-- declaration group: reject non-data targets, enforce strict positivity, and
+-- reject strict recursive constructor fields (including under @-XStrictData@
+-- without explicit @~@).
+-- See Note [Coinductive datatypes and future SizedTypes] in GHC.Tc.Gen.Totality.
+checkCoinductiveDatatypes :: [TyClGroup GhcRn] -> TcM ()
+checkCoinductiveDatatypes tycl_groups = do
+  tcg_env <- getGblEnv
+  coind_env <- readTcRef (tcg_coinductive tcg_env)
+  unless (isEmptyNameEnv coind_env) $ do
+    checked <- readTcRef (tcg_coinductive_checked tcg_env)
+    let pending = List.sortBy
+          (\(n1, sp1) (n2, sp2) -> compareSpanAndName sp1 n1 sp2 n2)
+          [ (nm, sp)
+          | (nm, sp, _) <- nonDetNameEnvElts coind_env
+          , not (nm `elemNameSet` checked)
+          ]
+    unless (null pending) $ do
+      updTcRef (tcg_coinductive_checked tcg_env)
+        (\s -> extendNameSetList s (map fst pending))
+      let group_tc_names = mkNameSet
+            [ tcdName (unLoc d) | d <- tyClGroupTyClDecls tycl_groups ]
+          type_env = tcg_type_env tcg_env
+          classifyOne (nm, prag_sp) = case lookupTypeEnv type_env nm of
+            Just (ATyCon tc)
+              | isClassTyCon tc -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveOnClass)
+                  pure Nothing
+              | isTypeSynonymTyCon tc -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveOnSynonym)
+                  pure Nothing
+              | isFamilyTyCon tc -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveOnFamily)
+                  pure Nothing
+              | isNewTyCon tc -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveOnNewtype)
+                  pure Nothing
+              | isTypeDataTyCon tc -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveOnTypeData)
+                  pure Nothing
+              | not (nm `elemNameSet` group_tc_names) -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveNotInSameGroup)
+                  pure Nothing
+              | isCoinductiveTyCon tc -> pure (Just tc)
+              | otherwise -> do
+                  addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveNotLocal)
+                  pure Nothing
+            _ -> do
+              addErrAt prag_sp (TcRnIllegalCoinductivePragma nm CoinductiveNotInSameGroup)
+              pure Nothing
+      valid_coind_tcs <- catMaybes <$> mapM classifyOne pending
+      unless (null valid_coind_tcs) $ do
+        fam_envs <- tcGetFamInstEnvs
+        let this_mod = tcg_semantic_mod tcg_env
+            pos_env = defaultPosFamEnv
+              { pfe_resolve = \tc -> case lookupTypeEnv type_env (tyConName tc) of
+                  Just (ATyCon tc') -> tc'
+                  _                 -> tc
+              }
+            local_tcs =
+              [ tc
+              | tc <- tcg_tcs tcg_env
+              , isAlgDataTyCon tc
+              , nameModule_maybe (tyConName tc) == Just this_mod
+              ]
+            non_pos_set = mkNameSet
+              (map tyConName (findNonPositiveDatatypes pos_env fam_envs this_mod emptyNameSet (tcg_tcs tcg_env)))
+            fam_cache = mkFamReachCache pos_env fam_envs local_tcs
+            scc_env = computeDatatypeSccs pos_env fam_cache fam_envs local_tcs
+        forM_ valid_coind_tcs $ \tc -> do
+          let tc_nm = tyConName tc
+          when (tc_nm `elemNameSet` non_pos_set) $
+            addErrAt (nameSrcSpan tc_nm) (TcRnNonPositiveCoinductiveDatatype tc_nm)
+          forM_ (coinductiveStrictRecFields pos_env fam_cache fam_envs scc_env tc) $
+            \(dc, idx, field_ty) ->
+              addErrAt (nameSrcSpan (dataConName dc))
+                (TcRnStrictCoinductiveField tc_nm dc idx field_ty)
+
+-- | Validate all local sized datatype declarations in the current declaration
+-- group: require @-XSizedTypes@, uniform size parameters, strict positivity,
+-- polarized size variance, and strictly decreasing recursive occurrences.
+-- See Note [Polarized size variance] in GHC.Core.Size.
+checkSizedDatatypes :: [TyClGroup GhcRn] -> TcM ()
+checkSizedDatatypes tycl_groups = do
+  tcg_env <- getGblEnv
+  let type_env = tcg_type_env tcg_env
+      group_tc_names =
+        [ tcdName (unLoc d) | d <- tyClGroupTyClDecls tycl_groups ]
+      sized_tcs = List.sortBy
+        (\a b -> compareSpanAndName (nameSrcSpan (tyConName a)) (tyConName a)
+                                    (nameSrcSpan (tyConName b)) (tyConName b))
+        [ tc
+        | nm <- group_tc_names
+        , Just (ATyCon tc) <- [lookupTypeEnv type_env nm]
+        , isAlgTyCon tc
+        , not (isClassTyCon tc)
+        , not (isWiredInName (tyConName tc))
+        , any (isAnySizeKind . tyVarKind) (tyConTyVars tc)
+        ]
+  unless (null sized_tcs) $ do
+    sized_enabled <- xoptM LangExt.SizedTypes
+    unless sized_enabled $
+      forM_ sized_tcs $ \tc ->
+        addErrAt (nameSrcSpan (tyConName tc)) (TcRnSizedTypesDisabled (tyConName tc))
+    fam_envs <- tcGetFamInstEnvs
+    let this_mod = tcg_semantic_mod tcg_env
+        pos_env = defaultPosFamEnv
+          { pfe_resolve = \tc -> case lookupTypeEnv type_env (tyConName tc) of
+              Just (ATyCon tc') -> tc'
+              _                 -> tc
+          }
+        local_tcs =
+          [ tc
+          | tc <- tcg_tcs tcg_env
+          , isAlgDataTyCon tc
+          , nameModule_maybe (tyConName tc) == Just this_mod
+          ]
+        non_pos_set = mkNameSet
+          (map tyConName (findNonPositiveDatatypes pos_env fam_envs this_mod emptyNameSet (tcg_tcs tcg_env)))
+        fam_cache = mkFamReachCache pos_env fam_envs local_tcs
+        scc_env = computeDatatypeSccs pos_env fam_cache fam_envs local_tcs
+    forM_ sized_tcs $ \tc -> do
+      let tc_nm = tyConName tc
+          fixpoint = tyConFixpoint tc
+          svs = tyConSizeVariances tc
+      -- 1. Uniform size parameters
+      unless (isAbstractTyCon tc) $
+        forM_ (tyConDataCons tc) $ \dc -> do
+          let (_, _, eq_spec, theta, _, _) = dataConFullSig dc
+              bad_eq_spec = any (\s -> isAnySizeKind (tyVarKind (eqSpecTyVar s))) eq_spec
+              bad_theta_eq = any is_size_eq_pred theta
+          when (bad_eq_spec || bad_theta_eq) $
+            addErrAt (nameSrcSpan (dataConName dc)) (TcRnNonUniformSizeParam tc_nm dc)
+      -- 2. Strict positivity (coinductive datatypes are already reported above)
+      when (not (isCoinductiveTyCon tc) && tc_nm `elemNameSet` non_pos_set) $
+        addErrAt (nameSrcSpan tc_nm) (TcRnNonPositiveSizedDatatype tc_nm)
+      -- 3. Polarized size variance
+      forM_ (zip (tyConTyVars tc) svs) $ \(tv, sv) ->
+        when (isAnySizeKind (tyVarKind tv)) $ do
+          let ok_var = case fixpoint of
+                InductiveData   -> sv == SizeCovariant || sv == SizeIrrelevant
+                CoinductiveData -> sv == SizeContravariant || sv == SizeIrrelevant
+          unless ok_var $
+            addErrAt (nameSrcSpan tc_nm) (TcRnInvalidSizeVariance tc_nm tv fixpoint sv)
+      -- 4. Recursive size decrease (and coinductive guard)
+      unless (isAbstractTyCon tc) $ do
+        let scc_names =
+              maybe (unitNameSet tc_nm) snd (lookupNameEnv scc_env tc_nm)
+        forM_ (checkSizedDatatypeRecDecrease fam_envs scc_names tc) $ \(dc, bad_ty) ->
+          addErrAt (nameSrcSpan (dataConName dc))
+            (TcRnNonDecreasingSizedRec tc_nm dc (isCoinductiveTyCon tc) bad_ty)
+  where
+    is_size_eq_pred p = case classifyPredType p of
+      EqPred _ t1 t2 -> isAnySizeKind (typeKind t1) || isAnySizeKind (typeKind t2)
+      _              -> False
 
 addTyConCtxt :: TyCon -> TcM a -> TcM a
 addTyConCtxt tc = addErrCtxt (TyConDeclCtxt name flav)

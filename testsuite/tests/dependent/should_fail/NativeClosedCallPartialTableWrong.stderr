@@ -1,0 +1,7 @@
+NativeClosedCallPartialTableWrong.hs:9:9: error: [GHC-83865]
+    • Couldn't match type ‘Succ Zero’ with ‘Zero’
+      Expected: Succ Zero :~: Zero
+        Actual: Succ Zero :~: Succ Zero
+    • In the expression: Refl
+      In an equation for ‘wrong’: wrong = Refl
+

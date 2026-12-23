@@ -30,14 +30,17 @@ module GHC.Core.Type (
 
         mkFunTy, mkVisFunTy,
         mkVisFunTyMany, mkVisFunTysMany,
+        mkVisFunTyManyM, mkVisFunTyManyU, mkVisFunTysManyM, mkVisFunTysManyU,
         mkScaledFunTys,
+        mkScaledFunTysM, mkScaledFunTysU,
         mkInvisFunTy, mkInvisFunTys,
         tcMkVisFunTy, tcMkScaledFunTys, tcMkInvisFunTy,
+        tcMkScaledFunTysM, tcMkScaledFunTysU,
         splitFunTy, splitFunTy_maybe, splitVisibleFunTy_maybe,
         splitFunTys, funResultTy, funArgTy,
         funTyConAppTy_maybe, funTyFlagTyCon,
         tyConAppFunTy_maybe, tyConAppFunCo_maybe,
-        mkFunctionType, mkScaledFunctionTys, chooseFunTyFlag,
+        mkFunctionType, mkScaledFunctionTys, mkScaledFunctionTysM, mkScaledFunctionTysU, chooseFunTyFlag,
 
         mkTyConApp, mkTyConTy,
         tyConAppTyCon_maybe, tyConAppTyConPicky_maybe,
@@ -58,8 +61,33 @@ module GHC.Core.Type (
         splitPiTy_maybe, splitPiTy, splitPiTys, splitUninstantiatedValArgTys,
         getRuntimeArgTys,
         mkTyConBindersPreferAnon,
-        mkPiTy, mkPiTys,
-        piResultTy, piResultTys,
+        mkPiTy, mkPiTys, DepFunTyFlag(..), mkDepFunTy, mkDepFunTyWithVis, isBoolIndexId,
+        mkPiTysM, mkPiTysU,
+        isNativeIndexId, isNativeIndexType, isNativeClosedIndexType, nativeIndexDataConTyArgs,
+        isNativeNewtypeId, isNativeNewtypeDomain, isNativeClosedNewtypeDomain,
+        unwrapNativeNewtypeAcyclic_maybe, nativeNewtypeConTyArgs,
+        nativeMachineFieldRep_maybe, nativeLiftedNewtypeField_maybe,
+        isNativeIndexGenericTyCon,
+        isNativeIndexTyConUncached, isNativeClosedIndexTyConUncached,
+        isNativeIndexGenericTyConUncached,
+        isStrictRetainedRecordType, strictRetainedRecordDataConTyArgs, isStrictRetainedRecordId,
+        isValidRetainedRecordParamKind, isMixedRetainedRecordTyCon,
+        isLiftedDataOrNewTyCon,
+        primFamilyPatFieldKind, isPrimFamilyPatBinderKind, isPrimFamilyPatBinder,
+        hasConstraintPremise,
+        isNativeIndexFunctionId, nativeIndexFunctionTys_maybe,
+        isNativeDepFunctionId, nativeDependentCallMode_maybe, nativeTermAppKind_maybe, nativeTypeCallStep_maybe,
+        isNativeNamedOpaqueFunctionId, isNativeNamedOpaqueValueId,
+        nativeIndexFunctionTypeTys_maybe, nativeCallSpine_maybe,
+        isNativeOpaqueValueId, isNativeOpaqueValueType, isNativeClassDictionaryId,
+        markInferredRetainedBinder, isInferredRetainedBinder,
+        markInvisibleRetainedBinder, isInvisibleRetainedBinder,
+        replaceTermVarInType,
+        isNativeIndexDomainConversion,
+        isNativeRetainedBinder, isNativeRetainedBinderType,
+        isNativeRetainedField, isNativeRetainedFieldType,
+        isNativeIndexedFieldDomain,
+        piResultTy, piResultTy_maybe, piResultTys,
         applyTysX, dropForAlls,
         mkFamilyTyConApp,
         buildSynTyCon,
@@ -108,10 +136,10 @@ module GHC.Core.Type (
         isCoercionTy_maybe, isForAllTy,
         isForAllTy_ty, isForAllTy_co,
         isForAllTy_invis_ty,
-        isPiTy, isTauTy, isFamFreeTy,
+        isPiTy, isTauTy, isFamFreeTy, isUnsaturatedUserFamily, isPartialTypeFunction,
         isAtomicTy,
 
-        isValidJoinPointType,
+        isValidJoinPointType, joinPointResultType,
         tyConAppNeedsKindSig,
 
         -- * Space-saving construction
@@ -140,6 +168,7 @@ module GHC.Core.Type (
         -- * Multiplicity
 
         isMultiplicityTy, isMultiplicityVar,
+        Matchability, isMatchableFunTy, defaultForAllMatchability,
         unrestricted, linear, tymult,
         mkScaled, irrelevantMult, scaledSet,
         pattern OneTy, pattern ManyTy,
@@ -174,7 +203,7 @@ module GHC.Core.Type (
         seqType, seqTypes, seqCo, seqCos, seqMCo,
 
         -- * Other views onto Types
-        coreView, coreFullView, rewriterView,
+        coreView, coreFullView, rewriterView, synAppCanReduce,
 
         tyConsOfType,
 
@@ -218,6 +247,7 @@ module GHC.Core.Type (
     ) where
 
 import GHC.Prelude
+import Control.Monad (guard)
 
 import GHC.Types.Basic
 
@@ -225,32 +255,44 @@ import GHC.Types.Basic
 -- Many things are reexported, but not the representation!
 
 import GHC.Core.TyCo.Rep
-import GHC.Core.TyCo.Make
+import GHC.Core.TyCo.Make hiding (mkCastTy)
 import GHC.Core.TyCo.Subst
 import GHC.Core.TyCo.FVs
+import {-# SOURCE #-} GHC.Core.TyCo.Compare ( eqType, eqTypes )
 import GHC.Core.TyCon
+import {-# SOURCE #-} GHC.Core.DataCon
+   ( DataCon, dataConTyCon, dataConFullSig, dataConRepArgTys, dataConStupidTheta
+   , dataConInstOrigArgTys
+   , dataConWrapId_maybe, dataConRepArgBinders, dataConHasPromotedRetained
+   , dataConFieldLabels, isStrictRetainedRecordTyCon )
 import GHC.Core.Coercion.Axiom
 
 import {-# SOURCE #-} GHC.Core.Coercion
-   ( isReflexiveCo
-   , coercionRKind, coercionType
+   ( isReflexiveCo, mkSelCo
+   , coercionLKind, coercionRKind, coercionRole, coercionType
    , topNormaliseNewType_maybe
    )
 
 -- friends:
 import GHC.Types.Var
+import {-# SOURCE #-} GHC.Types.Id.Info
+   ( isJoinIdDetails, inferredRetainedIdInfo, setInferredRetainedIdInfo
+   , invisibleRetainedIdInfo, setInvisibleRetainedIdInfo )
 import GHC.Types.Var.Env
 import GHC.Types.Var.Set
+import GHC.Types.Unique.Set ( UniqSet, emptyUniqSet, addOneToUniqSet, elementOfUniqSet )
 
 import GHC.Builtin.WiredIn.Prim
 
 import {-# SOURCE #-} GHC.Builtin.WiredIn.Types
    ( charTy, naturalTy
    , typeSymbolKind, liftedTypeKind, unliftedTypeKind
-   , manyDataConTy, oneDataConTy
+   , manyDataConTy, oneDataConTy, matchableDataConTy, unmatchableDataConTy
    , liftedRepTy )
 
-import GHC.Types.Name( Name, hasKnownKey )
+import GHC.Types.FieldLabel (flLabel)
+import GHC.Types.Name( Name, hasKnownKey, isVarOcc, nameModule_maybe, nameOccName )
+import GHC.Unit.Types (isInteractiveModule)
 import GHC.Builtin.KnownKeys
 
 import {-# SOURCE #-} GHC.Tc.Utils.TcType ( isConcreteTyVar )
@@ -262,7 +304,7 @@ import GHC.Utils.Panic
 import GHC.Utils.Monad.StrictReader
 
 import GHC.Data.FastString
-import GHC.Data.Maybe   ( orElse, isJust )
+import GHC.Data.Maybe   ( orElse, isJust, isNothing )
 
 -- $type_classification
 -- #type_classification#
@@ -341,10 +383,22 @@ rewriterView :: Type -> Maybe Type
 {-# INLINE rewriterView #-}
 rewriterView (TyConApp tc tys)
   | isTypeSynonymTyCon tc
-  , isForgetfulSynTyCon tc || not (isFamFreeTyCon tc)
+  , isForgetfulSynTyCon tc || synAppCanReduce tc tys
   = expandSynTyConApp_maybe tc tys
 rewriterView _other
   = Nothing
+
+-- | Can expanding a type synonym expose a saturated type family?
+-- See Note [Rewriting synonyms] in GHC.Tc.Solver.Rewrite.
+synAppCanReduce :: TyCon -> [Type] -> Bool
+synAppCanReduce tc args =
+  not (isFamFreeTyCon tc) || case splitAt (tyConArity tc) args of
+    (_, []) -> False
+    (prefix, extra) -> appliesFamily (piResultTys (tyConKind tc) prefix) extra
+  where
+    appliesFamily _ [] = False
+    appliesFamily kind (arg : rest) =
+      not (isMatchableFunTy kind) || appliesFamily (piResultTy kind arg) rest
 
 coreView :: Type -> Maybe Type
 -- ^ This function strips off the /top layer only/ of a type synonym
@@ -355,7 +409,13 @@ coreView :: Type -> Maybe Type
 --
 -- By being non-recursive and inlined, this case analysis gets efficiently
 -- joined onto the case analysis that the caller is already doing
-coreView (TyConApp tc tys) = expandSynTyConApp_maybe tc tys
+coreView (TyConApp tc tys)
+  | Just rhs <- expandSynTyConApp_maybe tc tys = Just rhs
+  | tc `hasKey` charDataConKey
+  , [arg] <- tys
+  , TyConApp prim_tc [lit@(LitTy (CharTyLit _))] <- coreFullView arg
+  , prim_tc `hasKey` charPrimLitTyConKey
+  = Just lit
 coreView _                 = Nothing
 -- See Note [Inlining coreView].
 {-# INLINE coreView #-}
@@ -366,7 +426,7 @@ coreFullView, core_full_view :: Type -> Type
 --     core_full_view is the recursive one
 -- See Note [Inlining coreView].
 coreFullView ty@(TyConApp tc _)
-  | isTypeSynonymTyCon tc = core_full_view ty
+  | isTypeSynonymTyCon tc || tc `hasKey` charDataConKey = core_full_view ty
 coreFullView ty = ty
 {-# INLINE coreFullView #-}
 
@@ -392,8 +452,38 @@ expandSynTyConApp_maybe tc arg_tys
     -- that (expand_syn ...) thunk, so it's more efficient not to build a thunk.
     -- Mind you, this function is always INLINEd, so the client context is probably
     -- enough to avoid thunk construction and so the $! is just belt-and-braces.
-  | otherwise
-  = Nothing
+  | Just (tvs, rhs) <- partialSynTyConDefn_maybe tc arg_tys
+  = Just $! (expand_syn tvs rhs arg_tys)
+  | otherwise = Nothing
+
+{- Note [Eta reduction of partial synonyms]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+For `type Again e a = Column e a`, the prefix `Again Bool` refers to
+`Column Bool`. Strip only the missing parameters, in order. None of
+them may occur free in the function that remains. Check that the two
+functions have the same kind, including visibility and matchability.
+For example, `type Wrap a = Maybe a` has an unmatchable kind arrow,
+whereas Maybe has a matchable arrow. See Note [Newtype eta and
+homogeneous axioms] in GHC.Tc.TyCl.Build.
+
+Inspect the arguments written on the synonym RHS. General application
+splitting deliberately stops at family arity because it can serve
+inverse inference. This expansion only reads a definition. It never
+projects an argument out of an equality between applications.
+
+Compute the optional shorter definition when building the synonym.
+Keep it lazy. Looking through a synonym is also used to compute kinds.
+The expansion path must not repeat the kind check on each use.
+Type applications and coercion applications use the same shorter RHS.
+
+The interface header records this rule when the writer serializes a
+partial synonym. The first prototype treated forwarded prefixes as
+distinct. Its optimizer could reject an imported Refl after inlining.
+Expanding prefixes in new interfaces is insufficient. A proof may
+refer only to saturated aliases from an older module. The two readers
+therefore require different versions of the partial synonym feature.
+Modules without a serialized partial synonym keep their existing header.
+-}
 
 saturates :: [Type] -> Arity -> Bool
 saturates _       0 = True
@@ -838,8 +928,8 @@ splitAppTyNoView_maybe :: HasDebugCallStack => Type -> Maybe (Type,Type)
 splitAppTyNoView_maybe (AppTy ty1 ty2)
   = Just (ty1, ty2)
 
-splitAppTyNoView_maybe (FunTy af w ty1 ty2)
-  | Just (tc, tys)   <- funTyConAppTy_maybe af w ty1 ty2
+splitAppTyNoView_maybe (FunTy af ma w ty1 ty2)
+  | Just (tc, tys)   <- funTyConAppTy_maybe af ma w ty1 ty2
   , Just (tys', ty') <- snocView tys
   = Just (TyConApp tc tys', ty')
 
@@ -877,8 +967,8 @@ splitAppTys ty = split ty ty []
             (tc_args1, tc_args2) = splitAt n tc_args
         in
         (TyConApp tc tc_args1, tc_args2 ++ args)
-    split _   (FunTy af w ty1 ty2) args
-      | Just (tc,tys) <- funTyConAppTy_maybe af w ty1 ty2
+    split _   (FunTy af ma w ty1 ty2) args
+      | Just (tc,tys) <- funTyConAppTy_maybe af ma w ty1 ty2
       = assert (null args )
         (TyConApp tc [], tys)
 
@@ -895,8 +985,8 @@ splitAppTysNoView ty = split ty []
             (tc_args1, tc_args2) = splitAt n tc_args
         in
         (TyConApp tc tc_args1, tc_args2 ++ args)
-    split (FunTy af w ty1 ty2) args
-      | Just (tc, tys) <- funTyConAppTy_maybe af w ty1 ty2
+    split (FunTy af ma w ty1 ty2) args
+      | Just (tc, tys) <- funTyConAppTy_maybe af ma w ty1 ty2
       = assert (null args )
         (TyConApp tc [], tys)
 
@@ -1000,76 +1090,92 @@ See #11714.
 -}
 
 -----------------------------------------------
-funTyConAppTy_maybe :: FunTyFlag -> Type -> Type -> Type
+funTyConAppTy_maybe :: FunTyFlag -> Matchability -> Type -> Type -> Type
                     -> Maybe (TyCon, [Type])
 -- ^ Given the components of a FunTy
 -- figure out the corresponding TyConApp.
-funTyConAppTy_maybe af mult arg res
-  | Just arg_rep <- getRuntimeRep_maybe arg
+funTyConAppTy_maybe af ma mult arg res
+  | isFUNArg af || eqType ma unmatchableDataConTy
+  , Just arg_rep <- getRuntimeRep_maybe arg
   , Just res_rep <- getRuntimeRep_maybe res
   -- If you're changing the lines below, you'll probably want to adapt the
   -- `fUNTyCon` case of GHC.Core.Unify.unify_ty correspondingly.
-  , let args | isFUNArg af = [mult, arg_rep, res_rep, arg, res]
+  , let args | isFUNArg af = [ma, mult, arg_rep, res_rep, arg, res]
              | otherwise   = [      arg_rep, res_rep, arg, res]
   = Just $ (funTyFlagTyCon af, args)
   | otherwise
   = Nothing
 
-mkFunctionType :: HasDebugCallStack => Mult -> Type -> Type -> Type
+mkFunctionType :: HasDebugCallStack => Matchability -> Mult -> Type -> Type -> Type
 -- ^ This one works out the FunTyFlag from the argument type
 -- See GHC.Types.Var Note [FunTyFlag]
-mkFunctionType mult arg_ty res_ty
- = FunTy { ft_af = af, ft_arg = arg_ty, ft_res = res_ty
+mkFunctionType ma mult arg_ty res_ty
+ = FunTy { ft_af = af, ft_ma = ma, ft_arg = arg_ty, ft_res = res_ty
          , ft_mult = assertPpr mult_ok (ppr [mult, arg_ty, res_ty]) $
                      mult }
   where
     af = chooseFunTyFlag arg_ty res_ty
     mult_ok = isVisibleFunArg af || isManyTy mult
 
-mkScaledFunctionTys :: [Scaled Type] -> Type -> Type
+mkScaledFunctionTys :: [(Matchability, Scaled Type)] -> Type -> Type
 -- ^ Like mkFunctionType, compute the FunTyFlag from the arguments
 mkScaledFunctionTys arg_tys res_ty
   = foldr mk res_ty arg_tys
   where
-    mk (Scaled mult arg_ty) res_ty
+    mk (ma, Scaled mult arg_ty) res_ty
       = mkFunTy (chooseFunTyFlag arg_ty res_ty)
-                mult arg_ty res_ty
+                ma mult arg_ty res_ty
+
+-- | Build matchable scaled arrows.
+mkScaledFunctionTysM :: [Scaled Type] -> Type -> Type
+mkScaledFunctionTysM args = mkScaledFunctionTys [(matchableDataConTy,arg) | arg <- args]
+
+-- | Build ordinary runtime scaled arrows.
+mkScaledFunctionTysU :: [Scaled Type] -> Type -> Type
+mkScaledFunctionTysU args = mkScaledFunctionTys [(unmatchableDataConTy,arg) | arg <- args]
 
 chooseFunTyFlag :: HasDebugCallStack => Type -> Type -> FunTyFlag
 -- ^ See GHC.Types.Var Note [FunTyFlag]
 chooseFunTyFlag arg_ty res_ty
   = mkFunTyFlag (typeTypeOrConstraint arg_ty) (typeTypeOrConstraint res_ty)
 
-splitFunTy :: Type -> (Mult, Type, Type)
--- ^ Attempts to extract the multiplicity, argument and result types from a type,
--- and panics if that is not possible. See also 'splitFunTy_maybe'
+splitFunTy :: Type -> (Matchability, Mult, Type, Type)
+-- ^ Extract matchability, multiplicity, argument and result.
 splitFunTy ty = case splitFunTy_maybe ty of
-                   Just (_af, mult, arg, res) -> (mult,arg,res)
-                   Nothing                    -> pprPanic "splitFunTy" (ppr ty)
+                   Just (_af, ma, mult, arg, res) -> (ma,mult,arg,res)
+                   Nothing -> pprPanic "splitFunTy" (ppr ty)
 
 {-# INLINE splitFunTy_maybe #-}
-splitFunTy_maybe :: Type -> Maybe (FunTyFlag, Mult, Type, Type)
--- ^ Attempts to extract the multiplicity, argument and result types from a type
+splitFunTy_maybe :: Type -> Maybe (FunTyFlag, Matchability, Mult, Type, Type)
+-- ^ Extract all semantic arrow components.
 splitFunTy_maybe ty
-  | FunTy af w arg res <- coreFullView ty = Just (af, w, arg, res)
-  | otherwise                             = Nothing
+  | FunTy af ma w arg res <- coreFullView ty = Just (af, ma, w, arg, res)
+  | otherwise = Nothing
 
 {-# INLINE splitVisibleFunTy_maybe #-}
 splitVisibleFunTy_maybe :: Type -> Maybe (Type, Type)
--- ^ Works on visible function types only (t1 -> t2), and
---   returns t1 and t2, but not the multiplicity
+-- ^ Inspect visible argument/result syntax without an inverse equality rule.
 splitVisibleFunTy_maybe ty
-  | FunTy af _ arg res <- coreFullView ty
-  , isVisibleFunArg af = Just (arg, res)
-  | otherwise          = Nothing
+  | FunTy af _ma _ arg res <- coreFullView ty
+  , isVisibleFunArg af = Just (arg,res)
+  | otherwise = Nothing
 
-splitFunTys :: Type -> ([Scaled Type], Type)
-splitFunTys ty = split [] ty ty
+splitFunTys :: Type -> ([Matchability], [Scaled Type], Type)
+splitFunTys ty = split [] [] ty ty
   where
-      -- common case first
-    split args _       (FunTy _ w arg res) = split (Scaled w arg : args) res res
-    split args orig_ty ty | Just ty' <- coreView ty = split args orig_ty ty'
-    split args orig_ty _                   = (reverse args, orig_ty)
+    split mas args _ (FunTy _ ma w arg res)
+      = split (ma:mas) (Scaled w arg:args) res res
+    split mas args orig_ty ty | Just ty' <- coreView ty
+      = split mas args orig_ty ty'
+    split mas args orig_ty _ = (reverse mas,reverse args,orig_ty)
+
+-- | Check the consumed kind binder for nominal inverse application evidence.
+-- See Note [Ordinary arrow matchability] in GHC.Core.TyCo.Rep.
+isMatchableFunTy :: Type -> Bool
+isMatchableFunTy ki = case coreFullView ki of
+    FunTy { ft_ma = ma } -> eqType ma matchableDataConTy
+    ForAllTy ma _ _ -> eqType ma matchableDataConTy
+    _ -> False
 
 funResultTy :: HasDebugCallStack => Type -> Type
 -- ^ Extract the function result type and panic if that is not possible
@@ -1095,9 +1201,11 @@ piResultTy_maybe :: Type -> Type -> Maybe Type
 piResultTy_maybe ty arg = case coreFullView ty of
   FunTy { ft_res = res } -> Just res
 
-  ForAllTy (Bndr tv _) res
-    -> let empty_subst = mkEmptySubst $ mkInScopeSet $
-                         tyCoVarsOfTypes [arg,res]
+  ForAllTy _ (Bndr tv _) res
+    -- See Note [Source and target substitution scopes] in GHC.Core.TyCo.Subst.
+    -> let target_subst = mkEmptySubst $ mkInScopeSet $ tyCoVarsOfType arg
+           empty_subst = extendSubstInScopeSetFromSource target_subst
+                           (tyCoVarsOfType ty)
        in Just (substTy (extendTCvSubst empty_subst tv arg) res)
 
   _ -> Nothing
@@ -1129,7 +1237,7 @@ piResultTys ty orig_args@(arg:args)
   | FunTy { ft_res = res } <- ty
   = piResultTys res args
 
-  | ForAllTy (Bndr tcv _) res <- ty
+  | ForAllTy _ (Bndr tcv _) res <- ty
   = -- Both type and coercion variables
     go (extendTCvSubst init_subst tcv arg) res args
 
@@ -1139,7 +1247,9 @@ piResultTys ty orig_args@(arg:args)
   | otherwise
   = pprPanic "piResultTys1" (ppr ty $$ ppr orig_args)
   where
-    init_subst = mkEmptySubst $ mkInScopeSet (tyCoVarsOfTypes (ty:orig_args))
+    -- See Note [Source and target substitution scopes] in GHC.Core.TyCo.Subst.
+    init_subst = extendSubstInScopeSetFromSource target_subst (tyCoVarsOfType ty)
+    target_subst = mkEmptySubst $ mkInScopeSet (tyCoVarsOfTypes orig_args)
 
     go :: Subst -> Type -> [Type] -> Type
     go subst ty [] = substTyUnchecked subst ty
@@ -1148,7 +1258,7 @@ piResultTys ty orig_args@(arg:args)
       | FunTy { ft_res = res } <- ty
       = go subst res args
 
-      | ForAllTy (Bndr tv _) res <- ty
+      | ForAllTy _ (Bndr tv _) res <- ty
       = go (extendTCvSubst subst tv arg) res args
 
       | Just ty' <- coreView ty
@@ -1262,8 +1372,8 @@ splitTyConAppNoView_maybe :: HasDebugCallStack => Type -> Maybe (TyCon, [Type])
 -- Same as splitTyConApp_maybe but without looking through synonyms
 splitTyConAppNoView_maybe ty
   = case ty of
-      FunTy { ft_af = af, ft_mult = w, ft_arg = arg, ft_res = res}
-                      -> funTyConAppTy_maybe af w arg res
+      FunTy { ft_af = af, ft_ma = ma, ft_mult = w, ft_arg = arg, ft_res = res}
+                      -> funTyConAppTy_maybe af ma w arg res
       TyConApp tc tys -> Just (tc, tys)
       _               -> Nothing
 
@@ -1288,10 +1398,10 @@ tcSplitTyConApp_maybe :: HasDebugCallStack => Type -> Maybe (TyCon, [Type])
 -- Defined here to avoid module loops between Unify and TcType.
 tcSplitTyConApp_maybe ty
   = case coreFullView ty of
-      FunTy { ft_af = af, ft_mult = w, ft_arg = arg, ft_res = res}
+      FunTy { ft_af = af, ft_ma = ma, ft_mult = w, ft_arg = arg, ft_res = res}
                       | isVisibleFunArg af    -- Visible args only
                         -- See Note [Decomposing fat arrow c=>t]
-                      -> funTyConAppTy_maybe af w arg res
+                      -> funTyConAppTy_maybe af ma w arg res
       TyConApp tc tys -> Just (tc, tys)
       _               -> Nothing
 
@@ -1348,7 +1458,7 @@ mk_cast_ty orig_ty co = go orig_ty
       = mkCastTy ty (co1 `mkTransCo` co)
           -- call mkCastTy again for the reflexivity check
 
-    go (ForAllTy (Bndr tv vis) inner_ty)
+    go (ForAllTy ma (Bndr tv vis) inner_ty)
       -- (EQ4) from the Note
       -- See Note [Weird typing rule for ForAllTy] in GHC.Core.TyCo.Rep.
       | isTyVar tv
@@ -1357,10 +1467,36 @@ mk_cast_ty orig_ty co = go orig_ty
         if tv `elemVarSet` fvs
         then let empty_subst = mkEmptySubst (mkInScopeSet fvs)
                  (subst, tv') = substVarBndr empty_subst tv
-             in ForAllTy (Bndr tv' vis) (substTy subst inner_ty `mk_cast_ty` co)
-        else ForAllTy (Bndr tv vis) (inner_ty `mk_cast_ty` co)
+             in ForAllTy ma (Bndr tv' vis) (substTy subst inner_ty `mk_cast_ty` co)
+        else ForAllTy ma (Bndr tv vis) (inner_ty `mk_cast_ty` co)
+
+    go (CoercionTy arg_co)
+      -- (EQ5) from the Note
+      | Just arg_co' <- castCoercionArg_maybe arg_co co
+      = CoercionTy arg_co'
 
     go _ = CastTy orig_ty co -- NB: orig_ty: preserve synonyms if possible
+
+-- | Cast a coercion argument with a nominal kind coercion when both endpoints
+-- are saturated applications of the primitive equality TyCon for the
+-- coercion's role. See (EQ5) in Note [Respecting definitional equality] in
+-- GHC.Core.TyCo.Rep.
+castCoercionArg_maybe :: Coercion -> CoercionN -> Maybe Coercion
+castCoercionArg_maybe co kco
+  | Just (tc1, tys1) <- splitTyConApp_maybe (coercionLKind kco)
+  , Just (tc2, tys2) <- splitTyConApp_maybe (coercionRKind kco)
+  , tc1 == tc2
+  , tc1 == equalityTyCon r
+  , tys1 `lengthIs` 3
+  , tys2 `lengthIs` 3
+  = Just (mkSymCo (side 1) `mkTransCo` co `mkTransCo` side 2)
+  | otherwise
+  = Nothing
+  where
+    r = coercionRole co
+    -- (~#), (~R#), and (~P#) have kind forall k. k -> k -> CONSTRAINT ZeroBitRep.
+    -- Argument 1 and argument 2 are the two sides.
+    side n = downgradeRole r Nominal (mkSelCo (SelTyCon n Nominal) kco)
 
 {-
 Note [Using coreView in mk_cast_ty]
@@ -1413,13 +1549,18 @@ tyConBindersPiTyBinders :: [TyConBinder] -> [PiTyBinder]
 tyConBindersPiTyBinders = map to_tyb
   where
     to_tyb (Bndr tv (NamedTCB vis)) = Named (Bndr tv vis)
-    to_tyb (Bndr tv AnonTCB)        = Anon (tymult (varType tv)) FTF_T_T
+    to_tyb (Bndr tv (AnonTCBWith af)) = Anon (tymult (varType tv)) af
 
--- | Take a ForAllTy apart, returning the binders and result type
-splitForAllForAllTyBinders :: Type -> ([ForAllTyBinder], Type)
+-- | Select the concrete default of a newly introduced source forall.
+defaultForAllMatchability :: TypeOrKind -> Matchability
+defaultForAllMatchability TypeLevel = unmatchableDataConTy
+defaultForAllMatchability KindLevel = matchableDataConTy
+
+-- | Take a ForAllTy apart, returning annotated binders and the result type.
+splitForAllForAllTyBinders :: Type -> ([(Matchability, ForAllTyBinder)], Type)
 splitForAllForAllTyBinders ty = split ty ty []
   where
-    split _ (ForAllTy b res) bs                   = split res res (b:bs)
+    split _ (ForAllTy ma b res) bs                = split res res ((ma,b):bs)
     split orig_ty ty bs | Just ty' <- coreView ty = split orig_ty ty' bs
     split orig_ty _                bs             = (reverse bs, orig_ty)
 {-# INLINE splitForAllForAllTyBinders #-}
@@ -1427,39 +1568,41 @@ splitForAllForAllTyBinders ty = split ty ty []
 -- | Take a ForAllTy apart, returning the list of tycovars and the result type.
 -- This always succeeds, even if it returns only an empty list. Note that the
 -- result type returned may have free variables that were bound by a forall.
-splitForAllTyCoVars :: Type -> ([TyCoVar], Type)
+splitForAllTyCoVars :: Type -> ([(Matchability, TyCoVar)], Type)
 splitForAllTyCoVars ty = split ty ty []
   where
-    split _       (ForAllTy (Bndr tv _) ty)    tvs = split ty ty (tv:tvs)
+    split _       (ForAllTy ma (Bndr tv _) ty) tvs = split ty ty ((ma,tv):tvs)
     split orig_ty ty tvs | Just ty' <- coreView ty = split orig_ty ty' tvs
     split orig_ty _                            tvs = (reverse tvs, orig_ty)
 
 -- | Like 'splitForAllTyCoVars', but split only for tyvars.
 -- This always succeeds, even if it returns only an empty list. Note that the
 -- result type returned may have free variables that were bound by a forall.
-splitForAllTyVars :: Type -> ([TyVar], Type)
+splitForAllTyVars :: Type -> ([(Matchability, TyVar)], Type)
 splitForAllTyVars ty = split ty ty []
   where
-    split _ (ForAllTy (Bndr tv _) ty) tvs | isTyVar tv = split ty ty (tv:tvs)
+    split _ (ForAllTy ma (Bndr tv _) ty) tvs | isTyVar tv = split ty ty ((ma,tv):tvs)
     split orig_ty ty tvs | Just ty' <- coreView ty     = split orig_ty ty' tvs
     split orig_ty _                   tvs              = (reverse tvs, orig_ty)
 
 -- | Like 'splitForAllTyCoVars', but only splits 'ForAllTy's with 'Required' type
 -- variable binders. Furthermore, each returned tyvar is annotated with '()'.
-splitForAllReqTyBinders :: Type -> ([ReqTyBinder], Type)
+splitForAllReqTyBinders :: Type -> ([(Matchability, ReqTyBinder)], Type)
 splitForAllReqTyBinders ty = split ty ty []
   where
-    split _ (ForAllTy (Bndr tv Required) ty) tvs   = split ty ty (Bndr tv ():tvs)
+    split _ (ForAllTy ma (Bndr tv (RequiredForAll mode)) ty) tvs =
+      split ty ty ((ma,Bndr (setVarTermMode mode tv) ()):tvs)
     split orig_ty ty tvs | Just ty' <- coreView ty = split orig_ty ty' tvs
     split orig_ty _                   tvs          = (reverse tvs, orig_ty)
 
 -- | Like 'splitForAllTyCoVars', but only splits 'ForAllTy's with 'Invisible' type
 -- variable binders. Furthermore, each returned tyvar is annotated with its
 -- 'Specificity'.
-splitForAllInvisTyBinders :: Type -> ([InvisTyBinder], Type)
+splitForAllInvisTyBinders :: Type -> ([(Matchability, InvisTyBinder)], Type)
 splitForAllInvisTyBinders ty = split ty ty []
   where
-    split _ (ForAllTy (Bndr tv (Invisible spec)) ty) tvs = split ty ty (Bndr tv spec:tvs)
+    split _ (ForAllTy ma (Bndr tv (InvisibleForAll mode spec)) ty) tvs =
+      split ty ty ((ma,Bndr (setVarTermMode mode tv) spec):tvs)
     split orig_ty ty tvs | Just ty' <- coreView ty       = split orig_ty ty' tvs
     split orig_ty _                   tvs                = (reverse tvs, orig_ty)
 
@@ -1472,7 +1615,7 @@ isForAllTy ty
 -- | Like `isForAllTy`, but returns True only if it is a tyvar binder
 isForAllTy_ty :: Type -> Bool
 isForAllTy_ty ty
-  | ForAllTy (Bndr tv _) _ <- coreFullView ty
+  | ForAllTy _ (Bndr tv _) _ <- coreFullView ty
   , isTyVar tv
   = True
 
@@ -1481,7 +1624,7 @@ isForAllTy_ty ty
 -- | Like `isForAllTy`, but returns True only if it is an inferred tyvar binder
 isForAllTy_invis_ty :: Type -> Bool
 isForAllTy_invis_ty  ty
-  | ForAllTy (Bndr tv (Invisible InferredSpec)) _ <- coreFullView ty
+  | ForAllTy _ (Bndr tv (Invisible InferredSpec)) _ <- coreFullView ty
   , isTyVar tv
   = True
 
@@ -1490,7 +1633,7 @@ isForAllTy_invis_ty  ty
 -- | Like `isForAllTy`, but returns True only if it is a covar binder
 isForAllTy_co :: Type -> Bool
 isForAllTy_co ty
-  | ForAllTy (Bndr tv _) _ <- coreFullView ty
+  | ForAllTy _ (Bndr tv _) _ <- coreFullView ty
   , isCoVar tv
   = True
 
@@ -1527,7 +1670,7 @@ isFunTy ty
   | otherwise                   = False
 
 -- | Take a forall type apart, or panics if that is not possible.
-splitForAllTyCoVar :: Type -> (TyCoVar, Type)
+splitForAllTyCoVar :: Type -> (Matchability, TyCoVar, Type)
 splitForAllTyCoVar ty
   | Just answer <- splitForAllTyCoVar_maybe ty = answer
   | otherwise                                  = pprPanic "splitForAllTyCoVar" (ppr ty)
@@ -1536,67 +1679,66 @@ splitForAllTyCoVar ty
 dropForAlls :: Type -> Type
 dropForAlls ty = go ty
   where
-    go (ForAllTy _ res)            = go res
+    go (ForAllTy _ _ res)            = go res
     go ty | Just ty' <- coreView ty = go ty'
     go res                         = res
 
 -- | Attempts to take a ForAllTy apart, returning the full ForAllTyBinder
-splitForAllForAllTyBinder_maybe :: Type -> Maybe (ForAllTyBinder, Type)
+splitForAllForAllTyBinder_maybe :: Type -> Maybe (Matchability, ForAllTyBinder, Type)
 splitForAllForAllTyBinder_maybe ty
-  | ForAllTy bndr inner_ty <- coreFullView ty = Just (bndr, inner_ty)
+  | ForAllTy ma bndr inner_ty <- coreFullView ty = Just (ma, bndr, inner_ty)
   | otherwise                                 = Nothing
 
 
 -- | Attempts to take a ForAllTy apart, returning the Var
-splitForAllTyCoVar_maybe :: Type -> Maybe (TyCoVar, Type)
+splitForAllTyCoVar_maybe :: Type -> Maybe (Matchability, TyCoVar, Type)
 splitForAllTyCoVar_maybe ty
-  | ForAllTy (Bndr tv _) inner_ty <- coreFullView ty = Just (tv, inner_ty)
+  | ForAllTy ma (Bndr tv _) inner_ty <- coreFullView ty = Just (ma, tv, inner_ty)
   | otherwise                                        = Nothing
 
 -- | Attempts to take a ForAllTy apart, but only if the binder is a TyVar
-splitForAllTyVar_maybe :: Type -> Maybe (TyVar, Type)
+splitForAllTyVar_maybe :: Type -> Maybe (Matchability, TyVar, Type)
 splitForAllTyVar_maybe ty
-  | ForAllTy (Bndr tv _) inner_ty <- coreFullView ty
+  | ForAllTy ma (Bndr tv _) inner_ty <- coreFullView ty
   , isTyVar tv
-  = Just (tv, inner_ty)
+  = Just (ma, tv, inner_ty)
 
   | otherwise = Nothing
 
 -- | Like 'splitForAllTyCoVar_maybe', but only returns Just if it is a covar binder.
-splitForAllCoVar_maybe :: Type -> Maybe (CoVar, Type)
+splitForAllCoVar_maybe :: Type -> Maybe (Matchability, CoVar, Type)
 splitForAllCoVar_maybe ty
-  | ForAllTy (Bndr tv _) inner_ty <- coreFullView ty
+  | ForAllTy ma (Bndr tv _) inner_ty <- coreFullView ty
   , isCoVar tv
-  = Just (tv, inner_ty)
+  = Just (ma, tv, inner_ty)
 
   | otherwise = Nothing
 
 -- | Attempts to take a forall type apart; works with proper foralls and
 -- functions
 {-# INLINE splitPiTy_maybe #-}  -- callers will immediately deconstruct
-splitPiTy_maybe :: Type -> Maybe (PiTyBinder, Type)
+splitPiTy_maybe :: Type -> Maybe (Matchability, PiTyBinder, Type)
 splitPiTy_maybe ty = case coreFullView ty of
-  ForAllTy bndr ty -> Just (Named bndr, ty)
-  FunTy { ft_af = af, ft_mult = w, ft_arg = arg, ft_res = res}
-                   -> Just (Anon (mkScaled w arg) af, res)
-  _                -> Nothing
+  ForAllTy ma bndr ty -> Just (ma, Named bndr, ty)
+  FunTy { ft_af = af, ft_ma = ma, ft_mult = w, ft_arg = arg, ft_res = res }
+    -> Just (ma,Anon (mkScaled w arg) af,res)
+  _ -> Nothing
 
--- | Takes a forall type apart, or panics
-splitPiTy :: Type -> (PiTyBinder, Type)
+-- | Split one binder and preserve its matchability.
+splitPiTy :: Type -> (Matchability, PiTyBinder, Type)
 splitPiTy ty
   | Just answer <- splitPiTy_maybe ty = answer
-  | otherwise                         = pprPanic "splitPiTy" (ppr ty)
+  | otherwise = pprPanic "splitPiTy" (ppr ty)
 
--- | Split off all PiTyBinders to a type, splitting both proper foralls
--- and functions
-splitPiTys :: Type -> ([PiTyBinder], Type)
-splitPiTys ty = split ty ty []
+-- | Split a telescope with one matchability for each binder.
+splitPiTys :: Type -> ([Matchability], [PiTyBinder], Type)
+splitPiTys ty = split ty ty [] []
   where
-    split _       (ForAllTy b res) bs = split res res (Named b  : bs)
-    split _       (FunTy { ft_af = af, ft_mult = w, ft_arg = arg, ft_res = res }) bs
-                                      = split res res (Anon (Scaled w arg) af : bs)
-    split orig_ty ty bs | Just ty' <- coreView ty = split orig_ty ty' bs
-    split orig_ty _                bs = (reverse bs, orig_ty)
+    split _ (ForAllTy ma b res) mas bs = split res res (ma:mas) (Named b:bs)
+    split _ (FunTy { ft_af = af, ft_ma = ma, ft_mult = w, ft_arg = arg, ft_res = res }) mas bs
+      = split res res (ma:mas) (Anon (Scaled w arg) af:bs)
+    split orig_ty ty mas bs | Just ty' <- coreView ty = split orig_ty ty' mas bs
+    split orig_ty _ mas bs = (reverse mas,reverse bs,orig_ty)
 
 splitUninstantiatedValArgTys :: Type -> [Type]
 -- This function takes a type apart, returning all its /value/
@@ -1607,8 +1749,10 @@ splitUninstantiatedValArgTys :: Type -> [Type]
 -- It's a pretty specialised function, hence its long name
 splitUninstantiatedValArgTys ty = go ty
   where
-    go (ForAllTy (Bndr b _) res) | isCoVar b  = varType b : go res
+    go (ForAllTy _ (Bndr b _) res) | isCoVar b  = varType b : go res
                                  | otherwise  = go res
+    go (DepFunTy _ b res) = varType b : go res
+    go (DepDictTy d res)  = varType d : go res
     go (FunTy { ft_arg = arg, ft_res = res }) = arg : go res
     go ty | Just ty' <- coreView ty = go ty'
     go _ = []
@@ -1642,8 +1786,12 @@ getRuntimeArgTys :: Type -> [(Scaled Type, FunTyFlag)]
 getRuntimeArgTys = go
   where
     go :: Type -> [(Scaled Type, FunTyFlag)]
-    go (ForAllTy _ res)
+    go (ForAllTy _ _ res)
       = go res
+    go (DepFunTy _ b res)
+      = (Scaled (idMult b) (varType b), FTF_T_T) : go res
+    go (DepDictTy d res)
+      = (Scaled ManyTy (varType d), FTF_C_T) : go res
     go (FunTy { ft_mult = w, ft_arg = arg, ft_res = res, ft_af = af })
       = (Scaled w arg, af) : go res
     go ty
@@ -1659,37 +1807,37 @@ invisibleBndrCount :: Type -> Int
 -- Includes invisible predicate arguments; e.g. for
 --    e.g.  forall {k}. (k ~ *) => k -> k
 -- returns 2 not 1
-invisibleBndrCount ty = length (fst (splitInvisPiTys ty))
+invisibleBndrCount ty = case splitInvisPiTys ty of (_, bs, _) -> length bs
 
 -- | Like 'splitPiTys', but returns only *invisible* binders, including constraints.
 -- Stops at the first visible binder.
-splitInvisPiTys :: Type -> ([PiTyBinder], Type)
-splitInvisPiTys ty = split ty ty []
+splitInvisPiTys :: Type -> ([Matchability], [PiTyBinder], Type)
+splitInvisPiTys ty = split ty ty [] []
    where
-    split _ (ForAllTy b res) bs
+    split _ (ForAllTy ma b res) mas bs
       | Bndr _ vis <- b
-      , isInvisibleForAllTyFlag vis   = split res res (Named b  : bs)
-    split _ (FunTy { ft_af = af, ft_mult = mult, ft_arg = arg, ft_res = res })  bs
-      | isInvisibleFunArg af     = split res res (Anon (mkScaled mult arg) af : bs)
-    split orig_ty ty bs
-      | Just ty' <- coreView ty  = split orig_ty ty' bs
-    split orig_ty _          bs  = (reverse bs, orig_ty)
+      , isInvisibleForAllTyFlag vis = split res res (ma:mas) (Named b:bs)
+    split _ (FunTy { ft_af = af, ft_ma = ma, ft_mult = mult, ft_arg = arg, ft_res = res }) mas bs
+      | isInvisibleFunArg af = split res res (ma:mas) (Anon (mkScaled mult arg) af:bs)
+    split orig_ty ty mas bs
+      | Just ty' <- coreView ty = split orig_ty ty' mas bs
+    split orig_ty _ mas bs = (reverse mas, reverse bs, orig_ty)
 
-splitInvisPiTysN :: Int -> Type -> ([PiTyBinder], Type)
+splitInvisPiTysN :: Int -> Type -> ([Matchability], [PiTyBinder], Type)
 -- ^ Same as 'splitInvisPiTys', but stop when
 --   - you have found @n@ 'PiTyBinder's,
 --   - or you run out of invisible binders
-splitInvisPiTysN n ty = split n ty ty []
+splitInvisPiTysN n ty = split n ty ty [] []
    where
-    split n orig_ty ty bs
-      | n == 0                  = (reverse bs, orig_ty)
-      | Just ty' <- coreView ty = split n orig_ty ty' bs
-      | ForAllTy b res <- ty
+    split n orig_ty ty mas bs
+      | n == 0 = (reverse mas, reverse bs, orig_ty)
+      | Just ty' <- coreView ty = split n orig_ty ty' mas bs
+      | ForAllTy ma b res <- ty
       , Bndr _ vis <- b
-      , isInvisibleForAllTyFlag vis  = split (n-1) res res (Named b  : bs)
-      | FunTy { ft_af = af, ft_mult = mult, ft_arg = arg, ft_res = res } <- ty
-      , isInvisibleFunArg af   = split (n-1) res res (Anon (Scaled mult arg) af : bs)
-      | otherwise              = (reverse bs, orig_ty)
+      , isInvisibleForAllTyFlag vis = split (n-1) res res (ma:mas) (Named b:bs)
+      | FunTy { ft_af = af, ft_ma = ma, ft_mult = mult, ft_arg = arg, ft_res = res } <- ty
+      , isInvisibleFunArg af = split (n-1) res res (ma:mas) (Anon (Scaled mult arg) af:bs)
+      | otherwise = (reverse mas, reverse bs, orig_ty)
 
 -- | Given a 'TyCon' and a list of argument types, filter out any invisible
 -- (i.e., 'Inferred' or 'Specified') arguments.
@@ -1761,7 +1909,7 @@ fun_kind_arg_flags = go emptySubst
     go subst ki arg_tys
       | Just ki' <- coreView ki = go subst ki' arg_tys
     go _ _ [] = []
-    go subst (ForAllTy (Bndr tv argf) res_ki) (arg_ty:arg_tys)
+    go subst (ForAllTy _ (Bndr tv argf) res_ki) (arg_ty:arg_tys)
       = argf : go subst' res_ki arg_tys
       where
         subst' = extendTvSubst subst tv arg_ty
@@ -1789,21 +1937,50 @@ fun_kind_arg_flags = go emptySubst
 isTauTy :: Type -> Bool
 isTauTy ty | Just ty' <- coreView ty = isTauTy ty'
 isTauTy (TyVarTy _)       = True
+isTauTy (ClassAppTy _ insts dict operand kind) = all isTauTy (insts ++ [dict, operand, kind])
+isTauTy DepDictTy{} = False
+isTauTy (TermAppTy _ arg) = isTauTy arg
+isTauTy (TermVarTy _)     = True
+isTauTy ty@(ExistsTy _ binder body)
+  = isTauTy (varType binder) && isTauTy body
+    && noFreeVarsOfType ty
+    -- See Note [Closed existential packages in type inference].
+isTauTy (DepFunTy {})     = False
 isTauTy (LitTy {})        = True
 isTauTy (TyConApp tc tys) = all isTauTy tys && isTauTyCon tc
 isTauTy (AppTy a b)       = isTauTy a && isTauTy b
-isTauTy (FunTy { ft_af = af, ft_mult = w, ft_arg = a, ft_res = b })
+isTauTy (FunTy { ft_af = af, ft_ma = ma, ft_mult = w, ft_arg = a, ft_res = b })
  | isInvisibleFunArg af   = False                               -- e.g., Eq a => b
- | otherwise              = isTauTy w && isTauTy a && isTauTy b -- e.g., a -> b
+ | otherwise              = isTauTy ma && isTauTy w && isTauTy a && isTauTy b -- e.g., a -> b
 isTauTy (ForAllTy {})     = False
 isTauTy (CastTy ty _)     = isTauTy ty
 isTauTy (CoercionTy _)    = False  -- Not sure about this
+
+{- Note [Closed existential packages in type inference]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A first-class existential package does not instantiate its bound witness
+when a polymorphic function returns the package. It is safe to assign
+a result metavariable to a closed package with a tau payload. The binder
+is not a forall, and the payload stays inside its scope.
+
+The payload may contain a stuck type family application over the bound witness
+(for example @exists (b :: Nat) | Flag (H b)@). Slow unification checks both
+the binder kind and the payload with @no_break@ (@TEFA_Recurse@) so type family
+applications cannot float out of the existential binder's scope, and requires
+reflexivity for the whole package. There are no free variables to promote or
+check for escape. Continue to reject polymorphic payloads on the ordinary tau
+path.
+-}
 
 isAtomicTy :: Type -> Bool
 -- True if the type is just a single token, and can be printed compactly
 -- Used when deciding how to lay out type error messages; see the
 -- call in GHC.Tc.Errors
 isAtomicTy (TyVarTy {})    = True
+isAtomicTy ClassAppTy{} = False
+isAtomicTy DepDictTy{} = False
+isAtomicTy (TermAppTy {})  = False
+isAtomicTy (TermVarTy {})  = True
 isAtomicTy (LitTy {})      = True
 isAtomicTy (TyConApp _ []) = True
 
@@ -1846,14 +2023,90 @@ coAxNthLHS :: CoAxiom br -> Int -> Type
 coAxNthLHS ax ind =
   mkTyConApp (coAxiomTyCon ax) (coAxBranchLHS (coAxiomNthBranch ax ind))
 
+-- | A partial user family retains only known unmatchable type binders.
+-- See Note [Partial type family applications].
+isUnsaturatedUserFamily :: TyCon -> [Type] -> Bool
+isUnsaturatedUserFamily tc args
+  | TypeSynonymFlavour <- tyConFlavour tc = False
+  | Just _ <- builtInClosedTyFamTyCon_maybe tc = False
+  | otherwise = isPartialTypeFunction tc args
+
+-- | A family or type synonym before all of its unmatchable arguments are supplied.
+isPartialTypeFunction :: TyCon -> [Type] -> Bool
+isPartialTypeFunction tc args
+  | type_function (tyConFlavour tc)
+  , let missing = tyConArity tc - length args
+  , missing > 0 =
+      unmatchable missing (piResultTys (tyConKind tc) args)
+  | otherwise = False
+  where
+    -- Include checked TcTyCon headers in the initial kind-checking pass.
+    -- Their real family TyCons only exist after this mutually recursive group.
+    type_function TypeSynonymFlavour = True
+    type_function ClosedTypeFamilyFlavour = True
+    type_function (OpenFamilyFlavour IAmType _) = True
+    type_function _ = False
+
+    unmatchable 0 _ = True
+    unmatchable n kind
+      | ForAllTy ma (Bndr tv _) result <- coreFullView kind
+      , isTyVar tv, ma `eqType` unmatchableDataConTy =
+          unmatchable (n - 1) result
+      | FunTy{ft_af = af, ft_ma = ma, ft_mult = mult, ft_res = result} <- coreFullView kind
+      , af == FTF_T_T || af == FTF_Logical
+      , isManyTy mult, ma `eqType` unmatchableDataConTy =
+          unmatchable (n - 1) result
+      | otherwise = False
+
+{- Note [Partial type family applications]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Each Flip xs can pass Flip as a function. The family axiom for Flip
+expects an argument. Until the application reaches its arity, rewrite
+its arguments by congruence and leave its head intact. Only a saturated
+application can be a TyFamLHS or enter the family reduction cache.
+This includes built-in families. Their axioms and solver improvement
+rules receive only saturated applications.
+Data family representation axioms have their own eta-reduced arity.
+
+Check each missing binder in the instantiated kind, including its
+matchability. A partial family can retain an invisible type binder
+when its receiver already expects the entire polymorphic kind. It can
+also retain a required type binder, as in a family with kind
+forall k -> @U k %U -> Type. These binders quantify types. A missing
+binder can also be a logical arrow k1 %L -> k2, which is unmatchable
+(see Note [Logical arrow kinds] in GHC.Tc.Gen.HsType).
+Equality of applications at U gives no inverse for the
+arguments. In particular, failure to split two partial applications
+does not establish their apartness. The source validity check controls
+which modules can write a partial family. Core Lint must also accept
+a legal partial application obtained from an imported interface.
+The same rule applies to a type synonym before it has enough arguments
+to expand. Its TyConAppCo may carry forward equality of its supplied
+arguments. At saturation mkTyConAppCo expands the synonym as usual.
+The interface marks partial synonyms and built-in families in both
+types and coercions. An older reader can treat a partial synonym's
+supplied arguments as injective, or reject a partial built-in in Core
+Lint after it has read the interface.
+See GHC Proposal #242 and Kiss et al. (ICFP 2019).
+-}
+
 isFamFreeTy :: Type -> Bool
 isFamFreeTy ty | Just ty' <- coreView ty = isFamFreeTy ty'
 isFamFreeTy (TyVarTy _)       = True
+isFamFreeTy (ClassAppTy _ insts dict operand kind) = all isFamFreeTy (insts ++ [dict, operand, kind])
+isFamFreeTy (DepDictTy b ty) = isFamFreeTy (varType b) && isFamFreeTy ty
+isFamFreeTy (TermAppTy _ arg) = isFamFreeTy arg
+isFamFreeTy (TermVarTy _)     = True
+isFamFreeTy (ExistsTy _ b ty) = isFamFreeTy (varType b) && isFamFreeTy ty
+isFamFreeTy (DepFunTy _ b ty) = isFamFreeTy (varType b) && isFamFreeTy ty
 isFamFreeTy (LitTy {})        = True
-isFamFreeTy (TyConApp tc tys) = all isFamFreeTy tys && isFamFreeTyCon tc
-isFamFreeTy (AppTy a b)       = isFamFreeTy a && isFamFreeTy b
-isFamFreeTy (FunTy _ w a b)   = isFamFreeTy w && isFamFreeTy a && isFamFreeTy b
-isFamFreeTy (ForAllTy _ ty)   = isFamFreeTy ty
+-- coreView has already expanded every saturated synonym. A partial
+-- synonym can expose a redex when the caller supplies another argument.
+isFamFreeTy (TyConApp tc tys) = not (isTypeSynonymTyCon tc)
+                             && isFamFreeTyCon tc && all isFamFreeTy tys
+isFamFreeTy (AppTy a b)       = isMatchableFunTy (typeKind a) && isFamFreeTy a && isFamFreeTy b
+isFamFreeTy (FunTy _ ma w a b) = isFamFreeTy ma && isFamFreeTy w && isFamFreeTy a && isFamFreeTy b
+isFamFreeTy (ForAllTy ma _ ty)  = isFamFreeTy ma && isFamFreeTy ty
 isFamFreeTy (CastTy ty _)     = isFamFreeTy ty
 isFamFreeTy (CoercionTy _)    = False  -- Not sure about this
 
@@ -1868,7 +2121,7 @@ isSatTyFamApp :: Type -> Maybe (TyCon, [Type])
 -- Why saturated?  See (ATF4) in Note [Apartness and type families]
 isSatTyFamApp (TyConApp tc tys)
   |  isTypeFamilyTyCon tc
-  && not (tys `lengthExceeds` tyConArity tc)  -- Not over-saturated
+  && tys `lengthIs` tyConArity tc
   = Just (tc, tys)
 isSatTyFamApp _ = Nothing
 
@@ -1880,9 +2133,11 @@ buildSynTyCon :: Name
 -- This function is here because here is where we have
 --   isFamFree and isTauTy
 buildSynTyCon name kind binders res_kind roles rhs
-  = mkSynonymTyCon name kind binders res_kind roles rhs
-                   is_tau is_fam_free is_forgetful is_concrete
+  = tc
   where
+    tc = mkSynonymTyCon name kind binders res_kind roles rhs eta_rhs
+                        is_tau is_fam_free is_forgetful is_concrete
+    eta_rhs = shortenSynonym tc (reverse (map binderVar binders)) rhs Nothing
     qtvs         = mkVarSet (map binderVar binders)
     is_tau       = isTauTy rhs
     is_fam_free  = isFamFreeTy rhs
@@ -1899,6 +2154,24 @@ buildSynTyCon name kind binders res_kind roles rhs
        --    type Bucket a b c = Key (a,b,c)
        --    type Key x = Any
        -- Here Bucket is definitely forgetful!
+
+-- | Remove trailing parameters that simply forward an argument at the same kind.
+-- See Note [Eta reduction of partial synonyms].
+shortenSynonym :: TyCon -> [TyVar] -> Type -> Maybe ([TyVar], Type) -> Maybe ([TyVar], Type)
+shortenSynonym tc (v:vs) ty _
+  | Just (fun, TyVarTy arg) <- last_arg ty
+  , arg == v, not (v `elemVarSet` tyCoVarsOfType fun)
+  , let supplied = reverse vs
+        args = mkTyVarTys supplied
+  , isPartialTypeFunction tc args
+  , typeKind fun `eqType` piResultTys (tyConKind tc) args
+  = shortenSynonym tc vs fun (Just (supplied, fun))
+  where
+    last_arg (TyConApp head_tc tys)
+      | Just (prefix, a) <- snocView tys = Just (mkTyConApp head_tc prefix, a)
+    last_arg (AppTy f a) = Just (f,a)
+    last_arg _ = Nothing
+shortenSynonym _ _ _ best = best
 
 {-
 ************************************************************************
@@ -2088,20 +2361,42 @@ isPrimitiveType ty = case splitTyConApp_maybe ty of
 -- then j could be a binary join point returning an Int, but it could *not* be a
 -- unary join point returning a -> Int.
 --
+-- See Note [Retained arguments of join points].
 -- TODO: See Note [Excess polymorphism and join points]
 isValidJoinPointType :: JoinArity -> Type -> Bool
-isValidJoinPointType arity ty
-  = valid_under emptyVarSet arity ty
+isValidJoinPointType arity ty = isJust (joinPointResultType arity ty)
+
+-- | Return the type shared by all jumps after consuming the join arguments.
+-- See Note [Retained arguments of join points].
+joinPointResultType :: JoinArity -> Type -> Maybe Type
+joinPointResultType arity ty = valid_under emptyVarSet arity ty
   where
     valid_under tvs arity ty
       | arity == 0
-      = tvs `disjointVarSet` tyCoVarsOfType ty
-      | Just (t, ty') <- splitForAllTyCoVar_maybe ty
+      = if tvs `disjointVarSet` tyCoVarsOfType ty then Just ty else Nothing
+      | Just (_, t, ty') <- splitForAllTyCoVar_maybe ty
       = valid_under (tvs `extendVarSet` t) (arity-1) ty'
-      | Just (_, _, _, res_ty) <- splitFunTy_maybe ty
+      | DepFunTy _ index body <- coreFullView ty
+      = valid_under (tvs `extendVarSet` index) (arity-1) body
+      | Just (_, ma, _, _, res_ty) <- splitFunTy_maybe ty
+      , eqType ma unmatchableDataConTy
+        -- See Note [Ordinary arrow metadata and eta] in GHC.Core.Opt.Arity.
       = valid_under tvs (arity-1) res_ty
       | otherwise
-      = False
+      = Nothing
+
+{- Note [Retained arguments of join points]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A join point can take a runtime index. Later arguments may depend on it.
+For example, an alternative of Stored can produce a join of type
+
+  foreach (b :: Bool) -> Value b -> Stored -> String
+
+Count b as one value argument. Check the return type after consuming all
+join arguments. It must mention none of the locally bound type variables
+or runtime indices, since the jump returns to the caller's context.
+For example, a join that returns Value b after consuming b is invalid.
+-}
 
 {- Note [Excess polymorphism and join points]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2168,9 +2463,14 @@ seqCos   :: [Coercion] -> SeqResult
     folder :: TyCoFolder SeqResult
     folder = TyCoFolder { tcf_view       = noView
                         , tcf_tyvar      = seqUnit
+                        , tcf_termvar    = seqUnit
+                        , tcf_termbinder = \_ x -> x
                         , tcf_covar      = seqUnit
                         , tcf_lit        = seqUnit
-                        , tcf_hole       = \h -> seqUnit (coHoleCoVar h)
+                        , tcf_hole       = \h -> seqUnit (coHoleName h)
+                                                 `mappend` seqUnit (coHoleRole h)
+                                                 `mappend` seqType (coHoleLhs h)
+                                                 `mappend` seqType (coHoleRhs h)
                         , tcf_tycobinder = \ _tcv x -> x
                           -- TyCoFolder already traverses the kind of tcv,
                           -- so we don't need to look at it here
@@ -2261,12 +2561,1479 @@ See #14939.
 -}
 
 -----------------------------
+-- | Test whether a lifted algebraic type has a supported index schema.
+-- See Note [Algebraic runtime index domains] and
+-- Note [Cached native index domain checks].
+isNativeIndexType :: Type -> Bool
+isNativeIndexType ty = case coreFullView ty of
+  TyConApp tc []
+    | Just r <- tyConNativeIndex_maybe tc -> r
+  _ -> nativeIndexTypeWith True True ty
+
+-- | Check a closed structural domain without opaque or retained fields.
+-- See Note [Cached native index domain checks].
+isNativeClosedIndexType :: Type -> Bool
+isNativeClosedIndexType ty = case coreFullView ty of
+  TyConApp tc []
+    | Just r <- tyConNativeClosedIndex_maybe tc -> r
+  _ -> nativeIndexTypeWith True False ty
+
+-- | Return the primitive representation of a boxed Int or Word field.
+-- Follow nullary newtypes with the same representation.
+nativeMachineFieldRep_maybe :: Type -> Maybe Type
+nativeMachineFieldRep_maybe = go []
+  where
+    go seen ty = case coreFullView ty of
+      TyConApp tc []
+        | tc `hasKey` intTyConKey -> Just intPrimTy
+        | tc `hasKey` wordTyConKey -> Just wordPrimTy
+        | isNewTyCon tc, isVanillaAlgTyCon tc, not (isAssumedTrustedTyCon tc)
+        , tc `notElem` seen
+        -> go (tc : seen) (newTyConInstRhs tc [])
+      _ -> Nothing
+
+-- | Read one transparent lifted newtype field. The caller checks the
+-- closed structural representation and the evidence for the actual value.
+nativeLiftedNewtypeField_maybe :: Type -> Maybe (Type, CoAxiom Unbranched)
+nativeLiftedNewtypeField_maybe ty
+  | TyConApp tc args <- coreFullView ty
+  , isVanillaAlgTyCon tc, not (isAssumedTrustedTyCon tc)
+  , tyConArity tc == length args
+  , Just axiom <- newTyConCo_maybe tc
+  , let field = coreFullView (newTyConInstRhs tc args)
+  , TyConApp field_tc _ <- field
+  , isBoxedDataTyCon field_tc, not (isNewTyCon field_tc)
+  , tcIsLiftedTypeKind (typeKind field)
+  = Just (field, axiom)
+  | otherwise = Nothing
+
+-- | Test whether an algebraic 'TyCon' applied to its own universal type
+-- variables has a supported index schema.
+-- See Note [Cached native index domain checks].
+isNativeIndexGenericTyCon :: TyCon -> Bool
+isNativeIndexGenericTyCon tc = case tyConNativeIndexGeneric_maybe tc of
+  Just r  -> r
+  Nothing -> isNativeIndexType (mkTyConApp tc (mkTyVarTys (tyConTyVars tc)))
+
+-- | Uncached structural index check for a nullary algebraic 'TyCon'.
+-- See Note [Cached native index domain checks].
+isNativeIndexTyConUncached :: TyCon -> Bool
+isNativeIndexTyConUncached tc = nativeIndexTypeWith False True (mkTyConTy tc)
+
+-- | Uncached closed index check for a nullary algebraic 'TyCon'.
+-- See Note [Cached native index domain checks].
+isNativeClosedIndexTyConUncached :: TyCon -> Bool
+isNativeClosedIndexTyConUncached tc = nativeIndexTypeWith False False (mkTyConTy tc)
+
+-- | Uncached generic structural index check for an algebraic 'TyCon'.
+-- See Note [Cached native index domain checks].
+isNativeIndexGenericTyConUncached :: TyCon -> Bool
+isNativeIndexGenericTyConUncached tc
+  = nativeIndexTypeWith False True (mkTyConApp tc (mkTyVarTys (tyConTyVars tc)))
+
+-- | Test whether a type constructor is a lifted boxed data or newtype constructor
+-- whose underlying representation never unwraps to a @type data@ constructor.
+isLiftedDataOrNewTyCon :: TyCon -> Bool
+isLiftedDataOrNewTyCon = go []
+  where
+    go seen tc
+      | tyConName tc `elem` seen = False
+      | isTypeDataTyCon tc       = False
+      | isBoxedDataTyCon tc      = True
+      | isNewTyCon tc, isLiftedAlgTyCon tc
+      , (_, rhs) <- newTyConRhs tc =
+          case splitTyConApp_maybe rhs of
+            Just (inner_tc, _) | isNewTyCon inner_tc || isTypeDataTyCon inner_tc ->
+              go (tyConName tc : seen) inner_tc
+            _ -> True
+      | otherwise                = False
+
+{- Note [Cached native index domain checks]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Mutually recursive algebraic datatypes (such as expression, type, and coercion
+ASTs) form dense graphs with many repeated fields. Walking every constructor
+field while tracking only the active DFS stack revisits every permutation of
+the clique and takes exponential time per call.
+
+We prevent that blowup in two layers:
+
+1. Within a single walk ('nativeIndexTypeWith'), split the path into
+   @param_path@ (active ancestors with non-empty type arguments) and @seen@
+   (a 'UniqSet' of nullary 'TyCon's already entered under the current
+   @param_path@). Because 'nativeIndexTypeWith' conjoins all field checks with
+   a strict conjunction, revisiting a nullary 'TyCon' under the same
+   @param_path@ can never change the final result: either it is on the current
+   stack (regular recursion) or it already succeeded under the exact same
+   parameterized ancestors. When entering a parameterized 'TyCon', non-parameter
+   fields start a fresh inner @seen@ set for the extended @param_path@, while
+   closed-mode parameter fields reset to the outer @param_path@ and thread the
+   outer @seen@ set.
+
+2. Across calls, 'AlgTyCon' holds three lazy 'Bool' fields: 'algTcNativeIndex'
+   and 'algTcNativeClosedIndex' (for nullary 'TyCon's) and
+   'algTcNativeIndexGeneric' (at the 'TyCon'\'s own universal type variables).
+   These fields are lazy so knot-tying in typechecking and interface loading
+   never forces them. To prevent mutual-recursion blackholes, the three
+   '*Uncached' helpers call @nativeIndexTypeWith False@, which never reads any
+   'AlgTyCon' cache field. Public callers pass @use_cache = True@ so nullary
+   subtypes (both at the root and under an empty @param_path@) read the cached
+   'Bool' in O(1). In structural mode, a non-root package 'TyCon' still falls
+   through to the uncached check because @package_root@ applies only at the
+   root.
+-}
+
+-- | Check a structural schema or a closed function-free endpoint.
+-- See Note [Function fields in native index domains],
+-- Note [Parameter fields in closed index domains], and
+-- Note [Cached native index domain checks].
+nativeIndexTypeWith :: Bool -> Bool -> Type -> Bool
+nativeIndexTypeWith use_cache structural_fields root_ty =
+  fst (go True [] emptyUniqSet root_ty)
+  where
+    go :: Bool -> [(TyCon, [Type])] -> UniqSet TyCon -> Type -> (Bool, UniqSet TyCon)
+    go is_root param_path !seen ty
+      | not structural_fields, not is_root, isJust (nativeMachineFieldRep_maybe ty)
+      = (True, seen)
+      | not structural_fields, not is_root
+      , Just (field, _) <- nativeLiftedNewtypeField_maybe ty
+      = go False param_path seen field
+      | structural_fields, not is_root
+      , Just inner <- unwrapNativeNewtypeAcyclic_maybe ty
+      = go False param_path seen inner
+      | TyConApp tc [] <- coreFullView ty
+      , not is_root
+      , tc `elementOfUniqSet` seen
+      = (True, seen)
+      | use_cache
+      , TyConApp tc [] <- coreFullView ty
+      , null param_path
+      , not structural_fields
+      , Just r <- tyConNativeClosedIndex_maybe tc
+      = (r, if r then addOneToUniqSet seen tc else seen)
+      | use_cache
+      , TyConApp tc [] <- coreFullView ty
+      , null param_path
+      , structural_fields
+      , is_root || not (is_package_tc tc)
+      , Just r <- tyConNativeIndex_maybe tc
+      = (r, if r then addOneToUniqSet seen tc else seen)
+      | TyConApp tc args@(_ : _) <- coreFullView ty
+      , Just previous <- lookup tc param_path
+      = (eqTypes args previous
+          || (not structural_fields && nested_product_step tc previous args), seen)
+      | TyConApp tc args <- coreFullView ty
+      -- See Note [Newtype domains for retained binders] in GHC.Core.
+      , isVanillaAlgTyCon tc, isLiftedDataOrNewTyCon tc, not (isNewTyCon tc)
+      , structural_fields || not (isAssumedTrustedTyCon tc)
+      , tyConArity tc == length args
+      , tcIsLiftedTypeKind (typeKind ty)
+      , null (tyConStupidTheta tc)
+      , let cons = tyConDataCons tc
+            package_root = structural_fields && is_root && is_package_tc tc
+      , (all (tcIsLiftedTypeKind . tyVarKind) (tyConTyVars tc) && all argument args)
+         || (package_root
+             && and (zipWith (package_argument (tyConTyVars tc) args) (tyConTyVars tc) args))
+      , Just fields <- concat <$> traverse (con_fields package_root ty args) cons
+      = case args of
+          [] ->
+            let !seen1 = addOneToUniqSet seen tc
+            in check_fields True param_path seen1 param_path seen1 fields
+          _ ->
+            check_fields False param_path seen ((tc, args) : param_path) emptyUniqSet fields
+      | otherwise = (False, seen)
+
+    is_package_tc tc =
+      isVanillaAlgTyCon tc && isLiftedDataOrNewTyCon tc && not (isNewTyCon tc)
+      && let cons = tyConDataCons tc
+         in not (null cons) && (all dataConHasPromotedRetained cons || isMixedRetainedRecordTyCon tc)
+
+    -- Check a unary recursive schema at its formal parameter. See
+    -- Note [Positive products in closed index domains].
+    nested_product_step owner [previous] [current]
+      | TyConApp product [inner] <- coreFullView current
+      , inner `eqType` previous
+      , [tv] <- tyConTyVars owner
+      , let parameter = mkTyVarTy tv
+      , Just fields <- unary_fields owner parameter
+      = any (eqType parameter) fields
+        && checked_product owner parameter (mkTyConApp product [parameter])
+        && all (owner_field owner parameter) fields
+    nested_product_step _ _ _ = False
+
+    owner_field owner parameter ty
+      | TyConApp tc [arg] <- coreFullView ty, tc == owner
+      = arg `eqType` parameter || checked_product owner parameter arg
+      | otherwise = parameter_or_machine parameter ty || checked_product owner parameter ty
+
+    checked_product owner parameter ty
+      | TyConApp tc [arg] <- coreFullView ty
+      , tc /= owner, arg `eqType` parameter
+      , Just fields <- unary_fields tc parameter
+      = any (eqType parameter) fields && all (parameter_or_machine parameter) fields
+      | otherwise = False
+
+    parameter_or_machine parameter ty = ty `eqType` parameter || isJust (nativeMachineFieldRep_maybe ty)
+
+    unary_fields tc parameter
+      | isVanillaAlgTyCon tc, isLiftedDataOrNewTyCon tc, not (isNewTyCon tc)
+      , not (isAssumedTrustedTyCon tc)
+      , tyConArity tc == 1, [tv] <- tyConTyVars tc, tcIsLiftedTypeKind (tyVarKind tv)
+      , null (tyConStupidTheta tc)
+      = let domain = mkTyConApp tc [parameter]
+        in map snd . concat <$> traverse (con_fields False domain [parameter]) (tyConDataCons tc)
+      | otherwise = Nothing
+
+    -- A closed walk leaves the datatype at a parameter field.
+    -- See Note [Parameter fields in closed index domains].
+    check_fields :: Bool
+                 -> [(TyCon, [Type])] -> UniqSet TyCon
+                 -> [(TyCon, [Type])] -> UniqSet TyCon
+                 -> [(Bool, Type)] -> (Bool, UniqSet TyCon)
+    check_fields _ _ outer_seen _ _ [] = (True, outer_seen)
+    check_fields same_pp outer_pp !outer_seen inner_pp !inner_seen ((parameter, fty) : rest)
+      | structural_fields
+      , parameter
+      = if isNativeOpaqueValueType fty
+          then check_fields same_pp outer_pp outer_seen inner_pp inner_seen rest
+          else (False, outer_seen)
+      | structural_fields
+      , isNativeStructuralFunctionTypeWith use_cache fty
+      = check_fields same_pp outer_pp outer_seen inner_pp inner_seen rest
+      | parameter
+      = case go False outer_pp outer_seen fty of
+          (True, outer_seen') ->
+            let !inner_seen' = if same_pp then outer_seen' else inner_seen
+            in check_fields same_pp outer_pp outer_seen' inner_pp inner_seen' rest
+          (False, outer_seen') -> (False, outer_seen')
+      | otherwise
+      = case go False inner_pp inner_seen fty of
+          (True, inner_seen') ->
+            let !outer_seen' = if same_pp then inner_seen' else outer_seen
+            in check_fields same_pp outer_pp outer_seen' inner_pp inner_seen' rest
+          (False, _) -> (False, outer_seen)
+
+    argument arg
+      | structural_fields = isNativeOpaqueValueType arg
+      | otherwise = noFreeVarsOfType arg && isTauTy arg
+                    && isNativeOpaqueValueType arg
+
+    -- A checked root package alone can use a lifted data-kinded or ordinary
+    -- higher-kinded parameter. Its domain may name an earlier type parameter.
+    package_argument parameters actuals tv arg
+      | tcIsLiftedTypeKind (tyVarKind tv) = argument arg
+      | isValidRetainedRecordParamKind (tyVarKind tv)
+      = typeKind arg `eqType` substTyWith parameters actuals (tyVarKind tv)
+      | Just (_, _, _, domain, range) <- splitFunTy_maybe (tyVarKind tv)
+      , range `eqType` liftedTypeKind
+      , nativeIndexTypeWith use_cache False domain
+          || maybe False (`elem` parameters) (getTyVar_maybe domain)
+      = typeKind arg `eqType` substTyWith parameters actuals (tyVarKind tv)
+      | otherwise = False
+
+    con_fields package_root domain args con
+      | package_root
+      -- A witness declared at a type parameter is opaque after instantiation.
+      -- See Note [Abstract witness domains].
+      , dataConHasPromotedRetained con
+      , (univs, [], [], [], _, res) <- dataConFullSig con
+      , univs `equalLength` args
+      , substTyWith univs args res `eqType` domain
+      , null (dataConStupidTheta con)
+      , Nothing <- dataConWrapId_maybe con
+      , let binders = dataConRepArgBinders con
+      , binders `equalLength` rep_args
+      = let field_type = substTyWith univs args . scaledThing
+            classify (Just _, arg) =
+              let ty = field_type arg
+                  opaque = is_parameter (scaledThing arg)
+                           || isNativeClosedNewtypeDomain ty
+              in (opaque, ty)
+            classify (Nothing, arg) = (True, field_type arg)
+        in Just (zipWith (curry classify) binders rep_args)
+      | package_root
+      , null (dataConRepArgBinders con)
+      , let tc = dataConTyCon con
+      , isMixedRetainedRecordTyCon tc
+      , (univs, [], [], [], orig_args, res) <- dataConFullSig con
+      , univs `equalLength` args
+      , all (tcIsLiftedTypeKind . tyVarKind) univs
+      , null (dataConStupidTheta con)
+      , subst_ty res `eqType` domain
+      , orig_args `equalLength` rep_args
+      , Nothing <- dataConWrapId_maybe con
+      , let fls = dataConFieldLabels con
+            witness_lbls =
+              [ flLabel fl
+              | dc <- tyConDataCons tc
+              , (fl, Just _) <- zip (dataConFieldLabels dc) (dataConRepArgBinders dc) ]
+            fields = zip (instantiate orig_args) (instantiate rep_args)
+      , fls `equalLength` orig_args
+      , all (uncurry same_field) fields
+      = let classify fl (Scaled _ orig) (Scaled _ ty)
+              | flLabel fl `elem` witness_lbls
+              = (is_parameter orig || isNativeClosedNewtypeDomain ty, ty)
+              | otherwise
+              = (True, ty)
+        in Just (zipWith3 classify fls orig_args (instantiate orig_args))
+      | null (dataConRepArgBinders con)
+      , (univs, [], [], [], orig_args, res) <- dataConFullSig con
+      , univs `equalLength` args
+      , all (tcIsLiftedTypeKind . tyVarKind) univs
+      , null (dataConStupidTheta con)
+      , subst_ty res `eqType` domain
+      , orig_args `equalLength` rep_args
+      , let fields = zip (instantiate orig_args) (instantiate rep_args)
+      , isNothing (dataConWrapId_maybe con)
+        || (not structural_fields && any (uncurry unpacked_machine_field) fields)
+      , all (uncurry same_field) fields
+      = Just (if null orig_args then [] else zipWith field_origin orig_args (instantiate orig_args))
+      | otherwise = Nothing
+      where
+        rep_args = dataConRepArgTys con
+        (univs, _, _, _, _, _) = dataConFullSig con
+        subst_ty = if null univs then id else substTyWith univs args
+        instantiate = if null univs then id else map (mapScaledType subst_ty)
+        field_origin (Scaled _ orig) (Scaled _ ty)
+          = (is_parameter orig, ty)
+        is_parameter orig = case coreFullView orig of
+          TyVarTy tv -> tv `elem` univs
+          _         -> False
+
+    same_field source@(Scaled orig_mult orig) worker@(Scaled rep_mult rep)
+      | closed_mult orig_mult, closed_mult rep_mult
+      = orig `eqType` rep
+        || (not structural_fields && unpacked_machine_field source worker)
+      | otherwise = False
+
+    -- The closed walk admits a boxed machine integer when its worker field
+    -- stores exactly the primitive representation. The structural walk
+    -- keeps its policy for constructor branch evidence.
+    unpacked_machine_field (Scaled source_mult source) (Scaled worker_mult worker)
+      | Just prim <- nativeMachineFieldRep_maybe source
+      = worker `eqType` prim && source_mult `eqType` worker_mult
+      | otherwise = False
+
+    closed_mult ty = case coreFullView ty of
+      OneTy -> True
+      ManyTy -> True
+      _ -> False
+
+{- Note [Parameter fields in closed index domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+'nativeIndexType' keeps the path of the instantiations that it walks. When a
+type constructor occurs again on the path, the walk stops. With the same
+arguments, the field is a regular recursive field and the walk accepts it.
+With other arguments, the field is a nonuniform recursive field, as in
+
+  data Swap a b = Stop | Next (Swap b a)
+
+and the walk refuses it unless the closed-domain check proves the product
+schema below. See Note [Positive products in closed index domains] and
+Note [Native indexed branch evidence] in GHC.Core.
+
+A closed walk (nativeIndexType False) also walks the parameter fields of an
+instantiation. A parameter field has a type parameter as its declared type,
+such as the first field of (:) :: a -> List a -> List a. Its type is an
+argument of the instantiation, so it is not a recursive field of the
+datatype. Thus the walk does not keep the instantiation on the path for a
+parameter field. For example, given
+
+  data T = Leaf | Node (List T)
+  data E = E T
+
+the walk enters E from List E through the first field of (:). The path then
+holds E and T, but not List E. So List T in T is not an occurrence of List E
+with other arguments, and List E is a closed index domain. List (List T) is
+valid for the same reason.
+
+The walk still ends. The path holds only the instantiations that the walk
+left through other fields, and it holds each type constructor at most once.
+A parameter field has a smaller type than its instantiation. So each path
+of the walk is finite.
+
+A structural walk (nativeIndexType True) does not walk parameter fields, so
+its path never gets shorter, and 'null path' identifies its root.
+-}
+
+{- Note [Positive products in closed index domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A closed logical domain can use a unary nested datatype of this form:
+
+  data Node a = Node2 {-# UNPACK #-} !Int a a | Node3 {-# UNPACK #-} !Int a a a
+  data Digit a = One a | Two a a
+  data Tree a = Empty | Single a | Deep (Digit a) (Tree (Node a)) (Digit a)
+
+At least one constructor of the owner must store its parameter in a direct
+field. The ordinary walk checks that field in the outer path. At a repeated
+owner, check all constructors at the formal parameter. An edge can preserve
+the parameter or add one layer of a checked unary product. At least one
+constructor of the product must store the parameter. Across all product
+constructors, each field must be the parameter or a machine field. Other
+owner fields can store the parameter, a machine field, or a checked product
+of the parameter. The same constructor field check applies at the formal
+parameter. A product cannot contain a recursive edge.
+
+This gives a finite induction on the recurrence: a checked argument stays
+admissible at each later instantiation. The schema check itself does not
+visit the growing concrete type. Structural index domains and their branch
+evidence still use the same-argument rule. Every value must still pass the
+logical argument check at its instantiated type.
+-}
+
+-- | Recover the ordinary universal arguments of a supported index constructor.
+-- See Note [Algebraic runtime index domains].
+nativeIndexDataConTyArgs :: Type -> DataCon -> Maybe [Type]
+nativeIndexDataConTyArgs domain con
+  | isNativeIndexType domain
+  , TyConApp tc args <- coreFullView domain
+  , tc == dataConTyCon con
+  = Just args
+  | otherwise = Nothing
+
+-- | Test whether an Id has a lifted vanilla newtype domain.
+-- See Note [Newtype domains for retained binders] in GHC.Core.
+isNativeNewtypeId :: Id -> Bool
+isNativeNewtypeId v
+  = isNativeOpaqueValueId v && isNativeNewtypeDomain (varType v)
+
+-- | Test whether a type is a lifted vanilla newtype domain eligible for
+-- retained fields and constructed newtype indices.
+-- See Note [Newtype domains for retained binders] in GHC.Core.
+isNativeNewtypeDomain :: Type -> Bool
+isNativeNewtypeDomain ty
+  | TyConApp tc args <- coreFullView ty
+  , isVanillaAlgTyCon tc, isNewTyCon tc
+  , not (isClassTyCon tc), not (isTypeDataTyCon tc)
+  , null (tyConStupidTheta tc)
+  , tyConArity tc == length args
+  , isNativeOpaqueValueType ty
+  , isJust (newTyConCo_maybe tc)
+  , isJust (tyConSingleDataCon_maybe tc)
+  , not (isTypeDataNewtype [] ty)
+  = True
+  | otherwise = False
+
+-- | Unwrap one or more acyclic lifted vanilla newtype layers, returning the
+-- underlying non-newtype representation. Returns 'Nothing' if the outer type
+-- is not a supported newtype or if unwrapping cycles.
+unwrapNativeNewtypeAcyclic_maybe :: Type -> Maybe Type
+unwrapNativeNewtypeAcyclic_maybe ty
+  | isNativeNewtypeDomain ty = unwrap (16 :: Int) [] ty
+  | otherwise = Nothing
+  where
+    unwrap !steps seen t
+      | steps <= 0 = Nothing
+      | TyConApp tc args <- coreFullView t
+      , isVanillaAlgTyCon tc, isNewTyCon tc
+      , not (isClassTyCon tc), not (isTypeDataTyCon tc)
+      , null (tyConStupidTheta tc)
+      , tyConArity tc == length args
+      , isNativeOpaqueValueType t
+      , isJust (newTyConCo_maybe tc)
+      , isJust (tyConSingleDataCon_maybe tc)
+      , not (isTypeDataNewtype [] t)
+      = if any (eqType t) seen
+        then Nothing
+        else unwrap (steps - 1) (t : seen) (newTyConInstRhs tc args)
+      | otherwise = Just t
+
+-- | Test whether a type is a closed, acyclic lifted newtype whose underlying
+-- representation unwraps to a closed index type or opaque field type.
+-- See Note [Newtype domains for retained binders] in GHC.Core.
+isNativeClosedNewtypeDomain :: Type -> Bool
+isNativeClosedNewtypeDomain ty
+  | noFreeVarsOfType ty, isTauTy ty
+  , Just inner <- unwrapNativeNewtypeAcyclic_maybe ty
+  = isNativeClosedIndexType inner || isNativeOpaqueFieldType inner
+  | otherwise = False
+
+-- | Recover the universal type arguments of a lifted vanilla newtype
+-- constructor for constructed retained indices.
+-- See Note [Newtype domains for retained binders] in GHC.Core.
+nativeNewtypeConTyArgs :: Type -> DataCon -> Maybe [Type]
+nativeNewtypeConTyArgs domain con
+  | isNativeNewtypeDomain domain
+  , TyConApp tc args <- coreFullView domain
+  , tc == dataConTyCon con
+  , (univs, [], [], [], _, _) <- dataConFullSig con
+  , univs `equalLength` args
+  , [Scaled mult field_ty] <- dataConInstOrigArgTys con args
+  , isOneTy mult || isManyTy mult
+  , isNativeOpaqueValueType field_ty
+  , isTauTy field_ty
+  = Just args
+  | otherwise = Nothing
+
+-- | Check whether a datatype parameter kind is allowed on a dependent record.
+-- Accepts 'Type', lifted data kinds (such as @Nat@), and the ordinary
+-- unary constructor kind @Type -> Type@.
+isValidRetainedRecordParamKind :: Kind -> Bool
+isValidRetainedRecordParamKind k0
+  | k `eqType` liftedTypeKind = True
+  | isTypeLikeKind k          = False
+  | isConstraintLikeKind k    = False
+  | FunTy flag ma mult domain range <- k
+  = flag == FTF_T_T && ma `eqType` matchableDataConTy && isManyTy mult
+    && domain `eqType` liftedTypeKind && range `eqType` liftedTypeKind
+  | Just (tc, _) <- splitTyConApp_maybe k
+  = not (isTypeFamilyTyCon tc) && tcIsLiftedTypeKind (typeKind k)
+  | otherwise = False
+  where
+    k = coreFullView k0
+
+-- | Check a lazy record with shared witness fields where each constructor is
+-- either a lazy retained record or an ordinary constructor carrying every
+-- shared witness field. See Note [Ordinary constructors in retained records].
+isMixedRetainedRecordTyCon :: TyCon -> Bool
+isMixedRetainedRecordTyCon tc
+  | isVanillaAlgTyCon tc, isLiftedDataOrNewTyCon tc, not (isNewTyCon tc)
+  , null (tyConStupidTheta tc)
+  , all (tcIsLiftedTypeKind . tyVarKind) (tyConTyVars tc)
+  , cons@(_ : _) <- tyConDataCons tc
+  , let witness_lbls =
+          [ flLabel fl
+          | con <- cons
+          , (fl, Just _) <- zip (dataConFieldLabels con) (dataConRepArgBinders con) ]
+  , not (null witness_lbls)
+  = all (compatible witness_lbls) cons
+    && any dataConHasPromotedRetained cons
+    && any (null . dataConRepArgBinders) cons
+  | otherwise = False
+  where
+    compatible witness_lbls con
+      | let fls = map flLabel (dataConFieldLabels con)
+      , all (`elem` fls) witness_lbls
+      , Nothing <- dataConWrapId_maybe con
+      = dataConHasPromotedRetained con || ordinary con
+      | otherwise = False
+    ordinary con
+      | null (dataConRepArgBinders con)
+      , (univs, [], [], [], fields@(_ : _), res) <- dataConFullSig con
+      = all (\(Scaled mult ty) ->
+               (isOneTy mult || isManyTy mult)
+               && tcIsLiftedTypeKind (typeKind ty)
+               && isTauTy ty) fields
+        && null (dataConStupidTheta con)
+        && res `eqType` mkTyConApp tc (mkTyVarTys univs)
+      | otherwise = False
+
+{- Note [Ordinary constructors in retained records]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A lazy retained record can include an ordinary constructor when that
+constructor carries every shared witness field and stores only lifted tau
+fields with multiplicity One or Many. Each witness selector stays total, so
+its closed family contains a constructor equation for every branch. The
+dependent payload selectors remain partial where appropriate. GHC.Tc.TyCl
+checks that each shared field has the same type in all constructors.
+GHC.Tc.Gen.SourceTable checks the witness type of each constructor again
+when it validates the imported equations.
+
+In 'nativeIndexTypeWith', the structural index walk treats both the retained
+constructors and the ordinary sibling constructors of a mixed retained record
+as root packages: each shared witness field is walked as a witness domain (or
+accepted as opaque when it is a type parameter or closed newtype domain), and
+every non-witness field is checked as an opaque lifted value. A closed index
+walk still refuses the retained constructors. Strict retained-record branch
+evidence continues to require the existing all-retained shape.
+-}
+
+-- | Test whether a lifted algebraic type is a strict or unpacked retained
+-- record domain.
+-- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+isStrictRetainedRecordType :: Type -> Bool
+isStrictRetainedRecordType domain
+  | TyConApp tc args <- coreFullView domain
+  , isStrictRetainedRecordTyCon tc
+  , isVanillaAlgTyCon tc, isBoxedDataTyCon tc, not (isNewTyCon tc)
+  , tyConArity tc == length args
+  , tcIsLiftedTypeKind (typeKind domain)
+  , null (tyConStupidTheta tc)
+  , let tvs = tyConTyVars tc
+        valid_arg tv arg
+          | tcIsLiftedTypeKind (tyVarKind tv) = isNativeOpaqueValueType arg
+          | isValidRetainedRecordParamKind (tyVarKind tv)
+          = typeKind arg `eqType` substTyWith tvs args (tyVarKind tv)
+          | otherwise = False
+  , and (zipWith valid_arg tvs args)
+  = True
+  | otherwise = False
+
+-- | Recover the universal arguments of a strict or unpacked retained record
+-- constructor.
+-- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+strictRetainedRecordDataConTyArgs :: Type -> DataCon -> Maybe [Type]
+strictRetainedRecordDataConTyArgs domain con
+  | isStrictRetainedRecordType domain
+  , TyConApp tc args <- coreFullView domain
+  , tc == dataConTyCon con
+  = Just args
+  | otherwise = Nothing
+
+-- | Test whether an Id has a strict or unpacked retained record domain.
+isStrictRetainedRecordId :: Id -> Bool
+isStrictRetainedRecordId v
+  = isNativeOpaqueValueId v && isStrictRetainedRecordType (varType v)
+
+-- | Return the lifted argument and result domains of a native head.
+-- See Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+nativeIndexFunctionTys_maybe :: Id -> Maybe (Type, Type)
+nativeIndexFunctionTys_maybe f
+  | isNativeNamedOpaqueFunctionId f = nativeIndexFunctionTypeTys_maybe (varType f)
+  | isLocalId f, not (isCoVar f), isManyTy (idMult f)
+  , not (isJoinIdDetails (idDetails f))
+  , noFreeVarsOfType (idMult f)
+  = nativeIndexFunctionTypeTys_maybe (varType f)
+  | otherwise = Nothing
+
+-- | Check a closed, compiled function head without inspecting its body.
+isNativeNamedOpaqueFunctionId :: Id -> Bool
+isNativeNamedOpaqueFunctionId f
+  = isGlobalId f && isManyTy (idMult f)
+    && maybe False (not . isInteractiveModule) (nameModule_maybe (varName f))
+    && noFreeVarsOfType (varType f)
+    && isJust (nativeIndexFunctionTypeTys_maybe (varType f))
+
+-- | Check a closed, compiled top-level value binding without inspecting its body.
+isNativeNamedOpaqueValueId :: Id -> Bool
+isNativeNamedOpaqueValueId v
+  = isGlobalId v && not (isCoVar v)
+    && isManyTy (idMult v)
+    && isVarOcc (nameOccName (varName v))
+    && maybe False (not . isInteractiveModule) (nameModule_maybe (varName v))
+    && noFreeVarsOfType ty
+    && isTauTy ty
+    && not (isFunTy ty)
+    && isNativeOpaqueValueType ty
+  where
+    ty = varType v
+
+-- | Check the ordinary function type shared by heads and retained binders.
+-- See Note [Function-valued retained binders].
+nativeIndexFunctionTypeTys_maybe :: Type -> Maybe (Type, Type)
+nativeIndexFunctionTypeTys_maybe ty
+  | FunTy { ft_af = af, ft_ma = ma, ft_mult = mult, ft_arg = arg, ft_res = res }
+      <- coreFullView ty
+  , af == FTF_T_T, eqType ma unmatchableDataConTy, isManyTy mult
+  , noFreeVarsOfType ma, noFreeVarsOfType mult
+  , isNativeOpaqueValueType arg, isNativeOpaqueValueType res
+  , let endpoint_vars = tyCoVarsOfTypes [arg, res]
+  , not (anyFreeVarsOfType (not . (`elemVarSet` endpoint_vars)) ty)
+  = Just (arg, res)
+  | otherwise = Nothing
+
+-- | Test whether an identifier is an eligible opaque native call head.
+isNativeIndexFunctionId :: Id -> Bool
+isNativeIndexFunctionId = isJust . nativeIndexFunctionTys_maybe
+
+-- | Test whether a local call needs the retained or logical application rule.
+isNativeDepFunctionId :: Id -> Bool
+isNativeDepFunctionId = isJust . nativeDependentCallMode_maybe
+
+-- | Return the operand mode of a local retained call. An ordinary logical
+-- arrow is the canonical form of a vacuous visible logical binder.
+nativeDependentCallMode_maybe :: Id -> Maybe TerminationMode
+nativeDependentCallMode_maybe f
+  | isLocalId f, not (isCoVar f), not (isJoinIdDetails (idDetails f))
+  , isManyTy (idMult f)
+  = case coreFullView (varType f) of
+      DepFunTy (VisibleDepFun mode) b body
+        | isManyTy (idMult b), varTermMode b == mode
+        , validDomain mode (varType b), tcIsLiftedTypeKind (typeKind body)
+        -> Just mode
+      FunTy FTF_Logical ma mult domain result
+        | ma `eqType` unmatchableDataConTy, isManyTy mult
+        , isNativeClosedIndexType domain, isNativeOpaqueValueType result
+        -> Just LogicalMode
+      _ -> Nothing
+  | otherwise = Nothing
+  where
+    validDomain ProgrammaticMode = isNativeOpaqueValueType
+    validDomain LogicalMode = isNativeClosedIndexType
+
+-- | Compute the expected argument domain and instantiated result kind of one
+-- type-level runtime call step across either an ordinary arrow or a visible
+-- dependent function type.
+nativeTypeCallStep_maybe :: Kind -> Type -> Maybe (Kind, Kind)
+nativeTypeCallStep_maybe kind arg
+  | Just (domain, result) <- nativeIndexFunctionTypeTys_maybe kind
+  = Just (domain, result)
+  | DepFunTy DepFunVisible bndr body <- coreFullView kind
+  , isManyTy (idMult bndr)
+  , isNativeOpaqueValueType (varType bndr)
+  , tcIsLiftedTypeKind (typeKind body)
+  = Just (varType bndr, replaceTermVarInType bndr arg body)
+  | otherwise = Nothing
+
+-- | Compute the domain and instantiated result kind of @TermAppTy f arg@.
+nativeTermAppKind_maybe :: Id -> Type -> Maybe (Kind, Kind)
+nativeTermAppKind_maybe f arg
+  | Just (domain, result) <- nativeIndexFunctionTys_maybe f
+  = Just (domain, result)
+  | isNativeDepFunctionId f
+  = case coreFullView (varType f) of
+      DepFunTy (VisibleDepFun _) bndr body -> Just (varType bndr, replaceTermVarInType bndr arg body)
+      FunTy FTF_Logical _ _ domain result -> Just (domain, result)
+      _ -> Nothing
+  | otherwise = Nothing
+
+-- | Recover the lexical head, its checked arguments, and the final result kind.
+-- See Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+nativeCallSpine_maybe :: Type -> Maybe (Id, [Type], Kind)
+nativeCallSpine_maybe ty = do
+    (f, args, result) <- collect ty
+    pure (f, reverse args, result)
+  where
+    collect (TermAppTy f arg)
+      | Just (domain, result) <- nativeTermAppKind_maybe f arg
+      , typeKind arg `eqType` domain
+      = Just (f, [arg], result)
+    collect (AppTy fun arg) = do
+      (f, args, kind) <- collect fun
+      (domain, result) <- nativeTypeCallStep_maybe kind arg
+      (f, arg : args, result) <$ guard (typeKind arg `eqType` domain)
+    collect (CastTy prefix co) = do
+      (f, args, kind) <- collect prefix
+      let target = coercionRKind co
+          valid_target = isJust (nativeIndexFunctionTypeTys_maybe target)
+            || case coreFullView target of
+                 DepFunTy DepFunVisible b r ->
+                   isManyTy (idMult b) && isNativeOpaqueValueType (varType b)
+                   && tcIsLiftedTypeKind (typeKind r)
+                 _ -> False
+      guard (coercionRole co == Nominal && coercionLKind co `eqType` kind && valid_target)
+      pure (f, args, target)
+    collect _ = Nothing
+
+-- | Check a function field in a structural index schema.
+-- See Note [Function fields in native index domains].
+isNativeStructuralFunctionType :: Type -> Bool
+isNativeStructuralFunctionType = isNativeStructuralFunctionTypeWith True
+
+isNativeStructuralFunctionTypeWith :: Bool -> Type -> Bool
+isNativeStructuralFunctionTypeWith use_cache ty
+  = noFreeVarsOfType ty
+    && case nativeIndexFunctionTypeTys_maybe ty of
+         Just (arg, res) -> nativeIndexTypeWith use_cache False arg
+                            && nativeIndexTypeWith use_cache False res
+         Nothing -> False
+
+{- Note [Primitive family pattern binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A closed type family equation can match the field of promoted I#, W#, C#, or IS.
+It binds an erased Int#, Word#, or Char# index only in the matching immediate
+constructor field. The binder cannot occur in the right-hand side.
+These rules permit matching a known constructor application and leave a
+neutral Int, Word, Char, or Integer stuck.
+
+The axiom binds the variable without introducing a ForAllTy. The ordinary
+FORALL1 rule and runtime index readback keep their existing scope. See
+GHC.Tc.Gen.HsType for source binding and GHC.Core.Lint for axiom checking.
+-}
+
+-- | Return the scope-restricted field kind of a promoted constructor.
+-- See Note [Primitive family pattern binders].
+primFamilyPatFieldKind :: Name -> Maybe Kind
+primFamilyPatFieldKind con
+  | con `hasKey` intDataConKey       = Just intPrimTy
+  | con `hasKey` integerISDataConKey = Just intPrimTy
+  | con `hasKey` wordDataConKey      = Just wordPrimTy
+  | con `hasKey` charDataConKey      = Just charPrimTy
+  | otherwise = Nothing
+
+-- | Test the kinds that require the closed-family field scope check.
+isPrimFamilyPatBinderKind :: Kind -> Bool
+isPrimFamilyPatBinderKind kind
+  = kind `eqType` intPrimTy
+    || kind `eqType` wordPrimTy
+    || kind `eqType` charPrimTy
+
+-- | Test whether a kind has an invisible constraint arrow along its Pi spine.
+hasConstraintPremise :: Type -> Bool
+hasConstraintPremise (ForAllTy _ _ rest) = hasConstraintPremise rest
+hasConstraintPremise (FunTy af _ _ _ rest)
+  = isInvisibleFunArg af || hasConstraintPremise rest
+hasConstraintPremise _ = False
+
+-- | Check the scope of a raw field variable in a closed family axiom.
+isPrimFamilyPatBinder :: [Type] -> Type -> TyVar -> Bool
+isPrimFamilyPatBinder pats rhs var
+  = isTyVar var && any prim_pattern pats
+    && all (\pat -> prim_pattern pat || not (occurs_in pat)) pats
+    && not (occurs_in rhs)
+  where
+    occurs_in ty = var `elemVarSet` tyCoVarsOfType ty
+    prim_pattern (TyConApp tc [TyVarTy field])
+      | Just kind <- primFamilyPatFieldKind (tyConName tc)
+      = field == var && varType var `eqType` kind
+    prim_pattern _ = False
+
+-- | Test whether a type can classify an opaque runtime value index.
+-- See Note [Opaque runtime index values].
+isNativeOpaqueValueType :: Type -> Bool
+isNativeOpaqueValueType = tcIsLiftedTypeKind . typeKind
+
+-- | Test the metadata of an opaque local runtime value.
+-- The caller must check its actual lexical binding.
+-- See Note [Opaque runtime index values].
+isNativeOpaqueValueId :: Id -> Bool
+isNativeOpaqueValueId v
+  = isLocalId v && not (isCoVar v)
+    && not (isJoinIdDetails (idDetails v))
+    && isMultiplicityTy (typeKind (idMult v))
+    && isNativeOpaqueValueType (varType v)
+
+-- | A local unrestricted class dictionary eligible for a dependent binder.
+isNativeClassDictionaryId :: Id -> Bool
+isNativeClassDictionaryId v
+  = isLocalId v && not (isCoVar v) && not (isJoinIdDetails (idDetails v))
+    && isManyTy (idMult v)
+    && case coreFullView (varType v) of
+         TyConApp tc _ -> isJust (tyConClass_maybe tc)
+         _ -> False
+
+-- | Mark an invisible retained @foreach {x}.@ binder with 'InferredSpec'.
+--
+-- Store the specificity bit in 'IdInfo' rather than 'ExportFlag' so Core Lint
+-- accepts nested 'DepFunTy' binders without treating them as exported Ids.
+markInferredRetainedBinder :: Id -> Id
+markInferredRetainedBinder v =
+  lazySetIdInfo v (setInferredRetainedIdInfo True (idInfo v))
+
+-- | Test whether an invisible retained @foreach@ binder has 'InferredSpec'.
+isInferredRetainedBinder :: Id -> Bool
+isInferredRetainedBinder = inferredRetainedIdInfo . idInfo
+
+-- | Mark a retained constructor field binder with 'DepFunInvisible'.
+markInvisibleRetainedBinder :: Id -> Id
+markInvisibleRetainedBinder v =
+  lazySetIdInfo v (setInvisibleRetainedIdInfo True (idInfo v))
+
+-- | Test whether a retained constructor field binder has 'DepFunInvisible'.
+isInvisibleRetainedBinder :: Id -> Bool
+isInvisibleRetainedBinder = invisibleRetainedIdInfo . idInfo
+
+-- | Replace occurrences of a provisional 'TermVarTy' binder inside a 'Type'.
+replaceTermVarInType :: Id -> Type -> Type -> Type
+replaceTermVarInType target replacement ty0 =
+  let (_, _, ty') = go emptyVarEnv ty0
+  in ty'
+  where
+    restore_memo :: VarEnv (Bool, Var) -> VarEnv (Bool, Var) -> Var -> VarEnv (Bool, Var)
+    restore_memo outer inner b = case lookupVarEnv outer b of
+      Just entry -> extendVarEnv inner b entry
+      Nothing    -> delVarEnv inner b
+
+    go_id :: VarEnv (Bool, Var) -> Id -> (VarEnv (Bool, Var), Bool, Id)
+    go_id !memo v
+      | isGlobalId v = (memo, False, v)
+      | Just (ch, v') <- lookupVarEnv memo v = (memo, ch, v')
+      | otherwise =
+          let (!memo1, !ch1, !ty') = go memo (varType v)
+              (!memo2, !ch2, !m')  = go memo1 (idMult v)
+              !ch = ch1 || ch2
+              !v' = if ch then setIdMult (setVarType v ty') m' else v
+          in (extendVarEnv memo2 v (ch, v'), ch, v')
+
+    go_id_bndr :: VarEnv (Bool, Var) -> Id -> (VarEnv (Bool, Var), Bool, Id)
+    go_id_bndr !memo v =
+      let (!memo1, !ch1, !ty') = go memo (varType v)
+          (!memo2, !ch2, !m')  = go memo1 (idMult v)
+          !ch = ch1 || ch2
+          !v' = if ch then setIdMult (setVarType v ty') m' else v
+      in (memo2, ch, v')
+
+    go_tcv :: VarEnv (Bool, Var) -> Var -> (VarEnv (Bool, Var), Bool, Var)
+    go_tcv !memo v
+      | Just (ch, v') <- lookupVarEnv memo v = (memo, ch, v')
+      | otherwise =
+          let (!memo1, !ch, !k') = go memo (varType v)
+              !v' = if ch then setVarType v k' else v
+          in (extendVarEnv memo1 v (ch, v'), ch, v')
+
+    go_tcv_bndr :: VarEnv (Bool, Var) -> Var -> (VarEnv (Bool, Var), Bool, Var)
+    go_tcv_bndr !memo v =
+      let (!memo1, !ch, !k') = go memo (varType v)
+          !v' = if ch then setVarType v k' else v
+      in (memo1, ch, v')
+
+    go_tys :: VarEnv (Bool, Var) -> [Type] -> (VarEnv (Bool, Var), Bool, [Type])
+    go_tys !memo [] = (memo, False, [])
+    go_tys !memo (t : ts) =
+      let (!memo1, !ch1, !t')  = go memo t
+          (!memo2, !ch2, !ts') = go_tys memo1 ts
+      in if ch1 || ch2
+         then (memo2, True, t' : ts')
+         else (memo2, False, t : ts)
+
+    go_cos :: VarEnv (Bool, Var) -> [Coercion] -> (VarEnv (Bool, Var), Bool, [Coercion])
+    go_cos !memo [] = (memo, False, [])
+    go_cos !memo (c : cs) =
+      let (!memo1, !ch1, !c')  = go_co memo c
+          (!memo2, !ch2, !cs') = go_cos memo1 cs
+      in if ch1 || ch2
+         then (memo2, True, c' : cs')
+         else (memo2, False, c : cs)
+
+    go :: VarEnv (Bool, Var) -> Type -> (VarEnv (Bool, Var), Bool, Type)
+    go !memo orig@(TermVarTy v)
+      | v == target = (memo, True, replacement)
+      | otherwise =
+          let (!memo1, !ch, !v') = go_id memo v
+          in (memo1, ch, if ch then TermVarTy v' else orig)
+    go !memo orig@(TermAppTy v arg)
+      | v == target =
+          let (!memo1, _, !arg') = go memo arg
+          in (memo1, True, mkAppTy replacement arg')
+      | otherwise =
+          let (!memo1, !ch1, !v')   = go_id memo v
+              (!memo2, !ch2, !arg') = go memo1 arg
+          in if ch1 || ch2
+             then (memo2, True, TermAppTy v' arg')
+             else (memo2, False, orig)
+    go !memo orig@(ClassAppTy sel insts dict arg kind) =
+      let (!memo1, !ch1, !insts') = go_tys memo insts
+          (!memo2, !ch2, !dict')  = go memo1 dict
+          (!memo3, !ch3, !arg')   = go memo2 arg
+          (!memo4, !ch4, !kind')  = go memo3 kind
+      in if ch1 || ch2 || ch3 || ch4
+         then (memo4, True, ClassAppTy sel insts' dict' arg' kind')
+         else (memo4, False, orig)
+    go !memo orig@(DepFunTy vis b body)
+      | b == target = (memo, False, orig)
+      | otherwise =
+          let (!memo1, !ch1, !b')    = go_id_bndr memo b
+              (!memo2, !ch2, !body') = go (delVarEnv memo1 b) body
+              !memo3 = restore_memo memo1 memo2 b
+          in if ch1 || ch2
+             then (memo3, True, mkDepFunTyWithVis vis b' body')
+             else (memo3, False, orig)
+    go !memo orig@(DepDictTy d body)
+      | d == target = (memo, False, orig)
+      | otherwise =
+          let (!memo1, !ch1, !d')    = go_id_bndr memo d
+              (!memo2, !ch2, !body') = go (delVarEnv memo1 d) body
+              !memo3 = restore_memo memo1 memo2 d
+          in if ch1 || ch2
+             then (memo3, True, DepDictTy d' body')
+             else (memo3, False, orig)
+    go !memo orig@(ExistsTy flag v body) =
+      let (!memo1, !ch1, !v')    = go_tcv_bndr memo v
+          (!memo2, !ch2, !body') = go (delVarEnv memo1 v) body
+          !memo3 = restore_memo memo1 memo2 v
+      in if ch1 || ch2
+         then (memo3, True, ExistsTy flag v' body')
+         else (memo3, False, orig)
+    go !memo orig@(ForAllTy ma (Bndr v flag) body) =
+      let (!memo1, !ch1, !ma')   = go memo ma
+          (!memo2, !ch2, !v')    = go_tcv_bndr memo1 v
+          (!memo3, !ch3, !body') = go (delVarEnv memo2 v) body
+          !memo4 = restore_memo memo2 memo3 v
+      in if ch1 || ch2 || ch3
+         then (memo4, True, ForAllTy ma' (Bndr v' flag) body')
+         else (memo4, False, orig)
+    go !memo orig@(FunTy af ma mult arg res) =
+      let (!memo1, !ch1, !ma')   = go memo ma
+          (!memo2, !ch2, !mult') = go memo1 mult
+          (!memo3, !ch3, !arg')  = go memo2 arg
+          (!memo4, !ch4, !res')  = go memo3 res
+      in if ch1 || ch2 || ch3 || ch4
+         then (memo4, True, FunTy af ma' mult' arg' res')
+         else (memo4, False, orig)
+    go !memo orig@(AppTy f a) =
+      let (!memo1, !ch1, !f') = go memo f
+          (!memo2, !ch2, !a') = go memo1 a
+      in if ch1 || ch2
+         then (memo2, True, mkAppTy f' a')
+         else (memo2, False, orig)
+    go !memo orig@(TyConApp tc tys) =
+      let (!memo1, !ch, !tys') = go_tys memo tys
+      in if ch
+         then (memo1, True, mkTyConApp tc tys')
+         else (memo1, False, orig)
+    go !memo orig@(CastTy ty co) =
+      let (!memo1, !ch1, !ty') = go memo ty
+          (!memo2, !ch2, !co') = go_co memo1 co
+      in if ch1 || ch2
+         then (memo2, True, mkCastTy ty' co')
+         else (memo2, False, orig)
+    go !memo orig@(CoercionTy co) =
+      let (!memo1, !ch, !co') = go_co memo co
+      in if ch
+         then (memo1, True, CoercionTy co')
+         else (memo1, False, orig)
+    go !memo orig@(TyVarTy tv) =
+      let (!memo1, !ch, !tv') = go_tcv memo tv
+      in (memo1, ch, if ch then TyVarTy tv' else orig)
+    go !memo orig@LitTy{} = (memo, False, orig)
+
+    go_mco :: VarEnv (Bool, Var) -> MCoercion -> (VarEnv (Bool, Var), Bool, MCoercion)
+    go_mco !memo MRefl = (memo, False, MRefl)
+    go_mco !memo orig@(MCo c) =
+      let (!memo1, !ch, !c') = go_co memo c
+      in (memo1, ch, if ch then MCo c' else orig)
+
+    go_co :: VarEnv (Bool, Var) -> Coercion -> (VarEnv (Bool, Var), Bool, Coercion)
+    go_co !memo orig@(Refl ty) =
+      let (!memo1, !ch, !ty') = go memo ty
+      in (memo1, ch, if ch then Refl ty' else orig)
+    go_co !memo orig@(GRefl r ty mco) =
+      let (!memo1, !ch1, !ty')  = go memo ty
+          (!memo2, !ch2, !mco') = go_mco memo1 mco
+      in if ch1 || ch2
+         then (memo2, True, GRefl r ty' mco')
+         else (memo2, False, orig)
+    go_co !memo orig@(TyConAppCo r tc cos) =
+      let (!memo1, !ch, !cos') = go_cos memo cos
+      in if ch
+         then (memo1, True, TyConAppCo r tc cos')
+         else (memo1, False, orig)
+    go_co !memo orig@(AppCo c1 c2) =
+      let (!memo1, !ch1, !c1') = go_co memo c1
+          (!memo2, !ch2, !c2') = go_co memo1 c2
+      in if ch1 || ch2
+         then (memo2, True, AppCo c1' c2')
+         else (memo2, False, orig)
+    go_co !memo orig@(TermAppCo v c) =
+      let (!memo1, !ch1, !v') = go_id memo v
+          (!memo2, !ch2, !c') = go_co memo1 c
+      in if ch1 || ch2
+         then (memo2, True, TermAppCo v' c')
+         else (memo2, False, orig)
+    go_co !memo orig@(ForAllCo { fco_tcv = v, fco_visL = vl, fco_visR = vr, fco_ma = ma, fco_kind = kc, fco_body = bc }) =
+      let (!memo1, !ch1, !v')  = go_tcv_bndr memo v
+          (!memo2, !ch2, !ma') = go_co memo1 ma
+          (!memo3, !ch3, !kc') = go_mco memo2 kc
+          (!memo4, !ch4, !bc') = go_co (delVarEnv memo3 v) bc
+          !memo5 = restore_memo memo3 memo4 v
+      in if ch1 || ch2 || ch3 || ch4
+         then (memo5, True, ForAllCo { fco_tcv = v'
+                                     , fco_visL = vl, fco_visR = vr
+                                     , fco_ma = ma', fco_kind = kc', fco_body = bc' })
+         else (memo5, False, orig)
+    go_co !memo orig@(DepFunCo vl vr b kc bc)
+      | b == target =
+          let (!memo1, !ch1, !kc') = go_mco memo kc
+          in if ch1
+             then (memo1, True, DepFunCo vl vr b kc' bc)
+             else (memo1, False, orig)
+      | otherwise =
+          let (!memo1, !ch1, !b')  = go_id_bndr memo b
+              (!memo2, !ch2, !kc') = go_mco memo1 kc
+              (!memo3, !ch3, !bc') = go_co (delVarEnv memo2 b) bc
+              !memo4 = restore_memo memo2 memo3 b
+          in if ch1 || ch2 || ch3
+             then (memo4, True, DepFunCo vl vr b' kc' bc')
+             else (memo4, False, orig)
+    go_co !memo orig@(FunCo r af1 af2 mc wc c1 c2) =
+      let (!memo1, !ch1, !mc') = go_co memo mc
+          (!memo2, !ch2, !wc') = go_co memo1 wc
+          (!memo3, !ch3, !c1') = go_co memo2 c1
+          (!memo4, !ch4, !c2') = go_co memo3 c2
+      in if ch1 || ch2 || ch3 || ch4
+         then (memo4, True, FunCo r af1 af2 mc' wc' c1' c2')
+         else (memo4, False, orig)
+    go_co !memo orig@(CoVarCo cv) =
+      let (!memo1, !ch, !cv') = go_tcv memo cv
+      in (memo1, ch, if ch then CoVarCo cv' else orig)
+    go_co !memo orig@(AxiomCo ax cos) =
+      let (!memo1, !ch, !cos') = go_cos memo cos
+      in if ch
+         then (memo1, True, AxiomCo ax cos')
+         else (memo1, False, orig)
+    go_co !memo orig@(UnivCo { uco_prov = p, uco_role = r, uco_lty = t1, uco_rty = t2, uco_deps = ds }) =
+      let (!memo1, !ch1, !t1') = go memo t1
+          (!memo2, !ch2, !t2') = go memo1 t2
+      in if ch1 || ch2
+         then (memo2, True, UnivCo { uco_prov = p, uco_role = r, uco_lty = t1', uco_rty = t2', uco_deps = ds })
+         else (memo2, False, orig)
+    go_co !memo orig@(SymCo c) =
+      let (!memo1, !ch, !c') = go_co memo c
+      in (memo1, ch, if ch then SymCo c' else orig)
+    go_co !memo orig@(TransCo c1 c2) =
+      let (!memo1, !ch1, !c1') = go_co memo c1
+          (!memo2, !ch2, !c2') = go_co memo1 c2
+      in if ch1 || ch2
+         then (memo2, True, TransCo c1' c2')
+         else (memo2, False, orig)
+    go_co !memo orig@(SelCo s c) =
+      let (!memo1, !ch, !c') = go_co memo c
+      in (memo1, ch, if ch then SelCo s c' else orig)
+    go_co !memo orig@(LRCo lr c) =
+      let (!memo1, !ch, !c') = go_co memo c
+      in (memo1, ch, if ch then LRCo lr c' else orig)
+    go_co !memo orig@(InstCo c1 c2) =
+      let (!memo1, !ch1, !c1') = go_co memo c1
+          (!memo2, !ch2, !c2') = go_co memo1 c2
+      in if ch1 || ch2
+         then (memo2, True, InstCo c1' c2')
+         else (memo2, False, orig)
+    go_co !memo orig@(KindCo c) =
+      let (!memo1, !ch, !c') = go_co memo c
+      in (memo1, ch, if ch then KindCo c' else orig)
+    go_co !memo orig@(SubCo c) =
+      let (!memo1, !ch, !c') = go_co memo c
+      in (memo1, ch, if ch then SubCo c' else orig)
+    go_co !memo orig@HoleCo{} = (memo, False, orig)
+
+-- | Check nominal index-conversion endpoints without checking the evidence.
+-- Eligible native function heads convert only to other eligible native
+-- function heads. See Note [Opaque runtime index values].
+isNativeIndexDomainConversion :: Type -> Type -> Bool
+isNativeIndexDomainConversion source target
+  = isNativeOpaqueValueType source && isNativeOpaqueValueType target
+    && (fixed_function source == fixed_function target)
+  where
+    fixed_function = isJust . nativeIndexFunctionTypeTys_maybe
+
+{- Note [Opaque runtime index values]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An opaque index records the identity of an actual local Many value Id. Its
+type must have kind Type, not Constraint or an unlifted kind. Keep its complete
+type, Name and Unique. The type can contain outer erased variables and earlier
+runtime indices. The caller must check that scope and the binding's actual
+metadata. Do not inspect the value's RHS or its constructors.
+
+Opaque identity does not require a structural domain. A parameter field of
+List a stays opaque when a becomes Int, IO Int or Vec Int n. The list tail
+still has the structural domain List a. Derive that distinction from the
+original constructor telescope. See Note [Algebraic runtime index domains].
+
+Opaque identity does not grant native call permission. Check the arrow and
+result in nativeIndexFunctionTypeTys_maybe. A nominal value conversion can
+change an opaque domain. If either endpoint has an eligible native function
+type, require both endpoints to have eligible native function types. Other
+function values can remain opaque fields. The conversion predicate checks
+endpoints only; its caller must retain nominal evidence and direction.
+
+Core retained value binders and occurrences use the opaque Id judgment.
+Source foreach roots use isNativeRetainedBinder instead. See
+Note [Opaque algebraic retained binders] and Note [Abstract witness domains].
+Both checks leave scope and nominal domain equality to their callers.
+-}
+
+-- | Test whether a local unrestricted identifier has a supported index domain.
+isNativeIndexId :: Id -> Bool
+isNativeIndexId v
+  = isNativeOpaqueValueId v && isNativeIndexType (varType v)
+
+-- | Test whether an Id can bind a source value index or a fixed call head.
+-- See Note [Opaque algebraic retained binders].
+isNativeRetainedBinder :: Id -> Bool
+isNativeRetainedBinder v
+  = (isNativeOpaqueValueId v && isNativeAlgebraicOrAbstractDomain (varType v))
+    || isNativeIndexFunctionId v
+
+-- | Test a source retained-root domain without constructing a temporary Id.
+-- See Note [Opaque algebraic retained binders].
+isNativeRetainedBinderType :: Type -> Bool
+isNativeRetainedBinderType ty
+  = (isNativeOpaqueValueType ty && isNativeAlgebraicOrAbstractDomain ty)
+    || isJust (nativeIndexFunctionTypeTys_maybe ty)
+
+-- | Check the Id stored in a retained constructor field telescope.
+-- See Note [Opaque algebraic retained binders].
+isNativeRetainedField :: Id -> Bool
+isNativeRetainedField v
+  = isNativeOpaqueValueId v && isManyTy (idMult v)
+    && (isNativeIndexType ty || isNativeIndexedFieldDomain ty || isTyVarTy ty
+        || isNativeRetainedFieldFunctionType ty || isNativeOpaqueFieldType ty
+        || isNativeNewtypeDomain ty)
+  where
+    ty = varType v
+
+-- | Check the domain of a retained constructor field before making its Id.
+-- See Note [Opaque algebraic retained binders].
+isNativeRetainedFieldType :: Type -> Bool
+isNativeRetainedFieldType ty
+  = isNativeIndexType ty || isNativeIndexedFieldDomain ty
+    || isNativeRetainedFieldFunctionType ty
+    || (isTyVarTy ty && isNativeOpaqueValueType ty)
+    || isNativeOpaqueFieldType ty
+    || isNativeNewtypeDomain ty
+
+-- | Test for a closed lifted ordinary data type, such as 'Int', at a
+-- retained field. See Note [Opaque algebraic retained binders].
+isNativeOpaqueFieldType :: Type -> Bool
+isNativeOpaqueFieldType ty
+  | TyConApp tc _ <- coreFullView ty
+  , isVanillaAlgTyCon tc, isBoxedDataTyCon tc
+  , isNativeOpaqueValueType ty, noFreeVarsOfType ty
+  = all vanilla_con (tyConDataCons tc)
+  | otherwise = False
+  where
+    vanilla_con dc
+      | (_, exs, specs, theta, _, _) <- dataConFullSig dc
+      = null exs && null specs && null theta
+
+-- | Test whether a lifted algebraic type is a lazy indexed GADT domain
+-- eligible as a retained constructor field or result.
+-- Callers with full 'DataCon' access also enforce 'isNativeIndexedGadtCon'.
+isNativeIndexedFieldDomain :: Type -> Bool
+isNativeIndexedFieldDomain ty
+  | TyConApp tc args <- coreFullView ty
+  , isVanillaAlgTyCon tc, isBoxedDataTyCon tc
+  , not (isTypeDataTyCon tc), null (tyConStupidTheta tc)
+  , tyConArity tc == length args
+  , tcIsLiftedTypeKind (typeKind ty)
+  = all indexed_con (tyConDataCons tc)
+  | otherwise = False
+  where
+    indexed_con dc
+      | null (dataConRepArgBinders dc)
+      , (_, exs, specs, [], fields, _) <- dataConFullSig dc
+      , all isTyVar exs, null (dataConStupidTheta dc)
+      , let rep_tys = dataConRepArgTys dc
+      , rep_tys `lengthIs` (length specs + length fields)
+      , all (\(Scaled mult field_ty) ->
+               (isOneTy mult || isManyTy mult)
+               && isNativeOpaqueValueType field_ty) fields
+      , all (isNativeOpaqueValueType . scaledThing) (drop (length specs) rep_tys)
+      = True
+      | otherwise = False
+
+-- | Check a retained function field over closed or abstract endpoints.
+-- See Note [Abstract witness domains].
+isNativeRetainedFieldFunctionType :: Type -> Bool
+isNativeRetainedFieldFunctionType ty
+  | Just (arg, res) <- nativeIndexFunctionTypeTys_maybe ty
+  , isTyVarTy arg, isTyVarTy res
+  = True
+  | otherwise = isNativeStructuralFunctionType ty
+
+-- | Test whether a type unwraps through newtype wrappers to a @type data@
+-- constructor.
+isTypeDataNewtype :: [Unique] -> Type -> Bool
+isTypeDataNewtype seen t = case coreFullView t of
+  TyConApp tc _
+    | isTypeDataTyCon tc -> True
+    | getUnique tc `elem` seen -> False
+    | Just (_, rhs, _) <- unwrapNewTyConEtad_maybe tc ->
+        isTypeDataNewtype (getUnique tc : seen) rhs
+  _ -> False
+
+-- | Test an opaque value domain after expanding synonyms.
+-- The caller checks the full domain's lifted kind.
+isNativeAlgebraicOrAbstractDomain :: Type -> Bool
+isNativeAlgebraicOrAbstractDomain ty
+  = tcIsLiftedTypeKind (typeKind ty)
+    && not (isTypeDataNewtype [] ty)
+    && valid_arrow_endpoints ty
+  where
+    valid_arrow_endpoints t = case coreFullView t of
+      FunTy { ft_af = FTF_T_T, ft_arg = arg, ft_res = res } ->
+        isNativeOpaqueValueType arg && isNativeOpaqueValueType res
+      _ -> True
+
+{- Note [Opaque algebraic retained binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained binder at a lifted type parameter can already instantiate that
+parameter to Vec a n. Allow the same opaque binder when the signature names
+that domain directly:
+
+  vectorIdentity :: foreach (xs :: Vec a n) -> xs :~: xs
+
+The result mentions the local Id. Binding that Id uses the domain's type
+and requires no traversal of its constructors or their equalities. Use
+the saturated, lifted boxed data head. A synonym can expand to such a head.
+The same rule applies to a saturated data family application of kind Type.
+The binder uses the public type without selecting its representation.
+A data family can have additional arguments after its declared arity.
+
+The binder does not reify constructors as indices. Constructor
+reification and structural matching still require isNativeIndexType.
+Function calls still use the fixed head check in
+Note [Function-valued retained binders].
+
+A named constructor field remains subject to the structural domain policy.
+Its checked telescope can also supply the fields of a promoted retained
+constructor. Keep the existing abstract witness and fixed function cases.
+That policy rejects a structural cycle through an unsupported retained
+telescope. The value-binder check only uses the outer lifted data head.
+Use the field predicate in source and interface constructor checking and
+when building DataCon metadata.
+
+A closed lifted data type with only ordinary constructors, such as Int,
+is also a valid field domain. The field is then an opaque value, as for a
+function binder. GHC Proposal #378 (§4.9) declares
+MkT :: forall (a :: Int) -> foreach (b :: Int) -> X a b -> T. An index at
+such a field is a local runtime Id, equal only to itself (§4.6). A data family instance and a GADT are not such domains. A lifted newtype
+uses isNativeNewtypeDomain. An indexed GADT field keeps the structural
+policy above.
+
+Agda's checkPiTelescope checks the domain and extends the context for the
+result (Norell, 2007; GHC Proposal #378, §4.6). The GHC binder preserves the
+runtime argument and its laziness. Two distinct binders at the same domain
+still name distinct values.
+-}
+
+{- Note [Abstract witness domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In the constructor
+
+  Pair :: foreach (x :: a) -> p x -> DPair a p
+
+the type parameter a has kind Type. The second field refers to the
+identity of x. It needs neither the constructors of a nor an equation
+for x. Check the witness as an unrestricted local Id at this domain.
+Keep the existing checks for constructor refinement and for call heads.
+
+When matching Pair at a concrete type, the declaration has already
+established which field binds x. For example, matching a DPair Int p
+binds a local Int witness. Check the instantiated field as an opaque Id.
+Requiring Int to be a structural index domain here would prevent an
+ordinary client from opening that package.
+
+Iso a b can store an ordinary function from a to b as a retained field.
+Both endpoints are lifted erased type parameters. The existing native
+call judgement checks the arrow and records the identity of the field.
+A later proof can use the field as a call head. Neither constructor
+validation nor interface loading needs to inspect the endpoint schemas.
+The structural index judgement still uses closed function endpoints.
+-}
+
+{- Note [Function fields in native index domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An algebraic index can contain an eligible opaque function field.
+For example, Maybe (Bool -> Bool) has a Nothing alternative and a Just field
+with a closed ordinary U/Many arrow. Keep all other algebraic-domain checks.
+The function remains a runtime Id. Its TermVarTy records identity without
+evaluating the function or comparing its behavior.
+
+A structural function field requires independently closed function-free
+argument and result domains. A call to a lexical function can have an
+opaque lifted result. See Note [Function-valued retained binders].
+nativeIndexType False checks every instantiated field structurally. It
+requires closed monotype parameters and disables opaque parameter fields.
+Do not use the broader predicate for these checks. A datatype such as
+
+  data Loop = Loop (Bool -> Loop)
+
+would then restart eligibility checking through its function result.
+The function-free endpoint check rejects Loop without this recursive restart.
+This restriction is separate from regular algebraic recursion.
+
+Use isNativeOpaqueValueId for TermVarTy occurrences. isNativeIndexId still
+checks algebraic-root identifiers. The source retained-binder predicate also
+checks local U/Many function heads and their complete fixed types. See
+Note [Native function-value application] in GHC.Core.TyCo.Make for application
+and forward evidence.
+-}
+
+{- Note [Function-valued retained binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A source foreach root can bind an opaque algebraic or abstract value,
+or an eligible opaque call head. Core retained value binders use the
+opaque Id judgment. See Note [Opaque runtime index values].
+The function head has an ordinary visible Many arrow A -> B. Both endpoints
+have kind Type and can mention outer binders. For example, given f :: a -> b,
+the opaque index f x has kind b. Substituting IO Int for b changes the kind
+of the index. It does not run an IO action or inspect the result. A structural
+function field checks both endpoints separately. The head Id is local,
+unrestricted, and not a join point.
+
+A bound function can occur in TermAppTy, TermAppCo, or TermVarTy. Its
+argument is an eligible local Id, possibly cast with nominal evidence
+between two eligible arrow types. For example, a closed family equation
+can cast Bool -> Bool -> Ordering to Input 'True -> Bool -> Ordering.
+Preserve the actual Id and its complete type.
+Keep the cast on a whole function occurrence. For a call, mkAppTy uses
+decomposePiCos to cast the operand from the target arrow's input to the
+actual arrow's input. The residual cast acts on the call result.
+TermAppCo uses AppCo over the cast head and keeps the argument proof nominal.
+Scoped selector receivers still require a bare variable.
+
+DepFunCo converts an eligible call-head domain only to another eligible
+call-head domain, using nominal evidence. See Note [Retained dependent
+function coercions] in GHC.Core.TyCo.Rep.
+
+The binder scopes over calls in the result and its proofs. Existing runtime
+binder renaming masks outer substitutions and avoids capture in both places.
+The function argument remains a lazy runtime argument. A type occurrence does
+not force it or add a runtime use. No function equality or inverse call rule
+follows from this binder policy.
+
+See Norell (2007) and GHC Proposal #378 (§4.7) on neutral function-head calls
+under dependent binders.
+-}
+
+{- Note [Algebraic runtime index domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A structural runtime index has a lifted algebraic data type. Inspect ordinary
+TyCons and DataCons; Nat has no wired identity. Its ordinary universal arguments
+must have kind Type. They can contain outer erased variables and earlier
+runtime indices. The caller checks their full types and scope.
+
+Check the original constructor telescope before instantiating its universals.
+A field that expands to one of those universal variables is an opaque parameter
+field. Require only a lifted value type after instantiation. Thus the cons head
+stays opaque at Int or Vec Int n. Do not inspect Int's unlifted field or Vec's
+constructors. The cons tail List a is a structural field. A nested Maybe a
+uses Maybe's own constructor telescope. Keep structural traversal for fixed
+concrete fields. A datatype with a fixed Int field need not be a structural
+root for its values to occur opaquely in a list. No stored flag is needed.
+
+Other fields retain the existing structural or eligible function-leaf policy.
+Check the instantiated original and representation fields for exact agreement.
+The strict function endpoint mode disables parameter opacity and still requires
+closed monotypes. See Note [Function fields in native index domains].
+
+Track full datatype applications along the active path. A return to the same
+TyCon must have nominally equal arguments. Use ordinary eqType, which requires
+a SOURCE import because type comparison uses this module. Separate siblings can
+use different instances. This uniform-recursion rule admits List Bool and
+mutually recursive uniform domains. It rejects growing arguments and parameter
+permutations. It does not assume finite or total runtime values.
+
+Reject existential variables, constructor constraints, datatype
+contexts, newtypes, type data, and wrappers. Inspect retained field metadata
+before the full signature. A recursive interface field can otherwise force the
+same domain thunk which is already being checked.
+
+A structural root may have one constructor with a checked promoted witness
+telescope. Require a closed ordinary structural type for its witness, as in
+Note [Promoting one retained witness] in GHC.Core.DataCon. This check excludes
+retained fields when inspecting the witness domain itself. The dependent
+payload is opaque to structural inspection, since the promoted telescope
+checks its exact kind. Do not admit retained constructors in nested
+structural fields or in strict function endpoints.
+
+Original and representation fields must have the same complete domain. Thus a
+promoted constructor's arguments match
+its worker's runtime fields. In particular, do not promote an unpacked payload as
+if it were the original boxed field. Constructor field multiplicities may be One
+or Many; the retained identifier itself must be unrestricted.
+
+Agda's constructor indices and refined field context are the precedent
+(Cockx and Abel, ICFP 2018; Weirich et al., ICFP 2017). The schema and worker
+restrictions bound this implementation; they are not Agda language restrictions.
+Haskell fields can be partial or cyclic. Do not use termination or finite-tree
+apartness to compare opaque runtime indices.
+-}
+
+-- | Test whether an identifier can occur as a retained Boolean index.
+isBoolIndexId :: Id -> Bool
+isBoolIndexId v
+  | isLocalId v, not (isCoVar v)
+  , TyConApp tc [] <- coreFullView (varType v)
+  , tc `hasKey` boolTyConKey
+  , ManyTy <- coreFullView (idMult v)
+  = True
+  | otherwise = False
+
 typeKind :: HasDebugCallStack => Type -> Kind
 -- No need to expand synonyms
 typeKind (TyConApp tc tys)      = piResultTys (tyConKind tc) tys
 typeKind (LitTy l)              = typeLiteralKind l
 typeKind (FunTy { ft_af = af }) = liftedTypeOrConstraintKind (funTyFlagResultTypeOrConstraint af)
 typeKind (TyVarTy tyvar)        = tyVarKind tyvar
+typeKind (TermAppTy f arg)      = case nativeTermAppKind_maybe f arg of
+  Just (_, res) -> res
+  Nothing -> pprPanic "typeKind: invalid native function" (ppr f <+> ppr arg)
+typeKind (TermVarTy v)          = varType v
+typeKind (ExistsTy {})           = liftedTypeKind
+typeKind (DepFunTy {})          = liftedTypeKind
+typeKind (DepDictTy {})         = liftedTypeKind
+typeKind (ClassAppTy _ _ _ _ kind) = kind
 typeKind (CastTy _ty co)        = coercionRKind co
 typeKind (CoercionTy co)        = coercionType co
 
@@ -2292,7 +4059,8 @@ typeKind ty@(ForAllTy {})
       Just k' | all isTyVar tcvs -> k'                     -- Rule (FORALL1)
               | otherwise        -> lifted_kind_from_body  -- Rule (FORALL2)
   where
-    (tcvs, body) = splitForAllTyCoVars ty  -- Important: splits both TyVar and CoVar binders
+    (annotated_tcvs, body) = splitForAllTyCoVars ty
+    tcvs = map snd annotated_tcvs  -- Important: splits both TyVar and CoVar binders
     body_kind    = typeKind body
 
     lifted_kind_from_body  -- Implements (FORALL2)
@@ -2398,13 +4166,26 @@ returnsConstraintKind :: Kind -> Bool
 --         forall k. k -> Constraint
 returnsConstraintKind kind
   | Just kind' <- coreView kind = returnsConstraintKind kind'
-returnsConstraintKind (ForAllTy _ ty)         = returnsConstraintKind ty
+returnsConstraintKind (ForAllTy _ _ ty)         = returnsConstraintKind ty
 returnsConstraintKind (FunTy { ft_res = ty }) = returnsConstraintKind ty
 returnsConstraintKind kind                    = isConstraintLikeKind kind
 
 --------------------------
 typeLiteralKind :: TyLit -> Kind
 typeLiteralKind (NumTyLit {}) = naturalTy
+typeLiteralKind (IntPrimTyLit {}) = intPrimTy
+typeLiteralKind (WordPrimTyLit {}) = wordPrimTy
+typeLiteralKind (Int8PrimTyLit {}) = int8PrimTy
+typeLiteralKind (Int16PrimTyLit {}) = int16PrimTy
+typeLiteralKind (Int32PrimTyLit {}) = int32PrimTy
+typeLiteralKind (Int64PrimTyLit {}) = int64PrimTy
+typeLiteralKind (Word8PrimTyLit {}) = word8PrimTy
+typeLiteralKind (Word16PrimTyLit {}) = word16PrimTy
+typeLiteralKind (Word32PrimTyLit {}) = word32PrimTy
+typeLiteralKind (Word64PrimTyLit {}) = word64PrimTy
+typeLiteralKind (BigNatPrimTyLit {}) = byteArrayPrimTy
+typeLiteralKind (FloatPrimTyLit {}) = floatPrimTy
+typeLiteralKind (DoublePrimTyLit {}) = doublePrimTy
 typeLiteralKind (StrTyLit {}) = typeSymbolKind
 typeLiteralKind (CharTyLit {}) = charTy
 
@@ -2422,7 +4203,7 @@ typeHasFixedRuntimeRep = go
       | tcHasFixedRuntimeRep tc = True
     go (FunTy {})               = True
     go (LitTy {})               = True
-    go (ForAllTy _ ty)          = go ty
+    go (ForAllTy _ _ ty)          = go ty
     go ty                       = isFixedRuntimeRepKind (typeKind ty)
 
 -- | Checks that a kind of the form 'Type', 'Constraint'
@@ -2454,10 +4235,16 @@ isConcreteTypeWith :: TyVarSet -> Type -> Bool
 isConcreteTypeWith conc_tvs = go
   where
     go (TyVarTy tv)        = isConcreteTyVar tv || tv `elemVarSet` conc_tvs
+    go (ClassAppTy {})     = False
+    go (DepDictTy {})      = False
+    go (TermAppTy {})      = False
+    go (TermVarTy _)       = False
+    go (DepFunTy {})       = False
+    go (ExistsTy {})       = False
     go (AppTy ty1 ty2)     = go ty1 && go ty2
     go (TyConApp tc tys)   = go_tc tc tys
     go ForAllTy{}          = False
-    go (FunTy _ w t1 t2)   =  go w
+    go (FunTy _ ma w t1 t2) = go ma && go w
                            && go (typeKind t1) && go t1
                            && go (typeKind t2) && go t2
     go LitTy{}             = True
@@ -2532,9 +4319,9 @@ tyConAppNeedsKindSig spec_inj_pos tc n_args
                           injectiveVarsOfType False (varType tv)
         _              -> emptyVarSet
 
-    source_of_injectivity Required  = True
-    source_of_injectivity Specified = spec_inj_pos
-    source_of_injectivity Inferred  = False
+    source_of_injectivity (RequiredForAll _) = True
+    source_of_injectivity (InvisibleForAll _ SpecifiedSpec) = spec_inj_pos
+    source_of_injectivity (InvisibleForAll _ InferredSpec) = False
 
 {-
 Note [When does a tycon application need an explicit kind signature?]
@@ -2816,7 +4603,7 @@ isLinearType :: Type -> Bool
 -- this function to check whether it is safe to eta reduce an Id in CorePrep. It
 -- is always safe to return 'True', because 'True' deactivates the optimisation.
 isLinearType ty = case ty of
-                      FunTy _ ManyTy _ res -> isLinearType res
-                      FunTy _ _ _ _        -> True
-                      ForAllTy _ res       -> isLinearType res
+                      FunTy _ _ ManyTy _ res -> isLinearType res
+                      FunTy _ _ _ _ _      -> True
+                      ForAllTy _ _ res       -> isLinearType res
                       _ -> False

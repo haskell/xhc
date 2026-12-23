@@ -1,0 +1,11 @@
+NativeTypeLetPatterns.hs:7:23: error: [GHC-12838]
+    • The data constructor ‘Some’ cannot be used in a type let pattern.
+      A type let pattern requires the sole constructor of a regular data type.
+    • In the type ‘let (Some _ _) = 'Some 2 3 in Bool’
+      In the type synonym declaration for ‘Refutable’
+
+NativeTypeLetPatterns.hs:8:28: error: [GHC-27346]
+    • The data constructor ‘P.Grid’ should have 2 arguments, but has been given 1
+    • In the type ‘let (P.Grid _) = 'P.Grid 2 3 in Bool’
+      In the type synonym declaration for ‘WrongProdArity’
+

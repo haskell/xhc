@@ -1,0 +1,17 @@
+SizedAgda2820Fail.hs:9:9: error: [GHC-25897]
+    • Couldn't match type ‘i’ with ‘j’
+      Expected: i :~: j
+        Actual: i :~: i
+      ‘i’ is a rigid type variable bound by
+        the type signature for:
+          badEq :: forall (i :: Size) (j :: Size). i :~: j
+        at SizedAgda2820Fail.hs:8:1-48
+      ‘j’ is a rigid type variable bound by
+        the type signature for:
+          badEq :: forall (i :: Size) (j :: Size). i :~: j
+        at SizedAgda2820Fail.hs:8:1-48
+    • In the expression: Refl
+      In an equation for ‘badEq’: badEq = Refl
+    • Relevant bindings include
+        badEq :: i :~: j (bound at SizedAgda2820Fail.hs:9:1)
+

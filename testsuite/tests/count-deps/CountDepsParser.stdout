@@ -1,5 +1,6 @@
 Found GHC.Parser module dependencies
 GHC.Builtin
+GHC.Builtin.CoercionRules
 GHC.Builtin.KnownKeys
 GHC.Builtin.KnownOccs
 GHC.Builtin.Modules
@@ -8,6 +9,7 @@ GHC.Builtin.PrimOps.Ids
 GHC.Builtin.Uniques
 GHC.Builtin.WiredIn.Ids
 GHC.Builtin.WiredIn.Prim
+GHC.Builtin.WiredIn.Size
 GHC.Builtin.WiredIn.TypeLits
 GHC.Builtin.WiredIn.Types
 GHC.Builtin.WiredIn.Types.Box
@@ -24,6 +26,7 @@ GHC.Core.Coercion.Axiom
 GHC.Core.Coercion.Opt
 GHC.Core.ConLike
 GHC.Core.DataCon
+GHC.Core.Dependent
 GHC.Core.FVs
 GHC.Core.FamInstEnv
 GHC.Core.InstEnv
@@ -39,6 +42,7 @@ GHC.Core.Opt.ConstantFold
 GHC.Core.Opt.OccurAnal
 GHC.Core.Opt.Range
 GHC.Core.PatSyn
+GHC.Core.Positivity
 GHC.Core.Ppr
 GHC.Core.Predicate
 GHC.Core.Reduction
@@ -46,8 +50,10 @@ GHC.Core.RoughMap
 GHC.Core.Rules.Config
 GHC.Core.Seq
 GHC.Core.SimpleOpt
+GHC.Core.Size
 GHC.Core.Stats
 GHC.Core.Subst
+GHC.Core.Termination
 GHC.Core.TyCo.Compare
 GHC.Core.TyCo.FVs
 GHC.Core.TyCo.Make
@@ -58,6 +64,7 @@ GHC.Core.TyCo.Tidy
 GHC.Core.TyCon
 GHC.Core.TyCon.Env
 GHC.Core.TyCon.RecWalk
+GHC.Core.TyCon.Set
 GHC.Core.Type
 GHC.Core.Unfold
 GHC.Core.Unfold.Make
@@ -167,6 +174,8 @@ GHC.SysTools.Terminal
 GHC.Tc.Errors.Hole.FitTypes
 GHC.Tc.Errors.Types
 GHC.Tc.Errors.Types.PromotionErr
+GHC.Tc.Gen.SizeChange
+GHC.Tc.Gen.Totality.PrimOps
 GHC.Tc.Solver.InertSet
 GHC.Tc.Solver.Types
 GHC.Tc.Types.BasicTypes
@@ -221,6 +230,7 @@ GHC.Types.SrcLoc
 GHC.Types.Target
 GHC.Types.ThLevelIndex
 GHC.Types.Tickish
+GHC.Types.Totality
 GHC.Types.TyThing
 GHC.Types.Unique
 GHC.Types.Unique.DFM

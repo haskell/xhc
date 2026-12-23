@@ -26,6 +26,7 @@ module GHC.Driver.Hooks
    , createIservProcessHook
    , stgToCmmHook
    , cmmToRawCmmHook
+   , importedSourceTablesHook
    )
 where
 
@@ -98,6 +99,7 @@ emptyHooks = Hooks
   , linkHook               = Nothing
   , runRnSpliceHook        = Nothing
   , getValueSafelyHook     = Nothing
+  , importedSourceTablesHook = Nothing
   , createIservProcessHook = Nothing
   , stgToCmmHook           = Nothing
   , cmmToRawCmmHook        = Nothing
@@ -151,6 +153,9 @@ data Hooks = Hooks
                                  -> [CgStgTopBinding] -> CgStream CmmGroup ModuleLFInfos))
   , cmmToRawCmmHook        :: !(forall a . Maybe (DynFlags -> Maybe Module -> CgStream CmmGroupSRTs a
                                  -> IO (CgStream RawCmmGroup a)))
+  , importedSourceTablesHook :: !(Maybe (HscEnv -> Module -> IO ()))
+  -- ^ Certify the source tables of a module of another unit. See Note
+  -- [Source tables of imported functions] in "GHC.Tc.Gen.ImportedTable".
   }
 
 class HasHooks m where

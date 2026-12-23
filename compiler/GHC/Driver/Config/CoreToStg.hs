@@ -1,5 +1,7 @@
 module GHC.Driver.Config.CoreToStg where
 
+import GHC.Prelude
+
 import GHC.Driver.Config.Stg.Debug
 import GHC.Driver.DynFlags
 
@@ -13,4 +15,5 @@ initCoreToStgOpts dflags = CoreToStgOpts
   , coreToStg_InfoTableMap = gopt Opt_InfoTableMap dflags
   , coreToStg_ExternalDynamicRefs = gopt Opt_ExternalDynamicRefs dflags
   , coreToStg_stgDebugOpts = initStgDebugOpts dflags
+  , coreToStg_eraseTotalProofs = gopt Opt_EraseTotalProofs dflags
   }

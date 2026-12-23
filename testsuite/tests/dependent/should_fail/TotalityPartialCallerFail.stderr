@@ -1,0 +1,2 @@
+TotalityPartialCallerFail.hs:13:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘caller’ could not be verified as total: calls ‘spin’, which is not total (recursion does not decrease: ‘spin’ -> ‘spin’) at 13:12.

@@ -13,6 +13,7 @@
 module GHC.Tc.TyCl.Class
    ( tcClassSigs
    , tcClassDecl2
+   , checkClassMethodHeaderBind
    , findMethodBind
    , instantiateMethod
    , tcClassMinimalDef
@@ -33,6 +34,8 @@ import GHC.Tc.Errors.Types
 import GHC.Tc.Gen.Sig
 import GHC.Tc.Types.Evidence ( idHsWrapper )
 import GHC.Tc.Gen.Bind
+import GHC.Tc.Gen.Pat ( pat_to_type_pat )
+import GHC.Tc.Zonk.TcType ( zonkTcType )
 import GHC.Tc.Utils.Env
 import GHC.Tc.Utils.Unify
 import GHC.Tc.Utils.Instantiate( newFamInst, tcSuperSkolTyVars )
@@ -44,7 +47,8 @@ import GHC.Tc.Utils.TcType
 import GHC.Tc.Utils.Monad
 import GHC.Tc.TyCl.Build( TcMethInfo )
 
-import GHC.Core.Type     ( extendTvSubstWithClone, piResultTys )
+import GHC.Core.Type     ( extendTvSubstWithClone, getTyVar_maybe, substTyWith, tyCoVarsOfType, typeKind )
+import GHC.Core.Unify    ( BindFlag(..), tcMatchTyX_BM )
 import GHC.Core.Predicate
 import GHC.Core.Multiplicity
 import GHC.Core.Class
@@ -57,13 +61,16 @@ import GHC.Driver.DynFlags
 import GHC.Types.Id
 import GHC.Types.Name
 import GHC.Types.Name.Env
+import GHC.Types.Name.Reader ( WithUserRdr(..) )
 import GHC.Types.Name.Set
 import GHC.Types.Var
-import GHC.Types.Var.Env ( lookupVarEnv )
+import GHC.Types.Var.Env ( lookupVarEnv, mkInScopeSet )
+import GHC.Types.Var.Set ( emptyVarSet, elemVarSet, extendVarSet, unionVarSet )
 import GHC.Types.SourceFile (HscSource(..))
 import GHC.Types.SrcLoc
 import GHC.Types.Basic
 
+import GHC.Utils.Misc ( equalLength )
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 
@@ -115,20 +122,21 @@ Death to "ExpandingDicts".
 ************************************************************************
 -}
 
-tcClassSigs :: Name                -- Name of the class
+tcClassSigs :: Name                  -- Name of the class
+            -> [TcTyConBinder]       -- Class type variable binders
             -> [LSig GhcRn]
             -> LHsBinds GhcRn
-            -> TcM [TcMethInfo]    -- Exactly one for each method
-tcClassSigs clas sigs def_methods
+            -> TcM [TcMethInfo]      -- Exactly one for each method
+tcClassSigs clas cls_bndrs sigs def_methods
   = do { traceTc "tcClassSigs 1" (ppr clas)
 
        ; gen_dm_prs <- concatMapM (addLocM tc_gen_sig) gen_sigs
-       ; let gen_dm_env :: NameEnv (SrcSpan, Type)
+       ; let gen_dm_env :: NameEnv (SrcSpan, Type, Maybe ClassOpHeader)
              gen_dm_env = mkNameEnv gen_dm_prs
 
        ; op_info <- concatMapM (addLocM (tc_sig gen_dm_env)) vanilla_sigs
 
-       ; let op_names = mkNameSet [ n | (n,_,_) <- op_info ]
+       ; let op_names = mkNameSet [ n | (n,_,_,_) <- op_info ]
        ; sequence_ [ failWithTc (TcRnBadMethodErr clas n)
                    | n <- dm_bind_names, not (n `elemNameSet` op_names) ]
                    -- Value binding for non class-method (ie no TypeSig)
@@ -151,33 +159,277 @@ tcClassSigs clas sigs def_methods
        ; traceTc "tcClassSigs 2" (ppr clas)
        ; return op_info }
   where
-    vanilla_sigs :: [Located ([LocatedN Name], LHsSigType GhcRn)] -- AZ temp
-    vanilla_sigs = [L (locA loc) (nm,ty) | L loc (ClassOpSig _ False nm ty) <- sigs]
-    gen_sigs :: [Located ([LocatedN Name], LHsSigType GhcRn)] -- AZ temp
-    gen_sigs     = [L (locA loc) (nm,ty) | L loc (ClassOpSig _ True  nm ty) <- sigs]
+    vanilla_sigs :: [Located ([LocatedN Name], LHsSigType GhcRn, Maybe [HsClassMethodBndr 'Renamed])]
+    vanilla_sigs = [L (locA loc) (nm, ty, mb_hdr) | L loc (ClassOpSig (ClassOpSigAnn _ mb_hdr) False nm ty) <- sigs]
+    gen_sigs :: [Located ([LocatedN Name], LHsSigType GhcRn, Maybe [HsClassMethodBndr 'Renamed])]
+    gen_sigs     = [L (locA loc) (nm, ty, mb_hdr) | L loc (ClassOpSig (ClassOpSigAnn _ mb_hdr) True  nm ty) <- sigs]
     dm_bind_names :: [Name] -- These ones have a value binding in the class decl
     dm_bind_names = [op | L _ (FunBind {fun_id = L _ op}) <- def_methods]
 
-    tc_sig :: NameEnv (SrcSpan, Type) -> ([LocatedN Name], LHsSigType GhcRn)
+    tc_sig :: NameEnv (SrcSpan, Type, Maybe ClassOpHeader)
+           -> ([LocatedN Name], LHsSigType GhcRn, Maybe [HsClassMethodBndr 'Renamed])
            -> TcM [TcMethInfo]
-    tc_sig gen_dm_env (op_names, op_hs_ty)
+    tc_sig gen_dm_env (op_names, op_hs_ty, mb_raw_hdr)
       = do { traceTc "ClsSig 1" (ppr op_names)
            ; op_ty <- tcClassSigType op_names op_hs_ty
                    -- Class tyvars already in scope
 
            ; traceTc "ClsSig 2" (ppr op_names $$ ppr op_ty)
-           ; return [ (op_name, op_ty, f op_name) | L _ op_name <- op_names ] }
-           where
-             f nm | Just lty <- lookupNameEnv gen_dm_env nm = Just (GenericDM lty)
-                  | nm `elem` dm_bind_names                 = Just VanillaDM
-                  | otherwise                               = Nothing
+           ; forM op_names $ \(L _ op_name) -> do
+               { mb_hdr <- tcClassMethodHeader op_name cls_bndrs mb_raw_hdr
+               ; case lookupNameEnv gen_dm_env op_name of
+                   Just (gdm_loc, gdm_ty, mb_gdm_hdr) -> do
+                     { unless (same_hdr mb_gdm_hdr mb_hdr) $
+                         addErrTc (TcRnClassMethodHeaderError (CMHE_DefaultSigMismatch op_name))
+                     ; return (op_name, op_ty, Just (GenericDM (gdm_loc, gdm_ty)), mb_hdr) }
+                   Nothing
+                     | op_name `elem` dm_bind_names -> return (op_name, op_ty, Just VanillaDM, mb_hdr)
+                     | otherwise                    -> return (op_name, op_ty, Nothing, mb_hdr) } }
 
-    tc_gen_sig :: ([LocatedN Name], LHsSigType GhcRn)
-                      -> IOEnv (Env TcGblEnv TcLclEnv) [(Name, (SrcSpan, Type))] -- AZ temp
-    tc_gen_sig (op_names, gen_hs_ty)
+    tc_gen_sig :: ([LocatedN Name], LHsSigType GhcRn, Maybe [HsClassMethodBndr 'Renamed])
+               -> TcM [(Name, (SrcSpan, Type, Maybe ClassOpHeader))]
+    tc_gen_sig (op_names, gen_hs_ty, mb_raw_hdr)
       = do { gen_op_ty <- tcClassSigType op_names gen_hs_ty
-           ; return [ (op_name, (locA loc, gen_op_ty))
-                                                 | L loc op_name <- op_names ] }
+           ; forM op_names $ \(L loc op_name) -> do
+               { mb_hdr <- tcClassMethodHeader op_name cls_bndrs mb_raw_hdr
+               ; return (op_name, (locA loc, gen_op_ty, mb_hdr)) } }
+
+    same_hdr :: Maybe ClassOpHeader -> Maybe ClassOpHeader -> Bool
+    same_hdr Nothing   Nothing   = True
+    same_hdr (Just h1) (Just h2) = equalLength h1 h2 &&
+      and (zipWith (\(i1, f1) (i2, f2) -> i1 == i2 && cmpForAllTyFlagExactly f1 f2 == EQ) h1 h2)
+    same_hdr _         _         = False
+
+-- | Validate a Proposal #267 class method header against the class binders.
+-- Inferred kind variables omitted from the user header are prepended with
+-- 'Inferred' visibility so poly-kinded classes work without writing implicit
+-- kind variables. All explicit class variables must appear once and in valid
+-- kind-dependency order.
+tcClassMethodHeader :: Name -> [TcTyConBinder]
+                    -> Maybe [HsClassMethodBndr 'Renamed]
+                    -> TcM (Maybe ClassOpHeader)
+tcClassMethodHeader _ _ Nothing = return Nothing
+tcClassMethodHeader meth_name cls_bndrs (Just raw_bndrs) = do
+  let cls_tvs     = binderVars cls_bndrs
+      cls_idx_env = mkNameEnv (zip (map tyVarName cls_tvs) [0 :: Int ..])
+  (seen, rev_user) <- foldM (step cls_idx_env) ([], []) raw_bndrs
+  let user_hdr = reverse rev_user
+      inferred_prefix =
+        [ (idx, Inferred)
+        | (idx, b) <- zip [0 :: Int ..] cls_bndrs
+        , not (idx `elem` seen)
+        , cmpForAllTyFlagExactly (tyConBndrVisForAllTyFlag (binderFlag b)) Inferred == EQ ]
+      missing_explicit =
+        [ tyVarName (binderVar b)
+        | (idx, b) <- zip [0 :: Int ..] cls_bndrs
+        , not (idx `elem` seen)
+        , cmpForAllTyFlagExactly (tyConBndrVisForAllTyFlag (binderFlag b)) Inferred /= EQ ]
+  unless (null missing_explicit) $
+    addErrTc (TcRnClassMethodHeaderError (CMHE_MissingVars meth_name missing_explicit))
+  let full_hdr = inferred_prefix ++ user_hdr
+  dep_ok <- check_dep_order cls_tvs emptyVarSet full_hdr
+  if dep_ok && null missing_explicit && length full_hdr == length cls_tvs
+    then return (Just full_hdr)
+    else return Nothing
+  where
+    step cls_idx_env (seen, acc) (HsClassMethodBndr vis (L loc nm)) =
+      case lookupNameEnv cls_idx_env nm of
+        Nothing -> do
+          addErrAt (locA loc) (TcRnClassMethodHeaderError (CMHE_NotClassVar meth_name nm))
+          return (seen, acc)
+        Just idx
+          | idx `elem` seen -> do
+              addErrAt (locA loc) (TcRnClassMethodHeaderError (CMHE_DuplicateVar meth_name nm))
+              return (seen, acc)
+          | otherwise ->
+              let flag = if vis then Required else Specified
+              in return (idx : seen, (idx, flag) : acc)
+
+    check_dep_order _ _ [] = return True
+    check_dep_order cls_tvs prior ((idx, _) : rest) = do
+      let tv = cls_tvs !! idx
+          bad_deps = [ dep
+                     | dep <- cls_tvs
+                     , dep `elemVarSet` tyCoVarsOfType (tyVarKind tv)
+                     , not (dep `elemVarSet` prior) ]
+      forM_ bad_deps $ \dep ->
+        addErrTc (TcRnClassMethodHeaderError (CMHE_DependencyOrder meth_name (tyVarName tv) (tyVarName dep)))
+      rest_ok <- check_dep_order cls_tvs (extendVarSet prior tv) rest
+      return (null bad_deps && rest_ok)
+
+{- Note [Scoping stripped class method header binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When an equation for a class method with an explicit header binds class
+variables on the left-hand side, the renamer allocates fresh Names for those
+pattern variables:
+
+  instance Bits a => Bits (Maybe a) where
+    bitSize (Maybe a) = bitSize a + 1
+
+  class GenDefaultBits b where
+    genBits b :: Int
+    default genBits b :: FiniteWidth b => Int
+    genBits b = finiteWidth b
+
+In the right-hand side, term-level occurrences such as @bitSize a@ and
+@finiteWidth b@ resolve to the fresh @varName@ Names from the stripped
+left-hand side patterns. Type-level patterns such as @(type (Maybe a))@ and
+@@(Maybe a)@ also allocate fresh @tvName@ Names in @hstp_exp_tvs@.
+
+'checkClassMethodHeaderBind' strips those leading patterns before
+'tcPolyCheck' runs. It returns the @(Name, TcTyVar)@ bindings that map each
+stripped pattern variable to its matching in-scope class or instance
+'TcTyVar'. The caller extends the local type environment with
+'tcExtendNameTyVarEnv' before checking the method body. When
+@-XScopedTypeVariables@ is also enabled, both the stripped @varName@ and the
+class or instance @tvName@ map to the same 'TcTyVar', so @detect_puns@ in
+"GHC.Tc.Gen.App" accepts them as the same type variable rather than a pun.
+-}
+
+-- | Check and strip leading class-variable patterns from every equation of a
+-- default or instance method binding when the class method has an explicit
+-- header. Return the @(Name, TcTyVar)@ bindings for stripped pattern variables
+-- so the caller can bring them into scope with 'tcExtendNameTyVarEnv'.
+-- See Note [Class method headers] in "GHC.Types.Id.Make" and
+-- Note [Scoping stripped class method header binders].
+checkClassMethodHeaderBind
+  :: Bool          -- ^ 'True' for a default method in a class decl, 'False' for an instance
+  -> Class
+  -> Id            -- ^ Class method selector Id
+  -> [TcTyVar]     -- ^ In-scope class or instance tyvars
+  -> [TcType]      -- ^ Expected type for each class variable (in class order)
+  -> LHsBind GhcRn
+  -> TcM ([(Name, TcTyVar)], LHsBind GhcRn)
+checkClassMethodHeaderBind is_default clas sel_id scope_tvs inst_tys bind
+  | not (classOpHasExplicitHeader clas sel_id)
+  = return ([], bind)
+  | L bind_loc fb@(FunBind { fun_matches = mg@(MG { mg_alts = L alts_loc matches }) }) <- bind
+  = do { (tv_bindss, matches') <- mapAndUnzipM check_match matches
+       ; return ( concat tv_bindss
+                , L bind_loc fb { fun_matches = mg { mg_alts = L alts_loc matches' } } ) }
+  | otherwise
+  = return ([], bind)
+  where
+    meth_name = idName sel_id
+    user_hdr  = [ (idx, flag)
+                | (idx, flag) <- classOpHeaderBinders clas sel_id
+                , cmpForAllTyFlagExactly flag Inferred /= EQ ]
+
+    check_match :: LMatch GhcRn (LHsExpr GhcRn)
+                -> TcM ([(Name, TcTyVar)], LMatch GhcRn (LHsExpr GhcRn))
+    check_match (L mloc m@(Match { m_pats = L ploc pats })) = do
+      (tv_binds, pats') <- strip_pats (locA mloc) user_hdr pats
+      return (tv_binds, L mloc m { m_pats = L ploc pats' })
+
+    strip_pats :: SrcSpan -> ClassOpHeader -> [LPat GhcRn]
+               -> TcM ([(Name, TcTyVar)], [LPat GhcRn])
+    strip_pats _ [] rest_pats = return ([], rest_pats)
+    strip_pats mloc ((idx, Required) : rest_hdr) [] = do
+      addErrAt mloc (TcRnClassMethodHeaderError (CMHE_MissingVisibleArg meth_name (inst_tys !! idx)))
+      return ([], [])
+    strip_pats mloc ((idx, Required) : rest_hdr) (pat@(L pat_loc p) : rest_pats) =
+      case p of
+        InvisPat{} -> do
+          addErrAt (locA pat_loc) (TcRnClassMethodHeaderError (CMHE_InvisPatForVisibleVar meth_name))
+          strip_pats mloc rest_hdr rest_pats
+        _ -> do
+          binds1 <- check_cls_arg (inst_tys !! idx) pat
+          (binds2, pats') <- strip_pats mloc rest_hdr rest_pats
+          return (binds1 ++ binds2, pats')
+    strip_pats mloc ((idx, Specified) : rest_hdr) (pat@(L pat_loc (InvisPat _ tp)) : rest_pats)
+      | any (\(_, f) -> isVisibleForAllTyFlag f) rest_hdr || not (looks_like_fresh_method_tv tp)
+      = do binds1 <- check_cls_ty_pat (locA pat_loc) (inst_tys !! idx) tp
+           (binds2, pats') <- strip_pats mloc rest_hdr rest_pats
+           return (binds1 ++ binds2, pats')
+      | otherwise
+      = return ([], pat : rest_pats)
+    strip_pats mloc ((_, Specified) : rest_hdr) rest_pats =
+      strip_pats mloc rest_hdr rest_pats
+    strip_pats mloc ((_, Inferred) : rest_hdr) rest_pats =
+      strip_pats mloc rest_hdr rest_pats
+    strip_pats mloc (_ : _) _ =
+      setSrcSpan mloc $ failWithTc (TcRnErasedLogicalModifierUnavailable ErasedLogicalContext)
+
+    -- If an optional trailing @tv binds a fresh variable not among the
+    -- class/instance tyvars, leave it for the method's own leading forall.
+    looks_like_fresh_method_tv (HsTP (HsTPRn [] [] [nm]) (L _ (HsTyVar _ NotPromoted _)))
+      = not (any (\tv -> getOccFS (tyVarName tv) == getOccFS nm) scope_tvs)
+    looks_like_fresh_method_tv _ = False
+
+    check_cls_arg :: TcType -> LPat GhcRn -> TcM [(Name, TcTyVar)]
+    check_cls_arg exp_ty (L _ (ParPat _ inner)) = check_cls_arg exp_ty inner
+    check_cls_arg _      (L _ (WildPat _))      = return []
+    check_cls_arg exp_ty (L loc (EmbTyPat _ tp)) = check_cls_ty_pat (locA loc) exp_ty tp
+    check_cls_arg exp_ty (L loc pat)
+      | is_default
+      , VarPat _ (L vloc nm) <- pat
+      , Just tv <- getTyVar_maybe exp_ty
+      = if getOccFS nm == getOccFS (tyVarName tv) || startsWithUnderscore (nameOccName nm)
+          then return [(nm, tv)]
+          else do
+            addErrAt (locA vloc) (TcRnClassMethodHeaderError (CMHE_UnexpectedBind meth_name nm))
+            return []
+      | otherwise
+      = setSrcSpanA loc $ do
+          tp <- pat_to_type_pat pat
+          check_cls_ty_pat (locA loc) exp_ty tp
+
+    check_cls_ty_pat :: SrcSpan -> TcType -> HsTyPat GhcRn -> TcM [(Name, TcTyVar)]
+    check_cls_ty_pat _ _ (HsTP _ (L _ HsWildCardTy{})) = return []
+    check_cls_ty_pat loc exp_ty (HsTP (HsTPRn nwcs imp_tvs exp_tvs) hs_ty)
+      | is_default
+      , L _ (HsTyVar _ NotPromoted (L _ (WithUserRdr _ nm))) <- hs_ty
+      , Just tv <- getTyVar_maybe exp_ty
+      = if getOccFS nm == getOccFS (tyVarName tv) || startsWithUnderscore (nameOccName nm)
+          then return [(nm, tv)]
+          else do
+            addErrAt loc (TcRnClassMethodHeaderError (CMHE_UnexpectedBind meth_name nm))
+            return []
+      | otherwise
+      = setSrcSpan loc $ do
+          let match_tv nm =
+                case [ tv | tv <- scope_tvs, getOccFS (tyVarName tv) == getOccFS nm ] of
+                  (tv : _) -> Right (nm, tv)
+                  [] | startsWithUnderscore (nameOccName nm) -> Left (Right nm)
+                     | otherwise                             -> Left (Left nm)
+              results  = map match_tv (imp_tvs ++ exp_tvs)
+              bad_nms  = [ nm | Left (Left nm) <- results ]
+              wild_nms = nwcs ++ [ nm | Left (Right nm) <- results ]
+              tv_binds = [ pair | Right pair <- results ]
+          if not (null bad_nms)
+            then do
+              mapM_ (addErrAt loc . TcRnClassMethodHeaderError . CMHE_UnexpectedBind meth_name) bad_nms
+              return []
+            else tcExtendNameTyVarEnv tv_binds $
+                 bindNamedWildCardBinders wild_nms $ \wc_binds -> do
+              act_ty0 <- tcHsTypeApp (HsWC [] hs_ty) (typeKind exp_ty)
+              act_ty  <- liftZonkM (zonkTcType act_ty0)
+              exp_ty' <- liftZonkM (zonkTcType exp_ty)
+              if null wc_binds && act_ty `tcEqType` exp_ty'
+                then return tv_binds
+                else do
+                  let exp_fvs  = tyCoVarsOfType exp_ty'
+                      in_scope = mkInScopeSet (tyCoVarsOfType act_ty `unionVarSet` exp_fvs)
+                      bind_tv tv _
+                        | isMetaTyVar tv && not (tv `elemVarSet` exp_fvs) = BindMe
+                        | otherwise                                       = DontBindMe
+                  case tcMatchTyX_BM bind_tv (mkEmptySubst in_scope) act_ty exp_ty' of
+                    Just subst -> do
+                      extra_binds <- fmap catMaybes $ forM wc_binds $ \(wc_nm, wc_tv) ->
+                        case lookupTyVar subst wc_tv of
+                          Nothing -> return Nothing
+                          Just matched_ty
+                            | Just tv <- getTyVar_maybe matched_ty ->
+                                return (Just (wc_nm, tv))
+                            | isTauTy matched_ty -> do
+                                liftZonkM (writeMetaTyVar wc_tv matched_ty)
+                                return (Just (wc_nm, wc_tv))
+                            | otherwise ->
+                                return Nothing
+                      return (tv_binds ++ extra_binds)
+                    Nothing -> do
+                      addErrAt loc (TcRnClassMethodHeaderError (CMHE_WrongVisibleArg meth_name exp_ty' act_ty))
+                      return tv_binds
 
 {-
 ************************************************************************
@@ -299,10 +551,16 @@ tcDefMeth clas tyvars this_dict binds_in hs_sig_fn prag_fn
                                  , sig_ctxt = ctxt
                                  , sig_loc  = getLocA hs_ty }
 
+       ; recoverM (return []) $ do
+       { (hdr_tv_binds, checked_dm_bind)
+               <- checkNoErrs $
+                  checkClassMethodHeaderBind True clas sel_id
+                    tyvars (mkTyVarTys tyvars) (L bind_loc lm_bind)
+
        ; (ev_binds, (tc_bind, _))
                <- checkConstraints skol_info tyvars [this_dict] $
-                  tcPolyCheck no_prag_fn local_dm_sig
-                              (L bind_loc lm_bind)
+                  tcExtendNameTyVarEnv hdr_tv_binds $
+                  tcPolyCheck no_prag_fn local_dm_sig checked_dm_bind
 
        ; let export = ABE { abe_poly  = global_dm_id
                           , abe_mono  = local_dm_id
@@ -316,7 +574,7 @@ tcDefMeth clas tyvars this_dict binds_in hs_sig_fn prag_fn
                                   , abs_binds    = tc_bind
                                   , abs_sig      = True }
 
-       ; return [L bind_loc full_bind] }
+       ; return [L bind_loc full_bind] } }
 
   | otherwise = pprPanic "tcDefMeth" (ppr sel_id)
   where
@@ -346,26 +604,28 @@ tcClassMinimalDef _clas sigs op_info
     -- By default require all methods without a default implementation
     defMindef :: ClassMinimalDef
     defMindef = mkAnd [ noLocA (mkVar NoExtField (noLocA name))
-                      | (name, _, Nothing) <- op_info ]
+                      | (name, _, Nothing, _) <- op_info ]
 
 instantiateMethod :: Class -> TcId -> [TcType] -> TcType
 -- Take a class operation, say
---      op :: forall ab. C a => forall c. Ix c => (b,c) -> a
--- Instantiate it at [ty1,ty2]
+--      op :: forall hdr_tvs. C a b => forall c. Ix c => (b,c) -> a
+-- Instantiate it at [ty1,ty2] (in class declaration order)
 -- Return the "local method type":
---      forall c. Ix x => (ty2,c) -> ty1
+--      forall c. Ix c => (ty2,c) -> ty1
 instantiateMethod clas sel_id inst_tys
-  = assert ok_first_pred local_meth_ty
+  = assert ok_first_pred local_meth_ty'
   where
-    rho_ty = piResultTys (idType sel_id) inst_tys
+    (_, rho_ty) = tcSplitForAllTyVars (idType sel_id)
     (first_pred, local_meth_ty) = tcSplitPredFunTy_maybe rho_ty
                 `orElse` pprPanic "tcInstanceMethod" (ppr sel_id)
 
-    ok_first_pred = case getClassPredTys_maybe first_pred of
-                      Just (clas1, _tys) -> clas == clas1
-                      Nothing -> False
-              -- The first predicate should be of form (C a b)
-              -- where C is the class in question
+    (ok_first_pred, local_meth_ty') = case getClassPredTys_maybe first_pred of
+      Just (clas1, cls_args)
+        | clas == clas1
+        , Just cls_tvs <- traverse getTyVar_maybe cls_args
+        , cls_tvs `equalLength` inst_tys
+        -> (True, substTyWith cls_tvs inst_tys local_meth_ty)
+      _ -> (False, local_meth_ty)
 
 
 ---------------------------
@@ -517,6 +777,10 @@ tcATDefault loc inst_subst defined_ats (ATI fam_tc defs)
        ; return [fam_inst] }
 
    -- No defaults ==> generate a warning
+  | isConstrainedFamilyTyCon fam_tc
+  = failWithTc $ TcRnConstrainedFamilyUnsupported fam_tc $
+      text "This instance must provide an associated type equation or default."
+
   | otherwise  -- defs = Nothing
   = do { warnMissingAT (tyConName fam_tc)
        ; return [] }

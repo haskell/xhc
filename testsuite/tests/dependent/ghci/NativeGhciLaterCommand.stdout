@@ -1,0 +1,17 @@
+(FZ :: g Zero) :: Fin (Succ Zero)
+g Zero :: *
+= Fin (Succ Zero)
+"qq"
+"xx"
+saved :: Saved
+("xx","yy")
+savedDirect :: Saved
+(toListVec (vreplicate count 'q')) :: [Char]
+"r"
+("xx","yy")
+("pp","ww")
+True
+"unused retained count"
+(close count) :: Int
+closed :: Int
+7

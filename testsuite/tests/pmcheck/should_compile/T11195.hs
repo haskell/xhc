@@ -107,10 +107,10 @@ opt_trans_rule is co1 co2@(AppCo co2a co2b)
 
 -- Push transitivity inside forall
 opt_trans_rule is co1 co2
-  | ForAllCo tv1 vl1 vr1 eta1 r1 <- co1
+  | ForAllCo tv1 vl1 vr1 _ eta1 r1 <- co1
   , Just (tv2,vl2,vr2,eta2,r2) <- etaForAllCo_maybe co2 = undefined
 
-  | ForAllCo tv2 vl2 vr1 eta2 r2 <- co2
+  | ForAllCo tv2 vl2 vr1 _ eta2 r2 <- co2
   , Just (tv1,vl1,vr2,eta1,r1) <- etaForAllCo_maybe co1 = undefined
 
 -- Push transitivity inside axioms

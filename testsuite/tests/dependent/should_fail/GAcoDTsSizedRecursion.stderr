@@ -1,0 +1,3 @@
+repeatS: productive
+[GHC-92844]
+Binding ‘repeatBad’ has a TOTAL pragma, but could not be verified as total: recursion does not decrease

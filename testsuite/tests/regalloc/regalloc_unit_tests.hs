@@ -11,8 +11,7 @@ module Main where
 --
 -- The tests are enumerated in the "runTests" function--each returns a Bool
 -- and runTests simply checks that none returned False.
--- (currently the only test is testGraphNoSpills--see its comments for
--- details)
+-- See each test's comments for its invariant.
 --
 -- If the tests pass it will print "All tests passed", otherwise it will
 -- print which ones failed.
@@ -24,8 +23,27 @@ import qualified GHC.CmmToAsm.Reg.Graph.Stats as Color
 import qualified GHC.CmmToAsm.Reg.Linear.Base as Linear
 import qualified GHC.CmmToAsm.X86.Instr as X86.Instr
 import qualified GHC.CmmToAsm.X86 as X86
+import qualified GHC.CmmToAsm.X86.CodeGen as X86.CodeGen
+import qualified GHC.CmmToAsm.X86.Regs as X86.Regs
+import GHC.CmmToAsm.Monad (initNat, mkNatM_State)
+import GHC.CmmToAsm.CFG (getCfg)
+import GHC.CmmToAsm.Format (Format(..), ScalarFormat(..), RegWithFormat(..), formatToWidth)
+import GHC.CmmToAsm.RegUsage (RegUsage(..), interesting)
+import GHC.Cmm.BlockId (blockLbl)
+import GHC.Cmm.CLabel (mkForeignLabel, ForeignLabelSource(..))
+import GHC.Cmm.Dataflow.Block (blockJoin, blockFromList)
+import GHC.Cmm.Dataflow.Label (mkHooplLabel, mapEmpty)
+import GHC.Cmm.Utils (ofBlockList)
+import GHC.Data.FastString (fsLit)
+import qualified GHC.Data.EnumSet as EnumSet
+import GHC.Platform
+import GHC.Platform.CpuFeatures
+import GHC.Types.ForeignCall (CCallConv(..))
 import GHC.Driver.Config.Cmm.Parser
 import GHC.Driver.Config.CmmToAsm
+import GHC.Driver.Config.StgToCmm (initStgToCmmConfig)
+import GHC.StgToCmm.Config (stgToCmmAllowAvxFloat256)
+import GHC.Driver.Backend (ncgBackend, llvmBackend)
 import GHC.Driver.Config.Cmm
 import GHC.Driver.Main
 import GHC.Driver.Env
@@ -65,7 +83,7 @@ import Data.Typeable
 import Data.Maybe
 import Control.Monad
 import Control.Applicative
-import Control.Exception (Exception, throwIO)
+import Control.Exception (Exception, throwIO, try, evaluate)
 import System.Environment
 import System.IO
 
@@ -183,9 +201,85 @@ noSpillsCmmFile = "no_spills.cmm"
 -- failure.
 runTests :: Logger -> HomeUnit -> DynFlags -> UniqSupply -> IO ()
 runTests logger home_unit dflags us = do
+  testWideVectorPreservation home_unit dflags
+  testAvxFloat256Platform home_unit dflags
   res <- testGraphNoSpills logger home_unit dflags noSpillsCmmFile us
   if res then putStrLn "All tests passed."
          else hPutStr stderr "testGraphNoSpills failed!"
+
+-- | Check actual CALL metadata and spill spacing without executing foreign code.
+testWideVectorPreservation :: HomeUnit -> DynFlags -> IO ()
+testWideVectorPreservation home_unit dflags =
+  forM_ [OSLinux, OSMinGW32] $ \os ->
+  forM_ [ ([], False, Nothing)
+        , ([Feat_AVX], True, Just (8, 32))
+        , ([Feat_AVX2], True, Just (8, 32))
+        , ([Feat_AVX512F], True, Just (16, 64)) ] $ \(features, wide, spill) ->
+  forM_ [(True, False), (False, True)] $ \(graph, iterative) -> do
+    let platform = (targetPlatform dflags)
+          { platformArchOS = ArchOS ArchX86_64 os, platformWordSize = PW8 }
+        config = (initNCGConfig dflags (mkHomeModule home_unit (mkModuleName "VectorPreservation")))
+          { ncgPlatform = platform
+          , ncgCpuFeatures = initCpuFeatures ArchX86_64 (EnumSet.fromList features)
+          , ncgRegsGraph = graph
+          , ncgRegsIterative = iterative }
+        bid = mkHooplLabel 1
+        target = mkForeignLabel (fsLit "vector_clobber") ForeignLabelInThisPackage IsFunction
+        convention = ForeignConvention CCallConv [] [] CmmMayReturn
+        foreignCall addr = CmmUnsafeForeignCall (ForeignTarget addr convention) [] []
+        block = blockJoin (CmmEntry bid GlobalScope)
+          (blockFromList [foreignCall (CmmLit (CmmLabel target)), foreignCall (CmmLit (CmmInt 1 W64))])
+          (CmmBranch bid)
+        cmm = ofBlockList bid [block]
+        state = mkNatM_State (initDUniqSupply 'v' 0) 0 config emptyUFM mapEmpty
+          (getCfg platform (ncgCfgWeights config) cmm)
+        (decls, _) = initNat state (X86.CodeGen.cmmTopCodeGen (CmmProc mapEmpty (blockLbl bid) [] cmm))
+        calls = [call | CmmProc _ _ _ (ListGraph blocks) <- decls
+                      , BasicBlock _ instrs <- blocks, call@X86.Instr.CALL{} <- instrs]
+        expected = map X86.Regs.xmm [0 .. if os == OSMinGW32 && not wide then 5 else 15]
+    void $ assertIO "wrong generated CALL width" $
+      [actual | X86.Instr.CALL _ _ actual <- calls] == [wide, wide]
+    void $ assertIO "wrong ABI vector clobbers" $
+      filter (`elem` X86.Regs.callClobberedRegs platform wide) (map X86.Regs.xmm [0..15]) == expected
+    forM_ calls $ \call -> do
+      let RU _ defs = X86.Instr.regUsageOfInstr platform call
+          written = [reg | RegWithFormat reg _ <- defs]
+      void $ assertIO "wrong vector CALL clobbers" $
+        filter (`elem` written) (map X86.Regs.xmm [0..15]) == filter (interesting platform) expected
+    forM_ spill $ \(lanes, bytes) -> do
+      let value = RegWithFormat X86.Regs.xmm0 (VecFormat lanes FmtFloat)
+          offset slot = case X86.Instr.mkSpillInstr config value 0 slot of
+            [X86.Instr.VMOVU _ _ (X86.Instr.OpAddr (X86.Regs.AddrBaseIndex _ _ (X86.Regs.ImmInt n)))] -> n
+            _ -> error "expected a floating-point vector spill"
+      void $ assertIO "overlapping vector spill slots" $ offset 1 - offset 0 == bytes
+
+-- | Refuse only the new AVX-only path on i386, without a cross compiler.
+testAvxFloat256Platform :: HomeUnit -> DynFlags -> IO ()
+testAvxFloat256Platform home_unit dflags =
+  forM_ [(ArchX86, PW4), (ArchX86_64, PW8)] $ \(arch, wordSize) -> do
+    let platform = (targetPlatform dflags)
+          { platformArchOS = ArchOS arch OSLinux, platformWordSize = wordSize }
+        thisModule = mkHomeModule home_unit (mkModuleName "VectorPlatform")
+        flags = dflags { targetPlatform = platform }
+    forM_ [(ncgBackend, arch == ArchX86_64), (llvmBackend, True)] $ \(codegen, allowed) -> do
+      let config = initStgToCmmConfig (flags { backend = codegen }) thisModule
+      void $ assertIO "wrong AVX floating-point backend capability" $
+        stgToCmmAllowAvxFloat256 config == allowed
+    forM_ [(Feat_AVX, 8, FmtFloat), (Feat_AVX, 4, FmtDouble)
+          ,(Feat_AVX2, 8, FmtFloat), (Feat_AVX2, 4, FmtDouble)
+          ,(Feat_AVX, 4, FmtFloat), (Feat_AVX, 2, FmtDouble)] $ \(feature, lanes, scalar) -> do
+      let config = (initNCGConfig flags thisModule)
+            { ncgCpuFeatures = initCpuFeatures arch (EnumSet.fromList [feature]) }
+          format = VecFormat lanes scalar
+          reject = arch == ArchX86 && feature == Feat_AVX && formatToWidth format == W256
+          move = X86.Instr.movInstr config format
+            (X86.Instr.OpReg X86.Regs.xmm0) (X86.Instr.OpReg X86.Regs.xmm1)
+      outcome <- try (evaluate move) :: IO (Either GhcException X86.Instr.Instr)
+      case outcome of
+        Left (Sorry message) -> void $ assertIO message $
+          reject && message == "256-bit floating-point vectors with AVX but without AVX2 require the x86-64 native code generator."
+        Left err -> throwIO err
+        Right _ -> void $ assertIO "i386 accepted AVX-only YMM move" (not reject)
 
 
 -- | To map an unlimited number of abstract variables to a limited number of

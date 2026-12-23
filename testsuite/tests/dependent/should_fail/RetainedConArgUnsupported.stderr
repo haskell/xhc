@@ -1,0 +1,14 @@
+RetainedConArgUnsupported.hs:21:19: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: useSR SLeaf
+      In an equation for ‘badStrict’: badStrict = useSR SLeaf
+
+RetainedConArgUnsupported.hs:31:27: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: useSO (SONode Z VNil)
+      In an equation for ‘badStrictSibling’:
+          badStrictSibling = useSO (SONode Z VNil)

@@ -7,10 +7,10 @@ T14590.hs:4:13: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         x :: Int (bound at T14590.hs:4:4)
         f1 :: Int -> Int -> Int (bound at T14590.hs:4:1)
       Valid hole fits include
+        f1 :: Int -> Int -> Int (bound at T14590.hs:4:1)
         f2 :: Int -> Int -> Int (bound at T14590.hs:5:1)
         f3 :: Int -> Int -> Int (bound at T14590.hs:6:1)
         f4 :: Int -> Int -> Int (bound at T14590.hs:7:1)
-        f1 :: Int -> Int -> Int (bound at T14590.hs:4:1)
         asTypeOf :: forall a. a -> a -> a
           with asTypeOf @Int
           (imported from ‘Prelude’
@@ -95,9 +95,9 @@ T14590.hs:5:13: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         f2 :: Int -> Int -> Int (bound at T14590.hs:5:1)
       Valid hole fits include
         f1 :: Int -> Int -> Int (defined at T14590.hs:4:1)
+        f2 :: Int -> Int -> Int (bound at T14590.hs:5:1)
         f3 :: Int -> Int -> Int (bound at T14590.hs:6:1)
         f4 :: Int -> Int -> Int (bound at T14590.hs:7:1)
-        f2 :: Int -> Int -> Int (bound at T14590.hs:5:1)
         asTypeOf :: forall a. a -> a -> a
           with asTypeOf @Int
           (imported from ‘Prelude’
@@ -182,8 +182,8 @@ T14590.hs:6:11: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
       Valid hole fits include
         f1 :: Int -> Int -> Int (defined at T14590.hs:4:1)
         f2 :: Int -> Int -> Int (defined at T14590.hs:5:1)
-        f4 :: Int -> Int -> Int (bound at T14590.hs:7:1)
         f3 :: Int -> Int -> Int (bound at T14590.hs:6:1)
+        f4 :: Int -> Int -> Int (bound at T14590.hs:7:1)
         asTypeOf :: forall a. a -> a -> a
           with asTypeOf @Int
           (imported from ‘Prelude’

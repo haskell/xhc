@@ -220,10 +220,25 @@ DLL = lib$1.so
 endif
 
 .PHONY: plugins-external
+EXTERNAL_PLUGIN = "$(PWD)/$(call DLL,HSsimple-plugin);simple-plugin-1234;Simple.Plugin;[\"Plugin\",\"loaded\",\"from\",\"a shared lib\"]"
 plugins-external:
 	cp shared-plugin/pkg.plugins01/dist/build/$(call DLL,HSsimple-plugin*) $(call DLL,HSsimple-plugin)
-	"$(TEST_HC)" $(TEST_HC_OPTS) $(ghcPluginWayFlags) --make -v0 -fplugin-library "$(PWD)/$(call DLL,HSsimple-plugin);simple-plugin-1234;Simple.Plugin;[\"Plugin\",\"loaded\",\"from\",\"a shared lib\"]" plugins-external.hs
+	"$(TEST_HC)" $(TEST_HC_OPTS) $(ghcPluginWayFlags) --make -v0 -fplugin-library $(EXTERNAL_PLUGIN) plugins-external.hs
 	./plugins-external
+	# Switch a pure plugin on and off without changing the source.
+	@set -e; for mode in '--make -no-link' '-c'; do \
+	  compile_external() { \
+	    "$(TEST_HC)" $(TEST_HC_OPTS) $(ghcPluginWayFlags) $$mode -v0 \
+	      -freuse-definitions -fignore-optim-changes -ddump-reused-definitions \
+	      -fno-force-recomp "$$@" plugins-external.hs > reuse.log 2>&1; \
+	  }; \
+	  compile_external -fforce-recomp; \
+	  grep -qF 'message: can be stored,' reuse.log; \
+	  compile_external -fplugin-library $(EXTERNAL_PLUGIN); \
+	  grep -qF 'No reuse in this module' reuse.log; \
+	  compile_external; \
+	  grep -qF 'message: can be stored,' reuse.log; \
+	done
 
 # Runs a plugin that is both a core plugin and a late plugin, then makes sure
 # only the changes from the core plugin end up in the interface files.

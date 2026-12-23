@@ -5,8 +5,9 @@ T15695.hs:40:14: warning: [GHC-25897] [-Wdeferred-type-errors (in -Wdefault)]
         bound by a pattern with pattern synonym:
                    ASSO :: forall kind (a :: kind) (b :: Ctx kind).
                            () =>
-                           forall ks k (f :: k -> ks) (a1 :: k) ks1 k1 (f1 :: k1 -> ks1)
-                                  (a2 :: k1) a3.
+                           forall {t1 :: GHC.Internal.Types.Matchability}
+                                  {t2 :: GHC.Internal.Types.Matchability} ks k (f :: k -> ks)
+                                  (a1 :: k) ks1 k1 (f1 :: k1 -> ks1) (a2 :: k1) a3.
                            (kind ~ (k -> k1 -> *), a ~~ f, b ~~ (a1 :&: (a2 :&: E)),
                             f a1 ~~ f1, f1 a2 ~~ a3) =>
                            a3 -> ApplyT kind a b,
@@ -18,8 +19,9 @@ T15695.hs:40:14: warning: [GHC-25897] [-Wdeferred-type-errors (in -Wdefault)]
         a pattern with pattern synonym:
           ASSO :: forall kind (a :: kind) (b :: Ctx kind).
                   () =>
-                  forall ks k (f :: k -> ks) (a1 :: k) ks1 k1 (f1 :: k1 -> ks1)
-                         (a2 :: k1) a3.
+                  forall {t1 :: GHC.Internal.Types.Matchability}
+                         {t2 :: GHC.Internal.Types.Matchability} ks k (f :: k -> ks)
+                         (a1 :: k) ks1 k1 (f1 :: k1 -> ks1) (a2 :: k1) a3.
                   (kind ~ (k -> k1 -> *), a ~~ f, b ~~ (a1 :&: (a2 :&: E)),
                    f a1 ~~ f1, f1 a2 ~~ a3) =>
                   a3 -> ApplyT kind a b,

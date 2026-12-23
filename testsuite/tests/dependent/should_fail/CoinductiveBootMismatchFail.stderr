@@ -1,0 +1,10 @@
+CoinductiveBootMismatchFail.hs-boot:6:1: error: [GHC-15843]
+    • Type constructor ‘Stream’ has conflicting definitions in the module
+      and its hs-boot file.
+      Main module: {-# COINDUCTIVE Stream #-}
+                   type Stream :: * -> *
+                   data Stream a = SCons a (Stream a)
+        Boot file: type Stream :: * -> *
+                   data Stream a
+      The inductive/coinductive fixpoint flavours do not match: inductive vs. coinductive.
+    • In the data type declaration for ‘Stream’

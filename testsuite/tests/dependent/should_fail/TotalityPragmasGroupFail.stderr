@@ -1,0 +1,30 @@
+TotalityPragmasGroupFail.hs:13:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Datatype ‘ClientWrap’ is positive assuming TRUSTED (‘Bad’).
+
+TotalityPragmasGroupFail.hs:15:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Datatype ‘ClientModWrap’ is positive assuming TRUSTED (‘ModBad’).
+
+TotalityPragmasGroupFail.hs:18:1: error: [GHC-92843] [-Wterminating-pragmas (in -Wtotality-pragmas), Werror=terminating-pragmas]
+    Binding ‘useLoopy’ is total assuming TERMINATING (‘loopy’).
+
+TotalityPragmasGroupFail.hs:21:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useFfi’ is total assuming TRUSTED (‘c_abs’).
+
+TotalityPragmasGroupFail.hs:24:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useHidden’ is total assuming TRUSTED (‘useHiddenTrusted’).
+
+TotalityPragmasGroupFail.hs:27:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘usePos’ is total assuming TRUSTED (‘Bad’).
+
+TotalityPragmasGroupFail.hs:30:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useWrap’ is total assuming TRUSTED (‘Bad’).
+
+TotalityPragmasGroupFail.hs:33:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useModPure’ is total assuming TRUSTED (‘modPure’).
+
+TotalityPragmasGroupFail.hs:36:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useModOp’ is total assuming TRUSTED (‘TotalityTrustedModProv.$fModClassPlain’).
+
+TotalityPragmasGroupFail.hs:39:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useModWrap’ is total assuming TRUSTED (‘ModBad’).
+

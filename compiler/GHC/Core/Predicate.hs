@@ -1,3 +1,5 @@
+{-# LANGUAGE ScopedTypeVariables #-}
+
 {-
 
 Describes predicates as they are considered by the solver.
@@ -20,6 +22,8 @@ module GHC.Core.Predicate (
   isClassPred, isEqualityClass, isCTupleClass, isUnaryClass,
   getClassPredTys, getClassPredTys_maybe,
   classMethodTy, classMethodInstTy,
+  classOpHeaderBinders, classOpHasExplicitHeader,
+  classOpSelectorArgs, classOpPredicateArgs,
 
   -- Implicit parameters
   couldBeIPLike, mightMentionIP, isIPTyCon, isIPClass, decomposeIPPred,
@@ -31,7 +35,7 @@ module GHC.Core.Predicate (
   DictId, isEvId, isDictId,
 
   -- * Well-scoped free variables
-  scopedSort, tyCoVarsOfTypeWellScoped,
+  scopedSort, scopedSortWith, tyCoVarsOfTypeWellScoped,
   tyCoVarsOfTypesWellScoped,
 
   -- Equality left-hand sides
@@ -44,7 +48,7 @@ import GHC.Prelude
 
 import GHC.Core.Type
 import GHC.Core.Class
-import GHC.Core.TyCo.Compare( tcEqTyConApps )
+import GHC.Core.TyCo.Compare( eqType, tcEqTyConApps )
 import GHC.Core.TyCo.FVs( tyCoVarsOfTypeList, tyCoVarsOfTypesList )
 import GHC.Core.TyCon
 import GHC.Core.TyCon.RecWalk
@@ -60,6 +64,7 @@ import GHC.Utils.Outputable
 import GHC.Utils.Misc
 import GHC.Utils.Panic
 import GHC.Data.FastString
+import Data.List ( elemIndex, sortOn )
 
 import GHC.Exts( inline )
 
@@ -135,7 +140,7 @@ data Pred
   -- | A quantified predicate.
   --
   -- See Note [Quantified constraints] in GHC.Tc.Solver.Solve
-  | ForAllPred [TyVar] [PredType] PredType
+  | ForAllPred [(Matchability, TyVar)] [PredType] PredType
 
   -- NB: There is no TuplePred case
   --     Tuple predicates like (Eq a, Ord b) are just treated
@@ -147,7 +152,7 @@ classifyPredType :: HasDebugCallStack => PredType -> Pred
 classifyPredType ev_ty
   = assertPpr (isPredTy ev_ty) (ppr ev_ty) $
     case splitTyConApp_maybe ev_ty of
-      Just (tc, [_, _, ty1, ty2])
+      Just (tc, [_, ty1, ty2])
         | tc `hasKey` eqReprPrimTyConKey -> EqPred ReprEq ty1 ty2
         | tc `hasKey` eqPrimTyConKey     -> EqPred NomEq  ty1 ty2
 
@@ -156,7 +161,7 @@ classifyPredType ev_ty
         -> ClassPred clas tys
 
       _ | (tvs, rho) <- splitForAllTyCoVars ev_ty
-        , (theta, pred) <- splitFunTys rho
+        , (_mas, theta, pred) <- splitFunTys rho
         , not (null tvs && null theta)
         -> ForAllPred tvs (map scaledThing theta) pred
 
@@ -293,14 +298,77 @@ classMethodTy sel_id
     varType sel_id        -- forall a. C n => meth_ty
 
 classMethodInstTy :: Id -> [Type] -> Type
--- Takes a class selector op :: forall a b. C a b => meth_ty
--- and the types [ty1, ty2] at which it is instantiated,
--- returns the instantiated type of its method, meth_ty[t1/a,t2/b]
--- The selector can be a superclass selector, in which case
--- you get back a superclass
+-- Takes a class selector op :: forall hdr_tvs. C a b => meth_ty
+-- and the types [ty1, ty2] (in class declaration order) at which it is
+-- instantiated, and returns meth_ty[ty1/a, ty2/b].
+-- The selector can be a superclass selector, in which case you get back a
+-- superclass.
 classMethodInstTy sel_id arg_tys
+  | Just (_, _, _, pred_ty, res_ty) <- splitFunTy_maybe (dropForAlls (varType sel_id))
+  , Just (_, cls_args) <- getClassPredTys_maybe pred_ty
+  , Just cls_tvs <- traverse getTyVar_maybe cls_args
+  , cls_tvs `equalLength` arg_tys
+  = substTyWith cls_tvs arg_tys res_ty
+  | otherwise
   = funResultTy $
     piResultTys (varType sel_id) arg_tys
+
+-- | Recover the class-variable index and 'ForAllTyFlag' of each leading class
+-- quantifier on a class method selector @sel_id@.
+classOpHeaderBinders :: Class -> Id -> ClassOpHeader
+classOpHeaderBinders clas sel_id
+  | Just (_, _, _, pred_ty, _) <- splitFunTy_maybe rho_ty
+  , Just (_, cls_args) <- getClassPredTys_maybe pred_ty
+  , Just cls_tvs <- traverse getTyVar_maybe cls_args
+  , cls_tvs `equalLength` classTyVars clas
+  = [ (idx, binderFlag bndr)
+    | (_, bndr) <- take (length cls_tvs) sel_bndrs
+    , Just idx <- [elemIndex (binderVar bndr) cls_tvs] ]
+  | otherwise
+  = [ (idx, Specified) | idx <- [0 .. classArity clas - 1] ]
+  where
+    (sel_bndrs, rho_ty) = splitForAllForAllTyBinders (varType sel_id)
+
+-- | Put the arguments of a class predicate in the selector's binder order.
+-- See Note [Class method argument order].
+classOpSelectorArgs :: Class -> Id -> [Type] -> [Type]
+classOpSelectorArgs cls sel args =
+  [args !! i | (i, _) <- classOpHeaderBinders cls sel]
+
+-- | Put a full list of selector type arguments in class declaration order.
+-- See Note [Class method argument order].
+classOpPredicateArgs :: Class -> Id -> [Type] -> [Type]
+classOpPredicateArgs cls sel args =
+  map snd (sortOn fst (zip (map fst (classOpHeaderBinders cls sel)) args))
+
+{- Note [Class method argument order]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The type binders in a selector follow its method header. The arguments
+of the class predicate still follow the class declaration. For example:
+
+  class C a b where
+    f @b @a :: a -> Bool
+
+The selector has type 'forall b a. C a b => a -> Bool'. The source-table
+worker looks up evidence in class declaration order. An alias for the
+worker passes type arguments in selector order. Use the checked selector
+type to translate between the two orders. Only translate full type
+argument lists, including inferred kind arguments.
+-}
+
+-- | True when @sel_id@ has a class method header that alters binder order or
+-- binder visibility relative to the class declaration.
+classOpHasExplicitHeader :: Class -> Id -> Bool
+classOpHasExplicitHeader clas sel_id
+  = any (isVisibleForAllTyFlag . snd) hdr
+    || map fst hdr /= [0 .. classArity clas - 1]
+    || not (equalLength hdr default_flags
+            && and (zipWith (\f1 f2 -> cmpForAllTyFlagExactly f1 f2 == EQ)
+                            (map snd hdr) default_flags))
+  where
+    hdr           = classOpHeaderBinders clas sel_id
+    default_flags = map binderFlag $ tyVarSpecToBinders $
+                    tyConInvisTVBinders (tyConBinders (classTyCon clas))
 
 {- Note [Type determines value]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -336,31 +404,37 @@ eqRelRole ReprEq = Representational
 
 -- | Creates a primitive nominal type equality predicate.
 --      t1 ~# t2
--- Invariant: the types are not Coercions
-mkNomEqPred :: Type -> Type -> Type
+-- Invariant: the types are not Coercions and share the same kind.
+mkNomEqPred :: HasDebugCallStack => Type -> Type -> Type
 mkNomEqPred ty1 ty2
-  = mkTyConApp eqPrimTyCon [k1, k2, ty1, ty2]
+  = assertPpr (k1 `eqType` k2)
+      (text "mkNomEqPred: mixed kinds" $$ ppr ty1 <+> dcolon <+> ppr k1
+                                       $$ ppr ty2 <+> dcolon <+> ppr k2) $
+    mkTyConApp eqPrimTyCon [k1, ty1, ty2]
   where
     k1 = typeKind ty1
     k2 = typeKind ty2
 
 -- | Creates a primitive representational type equality predicate.
 --      t1 ~R# t2
--- Invariant: the types are not Coercions
-mkReprEqPred :: Type -> Type -> Type
-mkReprEqPred ty1  ty2
-  = mkTyConApp eqReprPrimTyCon [k1, k2, ty1, ty2]
+-- Invariant: the types are not Coercions and share the same kind.
+mkReprEqPred :: HasDebugCallStack => Type -> Type -> Type
+mkReprEqPred ty1 ty2
+  = assertPpr (k1 `eqType` k2)
+      (text "mkReprEqPred: mixed kinds" $$ ppr ty1 <+> dcolon <+> ppr k1
+                                        $$ ppr ty2 <+> dcolon <+> ppr k2) $
+    mkTyConApp eqReprPrimTyCon [k1, ty1, ty2]
   where
     k1 = typeKind ty1
     k2 = typeKind ty2
 
 -- | Makes a primitive unlifted equality predicate at the given role
-mkEqPred :: EqRel -> Type -> Type -> PredType
+mkEqPred :: HasDebugCallStack => EqRel -> Type -> Type -> PredType
 mkEqPred NomEq  = mkNomEqPred
 mkEqPred ReprEq = mkReprEqPred
 
 -- | Makes a primitive unlifted equality predicate at the given role
-mkEqPredRole :: Role -> Type -> Type -> PredType
+mkEqPredRole :: HasDebugCallStack => Role -> Type -> Type -> PredType
 mkEqPredRole Nominal          = mkNomEqPred
 mkEqPredRole Representational = mkReprEqPred
 mkEqPredRole Phantom          = panic "mkEqPred phantom"
@@ -368,7 +442,7 @@ mkEqPredRole Phantom          = panic "mkEqPred phantom"
 getEqPredTys :: PredType -> (Type, Type)
 getEqPredTys ty
   = case splitTyConApp_maybe ty of
-      Just (tc, [_, _, ty1, ty2])
+      Just (tc, [_, ty1, ty2])
         |  tc `hasKey` eqPrimTyConKey
         || tc `hasKey` eqReprPrimTyConKey
         -> (ty1, ty2)
@@ -377,7 +451,7 @@ getEqPredTys ty
 getEqPredTys_maybe :: PredType -> Maybe (Role, Type, Type)
 getEqPredTys_maybe ty
   = case splitTyConApp_maybe ty of
-      Just (tc, [_, _, ty1, ty2])
+      Just (tc, [_, ty1, ty2])
         | tc `hasKey` eqPrimTyConKey     -> Just (Nominal, ty1, ty2)
         | tc `hasKey` eqReprPrimTyConKey -> Just (Representational, ty1, ty2)
       _ -> Nothing
@@ -702,11 +776,16 @@ types/kinds are fully settled and zonked.
 -- See also Note [Ordering of implicit variables] in "GHC.Rename.HsType"
 
 scopedSort :: [Var] -> [Var]
-scopedSort xs
+scopedSort = scopedSortWith id (tyCoVarsOfType . varType)
+
+-- | Sort annotated binders using their complete dependencies.
+-- Include dependencies from both the binder kind and its outer annotations.
+scopedSortWith :: forall a. (a -> Var) -> (a -> TyCoVarSet) -> [a] -> [a]
+scopedSortWith get_var get_fvs xs
   | null xs   = []
   | otherwise = go [] [] xs
   where
-    go :: [Var] -- already sorted, in reverse order
+    go :: [a] -- already sorted, in reverse order
        -> [TyCoVarSet] -- each set contains all the variables which must be placed
                        -- before the tv corresponding to the set; they are accumulations
                        -- of the fvs in the sorted Var's types
@@ -716,25 +795,25 @@ scopedSort xs
                        --   all (\tl -> all (`subVarSet` head tl) (tail tl)) (tails fv_list)
                        -- That is, each set in the list is a superset of all later sets.
 
-       -> [Var] -- yet to be sorted
-       -> [Var]
+       -> [a] -- yet to be sorted
+       -> [a]
     go acc _fv_list [] = reverse acc
     go acc  fv_list (tv:tvs)
       = go acc' fv_list' tvs
       where
         (acc', fv_list') = insert tv acc fv_list
 
-    insert :: Var           -- var to insert
-           -> [Var]         -- sorted list, in reverse order
+    insert :: a             -- binder to insert
+           -> [a]           -- sorted list, in reverse order
            -> [TyCoVarSet]  -- list of fvs, as above
-           -> ([Var], [TyCoVarSet])   -- augmented lists
+           -> ([a], [TyCoVarSet])   -- augmented lists
     -- Generally we put the new Var at the front of the accumulating list
     -- (leading to a stable sort) unless there is are reason to put it later.
-    insert v []     []         = ([v], [tyCoVarsOfType (varType v)])
+    insert v []     []         = ([v], [get_fvs v])
     insert v (a:as) (fvs:fvss)
-      | (isTyVar v && isId a) ||          -- TyVars precede Ids
-        (isEvId v && isId a && not (isEvId a)) || -- DictIds precede non-DictIds
-        (v `elemVarSet` fvs)
+      | (isTyVar (get_var v) && isId (get_var a)) || -- TyVars precede Ids
+        (isEvId (get_var v) && isId (get_var a) && not (isEvId (get_var a))) || -- DictIds precede non-DictIds
+        (get_var v `elemVarSet` fvs)
           -- (a) put Ids after TyVars, and (b) respect dependencies
       , (as', fvss') <- insert v as fvss
       = (a:as', fvs `unionVarSet` fv_v : fvss')
@@ -742,7 +821,7 @@ scopedSort xs
       | otherwise  -- Put `v` at the front
       = (v:a:as, fvs `unionVarSet` fv_v : fvs : fvss)
       where
-        fv_v = tyCoVarsOfType (varType v)
+        fv_v = get_fvs v
 
        -- lists not in correspondence
     insert _ _ _ = panic "scopedSort"

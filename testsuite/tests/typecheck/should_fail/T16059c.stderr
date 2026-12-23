@@ -3,5 +3,5 @@ T16059c.hs:6:6: error: [GHC-91510]
     • In the expansion of type synonym ‘Foo’
       In the type signature: f :: Foo -> a -> f
     Suggested fix:
-      Perhaps you intended to use the ‘RankNTypes’ extension (implied by ‘ImpredicativeTypes’)
+      Perhaps you intended to use the ‘RankNTypes’ extension (implied by ‘ImpredicativeTypes’ and ‘DependentTypes’)
 

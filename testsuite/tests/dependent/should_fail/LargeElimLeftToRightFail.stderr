@@ -1,0 +1,39 @@
+LargeElimLeftToRightFail.hs:19:7: error: [GHC-83865]
+    • Couldn't match type ‘kp (MkP x False)’ with ‘Bool’
+      Expected: kp (MkP x False) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rKp’: rKp = Refl
+    • Relevant bindings include
+        rKp :: kp (MkP x False) :~: Bool
+          (bound at LargeElimLeftToRightFail.hs:19:1)
+
+LargeElimLeftToRightFail.hs:26:7: error: [GHC-83865]
+    • Couldn't match type ‘kq (MkP x False)’ with ‘Bool’
+      Expected: kq (MkP x False) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rKq’: rKq = Refl
+    • Relevant bindings include
+        rKq :: kq (MkP x False) :~: Bool
+          (bound at LargeElimLeftToRightFail.hs:26:1)
+
+LargeElimLeftToRightFail.hs:33:7: error: [GHC-83865]
+    • Couldn't match type ‘k2 (MkP x False)’ with ‘Bool’
+      Expected: k2 (MkP x False) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rK2’: rK2 = Refl
+    • Relevant bindings include
+        rK2 :: k2 (MkP x False) :~: Bool
+          (bound at LargeElimLeftToRightFail.hs:33:1)
+
+LargeElimLeftToRightFail.hs:42:7: error: [GHC-83865]
+    • Couldn't match type ‘cg x’ with ‘Int’
+      Expected: cg x :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rCg’: rCg = Refl
+    • Relevant bindings include
+        rCg :: cg x :~: Int (bound at LargeElimLeftToRightFail.hs:42:1)
+

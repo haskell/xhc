@@ -1,0 +1,45 @@
+NativeOpenInstalledReverseBadWorkersFail.hs:6:38: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘xs’ has kind ‘*’
+    • In the type ‘Prod.wrongTail xs acc’
+      In the type synonym declaration for ‘BadTail’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:6:41: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘acc’ has kind ‘*’
+    • In the type ‘Prod.wrongTail xs acc’
+      In the type synonym declaration for ‘BadTail’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:7:36: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘xs’ has kind ‘*’
+    • In the type ‘Prod.wrongAcc xs acc’
+      In the type synonym declaration for ‘BadAcc’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:7:39: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘acc’ has kind ‘*’
+    • In the type ‘Prod.wrongAcc xs acc’
+      In the type synonym declaration for ‘BadAcc’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:8:40: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘xs’ has kind ‘*’
+    • In the type ‘Prod.wrongOwner xs acc’
+      In the type synonym declaration for ‘BadOwner’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:8:43: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘acc’ has kind ‘*’
+    • In the type ‘Prod.wrongOwner xs acc’
+      In the type synonym declaration for ‘BadOwner’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:9:40: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘xs’ has kind ‘*’
+    • In the type ‘Prod.wrongWrapper xs’
+      In the type synonym declaration for ‘BadWrapper’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:10:41: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘xs’ has kind ‘*’
+    • In the type ‘Prod.forceAcc xs acc’
+      In the type synonym declaration for ‘BadForceAcc’
+
+NativeOpenInstalledReverseBadWorkersFail.hs:10:44: error: [GHC-83865]
+    • Expected kind ‘[*]’, but ‘acc’ has kind ‘*’
+    • In the type ‘Prod.forceAcc xs acc’
+      In the type synonym declaration for ‘BadForceAcc’
+

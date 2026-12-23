@@ -6,7 +6,15 @@ import GHC.Prelude
 import GHC.Settings.Config
 
 hiVersion :: Integer
-hiVersion = read (cProjectVersionInt ++ cProjectPatchLevel) :: Integer
+-- Increment the suffix whenever the binary interface format changes.
+-- See Note [Extension tags in interfaces] in GHC.Iface.Flags.
+-- Version 106 stores a fingerprint of the declaration evidence after
+-- the field directory pointer. See Note [Declaration evidence in interfaces]
+-- in GHC.Iface.Binary.
+-- Version 106 also rejects earlier interfaces that could mark a partial
+-- function as total because an imported COMPLETE pragma hid a missing case.
+-- See Note [COMPLETE dependencies in shared coverage] in GHC.HsToCore.Pmc.Solver.
+hiVersion = read (cProjectVersionInt ++ cProjectPatchLevel ++ "106") :: Integer
 
 -- All pretty arbitrary:
 

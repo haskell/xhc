@@ -1,0 +1,30 @@
+NativeNonPositiveHiddenFail.hs:19:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Fam’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:22:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Large’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:32:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘OpenNeg’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:35:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Idx’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:41:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘IdxAp’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:45:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Imp’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:73:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Box’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:110:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘BoxR’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:114:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘EqS’ is not strictly positive.
+
+NativeNonPositiveHiddenFail.hs:116:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘RepS’ is not strictly positive.
+

@@ -439,6 +439,8 @@ valueRange platform = value_range 10
           Lam {}      -> noRange
           Let {}      -> noRange
           Case {}     -> noRange
+          Pack {}     -> noRange
+          Unpack {}   -> noRange  -- Keep the body under its lexical binders.
           Cast e _    -> value_range fuel e
           Tick _ e    -> value_range fuel e
           Type {}     -> noRange

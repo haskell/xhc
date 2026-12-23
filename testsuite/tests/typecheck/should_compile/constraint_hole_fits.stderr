@@ -9,7 +9,7 @@ constraint_hole_fits.hs:4:5: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         g :: [a] -> a (bound at constraint_hole_fits.hs:4:1)
       Constraints include Ord a (from constraint_hole_fits.hs:3:1-22)
       Valid hole fits include
-        g :: [a] -> a
+        g :: forall a. Ord a => [a] -> a
         head :: forall a. GHC.Internal.Stack.Types.HasCallStack => [a] -> a
         last :: forall a. GHC.Internal.Stack.Types.HasCallStack => [a] -> a
         maximum :: forall (t :: * -> *) a. (Foldable t, Ord a) => t a -> a

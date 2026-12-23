@@ -81,7 +81,7 @@ At point (21,25), we found:
 At point (25,20), we found:
 ==========================
 ┌
-│ $dHasField at HasFieldQueries.hs:25:1-40, of type: HasField "nested1" r r
+│ $dHasField at HasFieldQueries.hs:25:1-40, of type: HasField "nested1" p r
 │     is an evidence variable bound by a let, depending on: [$dHasField]
 │           with scope: LocalScope HasFieldQueries.hs:25:1-40
 │           bound at: HasFieldQueries.hs:25:1-40
@@ -89,7 +89,7 @@ At point (25,20), we found:
 └
 |
 `- ┌
-   │ $dHasField at HasFieldQueries.hs:25:1-40, of type: HasField "nested1" r r
+   │ $dHasField at HasFieldQueries.hs:25:1-40, of type: HasField "nested1" p r
    │     is an evidence variable bound by a type signature
    │           with scope: LocalScope HasFieldQueries.hs:25:1-40
    │           bound at: HasFieldQueries.hs:25:1-40

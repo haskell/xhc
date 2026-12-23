@@ -1,0 +1,8 @@
+:load LogicalBreakpoint.hs
+(choose True, choose False)
+:break 13
+choose True
+:continue
+:load *LogicalProofBreakpoint.hs
+answer
+:load *LogicalPartialBreakpoint.hs

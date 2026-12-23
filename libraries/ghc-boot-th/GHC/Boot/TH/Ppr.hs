@@ -103,13 +103,22 @@ pprPatSynSig nm ty
 -- unambiguously. See the note on 'PatSynType' and the section on
 -- pattern synonyms in the GHC user's guide for more information.
 pprPatSynType :: PatSynType -> Doc
-pprPatSynType ty@(ForallT uniTys reqs ty'@(ForallT exTys provs ty''))
-  | null exTys,  null provs = ppr (ForallT uniTys reqs ty'')
-  | null uniTys, null reqs  = noreqs <+> ppr ty'
-  | null reqs               = pprForallBndrs uniTys <+> noreqs <+> ppr ty'
-  | otherwise               = ppr ty
+pprPatSynType ty
+  | Just (ma, uniTys, reqs, ty') <- forallSlot ty
+  , Just (_, exTys, provs, ty'') <- forallSlot ty'
+  = renderSlots ma uniTys reqs ty' exTys provs ty''
   where noreqs = text "() =>"
-        pprForallBndrs tvs = text "forall" <+> hsep (map ppr tvs) <+> text "."
+        renderSlots ma uniTys reqs ty' exTys provs ty''
+          | null exTys, null provs = ppr (wrap ma (ForallT uniTys reqs ty''))
+          | null uniTys, null reqs = noreqs <+> ppr ty'
+          | null reqs = pprForallMatch ForallInvis ma uniTys [] <+> noreqs <+> ppr ty'
+          | otherwise = ppr ty
+        forallSlot (ForallT tvs ctxt body) = Just (Nothing, tvs, ctxt, body)
+        forallSlot (ForallMatchT ma (ForallT tvs ctxt body))
+          | not (null tvs) = Just (Just ma, tvs, ctxt, body)
+        forallSlot _ = Nothing
+        wrap Nothing body = body
+        wrap (Just ma) body = ForallMatchT ma body
 pprPatSynType ty            = ppr ty
 
 ------------------------------
@@ -248,6 +257,14 @@ pprExp i (ForallVisE tvars body) =
   parensIf (i >= funPrec) $ sep [pprForallVis tvars [], pprExp qualPrec body]
 pprExp i (ForallE tvars body) =
   parensIf (i >= funPrec) $ sep [pprForall tvars [], pprExp qualPrec body]
+pprExp i (ForallMatchE ma (ForallVisE tvars body)) | not (null tvars) =
+  parensIf (i >= funPrec) $
+    sep [pprForallMatch ForallVis (Just ma) tvars [], pprExp qualPrec body]
+pprExp i (ForallMatchE ma (ForallE tvars body)) | not (null tvars) =
+  parensIf (i >= funPrec) $
+    sep [pprForallMatch ForallInvis (Just ma) tvars [], pprExp qualPrec body]
+pprExp i malformed@ForallMatchE{} =
+  parensIf (i >= appPrec) $ text (show malformed)
 pprExp i (ConstrainedE ctx body) =
   parensIf (i >= funPrec) $ sep [pprCtxWith pprExp ctx, pprExp qualPrec body]
 
@@ -405,6 +422,14 @@ pprPat _ (ViewP e p) = parens $ pprExp noPrec e <+> text "->" <+> pprPat noPrec 
 pprPat _ (TypeP t) = parens $ text "type" <+> ppr t
 pprPat _ (InvisP t) = parens $ text "@" <+> ppr t
 pprPat _ (OrP t) = parens $ semiSep (NE.toList t)
+pprPat i (ModifiedP [] p) = pprPat i p
+pprPat i (ModifiedP mods p) = parensIf (i > noPrec) $ pprModifiers mods <+> pprPat sigPrec p
+
+pprModifiers :: [Type] -> Doc
+pprModifiers = hsep . map ppr_mod
+  where
+    ppr_mod (PromotedT c) | c == oneName = text "%1"
+    ppr_mod ty                           = char '%' <> pprType appPrec ty
 
 ------------------------------
 instance Ppr Dec where
@@ -499,6 +524,21 @@ ppr_dec _ (PatSynSigD name ty)
   = pprPatSynSig name ty
 ppr_dec _ (ImplicitParamBindD n e)
   = hsep [text ('?' : n), text "=", ppr e]
+ppr_dec _ (ClassMethodHeaderD hdr@(_:_) (SigD f t))
+  = pprPrefixOcc f <+> hsep [pprBndrVis v (ppr n) | (v, n) <- hdr] <+> dcolon <+> ppr t
+ppr_dec _ (ClassMethodHeaderD hdr@(_:_) (DefaultSigD f t))
+  = hsep [ text "default"
+         , pprPrefixOcc f
+         , hsep [pprBndrVis v (ppr n) | (v, n) <- hdr]
+         , dcolon
+         , ppr t ]
+ppr_dec _ malformed@ClassMethodHeaderD{}
+  = text (show malformed)
+ppr_dec isTop (ModifiedD [] d)
+  = ppr_dec isTop d
+ppr_dec isTop (ModifiedD mods d)
+  | isTop     = pprModifiers mods $$ ppr_dec True d
+  | otherwise = pprModifiers mods <+> ppr_dec False d
 
 ppr_deriv_strategy :: DerivStrategy -> Doc
 ppr_deriv_strategy ds =
@@ -563,7 +603,10 @@ ppr_typedef data_or_newtype isTop maybeInst ctxt t argsDoc ksig cs decs
     isGadtDecl = not (null cs) && all isGadtCon cs
         where isGadtCon (GadtC _ _ _   ) = True
               isGadtCon (RecGadtC _ _ _) = True
+              isGadtCon RetainedGadtC{} = True
               isGadtCon (ForallC _ _ x ) = isGadtCon x
+              isGadtCon (ForallMatchC _ x) = isGadtCon x
+              isGadtCon (ModifiedC _ x) = isGadtCon x
               isGadtCon  _               = False
 
     ksigDoc = case ksig of
@@ -730,10 +773,34 @@ instance Ppr Con where
           <+> pprBangType st2
       ppr_con ppr_foralls (ForallC ns ctxt con)
         = ppr_con (\d -> ppr_foralls $ sep [pprForall ns ctxt, d]) con
+      ppr_con ppr_foralls (ForallMatchC ma (ForallC ns ctxt con))
+        | not (null ns)
+        = ppr_con (\d -> ppr_foralls $
+                    sep [pprForallMatch ForallInvis (Just ma) ns ctxt, d]) con
+      ppr_con ppr_foralls malformed@ForallMatchC{}
+        = ppr_foralls $ text (show malformed)
       ppr_con ppr_foralls (GadtC cs sts ty)
         = commaSepApplied cs <+> dcolon <+> ppr_foralls (pprGadtRHS sts ty)
       ppr_con ppr_foralls (RecGadtC cs vsts ty)
         = commaSepApplied cs <+> dcolon <+> ppr_foralls (pprRecFields vsts ty)
+      ppr_con ppr_foralls (RetainedGadtC cs args ty)
+        = commaSepApplied cs <+> dcolon <+> ppr_foralls
+            (sep (map ppr_retained_arg args ++ [ppr ty]))
+      ppr_con ppr_foralls (ModifiedC [] con)
+        = ppr_con ppr_foralls con
+      ppr_con ppr_foralls (ModifiedC mods con)
+        = pprModifiers mods <+> ppr_con ppr_foralls con
+
+      ppr_retained_arg (GadtValueArg bang mult ty) =
+        pprBangType (bang, ty) <+> (char '%' <> pprType appPrec mult) <+> text "->"
+      ppr_retained_arg (GadtIndexArg name domain) =
+        text "foreach" <+>
+        parens (pprName' Applied name <+> dcolon <+> ppr domain) <+> text "->"
+      ppr_retained_arg (GadtInvisibleArgs ma tvs) =
+        pprForallMatch ForallInvis (Just ma) tvs []
+      ppr_retained_arg (GadtRequiredArgs ma tvs) =
+        pprForallMatch ForallVis (Just ma) tvs []
+      ppr_retained_arg (GadtContextArgs ctxt) = pprCxt ctxt
 
 instance Ppr PatSynDir where
   ppr Unidir        = text "<-"
@@ -757,14 +824,20 @@ pprForallVis :: [TyVarBndr ()] -> Cxt -> Doc
 pprForallVis = pprForall' ForallVis
 
 pprForall' :: PprFlag flag => ForallVisFlag -> [TyVarBndr flag] -> Cxt -> Doc
-pprForall' fvf tvs cxt
+pprForall' fvf = pprForallMatch fvf Nothing
+
+-- | Print metadata after the forall separator. Keep malformed wrappers visible
+-- in their callers so that splice errors can display the complete input.
+pprForallMatch :: PprFlag flag => ForallVisFlag -> Maybe Type -> [TyVarBndr flag] -> Cxt -> Doc
+pprForallMatch fvf ma tvs cxt
   -- even in the case without any tvs, there could be a non-empty
   -- context cxt (e.g., in the case of pattern synonyms, where there
   -- are multiple forall binders and contexts).
   | [] <- tvs = pprCxt cxt
   | otherwise = text "forall" <+> hsep (map ppr tvs)
-                              <+> separator <+> pprCxt cxt
+                              <+> separator <+> annotation <+> pprCxt cxt
   where
+    annotation = maybe empty (\ty -> char '@' <> parens (ppr ty)) ma
     separator = case fvf of
                   ForallVis   -> text "->"
                   ForallInvis -> char '.'
@@ -871,6 +944,40 @@ pprType p (ForallT tvars ctxt ty) =
   parensIf (p >= funPrec) $ sep [pprForall tvars ctxt, pprType qualPrec ty]
 pprType p (ForallVisT tvars ty) =
   parensIf (p >= funPrec) $ sep [pprForallVis tvars [], pprType qualPrec ty]
+pprType p (ForEachT specificity name mult domain body) =
+  parensIf (p >= funPrec) $
+    sep [ prefix, pprType qualPrec body ]
+  where
+    binder = pprName' Applied name <+> ppr_mult <+> dcolon <+> pprType noPrec domain
+    ppr_mult = case mult of
+      PromotedT c | c == manyName -> empty
+                  | c == oneName  -> text "%1"
+      _ -> char '%' <> pprType appPrec mult
+    prefix = text "foreach" <+> case specificity of
+      Nothing            -> parens binder <+> text "->"
+      Just SpecifiedSpec -> parens binder <> char '.'
+      Just InferredSpec  -> braces binder <> char '.'
+pprType _ (IndexVarT name) = pprName' Applied name
+pprType p (LetT name rhs body) =
+  parensIf (p >= funPrec) $
+    text "let" <+> pprName' Applied name <+> equals <+> pprType noPrec rhs
+      <+> text "in" <+> pprType noPrec body
+pprType p (LamT names body) =
+  parensIf (p >= funPrec) $
+    (char '\\' <> hsep (map (pprName' Applied) names)) <+> text "->" <+> pprType noPrec body
+pprType p (CaseT scrutinee rows) =
+  parensIf (p >= funPrec) $
+    text "case" <+> pprType noPrec scrutinee <+> text "of"
+      <+> braces (sep (punctuate semi [pprType noPrec pat <+> text "->" <+> pprType noPrec rhs
+                                     | TypeCaseAlt pat rhs <- rows]))
+pprType p (ForallMatchT ma (ForallT tvars ctxt ty)) | not (null tvars) =
+  parensIf (p >= funPrec) $
+    sep [pprForallMatch ForallInvis (Just ma) tvars ctxt, pprType qualPrec ty]
+pprType p (ForallMatchT ma (ForallVisT tvars ty)) | not (null tvars) =
+  parensIf (p >= funPrec) $
+    sep [pprForallMatch ForallVis (Just ma) tvars [], pprType qualPrec ty]
+pprType p malformed@ForallMatchT{} =
+  parensIf (p >= appPrec) $ text (show malformed)
 pprType p t@AppT{}               = pprTyApp p (split t)
 pprType p t@AppKindT{}           = pprTyApp p (split t)
 

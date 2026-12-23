@@ -29,8 +29,10 @@
 --     'ldiMatch'. See Section 4.1 of the paper.
 module GHC.HsToCore.Pmc (
         -- Checking and printing
-        pmcPatBind, pmcMatches, pmcGRHSs, pmcRecSel,
-        initNablasMatches,
+        pmcPatBind, pmcMatches, pmcMatchesExhaustive, pmcMatchesTotalityOnly,
+        pmcClauseConstructors,
+        pmcGRHSs, pmcRecSel,
+        initNablasMatches, initNablasMatchesWithPatEvs,
         isMatchContextPmChecked, isMatchContextPmChecked_SinglePat,
 
         -- See Note [Long-distance information]
@@ -49,6 +51,15 @@ import GHC.HsToCore.Pmc.Solver
 import GHC.HsToCore.Types
 import GHC.Types.Basic (Origin(..))
 import GHC.Core
+import GHC.Core.ConLike (ConLike(..))
+import GHC.Core.DataCon (DataCon)
+import GHC.Core.TyCon
+  ( closedFamilyScope_maybe, isAbstractTyCon, isAlgTyCon, isClassTyCon
+  , isFamilyTyCon, isTypeDataTyCon, isTypeSynonymTyCon, tyConArity )
+import Data.IORef (IORef, writeIORef)
+import Control.Monad.IO.Class (liftIO)
+import GHC.Core.TyCo.Compare (eqType)
+import GHC.Core.Type (Type, expandTypeSynonyms, splitTyConApp_maybe, splitTyConAppNoView_maybe)
 import GHC.Driver.DynFlags
 import GHC.Hs
 import GHC.Types.Id
@@ -115,7 +126,7 @@ pmcPatBind ctxt@(DsMatchContext match_ctxt loc) var p
       tracePm "pmcPatBind }: " $
         vcat [ text "cr_uncov:" <+> ppr (cr_uncov result)
              , text "ldi:" <+> ppr ldi ]
-      formatReportWarnings ReportPatBind ctxt [var] result
+      formatReportWarnings ReportPatBind ctxt [(var, idType var)] result
       return ldi
   where
     -- See Note [pmcPatBind doesn't warn on pattern guards]
@@ -168,11 +179,39 @@ pmcGRHSs hs_ctxt guards@(GRHSs _ grhss _) =
 pmcMatches
   :: Origin
   -> DsMatchContext                  -- ^ Match context, for warnings messages
+  -> [Type]                          -- ^ The checked match-group argument types
   -> [Id]                            -- ^ Match variables, i.e. x and y above
   -> [LMatch GhcTc (LHsExpr GhcTc)]  -- ^ List of matches
   -> DsM [(LdiNablas, NonEmpty LdiNablas)] -- ^ One covered 'Nablas' per Match and
                                      --   GRHS, for long distance info.
-pmcMatches origin ctxt vars matches = {-# SCC "pmcMatches" #-}
+pmcMatches = pmcMatchesWithMode ReportMatchGroup
+
+-- | Report only exhaustiveness for a case generated from source equations.
+-- See Note [Coverage of lowered foreach equations] in GHC.Tc.Gen.Match.
+pmcMatchesExhaustive
+  :: Origin -> DsMatchContext -> [Type] -> [Id]
+  -> [LMatch GhcTc (LHsExpr GhcTc)] -> DsM [(LdiNablas, NonEmpty LdiNablas)]
+pmcMatchesExhaustive = pmcMatchesWithMode ReportMatchGroupCoverage
+
+-- | Check the outer constructors of a split source match. The entire source
+-- column supplies @constructors@, including clauses reached on fallthrough.
+pmcClauseConstructors :: DsMatchContext -> Id -> [DataCon] -> DsM ()
+pmcClauseConstructors ctx@(DsMatchContext kind _) var constructors = do
+  dflags <- getDynFlags
+  when (exhaustive dflags kind) $
+    whenDoingPmc () $ \missing -> do
+      uncovered <- addPhiCtsNablas missing $
+        listToBag (PhiNotBotCt var : map (PhiNotConCt var . PmAltConLike . RealDataCon) constructors)
+      reportWarnings dflags ReportMatchGroupCoverage ctx
+        [(var, matchDisplayType (idType var) var)]
+        CheckResult { cr_ret = mempty, cr_uncov = uncovered, cr_approx = Precise }
+
+-- | Check a match group and report warnings in the requested mode.
+pmcMatchesWithMode
+  :: FormatReportWarningsMode (PmMatchGroup Post)
+  -> Origin -> DsMatchContext -> [Type] -> [Id]
+  -> [LMatch GhcTc (LHsExpr GhcTc)] -> DsM [(LdiNablas, NonEmpty LdiNablas)]
+pmcMatchesWithMode report_mode origin ctxt arg_tys vars matches = {-# SCC "pmcMatches" #-}
   whenDoingPmc (initNablasMatches NoPmc matches) $ \ !missing -> do
   -- We have to force @missing@ before printing out the trace message,
   -- otherwise we get interleaved output from the solver. This function
@@ -186,20 +225,158 @@ pmcMatches origin ctxt vars matches = {-# SCC "pmcMatches" #-}
         -- This must be an -XEmptyCase. See Note [Checking EmptyCase]
         let var = only vars
         empty_case <- dontDoPmc $ desugarEmptyCase var
-        result <- unCA (checkEmptyCase empty_case) missing
+        result0 <- unCA (checkEmptyCase empty_case) missing
+        -- See Note [Coverage checking under total arguments].
+        result <- applyTotalArgNotBots vars result0
         tracePm "}: " (ppr (cr_uncov result))
-        formatReportWarnings ReportEmptyCase ctxt vars result
+        formatReportWarnings ReportEmptyCase ctxt display_vars result
         return []
-      Just matches -> do
+      Just matches_ne -> do
         matches <- {-# SCC "desugarMatches" #-}
-                   dontDoPmc $ desugarMatches vars matches
+                   dontDoPmc $ desugarMatchesWithOrigin origin vars matches_ne
         tracePm "desugared matches" (ppr matches)
-        result  <- {-# SCC "checkMatchGroup" #-}
+        result0 <- {-# SCC "checkMatchGroup" #-}
                    unCA (checkMatchGroup matches) missing
+        -- See Note [Implicit absurd clauses of retained matches] in
+        -- GHC.HsToCore.Pmc.Utils and
+        -- Note [Coverage checking under total arguments].
+        let retained_forced = retainedAbsurdForcedVars vars (NE.toList matches_ne)
+        result1 <- case retained_forced of
+          []     -> pure result0
+          forced -> do
+            uncov <- addPhiCtsNablas (cr_uncov result0) (listToBag (map PhiNotBotCt forced))
+            pure result0 { cr_uncov = uncov }
+        result <- applyTotalArgNotBots vars result1
         tracePm "}: " (ppr (cr_uncov result))
         ({-# SCC "formatReportWarnings" #-}
-          formatReportWarnings ReportMatchGroup ctxt vars result)
+          formatReportWarnings report_mode ctxt display_vars result)
         return (NE.toList (ldiMatchGroup (cr_ret result)))
+  where
+    display_vars = zipWithEqual (\ty var -> (var, matchDisplayType ty var)) arg_tys vars
+
+    applyTotalArgNotBots :: [Id] -> CheckResult a -> DsM (CheckResult a)
+    applyTotalArgNotBots match_vars res = do
+      assume_total <- dsAssumeTotalArgs
+      if not assume_total
+        then pure res
+        else do
+          total_vars <- getDsTotalVars
+          case filter isTotalInhabCheckVar (match_vars ++ total_vars) of
+            []     -> pure res
+            forced -> do
+              uncov <- addPhiCtsNablas (cr_uncov res) (listToBag (map PhiNotBotCt forced))
+              pure res { cr_uncov = uncov }
+
+-- | Exhaustiveness-only coverage check for generated @SkipPmc@ matches during
+-- the shared totality desugaring pass. Skips redundancy and inaccessibility
+-- checks and never emits user diagnostics; sets @tot_ref@ if any uncovered
+-- case exists or the solver hits its model limit.
+-- See Note [Sharing desugaring with totality checking] in GHC.Tc.Gen.Totality.
+pmcMatchesTotalityOnly
+  :: IORef Bool
+  -> Origin
+  -> DsMatchContext
+  -> [Id]
+  -> [LMatch GhcTc (LHsExpr GhcTc)]
+  -> DsM [(LdiNablas, NonEmpty LdiNablas)]
+pmcMatchesTotalityOnly tot_ref origin ctxt vars matches = {-# SCC "pmcMatchesTotalityOnly" #-}
+  whenDoingPmc (initNablasMatches NoPmc matches) $ \ !missing -> do
+  tracePm "pmcMatchesTotalityOnly {" $
+          hang (vcat [ppr origin, ppr ctxt, ppr vars, text "Matches:"])
+               2
+               (ppr matches $$ text "missing:" <+> ppr missing)
+  case NE.nonEmpty matches of
+    Nothing -> do
+      let var = only vars
+      empty_case <- dontDoPmc $ desugarEmptyCase var
+      result <- unCA (checkEmptyCase empty_case) missing
+      unc <- getNFirstUncovered CaseSplitTopLevel vars 1 (cr_uncov result)
+      when (cr_approx result == Approximate || notNull unc) $
+        liftIO (writeIORef tot_ref True)
+      pure []
+    Just matches_ne -> do
+      ds_matches <- dontDoPmc $ desugarMatchesWithOrigin origin vars matches_ne
+      result0 <- unCA (checkMatchGroup ds_matches) missing
+      let retained_forced = retainedAbsurdForcedVars vars (NE.toList matches_ne)
+      result <- case retained_forced of
+        []     -> pure result0
+        forced -> do
+          uncov <- addPhiCtsNablas (cr_uncov result0) (listToBag (map PhiNotBotCt forced))
+          pure result0 { cr_uncov = uncov }
+      unc <- getNFirstUncovered MinimalCover vars 1 (cr_uncov result)
+      when (cr_approx result == Approximate || notNull unc) $
+        liftIO (writeIORef tot_ref True)
+      pure (NE.toList (ldiMatchGroup (cr_ret result)))
+
+{- Note [Coverage checking under total arguments]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+During private totality checking (see 'desugarBinding' in GHC.Tc.Gen.Totality),
+'ds_assume_total_args' is True. Every total caller must pass total (non-bottom)
+arguments, so an uncovered clause is unreachable if any in-scope function or
+lambda parameter has an uninhabited concrete algebraic datatype under the
+refined type constraints of that clause. For example:
+
+  lookup :: AllB k bs -> foreach (i :: Fin k) -> Box (lookupVec i bs)
+  lookup (ACons x _)    FZ     = x
+  lookup (ACons _ rest) (FS i) = lookup rest i
+
+When the outer match leaves @ANil@ uncovered (with @k ~ Zero@), the in-scope
+parameter @i :: Fin k@ has type @Fin Zero@, which has no constructors.
+Adding @PhiNotBotCt@ for eligible in-scope parameters refutes the uncovered
+clause without changing ordinary Haskell @-Wincomplete-patterns@ diagnostics
+(where 'ds_assume_total_args' is False).
+
+Only variables whose synonym-expanded head is a concrete algebraic datatype
+(excluding @TYPE@, @type data@, type classes, type/data families, and abstract
+@hs-boot@ types) receive @PhiNotBotCt@. GHC's pattern-match solver treats
+@TYPE@ and @type data@ as having no term constructors, whereas in Dependent
+Haskell a retained binder @foreach (a :: Type) -> ...@ is inhabited at runtime.
+-}
+
+-- | True if @v@ has a concrete algebraic datatype whose constructors are
+-- completely known, so assuming @v@ is non-bottom is sound under totality.
+-- See Note [Coverage checking under total arguments].
+isTotalInhabCheckVar :: Id -> Bool
+isTotalInhabCheckVar v =
+  case splitTyConApp_maybe (expandTypeSynonyms (idType v)) of
+    Just (tc, _) ->
+      isAlgTyCon tc
+        && not (isTypeDataTyCon tc)
+        && not (isClassTyCon tc)
+        && not (isAbstractTyCon tc)
+        && not (isFamilyTyCon tc)
+    Nothing -> False
+
+{- Note [Aliases of retained sums in coverage warnings]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained constructor pattern exposes its checked fields and constructor
+type. The match variable selected from that pattern can therefore have
+Sigma A p as its type. For a source sum p is a generated private family.
+The match group can still have the writer's type synonym. If the two
+types agree, display that synonym instead of the generated family. Obtain
+the synonym from the same argument position. Do not infer a synonym from
+the payload family, which can have several aliases.
+
+Use the original match variables to check inhabitation and print the
+missing patterns. The display type changes only the warning heading.
+For ordinary synonyms and associated-family contexts keep the existing
+spelling used by the match variable.
+-}
+
+-- | Choose the type to print with this match variable in a warning.
+matchDisplayType :: Type -> Id -> Type
+matchDisplayType expected var
+  | Just (synonym, _) <- splitTyConAppNoView_maybe expected
+  , isTypeSynonymTyCon synonym
+  , Just (_, [_, payload]) <- splitTyConApp_maybe actual
+  , Just (family, args) <- splitTyConApp_maybe payload
+  , Just (_, True) <- closedFamilyScope_maybe family
+  , length args + 1 == tyConArity family
+  , expected `eqType` actual
+  = expected
+  | otherwise = actual
+  where
+    actual = idType var
 
 initNablasMatches :: LdiNablas -> [LMatch GhcTc b] -> [(LdiNablas, NonEmpty LdiNablas)]
 initNablasMatches ldi_nablas ms
@@ -207,6 +384,62 @@ initNablasMatches ldi_nablas ms
   where
     initNablasGRHSs :: LdiNablas -> GRHSs GhcTc b -> NonEmpty LdiNablas
     initNablasGRHSs ldi_nablas m = NE.map (const ldi_nablas) (grhssGRHSs m)
+
+{- Note [Pattern evidence in skipped match groups]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When 'matchWrapper' skips pattern-match checking on a generated match group
+(such as a dependent column-dispatch @case@ marked @SkipPmc@), the patterns in
+each alternative can still bind GADT type equalities in 'cpt_dicts'. Passing
+the outer 'LdiNablas' unchanged hides those equalities from nested source
+matches, causing false @-Wincomplete-patterns@ warnings on empty cases such as
+@lookupC ANil i = case i of {}@.
+
+'initNablasMatchesWithPatEvs' adds the ordinary pattern evidence of each match
+to its reaching 'Nablas' (filtering native indexed evidence with
+'splitNativeIndexedPatternEvidence', just as 'desugarPat' does). Matches with
+no constructor evidence skip the solver completely.
+-}
+
+-- | Variant of 'initNablasMatches' that propagates GADT and existential
+-- evidence bound by constructor patterns into each match's 'LdiNablas'.
+-- See Note [Pattern evidence in skipped match groups].
+initNablasMatchesWithPatEvs
+  :: LdiNablas
+  -> [LMatch GhcTc b]
+  -> DsM [(LdiNablas, NonEmpty LdiNablas)]
+initNablasMatchesWithPatEvs NoPmc ms = pure (initNablasMatches NoPmc ms)
+initNablasMatchesWithPatEvs ldi@(Ldi nablas) ms = mapM init_one ms
+  where
+    init_one lm@(L _ m) = do
+      let evs = concatMap (pat_evs . unLoc) (hsLMatchPats lm)
+      ldi' <- if null evs
+                then pure ldi
+                else Ldi <$> addPhiCtsNablas nablas (listToBag (map (PhiTyCt . evVarPred) evs))
+      pure (ldi', NE.map (const ldi') (grhssGRHSs (m_grhss m)))
+
+    pat_evs :: Pat GhcTc -> [EvVar]
+    pat_evs pat = case pat of
+      AsPat _ _ p     -> pat_evs (unLoc p)
+      ParPat _ p      -> pat_evs (unLoc p)
+      BangPat _ p     -> pat_evs (unLoc p)
+      SigPat _ p _    -> pat_evs (unLoc p)
+      ListPat _ ps    -> concatMap (pat_evs . unLoc) ps
+      TuplePat _ ps _ -> concatMap (pat_evs . unLoc) ps
+      SumPat _ p _ _  -> pat_evs (unLoc p)
+      ConPat { pat_con = L _ con
+             , pat_args = args
+             , pat_con_ext = ConPatTc { cpt_dicts = dicts } } ->
+        let ordinary_dicts = case con of
+              RealDataCon dc
+                | not (null dicts)
+                , Just (eqs, _) <- splitNativeIndexedPatternEvidence dc dicts -> eqs
+              _ -> dicts
+        in ordinary_dicts ++ concatMap (pat_evs . unLoc) (hsConPatArgs args)
+      XPat ext -> case ext of
+        CoPat _ p _               -> pat_evs p
+        ExpansionPat _ p          -> pat_evs p
+        NativeExistsPat _ _ _ _ p -> pat_evs p
+      _ -> []
 
 {-
 Note [Detecting incomplete record selectors]
@@ -560,6 +793,7 @@ data FormatReportWarningsMode ann where
   ReportPatBind :: FormatReportWarningsMode (PmPatBind Post)
   ReportGRHSs   :: FormatReportWarningsMode (PmGRHSs Post)
   ReportMatchGroup:: FormatReportWarningsMode (PmMatchGroup Post)
+  ReportMatchGroupCoverage :: FormatReportWarningsMode (PmMatchGroup Post)
   ReportEmptyCase:: FormatReportWarningsMode PmEmptyCase
 
 deriving instance Eq (FormatReportWarningsMode ann)
@@ -570,20 +804,23 @@ collectInMode :: FormatReportWarningsMode ann -> ann -> DsM CIRB
 collectInMode ReportPatBind    = cirbsPatBind
 collectInMode ReportGRHSs      = cirbsGRHSs
 collectInMode ReportMatchGroup = cirbsMatchGroup
+collectInMode ReportMatchGroupCoverage = const (pure mempty)
 collectInMode ReportEmptyCase  = cirbsEmptyCase
 
 -- | Given a 'FormatReportWarningsMode', this function will emit warnings
 -- for a 'CheckResult'.
-formatReportWarnings :: FormatReportWarningsMode ann -> DsMatchContext -> [Id] -> CheckResult ann -> DsM ()
-formatReportWarnings report_mode ctx vars cr@CheckResult { cr_ret = ann } = do
+formatReportWarnings :: FormatReportWarningsMode ann -> DsMatchContext -> [(Id, Type)]
+                     -> CheckResult ann -> DsM ()
+formatReportWarnings report_mode ctx args cr@CheckResult { cr_ret = ann } = do
   cov_info <- collectInMode report_mode ann
   dflags <- getDynFlags
-  reportWarnings dflags report_mode ctx vars cr{cr_ret=cov_info}
+  reportWarnings dflags report_mode ctx args cr{cr_ret=cov_info}
 
 -- | Issue all the warnings
 -- (redundancy, inaccessibility, exhaustiveness, redundant bangs).
-reportWarnings :: DynFlags -> FormatReportWarningsMode ann -> DsMatchContext -> [Id] -> CheckResult CIRB -> DsM ()
-reportWarnings dflags report_mode (DsMatchContext kind loc) vars
+reportWarnings :: DynFlags -> FormatReportWarningsMode ann -> DsMatchContext -> [(Id, Type)]
+               -> CheckResult CIRB -> DsM ()
+reportWarnings dflags report_mode (DsMatchContext kind loc) args
   CheckResult { cr_ret    = CIRB { cirb_inacc = inaccessible_rhss
                                  , cirb_red   = redundant_rhss
                                  , cirb_bangs = redundant_bangs }
@@ -609,8 +846,9 @@ reportWarnings dflags report_mode (DsMatchContext kind loc) vars
         maybePutSrcSpanDs l (diagnosticDs (DsInaccessibleRhs kind q))
 
       when exists_u $
-        maybePutSrcSpanDs loc (diagnosticDs (DsNonExhaustivePatterns kind check_type maxPatterns vars unc_examples))
+        maybePutSrcSpanDs loc (diagnosticDs (DsNonExhaustivePatterns kind check_type maxPatterns args unc_examples))
   where
+    vars = map fst args
     flag_i = overlapping dflags kind
     flag_u = exhaustive dflags kind
     flag_b = redundantBang dflags

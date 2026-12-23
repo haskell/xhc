@@ -1,0 +1,31 @@
+{-# LANGUAGE NoListTuplePuns, DependentTypes, AllowAmbiguousTypes #-}
+-- Control: the early table of size calls no other table.
+-- See Note [Withdrawing source tables after the Simplifier] in GHC.Driver.Main.Passes.
+module EarlyClosureNoCalleeIface where
+
+import Data.Kind (Type)
+import Data.List (List)
+import Data.Type.Equality ((:~:)(..))
+
+data N = Z | S N
+data Ty = Unit | Arr Ty Ty
+
+data Expr :: List Ty -> Ty -> Type where
+  Lam :: Expr (arg : ctx) res -> Expr ctx (Arr arg res)
+  App :: Expr ctx (Arr arg res) -> Expr ctx arg -> Expr ctx res
+  TT  :: Expr ctx Unit
+
+helper :: N -> N
+helper Z = Z
+helper (S n) = n
+
+size :: Expr ctx t -> N
+size (Lam b) = S (size b)
+size (App f _) = size f
+size TT = Z
+
+closed :: size (App (Lam TT) TT) :~: S Z
+closed = Refl
+
+open :: forall (e :: Expr [Unit] Unit). size (App (Lam e) TT) :~: S (size e)
+open = Refl

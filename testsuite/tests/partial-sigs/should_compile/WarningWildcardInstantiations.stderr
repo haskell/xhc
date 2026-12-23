@@ -1,19 +1,19 @@
 TYPE SIGNATURES
   bar :: forall {t} {w}. t -> (t -> w) -> w
-  foo :: forall {a}. (Show a, Enum a) => a -> String
+  foo :: forall {w}. (Show w, Enum w) => w -> String
 Dependent modules: []
-Dependent packages: [(normal, base-4.21.0.0)]
+Dependent packages: [(normal, base-4.23.0.0)]
 WarningWildcardInstantiations.hs:5:14: warning: [GHC-88464] [-Wpartial-type-signatures (in -Wdefault)]
-    • Found type wildcard ‘_a’ standing for ‘a’
-      Where: ‘a’ is a rigid type variable bound by
-               the inferred type of foo :: (Show a, Enum a) => a -> String
+    • Found type wildcard ‘_a’ standing for ‘w’
+      Where: ‘w’ is a rigid type variable bound by
+               the inferred type of foo :: (Show w, Enum w) => w -> String
                at WarningWildcardInstantiations.hs:6:1-21
     • In the type signature: foo :: (Show _a, _) => _a -> _
 
 WarningWildcardInstantiations.hs:5:18: warning: [GHC-88464] [-Wpartial-type-signatures (in -Wdefault)]
-    • Found extra-constraints wildcard standing for ‘Enum a’
-      Where: ‘a’ is a rigid type variable bound by
-               the inferred type of foo :: (Show a, Enum a) => a -> String
+    • Found extra-constraints wildcard standing for ‘Enum w’
+      Where: ‘w’ is a rigid type variable bound by
+               the inferred type of foo :: (Show w, Enum w) => w -> String
                at WarningWildcardInstantiations.hs:6:1-21
     • In the type signature: foo :: (Show _a, _) => _a -> _
 

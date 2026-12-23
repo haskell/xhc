@@ -1,0 +1,5 @@
+TotalityClassPositivityModFail.hs:13:1: error: [GHC-92844]
+    Binding ‘badImported’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityClassPositivityModFailInst.$fIntoT’, which is not total (uses the non-positive type ‘Into’).
+
+TotalityClassPositivityModFail.hs:23:1: error: [GHC-92844]
+    Binding ‘badLocal’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘S’.

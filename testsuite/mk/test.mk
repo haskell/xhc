@@ -128,8 +128,7 @@ else
 RUNTEST_OPTS += -e ghc_with_dynamic_rts=False
 endif
 
-# config.debug_rts says whether the compiler itself is linked with a debug RTS
-ifneq "$(findstring debug,$(RTSWay))" ""
+ifeq "$(filter debug, $(GhcRTSWays))" "debug"
 RUNTEST_OPTS += -e config.debug_rts=True
 else
 RUNTEST_OPTS += -e config.debug_rts=False

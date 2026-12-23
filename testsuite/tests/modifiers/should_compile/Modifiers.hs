@@ -79,11 +79,11 @@ f4 = undefined
 f5a :: a %(Just m) -> b
 f5a = undefined
 
-f5b :: a %Just -> b
-f5b = undefined
+-- A modifier of polymorphic kind, such as %Just or %Nothing, is an
+-- error (GHC proposal #370, item 11). The test
+-- dependent/should_fail/NativeModifierPolymorphicKind checks it.
 
-f5c :: a %Nothing -> b
-f5c = undefined
+
 
 -- It's kinda weird that this one works but f8 fails
 f6 :: a %m -> b %(m :: Multiplicity) -> c

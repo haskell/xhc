@@ -1,0 +1,20 @@
+DependentPromoteRetainedTeleFail.hs:23:15: error: [GHC-83865]
+    • Couldn't match type ‘Z’ with ‘S (S Z)’
+      Expected: plus (S Z) (S Z)
+        Actual: Z
+    • In the type ‘('LTNat 'Z :: Cmp (S Z) Z)’
+      In the type synonym declaration for ‘BadLT’
+
+DependentPromoteRetainedTeleFail.hs:26:19: error: [GHC-83865]
+    • Couldn't match kind ‘S Z’ with ‘Z’
+      Expected kind ‘Framed Z’,
+        but ‘'Framed 'Z 'VNil’ has kind ‘Framed (S Z)’
+    • In the type ‘('Framed 'Z 'VNil :: Framed Z)’
+      In the type synonym declaration for ‘BadFramed’
+
+DependentPromoteRetainedTeleFail.hs:26:30: error: [GHC-83865]
+    • Couldn't match kind ‘Z’ with ‘S Z’
+      Expected kind ‘Vec (S Z) Bool’, but ‘'VNil’ has kind ‘Vec Z Bool’
+    • In the second argument of ‘'Framed’, namely ‘'VNil’
+      In the type ‘('Framed 'Z 'VNil :: Framed Z)’
+      In the type synonym declaration for ‘BadFramed’

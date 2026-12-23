@@ -1,0 +1,5 @@
+TotalityPragmasNoDependentTypes.hs:4:1: warning: [GHC-42044] [-Wunrecognised-pragmas (in -Wdefault)]
+    Unrecognised pragma: TOTAL
+
+TotalityPragmasNoDependentTypes.hs:8:1: warning: [GHC-42044] [-Wunrecognised-pragmas (in -Wdefault)]
+    Unrecognised pragma: PARTIAL

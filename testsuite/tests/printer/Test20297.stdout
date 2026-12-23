@@ -49,6 +49,7 @@
    (EpVirtualBraces
     (EpaSpan { Test20297.hs:7:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -115,7 +116,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -175,19 +177,15 @@
               (EpaComments
                []))
              (HsValBinds
-              (EpTok
-               (EpaSpan { Test20297.hs:9:3-7 }))
-              (L
-               (EpAnn
-                (EpaSpan { <no location info> })
-                []
-                (EpaComments
-                 []))
-               (ValBinds
-                (AnnList
-                 (EpNoLayout)
-                 [])
-                [])))))))])))))
+              ((,)
+               (AnnList
+                (EpNoLayout)
+                [])
+               (EpTok
+                (EpaSpan { Test20297.hs:9:3-7 })))
+              (ValBinds
+               (NoExtField)
+               []))))))])))))
   ,(L
     (EpAnn
      (EpaSpan { Test20297.hs:(11,1)-(13,26) })
@@ -249,7 +247,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -309,160 +308,157 @@
                    "-- comment2")
                   { Test20297.hs:12:3-7 }))]))
              (HsValBinds
-              (EpTok
-               (EpaSpan { Test20297.hs:12:3-7 }))
-              (L
-               (EpAnn
-                (EpaSpan { Test20297.hs:13:9-26 })
-                []
-                (EpaComments
-                 []))
-               (ValBinds
-                (AnnList
-                 (EpVirtualBraces
-                  (EpaSpan { Test20297.hs:13:9-26 }))
-                 [])
-                [(VbBind
-                  (L
-                   (EpAnn
-                    (EpaSpan { Test20297.hs:13:9-26 })
-                    []
-                    (EpaComments
-                     []))
-                   (FunBind
-                    (NoExtField)
+              ((,)
+               (AnnList
+                (EpVirtualBraces
+                 (EpaSpan { Test20297.hs:13:9-26 }))
+                [])
+               (EpTok
+                (EpaSpan { Test20297.hs:12:3-7 })))
+              (ValBinds
+               (NoExtField)
+               [(VbBind
+                 (L
+                  (EpAnn
+                   (EpaSpan { Test20297.hs:13:9-26 })
+                   []
+                   (EpaComments
+                    []))
+                  (FunBind
+                   (NoExtField)
+                   (L
+                    (EpAnn
+                     (EpaSpan { Test20297.hs:13:9-15 })
+                     (NameAnnTrailing
+                      [])
+                     (EpaComments
+                      []))
+                    (Unqual
+                     {OccName: doStuff}))
+                   (MG
+                    ((,)
+                     (FromSource)
+                     (AnnList
+                      (EpNoLayout)
+                      []))
                     (L
                      (EpAnn
-                      (EpaSpan { Test20297.hs:13:9-15 })
-                      (NameAnnTrailing
-                       [])
+                      (EpaSpan { Test20297.hs:13:9-26 })
+                      []
                       (EpaComments
                        []))
-                     (Unqual
-                      {OccName: doStuff}))
-                    (MG
-                     ((,)
-                      (FromSource)
-                      (AnnList
-                       (EpNoLayout)
-                       []))
-                     (L
-                      (EpAnn
-                       (EpaSpan { Test20297.hs:13:9-26 })
-                       []
-                       (EpaComments
-                        []))
-                      [(L
-                        (EpAnn
-                         (EpaSpan { Test20297.hs:13:9-26 })
-                         []
+                     [(L
+                       (EpAnn
+                        (EpaSpan { Test20297.hs:13:9-26 })
+                        []
+                        (EpaComments
+                         []))
+                       (Match
+                        (NoExtField)
+                        (FunRhs
+                         (L
+                          (EpAnn
+                           (EpaSpan { Test20297.hs:13:9-15 })
+                           (NameAnnTrailing
+                            [])
+                           (EpaComments
+                            []))
+                          (Unqual
+                           {OccName: doStuff}))
+                         (Prefix)
+                         (NoSrcStrict)
+                         (AnnFunRhs
+                          (EpTok
+                           (EpaSpan { <no location info> }))
+                          []
+                          []
+                          (Nothing)))
+                        (L
+                         (EpAnn
+                          (EpaSpan { <no location info> })
+                          []
+                          (EpaComments
+                           []))
+                         [])
+                        (GRHSs
                          (EpaComments
-                          []))
-                        (Match
-                         (NoExtField)
-                         (FunRhs
+                          [])
+                         (:|
                           (L
                            (EpAnn
-                            (EpaSpan { Test20297.hs:13:9-15 })
-                            (NameAnnTrailing
-                             [])
+                            (EpaSpan { Test20297.hs:13:17-26 })
+                            (NoEpAnns)
                             (EpaComments
                              []))
-                           (Unqual
-                            {OccName: doStuff}))
-                          (Prefix)
-                          (NoSrcStrict)
-                          (AnnFunRhs
-                           (EpTok
-                            (EpaSpan { <no location info> }))
-                           []
-                           []))
+                           (GRHS
+                            (EpAnn
+                             (EpaSpan { Test20297.hs:13:17-26 })
+                             (GrhsAnn
+                              (Nothing)
+                              (Left
+                               (EpTok
+                                (EpaSpan { Test20297.hs:13:17 }))))
+                             (EpaComments
+                              []))
+                            []
+                            (L
+                             (EpAnn
+                              (EpaSpan { Test20297.hs:13:19-26 })
+                              []
+                              (EpaComments
+                               []))
+                             (HsDo
+                              ((,)
+                               (Right
+                                (AnnList
+                                 (EpVirtualBraces
+                                  (EpaSpan { Test20297.hs:13:22 }))
+                                 []))
+                               (EpaSpan { Test20297.hs:13:19-20 }))
+                              (DoExpr
+                               (Nothing))
+                              (L
+                               (EpAnn
+                                (EpaSpan { Test20297.hs:13:22-26 })
+                                []
+                                (EpaComments
+                                 []))
+                               [(L
+                                 (EpAnn
+                                  (EpaSpan { Test20297.hs:13:22-26 })
+                                  []
+                                  (EpaComments
+                                   []))
+                                 (BodyStmt
+                                  (NoExtField)
+                                  (L
+                                   (EpAnn
+                                    (EpaSpan { Test20297.hs:13:22-26 })
+                                    []
+                                    (EpaComments
+                                     []))
+                                   (HsVar
+                                    (NoExtField)
+                                    (L
+                                     (EpAnn
+                                      (EpaSpan { Test20297.hs:13:22-26 })
+                                      (NameAnnTrailing
+                                       [])
+                                      (EpaComments
+                                       []))
+                                     (Unqual
+                                      {OccName: stuff}))))
+                                  (NoExtField)
+                                  (NoExtField)))])))))
+                          [])
                          (L
                           (EpAnn
                            (EpaSpan { <no location info> })
                            []
                            (EpaComments
                             []))
-                          [])
-                         (GRHSs
-                          (EpaComments
-                           [])
-                          (:|
-                           (L
-                            (EpAnn
-                             (EpaSpan { Test20297.hs:13:17-26 })
-                             (NoEpAnns)
-                             (EpaComments
-                              []))
-                            (GRHS
-                             (EpAnn
-                              (EpaSpan { Test20297.hs:13:17-26 })
-                              (GrhsAnn
-                               (Nothing)
-                               (Left
-                                (EpTok
-                                 (EpaSpan { Test20297.hs:13:17 }))))
-                              (EpaComments
-                               []))
-                             []
-                             (L
-                              (EpAnn
-                               (EpaSpan { Test20297.hs:13:19-26 })
-                               []
-                               (EpaComments
-                                []))
-                              (HsDo
-                               ((,)
-                                (Right
-                                 (AnnList
-                                  (EpVirtualBraces
-                                   (EpaSpan { Test20297.hs:13:22 }))
-                                  []))
-                                (EpaSpan { Test20297.hs:13:19-20 }))
-                               (DoExpr
-                                (Nothing))
-                               (L
-                                (EpAnn
-                                 (EpaSpan { Test20297.hs:13:22-26 })
-                                 []
-                                 (EpaComments
-                                  []))
-                                [(L
-                                  (EpAnn
-                                   (EpaSpan { Test20297.hs:13:22-26 })
-                                   []
-                                   (EpaComments
-                                    []))
-                                  (BodyStmt
-                                   (NoExtField)
-                                   (L
-                                    (EpAnn
-                                     (EpaSpan { Test20297.hs:13:22-26 })
-                                     []
-                                     (EpaComments
-                                      []))
-                                    (HsVar
-                                     (NoExtField)
-                                     (L
-                                      (EpAnn
-                                       (EpaSpan { Test20297.hs:13:22-26 })
-                                       (NameAnnTrailing
-                                        [])
-                                       (EpaComments
-                                        []))
-                                      (Unqual
-                                       {OccName: stuff}))))
-                                   (NoExtField)
-                                   (NoExtField)))])))))
-                           [])
-                          (L
-                           (EpAnn
-                            (EpaSpan { <no location info> })
-                            []
-                            (EpaComments
-                             []))
-                           (EmptyLocalBinds
-                            (NoExtField))))))])))))])))))))])))))
+                          (EmptyLocalBinds
+                           (NoExtField))))))])))))]))))))])))))
   ,(L
     (EpAnn
      (EpaSpan { Test20297.hs:(16,1)-(17,15) })
@@ -524,7 +520,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -750,6 +747,7 @@
    (EpVirtualBraces
     (EpaSpan { Test20297.ppr.hs:4:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -816,7 +814,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -870,19 +869,15 @@
               (EpaComments
                []))
              (HsValBinds
-              (EpTok
-               (EpaSpan { Test20297.ppr.hs:6:3-7 }))
-              (L
-               (EpAnn
-                (EpaSpan { <no location info> })
-                []
-                (EpaComments
-                 []))
-               (ValBinds
-                (AnnList
-                 (EpNoLayout)
-                 [])
-                [])))))))])))))
+              ((,)
+               (AnnList
+                (EpNoLayout)
+                [])
+               (EpTok
+                (EpaSpan { Test20297.ppr.hs:6:3-7 })))
+              (ValBinds
+               (NoExtField)
+               []))))))])))))
   ,(L
     (EpAnn
      (EpaSpan { Test20297.ppr.hs:(7,1)-(10,24) })
@@ -938,7 +933,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -992,160 +988,157 @@
               (EpaComments
                []))
              (HsValBinds
-              (EpTok
-               (EpaSpan { Test20297.ppr.hs:9:3-7 }))
-              (L
-               (EpAnn
-                (EpaSpan { Test20297.ppr.hs:10:7-24 })
-                []
-                (EpaComments
-                 []))
-               (ValBinds
-                (AnnList
-                 (EpVirtualBraces
-                  (EpaSpan { Test20297.ppr.hs:10:7-24 }))
-                 [])
-                [(VbBind
-                  (L
-                   (EpAnn
-                    (EpaSpan { Test20297.ppr.hs:10:7-24 })
-                    []
-                    (EpaComments
-                     []))
-                   (FunBind
-                    (NoExtField)
+              ((,)
+               (AnnList
+                (EpVirtualBraces
+                 (EpaSpan { Test20297.ppr.hs:10:7-24 }))
+                [])
+               (EpTok
+                (EpaSpan { Test20297.ppr.hs:9:3-7 })))
+              (ValBinds
+               (NoExtField)
+               [(VbBind
+                 (L
+                  (EpAnn
+                   (EpaSpan { Test20297.ppr.hs:10:7-24 })
+                   []
+                   (EpaComments
+                    []))
+                  (FunBind
+                   (NoExtField)
+                   (L
+                    (EpAnn
+                     (EpaSpan { Test20297.ppr.hs:10:7-13 })
+                     (NameAnnTrailing
+                      [])
+                     (EpaComments
+                      []))
+                    (Unqual
+                     {OccName: doStuff}))
+                   (MG
+                    ((,)
+                     (FromSource)
+                     (AnnList
+                      (EpNoLayout)
+                      []))
                     (L
                      (EpAnn
-                      (EpaSpan { Test20297.ppr.hs:10:7-13 })
-                      (NameAnnTrailing
-                       [])
+                      (EpaSpan { Test20297.ppr.hs:10:7-24 })
+                      []
                       (EpaComments
                        []))
-                     (Unqual
-                      {OccName: doStuff}))
-                    (MG
-                     ((,)
-                      (FromSource)
-                      (AnnList
-                       (EpNoLayout)
-                       []))
-                     (L
-                      (EpAnn
-                       (EpaSpan { Test20297.ppr.hs:10:7-24 })
-                       []
-                       (EpaComments
-                        []))
-                      [(L
-                        (EpAnn
-                         (EpaSpan { Test20297.ppr.hs:10:7-24 })
-                         []
+                     [(L
+                       (EpAnn
+                        (EpaSpan { Test20297.ppr.hs:10:7-24 })
+                        []
+                        (EpaComments
+                         []))
+                       (Match
+                        (NoExtField)
+                        (FunRhs
+                         (L
+                          (EpAnn
+                           (EpaSpan { Test20297.ppr.hs:10:7-13 })
+                           (NameAnnTrailing
+                            [])
+                           (EpaComments
+                            []))
+                          (Unqual
+                           {OccName: doStuff}))
+                         (Prefix)
+                         (NoSrcStrict)
+                         (AnnFunRhs
+                          (EpTok
+                           (EpaSpan { <no location info> }))
+                          []
+                          []
+                          (Nothing)))
+                        (L
+                         (EpAnn
+                          (EpaSpan { <no location info> })
+                          []
+                          (EpaComments
+                           []))
+                         [])
+                        (GRHSs
                          (EpaComments
-                          []))
-                        (Match
-                         (NoExtField)
-                         (FunRhs
+                          [])
+                         (:|
                           (L
                            (EpAnn
-                            (EpaSpan { Test20297.ppr.hs:10:7-13 })
-                            (NameAnnTrailing
-                             [])
+                            (EpaSpan { Test20297.ppr.hs:10:15-24 })
+                            (NoEpAnns)
                             (EpaComments
                              []))
-                           (Unqual
-                            {OccName: doStuff}))
-                          (Prefix)
-                          (NoSrcStrict)
-                          (AnnFunRhs
-                           (EpTok
-                            (EpaSpan { <no location info> }))
-                           []
-                           []))
+                           (GRHS
+                            (EpAnn
+                             (EpaSpan { Test20297.ppr.hs:10:15-24 })
+                             (GrhsAnn
+                              (Nothing)
+                              (Left
+                               (EpTok
+                                (EpaSpan { Test20297.ppr.hs:10:15 }))))
+                             (EpaComments
+                              []))
+                            []
+                            (L
+                             (EpAnn
+                              (EpaSpan { Test20297.ppr.hs:10:17-24 })
+                              []
+                              (EpaComments
+                               []))
+                             (HsDo
+                              ((,)
+                               (Right
+                                (AnnList
+                                 (EpVirtualBraces
+                                  (EpaSpan { Test20297.ppr.hs:10:20 }))
+                                 []))
+                               (EpaSpan { Test20297.ppr.hs:10:17-18 }))
+                              (DoExpr
+                               (Nothing))
+                              (L
+                               (EpAnn
+                                (EpaSpan { Test20297.ppr.hs:10:20-24 })
+                                []
+                                (EpaComments
+                                 []))
+                               [(L
+                                 (EpAnn
+                                  (EpaSpan { Test20297.ppr.hs:10:20-24 })
+                                  []
+                                  (EpaComments
+                                   []))
+                                 (BodyStmt
+                                  (NoExtField)
+                                  (L
+                                   (EpAnn
+                                    (EpaSpan { Test20297.ppr.hs:10:20-24 })
+                                    []
+                                    (EpaComments
+                                     []))
+                                   (HsVar
+                                    (NoExtField)
+                                    (L
+                                     (EpAnn
+                                      (EpaSpan { Test20297.ppr.hs:10:20-24 })
+                                      (NameAnnTrailing
+                                       [])
+                                      (EpaComments
+                                       []))
+                                     (Unqual
+                                      {OccName: stuff}))))
+                                  (NoExtField)
+                                  (NoExtField)))])))))
+                          [])
                          (L
                           (EpAnn
                            (EpaSpan { <no location info> })
                            []
                            (EpaComments
                             []))
-                          [])
-                         (GRHSs
-                          (EpaComments
-                           [])
-                          (:|
-                           (L
-                            (EpAnn
-                             (EpaSpan { Test20297.ppr.hs:10:15-24 })
-                             (NoEpAnns)
-                             (EpaComments
-                              []))
-                            (GRHS
-                             (EpAnn
-                              (EpaSpan { Test20297.ppr.hs:10:15-24 })
-                              (GrhsAnn
-                               (Nothing)
-                               (Left
-                                (EpTok
-                                 (EpaSpan { Test20297.ppr.hs:10:15 }))))
-                              (EpaComments
-                               []))
-                             []
-                             (L
-                              (EpAnn
-                               (EpaSpan { Test20297.ppr.hs:10:17-24 })
-                               []
-                               (EpaComments
-                                []))
-                              (HsDo
-                               ((,)
-                                (Right
-                                 (AnnList
-                                  (EpVirtualBraces
-                                   (EpaSpan { Test20297.ppr.hs:10:20 }))
-                                  []))
-                                (EpaSpan { Test20297.ppr.hs:10:17-18 }))
-                               (DoExpr
-                                (Nothing))
-                               (L
-                                (EpAnn
-                                 (EpaSpan { Test20297.ppr.hs:10:20-24 })
-                                 []
-                                 (EpaComments
-                                  []))
-                                [(L
-                                  (EpAnn
-                                   (EpaSpan { Test20297.ppr.hs:10:20-24 })
-                                   []
-                                   (EpaComments
-                                    []))
-                                  (BodyStmt
-                                   (NoExtField)
-                                   (L
-                                    (EpAnn
-                                     (EpaSpan { Test20297.ppr.hs:10:20-24 })
-                                     []
-                                     (EpaComments
-                                      []))
-                                    (HsVar
-                                     (NoExtField)
-                                     (L
-                                      (EpAnn
-                                       (EpaSpan { Test20297.ppr.hs:10:20-24 })
-                                       (NameAnnTrailing
-                                        [])
-                                       (EpaComments
-                                        []))
-                                      (Unqual
-                                       {OccName: stuff}))))
-                                   (NoExtField)
-                                   (NoExtField)))])))))
-                           [])
-                          (L
-                           (EpAnn
-                            (EpaSpan { <no location info> })
-                            []
-                            (EpaComments
-                             []))
-                           (EmptyLocalBinds
-                            (NoExtField))))))])))))])))))))])))))
+                          (EmptyLocalBinds
+                           (NoExtField))))))])))))]))))))])))))
   ,(L
     (EpAnn
      (EpaSpan { Test20297.ppr.hs:(11,1)-(12,15) })
@@ -1201,7 +1194,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })

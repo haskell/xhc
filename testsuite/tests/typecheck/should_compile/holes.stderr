@@ -43,8 +43,8 @@ holes.hs:11:15: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         g :: Int -> Char
         h :: [Char]
         y :: [a]
-        z :: [a] -> [a]
         f :: forall {p}. p
+        z :: forall a. [a] -> [a]
         appendFile :: FilePath -> String -> IO ()
         getChar :: IO Char
         getContents :: IO String

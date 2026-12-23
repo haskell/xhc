@@ -1,0 +1,12 @@
+Closed f -O0: accepts, after the edit rejects, in a clean build rejects
+Closed viaF -O0: accepts, after the edit rejects, in a clean build rejects
+Stuck f -O0: rejects, after the edit rejects, in a clean build rejects
+Stuck viaF -O0: rejects, after the edit rejects, in a clean build rejects
+Match f -O0: the same interface as in a clean build
+Match viaF -O0: the same interface as in a clean build
+Closed f -O1: accepts, after the edit rejects, in a clean build rejects
+Closed viaF -O1: accepts, after the edit rejects, in a clean build rejects
+Stuck f -O1: rejects, after the edit rejects, in a clean build rejects
+Stuck viaF -O1: rejects, after the edit rejects, in a clean build rejects
+Match f -O1: the same interface as in a clean build
+Match viaF -O1: the same interface as in a clean build

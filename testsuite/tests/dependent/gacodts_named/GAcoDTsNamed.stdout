@@ -1,0 +1,2 @@
+PASS named introduction, matching, laziness, totality and errors at -O0
+PASS named introduction, matching, laziness, totality and errors at -O2

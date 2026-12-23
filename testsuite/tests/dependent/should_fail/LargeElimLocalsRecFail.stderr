@@ -1,0 +1,43 @@
+LargeElimLocalsRecFail.hs:11:17: error: [GHC-83865]
+    • Couldn't match type ‘go2 (S n)’ with ‘Int’
+      Expected: go2 (S n) :~: Int
+        Actual: go2 (S n) :~: go2 (S n)
+    • In the expression: Refl :: go (S n) :~: Int
+      In the expression: case (Refl :: go (S n) :~: Int) of Refl -> 0
+      In an equation for ‘rigid’:
+          rigid _
+            = case (Refl :: go (S n) :~: Int) of Refl -> 0
+            where
+                go :: Nat -> Type
+                go Z = Int
+                go (S m) = go m
+    • Relevant bindings include
+        rigid :: Proxy n -> Int (bound at LargeElimLocalsRecFail.hs:11:1)
+
+LargeElimLocalsRecFail.hs:19:23: error: [GHC-83865]
+    • Couldn't match type ‘go1 (S Z)’ with ‘Int’
+      Expected: go1 (S Z) :~: Int
+        Actual: go1 (S Z) :~: go1 (S Z)
+    • In the expression: Refl :: go (S Z) :~: Int
+      In the expression: case (Refl :: go (S Z) :~: Int) of Refl -> 0
+      In an equation for ‘nondecreasing’:
+          nondecreasing
+            = case (Refl :: go (S Z) :~: Int) of Refl -> 0
+            where
+                go :: Nat -> Type
+                go Z = Int
+                go (S m) = go (S m)
+
+LargeElimLocalsRecFail.hs:27:20: error: [GHC-83865]
+    • Couldn't match type ‘go (S Z)’ with ‘Int’
+      Expected: go (S Z) :~: Int
+        Actual: go (S Z) :~: go (S Z)
+    • In the expression: Refl :: go (S Z) :~: Int
+      In the expression: case (Refl :: go (S Z) :~: Int) of Refl -> 0
+      In an equation for ‘captured’:
+          captured b
+            = case (Refl :: go (S Z) :~: Int) of Refl -> 0
+            where
+                go :: Nat -> Type
+                go Z = if b then type Int else type Bool
+                go (S m) = go m

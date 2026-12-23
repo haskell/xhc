@@ -1,0 +1,2 @@
+RetainedGadtCastConArgFail.hs:18:19: error: [GHC-83605]
+RetainedGadtCastConArgFail.hs:25:21: error: [GHC-83605]

@@ -1,0 +1,9 @@
+IndexedLargeElimFixedFieldFail.hs:22:6: error: [GHC-83865]
+    • Couldn't match type ‘f e’ with ‘Int’
+      Expected: f e :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rE’: rE = Refl
+    • Relevant bindings include
+        rE :: f e :~: Int (bound at IndexedLargeElimFixedFieldFail.hs:22:1)
+

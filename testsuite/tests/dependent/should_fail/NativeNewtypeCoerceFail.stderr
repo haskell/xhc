@@ -1,0 +1,26 @@
+NativeNewtypeCoerceFail.hs:18:15: error: [GHC-83605]
+    • No checked source equations are available for ‘coerce’ in this retained argument.
+    • In the expression: f (coerce n) Proxy
+      In an equation for ‘badArg’: badArg n = f (coerce n) Proxy
+
+NativeNewtypeCoerceFail.hs:21:17: error: [GHC-83605]
+    • No checked source equations are available for ‘coerce’ in this retained argument.
+    • In the expression: f (coerce w) Proxy
+      In an equation for ‘badCross’: badCross w = f (coerce w) Proxy
+
+NativeNewtypeCoerceFail.hs:28:11: error: [GHC-83865]
+    • Couldn't match type ‘w’ with ‘MkWrap n’
+      Expected: w :~: MkWrap n
+        Actual: w :~: w
+    • In the expression: Refl
+      In an equation for ‘p’: p = Refl
+      In the expression:
+        let
+          w :: Wrap
+          w = coerce n
+          p :: w :~: 'MkWrap n
+          p = Refl
+        in case p of Refl -> 1
+    • Relevant bindings include
+        p :: w :~: MkWrap n (bound at NativeNewtypeCoerceFail.hs:28:7)
+

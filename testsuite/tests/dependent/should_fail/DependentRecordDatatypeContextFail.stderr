@@ -1,0 +1,3 @@
+DependentRecordDatatypeContextFail.hs:14:5: error: [GHC-83605]
+    A dependent record declaration does not support a datatype context (-XDatatypeContexts).
+

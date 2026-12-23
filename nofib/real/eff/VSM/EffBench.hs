@@ -36,8 +36,10 @@ instance Applicative (VSM s) where
   {-# inline (<*>) #-}
 
 instance Monad (VSM s) where
+  return a = VSM $ \get put -> pure a
   VSM ma >>= f = VSM $ \get put ->
     ma get put >>= \a -> runVSM (f a) get put
+  {-# inline return #-}
 
 vmmodify :: (s -> s) -> VSM s ()
 vmmodify f = VSM $ \get put ->

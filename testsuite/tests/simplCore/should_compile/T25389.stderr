@@ -1,7 +1,7 @@
 
 ==================== Tidy Core ====================
 Result size of Tidy Core
-  = {terms: 28, types: 38, coercions: 0, joins: 0/0}
+  = {terms: 28, types: 35, coercions: 0, joins: 0/0}
 
 -- RHS size: {terms: 8, types: 3, coercions: 0, joins: 0/0}
 expensive :: Int -> Int
@@ -30,7 +30,7 @@ T25389.op1 :: Int
          Guidance=IF_ARGS [] 10 10}]
 T25389.op1 = GHC.Internal.Types.I# 0#
 
--- RHS size: {terms: 5, types: 9, coercions: 0, joins: 0/0}
+-- RHS size: {terms: 5, types: 8, coercions: 0, joins: 0/0}
 T25389.op_$sop [InlPrag=INLINE (sat-args=1)]
   :: Example False -> Int
 [GblId,
@@ -46,7 +46,7 @@ T25389.op_$sop
   = \ (e :: Example False) ->
       case e of { Ex2 co [Dmd=B] -> T25389.op1 }
 
--- RHS size: {terms: 9, types: 16, coercions: 0, joins: 0/0}
+-- RHS size: {terms: 9, types: 14, coercions: 0, joins: 0/0}
 op :: forall (b :: Bool). Example b -> Int
 [GblId,
  Arity=1,

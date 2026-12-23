@@ -1,0 +1,20 @@
+NativeOpenPairLinkable.hs:9:11: error: [GHC-83605]
+    A rewrite rule can change the result of ‘W.choose’, which GHC uses to check a dependent type.
+
+NativeOpenPairLinkable.hs:12:11: error: [GHC-83605]
+    A rewrite rule can change the result of ‘W.choose’, which GHC uses to check a dependent type.
+
+NativeOpenPairLinkable.hs:15:15: error: [GHC-83605]
+    A rewrite rule can change the result of ‘W.choose’, which GHC uses to check a dependent type.
+
+NativeOpenPairLinkable.hs:15:54: error: [GHC-83605]
+    A rewrite rule can change the result of ‘W.choose’, which GHC uses to check a dependent type.
+
+NativeOpenPairLinkable.hs:16:14: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘W.choose’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+
+NativeOpenPairLinkable.hs:16:28: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘W.choose’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+

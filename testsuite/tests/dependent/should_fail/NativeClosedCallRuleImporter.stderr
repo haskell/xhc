@@ -1,0 +1,4 @@
+NativeClosedCallRuleImporter.hs:12:5: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘NativeClosedRuleId.polyId’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+

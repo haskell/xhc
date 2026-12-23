@@ -1,0 +1,7 @@
+NativeTypeCaseRetainedThIndexScope.hs:18:38: error: [GHC-28709]
+    • Malformed type IndexVarT flag_6989586621679015961
+      When splicing a TH type: flag_0
+    • In the untyped splice:
+        $(do n <- newName "flag"
+             pure (IndexVarT n))
+

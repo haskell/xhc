@@ -1,0 +1,71 @@
+LocalWorkerWrapperFail.hs:10:18: error: [GHC-83865]
+    • Couldn't match type ‘S Z’ with ‘Z’
+      Expected: S Z :~: Z
+        Actual: S Z :~: S Z
+    • In the expression: Refl
+      In an equation for ‘badWhereClosed’: badWhereClosed = Refl
+
+LocalWorkerWrapperFail.hs:13:18: error: [GHC-83865]
+    • Couldn't match type: bugWhere (S n)
+                     with: bugWhere n
+      Expected: bugWhere (S n) :~: bugWhere n
+        Actual: bugWhere (S n) :~: bugWhere (S n)
+      Note: ‘bugWhere’ is a non-injective type family.
+    • In the expression: Refl
+      In an equation for ‘badWhereOpen’: badWhereOpen _ = Refl
+    • Relevant bindings include
+        badWhereOpen :: Proxy n -> bugWhere (S n) :~: bugWhere n
+          (bound at LocalWorkerWrapperFail.hs:13:1)
+
+LocalWorkerWrapperFail.hs:16:16: error: [GHC-83865]
+    • Couldn't match type ‘S Z’ with ‘Z’
+      Expected: S Z :~: Z
+        Actual: S Z :~: S Z
+    • In the expression: Refl
+      In an equation for ‘badLetClosed’: badLetClosed = Refl
+
+LocalWorkerWrapperFail.hs:19:16: error: [GHC-83865]
+    • Couldn't match type: bugLet (S n)
+                     with: bugLet n
+      Expected: bugLet (S n) :~: bugLet n
+        Actual: bugLet (S n) :~: bugLet (S n)
+      Note: ‘bugLet’ is a non-injective type family.
+    • In the expression: Refl
+      In an equation for ‘badLetOpen’: badLetOpen _ = Refl
+    • Relevant bindings include
+        badLetOpen :: Proxy n -> bugLet (S n) :~: bugLet n
+          (bound at LocalWorkerWrapperFail.hs:19:1)
+
+LocalWorkerWrapperFail.hs:22:12: error: [GHC-83865]
+    • Couldn't match type: dupArg (S n)
+                     with: dupArg n
+      Expected: dupArg (S n) :~: dupArg n
+        Actual: dupArg (S n) :~: dupArg (S n)
+      Note: ‘dupArg’ is a non-injective type family.
+    • In the expression: Refl
+      In an equation for ‘badDup’: badDup _ = Refl
+    • Relevant bindings include
+        badDup :: Proxy n -> dupArg (S n) :~: dupArg n
+          (bound at LocalWorkerWrapperFail.hs:22:1)
+
+LocalWorkerWrapperFail.hs:25:15: error: [GHC-83865]
+    • Couldn't match type ‘nonDec (S n)’ with ‘Z’
+      Expected: nonDec (S n) :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘badNonDec’: badNonDec _ = Refl
+    • Relevant bindings include
+        badNonDec :: Proxy n -> nonDec (S n) :~: Z
+          (bound at LocalWorkerWrapperFail.hs:25:1)
+
+LocalWorkerWrapperFail.hs:28:17: error: [GHC-83865]
+    • Couldn't match type: szWithheld (S n)
+                     with: S (szWithheld n)
+      Expected: szWithheld (S n) :~: S (szWithheld n)
+        Actual: szWithheld (S n) :~: szWithheld (S n)
+    • In the expression: Refl
+      In an equation for ‘badWithheld’: badWithheld _ = Refl
+    • Relevant bindings include
+        badWithheld :: Proxy n -> szWithheld (S n) :~: S (szWithheld n)
+          (bound at LocalWorkerWrapperFail.hs:28:1)
+

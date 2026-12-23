@@ -1,0 +1,11 @@
+PublicTableBootImportFail.hs:14:11: error: [GHC-83865]
+    • Couldn't match type: checkBoot (BS t) b
+                     with: checkBoot t b
+      Expected: BadBootF (BS t) b :~: BadBootF t b
+        Actual: checkBoot (BS t) b :~: checkBoot (BS t) b
+      Note: ‘checkBoot’ is a non-injective type family.
+    • In the expression: Refl
+      In an equation for ‘badStep’: badStep = Refl
+    • Relevant bindings include
+        badStep :: BadBootF (BS t) b :~: BadBootF t b
+          (bound at PublicTableBootImportFail.hs:14:1)

@@ -1,5 +1,5 @@
 module GHC.Tc.Errors.Hole.FitTypes (
-  TypedHole (..), HoleFit (..), TcHoleFit(..), HoleFitCandidate (..),
+  TypedHole (..), HoleFit (..), TcHoleFit(..), ExprHoleFit(..), HoleFitCandidate (..),
   hfIsLcl, pprHoleFitCand
   ) where
 
@@ -11,7 +11,8 @@ import GHC.Tc.Utils.TcType
 import GHC.Types.Name.Reader
 
 import GHC.Hs.Doc
-import GHC.Hs.Extension.Pass (GhcTc)
+import GHC.Hs.Expr ( LHsExpr )
+import GHC.Hs.Extension.Pass ( GhcRn, GhcTc )
 import GHC.Types.Id
 
 import GHC.Utils.Outputable
@@ -90,19 +91,42 @@ data TcHoleFit =
           -- ^ Documentation of this HoleFit, if available
           }
 
+-- | A GHC-typechecked compound expression hole fit.
+data ExprHoleFit = MkExprHoleFit
+  { ehfExpr    :: !(LHsExpr GhcRn)
+    -- ^ Verified surface expression (renamed, free of Core and Tc wrappers).
+  , ehfType    :: !TcType
+    -- ^ Zonked type of the expression (aligned with the hole type).
+  , ehfMatches :: ![(OccName, TcType)]
+    -- ^ Types of any expression sub-holes inside 'ehfExpr', in source order.
+    -- Empty for a complete expression fit.
+  , ehfDoc     :: !(Maybe [HsDocString GhcTc])
+    -- ^ Optional plugin-supplied documentation for this fit.
+  }
+
 data HoleFit
-  = TcHoleFit  TcHoleFit
-  | RawHoleFit SDoc
- -- ^ A fit that is just displayed as is. Here so that HoleFitPlugins
- --   can inject any fit they want.
+  = TcHoleFit   TcHoleFit
+  | ExprHoleFit ExprHoleFit
+  -- ^ A compound expression checked against the hole by GHC's typechecker.
+  | RawHoleFit  SDoc
+  -- ^ A fit that is just displayed as is. Here so that HoleFitPlugins
+  --   can inject any fit they want.
 
 -- We define an Eq and Ord instance to be able to build a graph.
 instance Eq TcHoleFit where
    (==) = (==) `on` hfName
 
 instance Outputable HoleFit where
-  ppr (TcHoleFit hf)  = ppr hf
-  ppr (RawHoleFit sd) = sd
+  ppr (TcHoleFit hf)   = ppr hf
+  ppr (ExprHoleFit ef) = ppr ef
+  ppr (RawHoleFit sd)  = sd
+
+instance Outputable ExprHoleFit where
+  ppr (MkExprHoleFit { ehfExpr = expr, ehfType = ty, ehfMatches = ms }) =
+    hang (ppr expr) 2 (dcolon <+> ppr ty) $$ nest 2 matches_doc
+    where
+      matches_doc = ppUnless (null ms) $
+        text "where" <+> vcat [ ppr occ <+> dcolon <+> ppr mty | (occ, mty) <- ms ]
 
 instance Outputable TcHoleFit where
   ppr (HoleFit { hfName = cand, hfType = ty, hfMatches = mtchs }) =

@@ -1,0 +1,23 @@
+PASS retained source proof produced a normal transport
+REJECT bottomProof | base must return Refl
+REJECT unrelatedProof | recursive call does not name this declaration
+REJECT wrongPredecessor | recursive argument is not the lexical predecessor
+REJECT reversedProof | proof equality must match the transport's ordered indices
+REJECT otherFamily | proof equality must match the transport's ordered indices
+REJECT programmaticProof | proof must bind a retained logical variable of the declared Nat kind
+PASS source-hidden client -O0 (17,27,True,True)
+PASS source-hidden client -O2 (17,27,True,True)
+PASS whole source whole transport
+PASS whole source reverse transport
+PASS whole source fiber transport
+REJECT BottomProof | base must return Refl
+REJECT ShadowedIndex | proof argument must name the lexical erased index
+REJECT OtherPayload | expected a whole reflectEq binding
+REJECT ExtraExport | the transport must be the sole export
+REJECT DuplicateBinder | Multiple declarations of
+REJECT RuntimeIndex | GHC-89317
+PASS source-hidden whole derivation -O0 (17,27,True,True)
+PASS source-hidden whole derivation -O2 (17,27,True,True)
+PASS source-hidden boxed equality and row transport at an open index -O0
+PASS source-hidden boxed equality and row transport at an open index -O2
+REJECT direct Refl at the open family index

@@ -1,0 +1,67 @@
+IndexedLargeElimGadtFail.hs:22:9: error: [GHC-83865]
+    • Couldn't match type ‘fixed k’ with ‘Bool’
+      Expected: fixed k :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rigid’: rigid = Refl
+    • Relevant bindings include
+        rigid :: fixed k :~: Bool
+          (bound at IndexedLargeElimGadtFail.hs:22:1)
+
+IndexedLargeElimGadtFail.hs:25:8: error: [GHC-83865]
+    • Couldn't match type ‘fixed k’ with ‘Int’
+      Expected: fixed k :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘open’: open = Refl
+    • Relevant bindings include
+        open :: fixed k :~: Int (bound at IndexedLargeElimGadtFail.hs:25:1)
+
+IndexedLargeElimGadtFail.hs:32:12: error: [GHC-83865]
+    • Couldn't match type ‘partial KZ’ with ‘Int’
+      Expected: partial KZ :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘pPartial’: pPartial = Refl
+
+IndexedLargeElimGadtFail.hs:45:8: error: [GHC-83865]
+    • Couldn't match type ‘fam KFZ’ with ‘Int’
+      Expected: fam KFZ :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘pFam’: pFam = Refl
+
+IndexedLargeElimGadtFail.hs:59:10: error: [GHC-83865]
+    • Couldn't match type ‘nest w’ with ‘Bool’
+      Expected: nest w :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rigidV’: rigidV = Refl
+    • Relevant bindings include
+        rigidV :: nest w :~: Bool
+          (bound at IndexedLargeElimGadtFail.hs:59:1)
+
+IndexedLargeElimGadtFail.hs:72:10: error: [GHC-83865]
+    • Couldn't match type ‘famZ KGF’ with ‘Int’
+      Expected: famZ KGF :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘pFamZ1’: pFamZ1 = Refl
+
+IndexedLargeElimGadtFail.hs:75:10: error: [GHC-83865]
+    • Couldn't match type ‘famZ KGV’ with ‘Bool’
+      Expected: famZ KGV :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘pFamZ2’: pFamZ2 = Refl
+
+IndexedLargeElimGadtFail.hs:88:15: error: [GHC-83865]
+    • Couldn't match type ‘kr (KRZ b)’ with ‘Int’
+      Expected: kr (KRZ b) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rigidStrict’: rigidStrict = Refl
+    • Relevant bindings include
+        rigidStrict :: kr (KRZ b) :~: Int
+          (bound at IndexedLargeElimGadtFail.hs:88:1)
+

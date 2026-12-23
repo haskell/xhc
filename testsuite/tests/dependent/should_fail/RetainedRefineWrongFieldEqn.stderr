@@ -1,0 +1,26 @@
+RetainedRefineWrongFieldEqn.hs:16:11: error: [GHC-05617]
+    • Could not deduce ‘sizeArgs (shiftArgs _1) ~ sizeArgs _1’
+      from the context: _ ~ Con _1 _2
+        bound by a pattern with constructor:
+                   Con :: forall (n :: Nat).
+                          foreach (k :: Nat) -> Args (arity k) n -> Tm n,
+                 in a case alternative
+        at RetainedRefineWrongFieldEqn.hs:14:11-13
+      or from: sizeArgs bs ~ sizeArgs (shiftArgs bs)
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in a case alternative
+        at RetainedRefineWrongFieldEqn.hs:16:3-6
+      Expected: S (sizeArgs (shiftArgs _1)) :~: S (sizeArgs _1)
+        Actual: S (sizeArgs (shiftArgs _1))
+                :~: S (sizeArgs (shiftArgs _1))
+      Note: GHC cannot determine the arguments of the function ‘sizeArgs’ from its result.
+    • In the expression: Refl
+      In a case alternative: Refl -> Refl
+      In the expression: case lawArgs bs of Refl -> Refl
+    • Relevant bindings include
+        bs :: Args (arity _2) n
+          (bound at RetainedRefineWrongFieldEqn.hs:15:27)
+        lawCross :: foreach (t :: Tm n)
+                    -> Tm n -> sizeTm (shiftTm t) :~: sizeTm t
+          (bound at RetainedRefineWrongFieldEqn.hs:13:1)

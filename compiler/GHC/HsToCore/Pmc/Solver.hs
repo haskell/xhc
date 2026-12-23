@@ -37,6 +37,7 @@ import GHC.HsToCore.Pmc.Utils (tracePm, traceWhenFailPm, mkPmId)
 import GHC.HsToCore.Types (DsGblEnv(..))
 
 import GHC.Driver.DynFlags
+import qualified GHC.LanguageExtensions as LangExt
 import GHC.Driver.Config
 import GHC.Utils.Outputable
 import GHC.Utils.Misc
@@ -56,16 +57,20 @@ import GHC.Types.Var.Env
 import GHC.Types.Var.Set
 import GHC.Types.Unique.Supply
 
-import GHC.Tc.Utils.Monad   (getGblEnv)
+import GHC.Tc.Utils.Monad   (getGblEnv, writeTcRef)
+import GHC.Tc.Utils.TcType  (isTyFamFree)
 
 import GHC.Core
+import GHC.Core.Dependent   (hasExistentialExpr, hasNativeDependentExpr, hasNativeDependentExprRhs)
 import GHC.Core.FVs         (exprFreeVars)
-import GHC.Core.TyCo.Compare( eqType )
+import GHC.Core.TyCo.Compare( eqType, eqTypes )
 import GHC.Core.Map.Expr
-import GHC.Core.Predicate (typeDeterminesValue, mkNomEqPred)
-import GHC.Core.SimpleOpt (simpleOptExpr, exprIsConApp_maybe)
-import GHC.Core.Utils     (exprType)
-import GHC.Core.Make      (mkListExpr, mkCharExpr, mkImpossibleExpr)
+import GHC.Core.Predicate (EqRel(NomEq), getEqPredTys_maybe, isEqClassPred, typeDeterminesValue, mkNomEqPred)
+import qualified GHC.Core.Subst as CoreSubst
+import GHC.Core.Opt.OccurAnal (SimplCoreMode(..))
+import GHC.Core.SimpleOpt (simpleOptExpr, simpleOptNativeExpr, exprIsConAppFor_maybe)
+import GHC.Core.Utils     (exprType, dataConOrigInstPat)
+import GHC.Core.Make      (mkCoreConApps, mkListExpr, mkCharExpr, mkImpossibleExpr)
 
 import GHC.Data.FastString
 import GHC.Types.SrcLoc
@@ -81,6 +86,8 @@ import GHC.Core.TyCo.Rep
 import GHC.Core.TyCo.Subst (elemSubst)
 import GHC.Core.Type
 import GHC.Tc.Solver   (tcNormalise, tcCheckGivens, tcCheckWanteds)
+import GHC.Tc.Solver.InertSet (InertSet(inert_cans), InertCans(..), foldIrreds, foldTyEqs, foldFunEqs)
+import GHC.Tc.Types.Constraint (EqCt(..), irredCtPred, eqCtEvidence, ctEvPred)
 import GHC.Core.Unify    (tcMatchTy)
 import GHC.Core.Coercion
 import GHC.Core.Reduction
@@ -89,7 +96,7 @@ import GHC.Tc.Instance.Family
 import GHC.Core.FamInstEnv
 
 import Control.Applicative ((<|>))
-import Control.Monad (foldM, forM, guard, mzero, when, filterM)
+import Control.Monad (foldM, forM, forM_, guard, mzero, when, filterM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict
 import Data.Coerce
@@ -334,7 +341,14 @@ pmTopNormaliseType :: TyState -> Type -> DsM TopNormaliseTypeResult
 -- NB: Normalisation can potentially change kinds, if the head of the type
 -- is a type family with a variable result kind. I (Richard E) can't think
 -- of a way to cause trouble here, though.
-pmTopNormaliseType (TySt _ inert) typ = {-# SCC "pmTopNormaliseType" #-} do
+pmTopNormaliseType _ typ
+  | DepFunTy{} <- coreFullView typ
+  = pure (NormalisedByConstraints typ)
+  | FunTy{} <- coreFullView typ
+  , hasNativeDependentExprRhs (Type typ)
+  -- See Note [Coverage checking retained functions].
+  = pure (NormalisedByConstraints typ)
+pmTopNormaliseType TySt{ ty_st_inert = inert } typ = {-# SCC "pmTopNormaliseType" #-} do
   env <- dsGetFamInstEnvs
   tracePm "normalise" (ppr typ)
   -- Before proceeding, we chuck typ into the constraint solver, in case
@@ -440,14 +454,39 @@ normaliseSourceTypeWHNF ty_st ty =
 
 -- | Is the source type in WHNF wrt. 'pmTopNormaliseType'?
 --
--- Returns False if the given type is not a TyCon application, or if the TyCon
--- app head is a type family TyCon. (But not for data family TyCons!)
+-- A retained function already has a function head. Otherwise, return False
+-- unless this is a TyCon application whose head is not a type family TyCon.
+-- Data family TyCons are in WHNF here.
 isSourceTypeInWHNF :: Type -> Bool
 isSourceTypeInWHNF ty
+  | DepFunTy{} <- coreFullView ty          = True
   | Just (tc, _) <- splitTyConApp_maybe ty = not (isTypeFamilyTyCon tc)
   | otherwise                              = False
 
-{- Note [Type normalisation]
+{- Note [Coverage checking retained functions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+PMC needs the outer shape of a type to look for algebraic constructors. A
+DepFunTy already has a function head. An ordinary FunTy can also contain a
+retained function in its domain or result. Preserve these known function heads
+without asking tcNormalise to rewrite their components. Its rewriteType path
+requires dependent congruence when it encounters DepFunTy, which is not yet
+supported. Reporting that solver restriction from initTcDsForSolver panics.
+
+This is a WHNF rule, not normalization under a dependent binder. Agda also
+returns a Pi head in WHNF without reducing its domain or codomain; see Norell
+(2007) and Graf, Peyton Jones and Scott (ICFP 2020).
+
+Keep the usual conservative inhabitation path for a function type. In
+particular, failure to split an algebraic TyCon must not produce an empty
+constructor set. A function type can have a lambda value even when its result
+type has no constructors. A function expression can also be bottom. This type
+head test does not evaluate an expression or remove a strict wildcard match.
+The desugared Core case must retain its normal forcing behavior.
+
+No solver equality, Pi congruence, or mutable metavariable assignment is added
+by this rule. Types whose heads still require reduction use the existing path.
+
+Note [Type normalisation]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Constructs like -XEmptyCase or a previous unsuccessful pattern match on a data
 constructor place a non-void constraint on the matched thing. This means that it
@@ -572,6 +611,8 @@ data PhiCt
   | PhiBotCt     !Id
   -- ^ @PhiBotCt x@ encodes "x ~ ⊥", equating @x@ to ⊥.
   -- by @K@.
+  | PhiUnpackCt !Id !Type !TyVar !Id
+  -- ^ Relates the payload of a package to prior openings of the same package.
   | PhiNotBotCt !Id
   -- ^ @PhiNotBotCt x y@ encodes "x ≁ ⊥", asserting that @x@ can't be ⊥.
 
@@ -587,6 +628,8 @@ instance Outputable PhiCt where
   ppr (PhiNotConCt x con)             = ppr x <+> text "≁" <+> ppr con
   ppr (PhiBotCt x)                    = ppr x <+> text "~ ⊥"
   ppr (PhiNotBotCt x)                 = ppr x <+> text "≁ ⊥"
+  ppr (PhiUnpackCt x _ witness payload)
+    = hsep [text "unpack", ppr x, text "as", ppr witness, ppr payload]
 
 type PhiCts = Bag PhiCt
 
@@ -620,25 +663,162 @@ partitionPhiCts = partitionWith to_either . toList
 -- | Adds new type-level constraints by calling out to the type-checker via
 -- 'tyOracle'.
 addTyCts :: Nabla -> Bag PredType -> MaybeT DsM Nabla
-addTyCts nabla@MkNabla{ nabla_ty_st = ty_st } new_ty_cs = do
-  ty_st' <- MaybeT (tyOracle ty_st new_ty_cs)
+addTyCts nabla0 new_ty_cs0
+  | isEmptyBag new_ty_cs0 = pure nabla0
+  | otherwise = do
+  (nabla@MkNabla{ nabla_ty_st = ty_st, nabla_tm_st = tm_st }, new_ty_cs) <- lift (prepareRetainedTyCts nabla0 new_ty_cs0)
+  ty_st' <- MaybeT (tyOracle tm_st ty_st new_ty_cs)
   pure nabla{ nabla_ty_st = ty_st' }
 
 -- | Add some extra type constraints to the 'TyState'; return 'Nothing' if we
 -- find a contradiction (e.g. @Int ~ Bool@).
 --
 -- See Note [Pattern match warnings with insoluble Givens] in GHC.Tc.Solver.
-tyOracle :: TyState -> Bag PredType -> DsM (Maybe TyState)
-tyOracle ty_st@(TySt n inert) cts
-  | isEmptyBag cts
+tyOracle :: TmState -> TyState -> Bag PredType -> DsM (Maybe TyState)
+tyOracle tm_st ty_st@(TySt { ty_st_n = n, ty_st_inert = inert
+                           , ty_st_ret_equiv = old_equiv, ty_st_ret_n = ret_n
+                           , ty_st_ret_irreds = old_ret_irreds
+                           , ty_st_given_ret_ids = given_ret }) cts0
+  | isEmptyBag cts0
   = pure (Just ty_st)
+  | any (definitelyApartPred tm_st ty_st) cts0
+  = pure Nothing
   | otherwise
-  = {-# SCC "tyOracle" #-}
-    do { evs <- traverse nameTyCt cts
-       ; tracePm "tyOracle" (ppr n $$ ppr cts $$ ppr inert)
-       ; mb_new_inert <- initTcDsForSolver $ tcCheckGivens inert evs
-         -- return the new inert set and increment the sequence number n
-       ; return (TySt (n+1) <$> mb_new_inert) }
+  = case filterBag (not . trivialOrInertPred inert) cts0 of
+      cts
+        | isEmptyBag cts -> pure (Just ty_st)
+        | otherwise -> {-# SCC "tyOracle" #-}
+          do { evs <- traverse nameTyCt cts
+             ; tracePm "tyOracle" (ppr n $$ ppr cts $$ ppr inert)
+             ; mb_new_inert <- initTcDsForSolver $ tcCheckGivens inert evs
+             ; dependent <- xopt LangExt.DependentTypes <$> getDynFlags
+             ; return $ do
+                 new_inert <- mb_new_inert
+                 let new_ret_ids
+                       | not dependent = given_ret
+                       | otherwise = foldr (\ct acc ->
+                           if anyFreeVarsOfType isRuntimeId ct
+                             then extendVarSetList acc (filter isRetainedId (dVarSetElems (tyCoVarsOfTypeDSet ct)))
+                             else acc) given_ret cts
+                     irreds = inert_irreds (inert_cans new_inert)
+                     new_ret_irreds
+                       | isEmptyBag irreds = []
+                       | otherwise = [ pred_ty
+                                     | irred <- bagToList irreds
+                                     , let pred_ty = irredCtPred irred
+                                     , anyFreeVarsOfType isRuntimeId pred_ty ]
+                 (mb_equiv, ret_n') <-
+                   if null new_ret_irreds
+                     then pure (Nothing, if null old_ret_irreds then ret_n else ret_n + 1)
+                     else if eqTypes old_ret_irreds new_ret_irreds
+                       then pure (old_equiv, ret_n)
+                       else do
+                         equiv <- retainedGivenEquiv new_inert
+                         pure (Just equiv, ret_n + 1)
+                 pure TySt
+                   { ty_st_n             = n + 1
+                   , ty_st_inert         = new_inert
+                   , ty_st_ret_equiv     = mb_equiv
+                   , ty_st_ret_n         = ret_n'
+                   , ty_st_ret_irreds    = new_ret_irreds
+                   , ty_st_given_ret_ids = new_ret_ids
+                   } }
+
+-- | Detect obviously unsatisfiable nominal equalities without invoking TcS.
+-- Resolves type variables through inert nominal Givens, strips kind casts,
+-- checks retained Ids against both 'TmState' constructor facts and
+-- 'ty_st_ret_equiv', and compares generative nominal type constructors up to
+-- a small depth bound.
+definitelyApartPred :: TmState -> TyState -> PredType -> Bool
+definitelyApartPred tm_st TySt { ty_st_inert = inert, ty_st_ret_equiv = mb_equiv } pred_ty
+  | Just (Nominal, lhs, rhs) <- getEqPredTys_maybe pred_ty
+  = go (8 :: Int) lhs rhs
+  | otherwise
+  = False
+  where
+    ieqs = inert_eqs (inert_cans inert)
+
+    peel :: Int -> Type -> Type
+    peel 0  ty = coreFullView ty
+    peel !k ty = case coreFullView ty of
+      CastTy inner _ -> peel (k - 1) inner
+      TyVarTy tv
+        | Just eqs <- lookupDVarEnv ieqs tv
+        , Just (EqCt { eq_rhs = rhs }) <- find (\ct -> eq_eq_rel ct == NomEq) eqs
+        -> peel (k - 1) rhs
+      ty' -> ty'
+
+    tm_apart_con :: Id -> Type -> Bool
+    tm_apart_con x other
+      | Just (tc, _) <- splitTyConApp_maybe other
+      , Just dc <- isPromotedDataCon_maybe tc
+      , not (isNewDataCon dc)
+      = let vi = lookupVarInfo tm_st x
+            neg_hit = vi_bot vi == IsNotBot
+                      && elemPmAltConSet (PmAltConLike (RealDataCon dc)) (vi_neg vi)
+            pos_hit = any (\p -> case paca_con p of
+                            PmAltConLike (RealDataCon dc') ->
+                              not (isNewDataCon dc')
+                              && dataConTyCon dc' == dataConTyCon dc
+                              && dc' /= dc
+                            _ -> False) (vi_pos vi)
+        in neg_hit || pos_hit
+      | otherwise = False
+
+    go 0 _ _ = False
+    go !d t1 t2 =
+      let a = peel 8 t1
+          b = peel 8 t2
+      in case (a, b) of
+        (LitTy l1, LitTy l2) -> l1 /= l2
+        (TermVarTy x, _)
+          | tm_apart_con x b -> True
+          | Just (find_rep, terms, ret_ids) <- mb_equiv
+          , x `elemVarSet` ret_ids
+          -> any (\rhs -> go (d - 1) rhs b) (lookupWithDefaultVarEnv terms [] (find_rep x))
+        (_, TermVarTy y)
+          | tm_apart_con y a -> True
+          | Just (find_rep, terms, ret_ids) <- mb_equiv
+          , y `elemVarSet` ret_ids
+          -> any (\rhs -> go (d - 1) a rhs) (lookupWithDefaultVarEnv terms [] (find_rep y))
+        _ -> case (splitTyConApp_maybe a, splitTyConApp_maybe b) of
+          (Just (tc1, as1), Just (tc2, as2))
+            | isGenerativeTyCon tc1 Nominal
+            , isGenerativeTyCon tc2 Nominal
+            , not (tyConSkolem tc1 || tyConSkolem tc2) ->
+                if tc1 /= tc2
+                  then True
+                  else isInjectiveTyCon tc1 Nominal
+                       && equalLength as1 as2
+                       && any (uncurry (go (d - 1))) (zip as1 as2)
+          _ -> False
+
+-- | Return True when a predicate is already satisfied by reflexivity or an
+-- identical inert Given, so invoking 'tcCheckGivens' is a no-op.
+trivialOrInertPred :: InertSet -> PredType -> Bool
+trivialOrInertPred inert pred_ty
+  | Just (role, lhs, rhs) <- getEqPredTys_maybe pred_ty
+  = lhs `eqType` rhs
+    || (role == Nominal && (known_nom_eq lhs rhs || known_irred_nom lhs rhs))
+    || known_irred
+  | otherwise
+  = known_irred
+  where
+    IC { inert_eqs = ieqs, inert_irreds = irreds } = inert_cans inert
+    known_irred = any (\ir -> irredCtPred ir `eqType` pred_ty) irreds
+    known_irred_nom l r = any (\ir -> case getEqPredTys_maybe (irredCtPred ir) of
+      Just (Nominal, il, irhs) -> (il `eqType` l && irhs `eqType` r)
+                               || (il `eqType` r && irhs `eqType` l)
+      _                        -> False) irreds
+    peel_eq :: Int -> Type -> Type
+    peel_eq 0  ty = ty
+    peel_eq !k ty = case ty of
+      TyVarTy tv
+        | Just eqs <- lookupDVarEnv ieqs tv
+        , Just (EqCt { eq_rhs = rhs }) <- find (\ct -> eq_eq_rel ct == NomEq) eqs
+        -> peel_eq (k - 1) rhs
+      _ -> ty
+    known_nom_eq l r = peel_eq 8 l `eqType` peel_eq 8 r
 
 -- | Allocates a fresh 'EvVar' name for 'PredTy's
 nameTyCt :: PredType -> DsM EvVar
@@ -668,12 +848,37 @@ addPhiTmCt nabla (PhiConCt x con tvs dicts args) = do
   -- PhiConCt correspond to the higher-level φ constraints from the paper with
   -- bindings semantics. It disperses into lower-level δ constraints that the
   -- 'add*Ct' functions correspond to.
-  nabla' <- addTyCts nabla (listToBag dicts)
+  -- The oracle stores predicates without a coercion telescope. Keep
+  -- only the independently scoped facts from a transported result.
+  let scoped_dicts
+        | PmAltConLike (RealDataCon dc) <- con
+        , proofs@(_ : _) <- dataConRetainedResultProofs dc
+        = let (context, suffix) = splitAt (length dicts - length proofs) dicts
+          in context ++ filter (not . anyFreeVarsOfType isCoVar) suffix
+        | otherwise = dicts
+  nabla' <- addTyCts nabla (listToBag (addSharedRetainedResultEqs con scoped_dicts))
   nabla'' <- addConCt nabla' x con tvs args
   foldlM addNotBotCt nabla'' (filterUnliftedFields con args)
 addPhiTmCt nabla (PhiNotConCt x con)       = addNotConCt nabla x con
 addPhiTmCt nabla (PhiBotCt x)              = addBotCt nabla x
 addPhiTmCt nabla (PhiNotBotCt x)           = addNotBotCt nabla x
+addPhiTmCt nabla (PhiUnpackCt x schema witness payload)
+  = addUnpackCt nabla x schema witness payload
+
+-- | Relate result arguments that use the same retained field.
+-- See Note [Coverage of retained constructor results].
+addSharedRetainedResultEqs :: PmAltCon -> [PredType] -> [PredType]
+addSharedRetainedResultEqs (PmAltConLike (RealDataCon con)) dicts@(_:_:_)
+  | dataConHasRetainedResult con
+  = snd (foldl' add_eq (emptyVarEnv, dicts) dicts)
+  where
+    add_eq (seen, equalities) pred_ty
+      | Just (Nominal, ty, TermVarTy field) <- getEqPredTys_maybe pred_ty
+      = case lookupVarEnv seen field of
+          Just other -> (seen, mkNomEqPred other ty : equalities)
+          Nothing -> (extendVarEnv seen field ty, equalities)
+      | otherwise = (seen, equalities)
+addSharedRetainedResultEqs _ dicts = dicts
 
 filterUnliftedFields :: PmAltCon -> [Id] -> [Id]
 filterUnliftedFields con args =
@@ -684,7 +889,7 @@ filterUnliftedFields con args =
 -- surely diverges. Quite similar to 'addConCt', only that it only cares about
 -- ⊥.
 addBotCt :: Nabla -> Id -> MaybeT DsM Nabla
-addBotCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts=env } } x = do
+addBotCt nabla@MkNabla{ nabla_tm_st = ts } x = do
   let (y, vi@VI { vi_bot = bot }) = lookupVarInfoNT (nabla_tm_st nabla) x
   case bot of
     IsNotBot -> mzero      -- There was x ≁ ⊥. Contradiction!
@@ -696,12 +901,12 @@ addBotCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts=env } } x = do
       | otherwise
       -> do
           let vi' = vi{ vi_bot = IsBot }
-          pure nabla{ nabla_tm_st = ts{ts_facts = addToUSDFM env y vi' } }
+          pure nabla{ nabla_tm_st = setTmFact y vi' ts }
 
 -- | Adds the constraint @x ~/ ⊥@ to 'Nabla'. Quite similar to 'addNotConCt',
 -- but only cares for the ⊥ "constructor".
 addNotBotCt :: Nabla -> Id -> MaybeT DsM Nabla
-addNotBotCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ts_facts=env} } x = do
+addNotBotCt nabla@MkNabla{ nabla_tm_st = ts } x = do
   let (y, vi@VI { vi_bot = bot }) = lookupVarInfoNT (nabla_tm_st nabla) x
   case bot of
     IsBot    -> mzero      -- There was x ~ ⊥. Contradiction!
@@ -710,7 +915,7 @@ addNotBotCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ts_facts=env} } x = do
       -- Mark dirty for a delayed inhabitation test
       let vi' = vi{ vi_bot = IsNotBot}
       pure $ markDirty y
-           $ nabla{ nabla_tm_st = ts{ ts_facts = addToUSDFM env y vi' } }
+           $ nabla{ nabla_tm_st = setTmFact y vi' ts }
 
 -- | Record a @x ~/ K@ constraint, e.g. that a particular 'Id' @x@ can't
 -- take the shape of a 'PmAltCon' @K@ in the 'Nabla' and return @Nothing@ if
@@ -729,7 +934,7 @@ addNotConCt nabla x nalt = do
     -- otherwise return updated entry and `Just x'` if `x` should be marked dirty,
     -- where `x'` is the representative of `x`.
     go :: VarInfo -> MaybeT DsM (Maybe Id, VarInfo)
-    go vi@(VI x' pos neg _ rcm) = do
+    go vi@VI{ vi_id = x', vi_pos = pos, vi_neg = neg, vi_rcm = rcm } = do
       -- 1. Bail out quickly when nalt contradicts a solution
       let contradicts nalt sol = eqPmAltCon (paca_con sol) nalt == Equal
       guard (not (any (contradicts nalt) pos))
@@ -768,8 +973,11 @@ hasRequiredTheta _                 = False
 --
 -- See Note [TmState invariants].
 addConCt :: Nabla -> Id -> PmAltCon -> [TyVar] -> [Id] -> MaybeT DsM Nabla
-addConCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts=env } } x alt tvs args = do
-  let vi@(VI _ pos neg bot _) = lookupVarInfo ts x
+addConCt nabla@MkNabla{ nabla_tm_st = ts } x alt tvs args = do
+  let vi@VI{ vi_pos = pos, vi_neg = neg, vi_bot = bot } = lookupVarInfo ts x
+  case alt of
+    PmAltConLike (RealDataCon con) -> guard (retainedIndexCanMatch nabla x con)
+    _ -> pure ()
   -- First try to refute with a negative fact
   guard (not (elemPmAltConSet alt neg))
   -- Then see if any of the other solutions (remember: each of them is an
@@ -788,7 +996,7 @@ addConCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts=env } } x alt tvs args =
     Nothing -> do
       let pos' = PACA alt tvs args : pos
       let nabla_with bot' =
-            nabla{ nabla_tm_st = ts{ts_facts = addToUSDFM env x (vi{vi_pos = pos', vi_bot = bot'})} }
+            nabla{ nabla_tm_st = setTmFact x (vi{vi_pos = pos', vi_bot = bot'}) ts }
       -- Do (2) in Note [Coverage checking Newtype matches]
       case (alt, args) of
         (PmAltConLike (RealDataCon dc), [y]) | isNewDataCon dc ->
@@ -797,7 +1005,322 @@ addConCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts=env } } x alt tvs args =
             IsBot    -> addBotCt (nabla_with MaybeBot) y
             IsNotBot -> addNotBotCt (nabla_with MaybeBot) y
         _ -> assert (isPmAltConMatchStrict alt )
-             pure (nabla_with IsNotBot) -- strict match ==> not ⊥
+             addRetainedConFact (nabla_with IsNotBot) x alt -- strict match ==> not ⊥
+
+-- | Test the constructor head against the cached nominal Givens for this witness.
+-- See Note [Coverage of retained constructor results].
+retainedIndexCanMatch :: Nabla -> Id -> DataCon -> Bool
+retainedIndexCanMatch MkNabla{nabla_ty_st = TySt{ ty_st_ret_equiv = mb_equiv }} x con
+  | Just (find_rep, terms, ret_ids) <- mb_equiv
+  , x `elemVarSet` ret_ids
+  , isRetainedId x
+  , isJust (nativeIndexDataConTyArgs (idType x) con)
+    || isJust (strictRetainedRecordDataConTyArgs (idType x) con)
+  = all compatible (lookupWithDefaultVarEnv terms [] (find_rep x))
+  | otherwise = True
+  where
+    compatible rhs
+      | Just (tc, _) <- splitTyConApp_maybe (coreFullView rhs)
+      , Just other <- isPromotedDataCon_maybe tc
+      , Just (domain, _) <- splitTyConApp_maybe (idType x)
+      , dataConTyCon other == domain
+      = con == other
+      | otherwise = True
+
+-- | Build the equivalence relation, promoted-constructor bindings, and
+-- constrained runtime-Id set implied by nominal irreducible Givens on
+-- retained runtime variables.
+-- See Note [Coverage of retained constructor results] and
+-- Note [Refuting absurd foreach branches via GADT indices] in GHC.Tc.Gen.Match.
+retainedGivenEquiv :: InertSet -> Maybe (Id -> Id, VarEnv [Type], VarSet)
+retainedGivenEquiv inert = do
+  (uf, terms, roots) <- go 64 emptyVarEnv emptyVarEnv emptyDVarSet eqs
+  guard (acyclic uf terms roots)
+  pure (findRep uf, terms, irred_ret_ids)
+  where
+    irreds = inert_irreds (inert_cans inert)
+    eqs = [ (coreFullView lhs, coreFullView rhs)
+          | irred <- bagToList irreds
+          , let pred_ty = irredCtPred irred
+          , anyFreeVarsOfType isRuntimeId pred_ty
+          , Just (Nominal, lhs, rhs) <- [getEqPredTys_maybe pred_ty] ]
+    irred_ret_ids = filterVarSet isRuntimeId (tyCoVarsOfTypes [t | (l, r) <- eqs, t <- [l, r]])
+
+    findRep :: VarEnv Id -> Id -> Id
+    findRep uf v = case lookupVarEnv uf v of
+      Just p | p /= v -> findRep uf p
+      _               -> v
+
+    go :: Int -> VarEnv Id -> VarEnv [Type] -> DVarSet -> [(Type, Type)]
+       -> Maybe (VarEnv Id, VarEnv [Type], DVarSet)
+    go _    uf terms roots [] = Just (uf, terms, roots)
+    go 0    uf terms roots _  = Just (uf, terms, roots)
+    go fuel uf terms roots ((t1, t2) : rest) =
+      case (coreFullView t1, coreFullView t2) of
+        (TermVarTy v1, TermVarTy v2) ->
+          let r1 = findRep uf v1
+              r2 = findRep uf v2
+          in if r1 == r2
+             then go fuel uf terms roots rest
+             else
+               let ts1    = lookupWithDefaultVarEnv terms [] r1
+                   ts2    = lookupWithDefaultVarEnv terms [] r2
+                   uf'    = extendVarEnv uf r1 r2
+                   terms' = extendVarEnv (delVarEnv terms r1) r2 (ts1 ++ ts2)
+                   roots' = extendDVarSet (extendDVarSet roots r1) r2
+                   cross  = [(a, b) | a <- ts1, b <- ts2]
+               in go (fuel - 1) uf' terms' roots' (cross ++ rest)
+        (TermVarTy v, rhs) -> bind_term fuel uf terms roots (findRep uf v) rhs rest
+        (lhs, TermVarTy v) -> bind_term fuel uf terms roots (findRep uf v) lhs rest
+        (lhs, rhs)
+          | Just (dc1, all1, _) <- split_promoted_con lhs
+          , Just (dc2, all2, _) <- split_promoted_con rhs -> do
+              guard (dc1 == dc2)
+              let sub = if all1 `equalLength` all2 then zip all1 all2 else []
+              go (fuel - 1) uf terms roots (sub ++ rest)
+          | otherwise -> go fuel uf terms roots rest
+
+    bind_term :: Int -> VarEnv Id -> VarEnv [Type] -> DVarSet -> Id -> Type -> [(Type, Type)]
+              -> Maybe (VarEnv Id, VarEnv [Type], DVarSet)
+    bind_term fuel uf terms roots rep rhs rest
+      | Nothing <- split_promoted_con rhs
+      = go fuel uf terms roots rest
+      | otherwise =
+          let prev   = lookupWithDefaultVarEnv terms [] rep
+              terms' = extendVarEnv terms rep (rhs : prev)
+              roots' = extendDVarSet roots rep
+              pairs  = [(rhs, p) | p <- prev]
+          in go (fuel - 1) uf terms' roots' (pairs ++ rest)
+
+    split_promoted_con :: Type -> Maybe (DataCon, [Type], [(Type, Bool)])
+    split_promoted_con ty
+      | Just (tc, args) <- splitTyConApp_maybe ty
+      , Just dc <- isPromotedDataCon_maybe tc
+      , not (isNewDataCon dc)
+      , lengthIs args (tyConArity tc)
+      , let arity = dataConSourceArity dc
+      , length args >= arity
+      , let val_args = drop (length args - arity) args
+            bangs    = map isBanged (dataConImplBangs dc)
+            strict_fields = zip val_args (bangs ++ repeat False)
+      = Just (dc, args, strict_fields)
+      | otherwise = Nothing
+
+    acyclic :: VarEnv Id -> VarEnv [Type] -> DVarSet -> Bool
+    acyclic uf terms roots =
+      all (\r -> let r' = findRep uf r in not (reaches_strict uf terms emptyVarSet False r' r'))
+          (dVarSetElems roots)
+
+    reaches_strict :: VarEnv Id -> VarEnv [Type] -> VarSet -> Bool -> Id -> Id -> Bool
+    reaches_strict uf terms visited saw_strict target cur
+      | cur `elemVarSet` visited = False
+      | otherwise =
+          let visited' = extendVarSet visited cur
+              step_vars =
+                [ (findRep uf v, saw_strict || edge_strict)
+                | rhs <- lookupWithDefaultVarEnv terms [] cur
+                , Just (_, _, field_args) <- [split_promoted_con rhs]
+                , (arg, field_strict) <- field_args
+                , (v, sub_strict) <- term_vars_under uf field_strict arg
+                , let edge_strict = sub_strict ]
+          in any (\(next, strict_now) ->
+                    (next == target && strict_now) ||
+                    reaches_strict uf terms visited' strict_now target next)
+                 step_vars
+
+    term_vars_under :: VarEnv Id -> Bool -> Type -> [(Id, Bool)]
+    term_vars_under uf path_strict ty = case coreFullView ty of
+      TermVarTy v -> [(findRep uf v, path_strict)]
+      other
+        | Just (_, _, args) <- split_promoted_con other ->
+            concatMap (\(a, f_strict) -> term_vars_under uf (path_strict || f_strict) a) args
+        | otherwise -> []
+
+-----------------------------
+-- ** Retained constructor values
+
+{- Note [Retained constructor values in the type oracle]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained Id n can occur in types as TermVarTy n. When the term oracle
+knows n ~ K ys, the type TermVarTy n is equal to 'K ys in that branch. The
+type checker gives the same fact to a written pattern as the proof
+TermVarTy n ~# 'K ys. The type oracle keeps such a proof as an irreducible
+Given. It does not rewrite other types with it, so a type family such as
+add (TermVarTy n) 'Zero does not reduce.
+
+Thus the oracle uses the constructor facts of retained Ids directly:
+
+  * addTyCts replaces TermVarTy n by 'K ys in each new type fact, when the
+    term oracle knows n ~ K ys. It repeats this for the fields ys.
+  * When the term oracle learns n ~ K ys, addRetainedConFact adds the Givens
+    that mention n again, with the same replacement. It also marks the
+    variables whose types mention n. The inhabitation test then tests them
+    again.
+  * addTyCts marks the retained Ids in each new type fact. A new Given can
+    remove a possible constructor of such an Id.
+
+The facts can be written patterns or constructors that the inhabitation
+test tries. An example is a speculative 'Succ for n in
+
+  f :: foreach (m n :: Nat) -> m :~: n -> Int
+  f Zero Zero Refl = 0
+  f (Succ _) (Succ _) Refl = 1
+
+Under m ~ Zero and n ~ Succ y, the type of the third argument becomes
+'Zero :~: 'Succ y, which has no constructors.
+
+The replacement is sound: the new Givens hold in the branch that has the
+constructor fact. A newtype constructor does not give a fact, because a
+newtype pattern does not evaluate its scrutinee. All of this applies only
+with DependentTypes, and only to types that mention a retained Id. Stock
+types never mention one.
+See Note [Retained equalities in uncovered patterns] and
+Note [Refuting absurd foreach branches via GADT indices] in GHC.Tc.Gen.Match.
+-}
+
+-- | Substitute the known constructor values of retained Ids into new type
+-- facts, and mark the retained Ids in them for testing.
+-- See Note [Retained constructor values in the type oracle].
+prepareRetainedTyCts :: Nabla -> Bag PredType -> DsM (Nabla, Bag PredType)
+prepareRetainedTyCts nabla cts = do
+  dependent <- xopt LangExt.DependentTypes <$> getDynFlags
+  if not dependent || not (any (anyFreeVarsOfType isRetainedId) cts)
+    then pure (nabla, cts)
+    else do
+      let ts   = nabla_tm_st nabla
+          cts' = filterBag (not . trivial_eq) (mapBag (substRetainedValues nabla) cts)
+          ids  = [ v
+                 | ct <- bagToList cts'
+                 , v <- dVarSetElems (tyCoVarsOfTypeDSet ct)
+                 , isRetainedId v
+                 , canBeRefuted ts v ]
+      pure (foldr markDirty nabla ids, cts')
+  where
+    trivial_eq ct
+      | Just (_, t1, t2) <- getEqPredTys_maybe ct = t1 `eqType` t2
+      | otherwise = False
+
+-- | Return True when an unmatched term variable cannot be inhabited by bottom
+-- alone, so marking it dirty for 'inhabitationTest' can actually refute it.
+canBeRefuted :: TmState -> Id -> Bool
+canBeRefuted ts v =
+  let vi = lookupVarInfo ts v
+  in null (vi_pos vi)
+     && (vi_bot vi == IsNotBot || definitelyUnliftedType (idType v))
+
+-- | Record a new constructor fact on a retained Id in the type oracle.
+-- See Note [Retained constructor values in the type oracle].
+addRetainedConFact :: Nabla -> Id -> PmAltCon -> MaybeT DsM Nabla
+addRetainedConFact nabla@MkNabla{ nabla_ty_st = TySt{ ty_st_inert = inert
+                                                    , ty_st_given_ret_ids = given_ret }
+                                , nabla_tm_st = ts } x
+                   (PmAltConLike (RealDataCon dc))
+  | not (isNewDataCon dc)
+  = do { dependent <- xopt LangExt.DependentTypes <$> getDynFlags
+       ; if not dependent
+           then pure nabla
+           else case ts_ret_users ts of
+             Just users
+               | not (x `elemVarSet` given_ret)
+               , isNothing (lookupVarEnv users x)
+               -> pure nabla
+             mb_users
+               | not (isRetainedId x)
+                 || (isNothing (nativeIndexDataConTyArgs (idType x) dc)
+                     && isNothing (strictRetainedRecordDataConTyArgs (idType x) dc))
+               -> pure nabla
+               | otherwise ->
+                   let (users, nabla0) = case mb_users of
+                         Just u  -> (u, nabla)
+                         Nothing -> let u = buildRetUsers (ts_facts ts)
+                                    in (u, nabla{ nabla_tm_st = ts{ ts_ret_users = Just u } })
+                       mentions = anyFreeVarsOfType (== x)
+                       givens
+                         | x `elemVarSet` given_ret = filter mentions (inertGivenPreds inert)
+                         | otherwise                = []
+                       dep_users = [ u | u <- dVarSetElems (lookupWithDefaultVarEnv users emptyDVarSet x)
+                                       , canBeRefuted ts u ]
+                       nabla' = foldr markDirty nabla0 dep_users
+                   in if null givens then pure nabla' else addTyCts nabla' (listToBag givens) }
+addRetainedConFact nabla _ _ = pure nabla
+
+-- | Replace each retained Id that has a known constructor value by that value.
+-- See Note [Retained constructor values in the type oracle].
+substRetainedValues :: Nabla -> Type -> Type
+substRetainedValues MkNabla{ nabla_tm_st = ts } = go (16 :: Int)
+  where
+    go 0    ty = ty
+    go fuel ty = case uses ty of
+      [] -> ty
+      us -> let scope = mkInScopeSet (tyCoVarsOfType ty `unionVarSet`
+                                      unionVarSets (map (exprFreeVars . snd) us))
+                subst = foldl' (\s (v, rhs) -> CoreSubst.extendIdSubst s v rhs) (mkEmptySubst scope) us
+            in go (fuel - 1) (substTy subst ty)
+    uses ty = [ (v, rhs)
+              | v <- dVarSetElems (tyCoVarsOfTypeDSet ty)
+              , isRetainedId v
+              , PACA (PmAltConLike (RealDataCon dc)) [] fields <- vi_pos (lookupVarInfo ts v)
+              , not (isNewDataCon dc)
+              , Just args <- [nativeIndexDataConTyArgs (idType v) dc]
+              , let rhs = mkCoreConApps dc (map Type args ++ map Var fields)
+              , Just index <- [exprToNativeIndex rhs]
+              , typeKind index `eqType` idType v ]
+
+-- | A runtime Id that can occur in a type as a retained index.
+isRetainedId :: Var -> Bool
+isRetainedId v = isId v && (isNativeIndexId v || isStrictRetainedRecordId v)
+
+-- | A non-coercion runtime Id that can appear in a type as a TermVarTy.
+isRuntimeId :: Var -> Bool
+isRuntimeId v = isId v && not (isCoVar v)
+
+-- | A nominal equality, boxed or primitive.
+isNominalEqualityPred :: PredType -> Bool
+isNominalEqualityPred ty
+  | isEqClassPred ty                             = True
+  | Just (Nominal, _, _) <- getEqPredTys_maybe ty = True
+  | otherwise                                    = False
+
+-- | All Givens of the type oracle.
+inertGivenPreds :: InertSet -> [PredType]
+inertGivenPreds inert
+  = foldIrreds ((:) . irredCtPred) irreds $
+    foldTyEqs ((:) . eq_pred) eqs $
+    foldFunEqs ((:) . eq_pred) funeqs []
+  where
+    IC { inert_eqs = eqs, inert_funeqs = funeqs, inert_irreds = irreds } = inert_cans inert
+    eq_pred = ctEvPred . eqCtEvidence
+
+{- Note [Coverage of retained constructor results]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A match on DirectVec at index Z supplies Z ~# n, where n is the stored
+witness. The type oracle keeps this as an irreducible Given. When the
+term oracle tries S for that witness, the two constructor heads disagree.
+Check this in the term oracle and in the fast path for trivially inhabited
+constructors.
+
+Apply the check to a constructor alternative. The witness can still be
+bottom before the program matches it. The branch that tries S can force
+the witness, even if its right-hand side is inaccessible. Keep the
+ordinary divergence and demand checks.
+
+An outer DirectVec at index S k supplies S k ~# n. A nested VNil would
+also supply n ~# Z. Each Given can remain irreducible on its own. The
+type oracle compares their promoted heads by retained Id after solving
+the ordinary Givens. This refutes VNil. The nested match's divergence
+branch adds only the bottom fact for the vector, so it remains possible.
+The same check applies when the solver decomposes a promoted shape
+such as Cuboid to obtain the equalities for its fields.
+
+A Square constructor provides rows ~# side and columns ~# side. Add
+rows ~# columns to the type oracle when checking the constructor. This
+lets it detect incompatible public indices, even when the equalities
+that mention the stored side are irreducible. Compare the retained Ids
+so that a rectangle's two different fields do not relate its indices.
+Both a written pattern and a speculative constructor use this check.
+An empty case can still force the scrutinee. A length pattern can still
+force the stored side when the constructor is possible.
+-}
 
 equateTys :: [Type] -> [Type] -> [PhiCt]
 equateTys ts us =
@@ -817,18 +1340,43 @@ equateTys ts us =
 --
 -- See Note [TmState invariants].
 addVarCt :: Nabla -> Id -> Id -> MaybeT DsM Nabla
-addVarCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts = env } } x y =
-  case equateUSDFM env x y of
-    (Nothing,   env') -> pure (nabla{ nabla_tm_st = ts{ ts_facts = env' } })
+addVarCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts = env, ts_ret_users = mb_users } } x y =
+  let mb_users' = case mb_users of
+        Nothing    -> Nothing
+        Just users -> Just $! if isNothing (lookupUSDFM env y)
+                                then registerRetUsers y users
+                                else users
+  in case equateUSDFM env x y of
+    (Nothing,   env') -> pure (nabla{ nabla_tm_st = ts{ ts_facts = env', ts_ret_users = mb_users' } })
     -- Add the constraints we had for x to y
     (Just vi_x, env') -> do
-      let nabla_equated = nabla{ nabla_tm_st = ts{ts_facts = env'} }
+      let nabla_equated = nabla{ nabla_tm_st = ts{ ts_facts = env', ts_ret_users = mb_users' } }
       -- and then gradually merge every positive fact we have on x into y
       let add_pos nabla (PACA cl tvs args) = addConCt nabla y cl tvs args
       nabla_pos <- foldlM add_pos nabla_equated (vi_pos vi_x)
       -- Do the same for negative info
       let add_neg nabla nalt = addNotConCt nabla y nalt
-      foldlM add_neg nabla_pos (pmAltConSetElems (vi_neg vi_x))
+      nabla_neg <- foldlM add_neg nabla_pos (pmAltConSetElems (vi_neg vi_x))
+      case vi_opening vi_x of
+        Nothing -> pure nabla_neg
+        Just (schema, witness, payload) -> addUnpackCt nabla_neg y schema witness payload
+
+-- | Relate openings in this refinement when their scrutinees are equal.
+-- Keep constructors on the payload's VarInfo, where their types apply.
+addUnpackCt :: Nabla -> Id -> Type -> TyVar -> Id -> MaybeT DsM Nabla
+addUnpackCt nabla@MkNabla{ nabla_tm_st = ts }
+            x schema witness payload = case vi_opening vi of
+  Nothing ->
+    let vi' = vi{ vi_opening = Just (schema, witness, payload) }
+    in pure nabla{ nabla_tm_st = setTmFact x vi' ts }
+  Just (schema', witness', payload')
+    | schema `eqType` schema' -> do
+        let eqs = [mkNomEqPred (mkTyVarTy witness) (mkTyVarTy witness') | witness /= witness']
+        nabla' <- addTyCts nabla (listToBag eqs)
+        addVarCt nabla' payload payload'
+    | otherwise -> pure nabla
+  where
+    vi = lookupVarInfo ts x
 
 -- | Inspects a 'PmCoreCt' @let x = e@ by recording constraints for @x@ based
 -- on the shape of the 'CoreExpr' @e@. Examples:
@@ -842,13 +1390,44 @@ addVarCt nabla@MkNabla{ nabla_tm_st = ts@TmSt{ ts_facts = env } } x y =
 --     for other literals. See 'coreExprAsPmLit'.
 --   * Finally, if we have @let x = e@ and we already have seen @let y = e@, we
 --     want to record @x ~ y@.
+{- Note [Pattern-match checking on native dependent expressions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+addCoreCt simplifies the desugared scrutinee before extracting term
+constraints. Ordinary simpleOptExpr runs occurAnalyseExpr in OrdinaryCore
+mode, which ignores TermVarTy references inside types and coercions.
+When tc_retained_list_operands lifts a non-atomic list element into a
+local binding such as
+
+  let element = Succ Zero in f [Zero, element]
+
+OrdinaryCore occurrence analysis sees one term occurrence of element and
+pre-inlines the let inside the retained list argument of f. That breaks
+the scope of element in coercions and puts a Let inside a retained
+argument, which causes applyTypeToArgs to panic when exprType inspects
+the simplified expression.
+
+When the expression contains native dependent Core or existential
+packages, run simpleOptNativeExpr and pass RetainedCore to
+exprIsConAppFor_maybe. This preserves runtime index bindings and their
+scopes. See Note [Restricted dependent simplification] in
+GHC.Core.SimpleOpt.
+-}
+
 addCoreCt :: Nabla -> Id -> CoreExpr -> MaybeT DsM Nabla
 -- See Note [Desugaring HsExpr during pattern-match checking]
+-- See Note [Pattern-match checking on native dependent expressions]
 addCoreCt nabla x e = do
   simpl_opts <- initSimpleOpts <$> getDynFlags
-  let e' = simpleOptExpr simpl_opts e
+  has_dep    <- ds_has_dep_constructs <$> lift getGblEnv
+  let is_native = has_dep && (hasNativeDependentExpr e || hasExistentialExpr e)
+      con_mode  = if is_native then RetainedCore else OrdinaryCore
+      e' | is_native = simpleOptNativeExpr e
+         | otherwise = simpleOptExpr simpl_opts e
   -- lift $ tracePm "addCoreCt" (ppr x <+> dcolon <+> ppr (idType x) $$ ppr e $$ ppr e')
-  execStateT (core_expr x e') nabla
+  addCoreCtWith con_mode nabla x e'
+
+addCoreCtWith :: SimplCoreMode -> Nabla -> Id -> CoreExpr -> MaybeT DsM Nabla
+addCoreCtWith con_mode nabla x e' = execStateT (core_expr x e') nabla
   where
     -- Takes apart a 'CoreExpr' and tries to extract as much information about
     -- literals and constructor applications as possible.
@@ -872,7 +1451,7 @@ addCoreCt nabla x e = do
       | Just lit <- coreExprAsPmLit e
       = pm_lit x lit
       | Just (in_scope, empty_floats, dc, _arg_tys, args)
-            <- exprIsConApp_maybe in_scope_env e
+            <- exprIsConAppFor_maybe con_mode in_scope_env e
       , isEmptyFloatBinds empty_floats
       = data_con_app x in_scope dc args
       -- See Note [Detecting pattern synonym applications in expressions]
@@ -916,8 +1495,15 @@ addCoreCt nabla x e = do
     --   4. @x ~ K as ys@
     -- This is quite similar to PmCheck.pmConCts.
     data_con_app :: Id -> InScopeSet -> DataCon -> [CoreExpr] -> StateT Nabla (MaybeT DsM) ()
+    data_con_app x _ dc _
+      | dc `hasKey` heqDataConKey
+      -- HEq# has only erased fields. Its existential coercion does not
+      -- give a type variable for the pattern checker to equate.
+      = modifyT $ \nabla -> addNotBotCt nabla x
     data_con_app x in_scope dc args = do
-      let dc_ex_tvs              = dataConExTyCoVars dc
+      -- Use source existentials. The worker's kind proofs do not bind a
+      -- source type variable. The visible arguments follow all proofs.
+      let (_, dc_ex_tvs, _, _, _, _) = dataConFullSig dc
           arty                   = dataConSourceArity dc
           (ex_ty_args, val_args) = splitAtList dc_ex_tvs args
           ex_tys                 = map exprToType ex_ty_args
@@ -986,6 +1572,10 @@ makeDictsCoherent (App f a)
   = App (makeDictsCoherent f) (makeDictsCoherent a)
 makeDictsCoherent (Lam f body)
   = Lam f (makeDictsCoherent body)
+makeDictsCoherent (Pack schema witness payload)
+  = Pack schema witness (makeDictsCoherent payload)
+makeDictsCoherent (Unpack witness payload package body)
+  = Unpack witness payload (makeDictsCoherent package) (makeDictsCoherent body)
 makeDictsCoherent (Let bndr body)
   = Let
       (go_bndr bndr)
@@ -1062,6 +1652,11 @@ In the end, replacing dictionaries with an error value in the pattern-match
 checker was the most self-contained, although we might want to revisit once
 we implement a more robust approach to computing equality in the pattern-match
 checker (see #19272).
+
+An existential package can occur in a guard or in a local binding used by
+a guard. Normalize the dictionary expressions in its payload. An opening
+also has a source expression and a body. Keep the schema, witness, and
+binders so the CoreMap compares the body in the scope of that opening.
 
 Wrinkle (UD1): ticks
 --------------------
@@ -1347,6 +1942,13 @@ inhabitationTest fuel  old_ty_st nabla@MkNabla{ nabla_tm_st = ts } = {-# SCC "in
 -- Returns `False` when we can skip the inhabitation test, presuming it would
 -- say "yes" anyway. See Note [Shortcutting the inhabitation test].
 varNeedsTesting :: TyState -> Nabla -> VarInfo -> DsM Bool
+varNeedsTesting _         _                              vi
+  -- A lifted unmatched variable that may still be bottom is trivially
+  -- inhabited via 'instBot', which returns 'vi' unchanged.
+  | null (vi_pos vi)
+  , vi_bot vi /= IsNotBot
+  , not (definitelyUnliftedType (idType (vi_id vi)))
+  = pure False
 varNeedsTesting _         MkNabla{nabla_tm_st=tm_st}     vi
   | elemDVarSet (vi_id vi) (ts_dirty tm_st) = pure True
 varNeedsTesting _         _                              vi
@@ -1354,6 +1956,46 @@ varNeedsTesting _         _                              vi
 varNeedsTesting old_ty_st MkNabla{nabla_ty_st=new_ty_st} _
   -- Same type state => still inhabited
   | not (tyStateRefined old_ty_st new_ty_st) = pure False
+varNeedsTesting old_ty_st MkNabla{nabla_ty_st = new_ty_st} vi
+  -- Runtime-index Givens live in inert_irreds rather than inert_eqs, so
+  -- re-test variables whose type mentions a constrained runtime Id when
+  -- runtime-Id irreds change.
+  | ty_st_ret_n old_ty_st /= ty_st_ret_n new_ty_st
+  , Just (_, _, ret_ids) <- ty_st_ret_equiv new_ty_st
+  , anyFreeVarsOfType (`elemVarSet` ret_ids) (idType (vi_id vi))
+  = pure True
+  -- When the variable type is a type-family-free algebraic application with no
+  -- affected runtime Ids and every transitively reachable TyVar has identical
+  -- type-family-free canonical equalities in both TyStates, inert_funeqs
+  -- cannot fire on it and pmTopNormaliseType produces the same result in both
+  -- states.
+  | let vi_ty   = idType (vi_id vi)
+        old_eqs = inert_eqs (inert_cans (ty_st_inert old_ty_st))
+        new_eqs = inert_eqs (inert_cans (ty_st_inert new_ty_st))
+        ret_same = ty_st_ret_n old_ty_st == ty_st_ret_n new_ty_st
+        same_ty seen ty =
+          isTyFamFree ty
+          && (ret_same || not (anyFreeVarsOfType isRuntimeId ty))
+          && all (same_tv seen) (dVarSetElems (tyCoVarsOfTypeDSet ty))
+        same_eq seen c1 c2 =
+          eq_eq_rel c1 == eq_eq_rel c2
+          && eq_rhs c1 `eqType` eq_rhs c2
+          && same_ty seen (eq_rhs c1)
+        same_tv seen v
+          | not (isTyVar v) || v `elemVarSet` seen = True
+          | otherwise =
+              let seen' = extendVarSet seen v
+              in same_ty seen' (tyVarKind v) &&
+                 case (lookupDVarEnv old_eqs v, lookupDVarEnv new_eqs v) of
+                   (Nothing, Nothing) -> True
+                   (Just e1, Just e2) -> equalLength e1 e2 && and (zipWith (same_eq seen') e1 e2)
+                   _                  -> False
+  , Just (tc, args) <- splitTyConApp_maybe vi_ty
+  , isAlgTyCon tc
+  , not (isNewTyCon tc)
+  , not (isFamilyTyCon tc)
+  , all (same_ty emptyVarSet) args
+  = pure False
 varNeedsTesting old_ty_st MkNabla{nabla_ty_st=new_ty_st} vi = do
   -- These normalisations are relatively expensive, but still better than having
   -- to perform a full inhabitation test
@@ -1414,8 +2056,35 @@ instCompleteSets :: Int -> Nabla -> VarInfo -> MaybeT DsM VarInfo
 instCompleteSets fuel nabla vi = {-# SCC "instCompleteSets" #-} do
   let x = vi_id vi
   (rcm, nabla) <- lift (addNormalisedTypeMatches nabla x)
-  nabla <- foldM (\nabla cls -> instCompleteSet fuel nabla x cls) nabla (getRcm rcm)
+  let step n cls = instCompleteSet fuel n x cls
+  nabla <- foldM step nabla (rcm_vanilla rcm)
+  -- Keep the order of getRcm. Only a refutation by a pragma needs a
+  -- private check. See Note [COMPLETE dependencies in shared coverage].
+  nabla <- foldM step nabla (fromMaybe [] (rcm_pragmas rcm))
+           <|> (lift markCompleteDependency >> mzero)
   pure (lookupVarInfo (nabla_tm_st nabla) x)
+
+{- Note [COMPLETE dependencies in shared coverage]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The pattern checker trusts COMPLETE pragmas for warnings. The totality
+check must not trust them. An imported pragma can rule out a value even
+when the match has no patterns. For example, given A :: T False and
+B :: T True, a COMPLETE set that contains only A can make T True appear
+empty. No constructor in `case x of {}` identifies this dependency.
+
+Record a dependency when a pragma refutes a state that the data constructors
+did not refute. This can happen in the inhabitation test or when we look
+for examples of uncovered patterns. Keep the ordinary result for warnings.
+The flag prevents the totality check from using the shared result. The
+private check has no COMPLETE pragmas.
+See Note [Sharing desugaring with totality checking] in GHC.Tc.Gen.Totality.
+-}
+
+-- | Require a private check before using this coverage result for totality.
+markCompleteDependency :: DsM ()
+markCompleteDependency = do
+  mb_ref <- dsTotalityIncompleteRef
+  forM_ mb_ref $ \ref -> writeTcRef ref True
 
 anyConLikeSolution :: (ConLike -> Bool) -> [PmAltConApp] -> Bool
 anyConLikeSolution p = any (go . paca_con)
@@ -1463,6 +2132,7 @@ instCompleteSet fuel nabla x cs
       -- Recall that dc can't be in vi_neg, because then it would be
       -- deleted from the residual COMPLETE set.
       | isDataConTriviallyInhabited dc
+      , retainedIndexCanMatch nabla x dc
       = pure nabla
     go nabla (con:cons) = do
       let x = vi_id vi
@@ -1482,6 +2152,7 @@ isDataConTriviallyInhabited dc
   | isTyConTriviallyInhabited (dataConTyCon dc) = True
 isDataConTriviallyInhabited dc =
   null (dataConTheta dc) &&                -- (1)
+  null (dataConTeleBndrs dc) &&            -- (1)
   null (dataConImplBangs dc) &&            -- (2)
   null (dataConMightBeUnliftedFieldTys dc) -- (3)
 
@@ -1510,16 +2181,20 @@ compareConLikeTestability :: ConLike -> ConLike -> Ordering
 compareConLikeTestability PatSynCon{}     _               = GT
 compareConLikeTestability _               PatSynCon{}     = GT
 compareConLikeTestability (RealDataCon a) (RealDataCon b) = mconcat
-  -- Thetas are most expensive to check, as they might incur a whole new round
-  -- of inhabitation testing
-  [ comparing (fast_length . dataConTheta)
+  -- Thetas and late telescope constraints are most expensive to check, as they
+  -- might incur a whole new round of inhabitation testing.
+  [ comparing theta_count
   -- Unlifted or strict fields only incur an inhabitation test for that
   -- particular field. Still something to avoid.
   , comparing unlifted_or_strict_fields
   ] a b
   where
+    theta_count :: DataCon -> Int
+    theta_count dc = fast_length (dataConTheta dc)
+                   + fast_length (filter (not . isTyVar . ctb_var) (dataConTeleBndrs dc))
+
     fast_length :: [a] -> Int
-    fast_length xs = atLength length 6 xs 5 -- @min 6 (length xs)@, but O(1)
+    fast_length = length . take 6 -- @min 6 (length xs)@, in O(1)
 
     -- An upper bound on the number of strict or unlifted fields. Approximate in
     -- the unlikely bogus case of an unlifted field that has a bang.
@@ -1553,13 +2228,34 @@ instCon fuel nabla@MkNabla{nabla_ty_st = ty_st} x con = {-# SCC "instCon" #-} Ma
       let gammas = substTheta sigma_ex (eqSpecPreds eq_spec ++ thetas)
       -- (4) Instantiate fresh term variables as arguments to the constructor
       let field_tys' = substTys sigma_ex $ map scaledThing field_tys
-      arg_ids <- mapM mkPmId field_tys'
+      (ex_tvs_ct, provided, arg_ids) <- case con of
+        RealDataCon dc | not (null (dataConRepArgBinders dc)) -> do
+          -- See Note [Retained package fields in PMC].
+          uniqs <- getUniquesM
+          let inst_tys = map (substTyVar sigma_univ) (dataConUnivTyVars dc)
+              (ex_bndrs, fields) = dataConOrigInstPat uniqs ManyTy dc inst_tys
+              subst_rep = zipTvSubst (dataConUnivTyVars dc ++ ex_tvs)
+                                     (inst_tys ++ mkTyVarTys ex_bndrs)
+              gammas_rep = substTheta subst_rep (eqSpecPreds eq_spec ++ thetas)
+          if dataConHasLateEvidence dc
+            then let (prefix_dicts, rest_fields) = splitAt (length thetas) fields
+                     tele = dataConTeleBndrs dc
+                     slots = interleaveConTele tele
+                               (\b -> if isTyVar (ctb_var b) then 2 :: Int else 1)
+                               (replicate (dataConSourceArity dc) 0)
+                             ++ replicate (length eq_spec) 1
+                     late_tvs = [v | (2, v) <- zipEqual slots rest_fields]
+                     late_ev  = [varType v | (1, v) <- zipEqual slots rest_fields]
+                     values   = [v | (0, v) <- zipEqual slots rest_fields]
+                 in pure (ex_bndrs ++ late_tvs, map varType prefix_dicts ++ late_ev, values)
+            else pure (ex_bndrs, gammas_rep, drop (length thetas) fields)
+        _ -> (ex_tvs, gammas,) <$> mapM mkPmId field_tys'
       tracePm (hdr "(cts)") $ vcat
         [ ppr x <+> dcolon <+> ppr match_ty
         , text "In WHNF:" <+> ppr (isSourceTypeInWHNF match_ty) <+> ppr norm_match_ty
         , ppr con <+> dcolon <+> text "... ->" <+> ppr _con_res_ty
         , ppr (map (\tv -> ppr tv <+> char '↦' <+> ppr (substTyVar sigma_univ tv)) _univ_tvs)
-        , ppr gammas
+        , ppr provided
         , ppr (map (\x -> ppr x <+> dcolon <+> ppr (idType x)) arg_ids)
         ]
       -- (5) Finally add the new constructor constraint
@@ -1567,7 +2263,7 @@ instCon fuel nabla@MkNabla{nabla_ty_st = ty_st} x con = {-# SCC "instCon" #-} Ma
         -- Case (2) of Note [Strict fields and variables of unlifted type]
         let alt = PmAltConLike con
         let branching_factor = length $ filterUnliftedFields alt arg_ids
-        let ct = PhiConCt x alt ex_tvs gammas arg_ids
+        let ct = PhiConCt x alt ex_tvs_ct provided arg_ids
         nabla1 <- traceWhenFailPm (hdr "(ct unsatisfiable) }") (ppr ct) $
                   addPhiTmCt nabla ct
         -- See Note [Fuel for the inhabitation test]
@@ -1580,7 +2276,7 @@ instCon fuel nabla@MkNabla{nabla_ty_st = ty_st} x con = {-# SCC "instCon" #-} Ma
           , text "In WHNF:" <+> ppr (isSourceTypeInWHNF match_ty) <+> ppr norm_match_ty
           , ppr con <+> dcolon <+> text "... ->" <+> ppr _con_res_ty
           , ppr (map (\tv -> ppr tv <+> char '↦' <+> ppr (substTyVar sigma_univ tv)) _univ_tvs)
-          , ppr gammas
+          , ppr provided
           , ppr (map (\x -> ppr x <+> dcolon <+> ppr (idType x)) arg_ids)
           , ppr branching_factor
           , ppr new_fuel
@@ -1592,6 +2288,23 @@ instCon fuel nabla@MkNabla{nabla_ty_st = ty_st} x con = {-# SCC "instCon" #-} Ma
     Nothing -> do
       tracePm (hdr "(match_ty not instance of res_ty) }") empty
       pure (Just nabla) -- Matching against match_ty failed. Inhabited!
+
+{- Note [Retained package fields in PMC]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A speculative package constructor needs fresh runtime field Ids too. A flat
+type substitution leaves the declaration's retained field templates free in
+later field types. Use dataConOrigInstPat to freshen source fields from left to right
+and substitute each retained Id into the remaining types. Drop the prefix
+of dictionaries after using their predicates in the type oracle.
+
+For a retained result, read the equality predicates from the trailing
+fresh binders. Their types mention the fresh witnesses. Pass the value
+fields as arguments to the term oracle.
+
+The observed source-pattern path instead uses its checked field Ids. See
+Note [Opening implicit packages in patterns] in GHC.Tc.Gen.Pat. Both paths keep
+ordinary coverage checking. They do not evaluate runtime indices or fields.
+-}
                         -- See Note [Instantiating a ConLike].
 
 -- | @matchConLikeResTy _ _ ty K@ tries to match @ty@ against the result
@@ -1607,7 +2320,7 @@ matchConLikeResTy env _              ty (RealDataCon dc) = pure $ do
   if rep_tc == dataConTyCon dc
     then Just (zipTCvSubst (dataConUnivTyVars dc) tc_args)
     else Nothing
-matchConLikeResTy _   (TySt _ inert) ty (PatSynCon ps) = {-# SCC "matchConLikeResTy" #-} runMaybeT $ do
+matchConLikeResTy _   TySt{ ty_st_inert = inert } ty (PatSynCon ps) = {-# SCC "matchConLikeResTy" #-} runMaybeT $ do
   let (univ_tvs,req_theta,_,_,_,con_res_ty) = patSynSig ps
   subst <- MaybeT $ pure $ tcMatchTy con_res_ty ty
   guard $ all (`elemSubst` subst) univ_tvs -- See the Note about T11336b
@@ -1931,9 +2644,23 @@ generateInhabitingPatterns :: GenerateInhabitingPatternsMode -> [Id] -> Int -> N
 -- See Note [Why inhabitationTest doesn't call generateInhabitingPatterns]
 generateInhabitingPatterns _    _      0 _     = pure []
 generateInhabitingPatterns _    []     _ nabla = pure [nabla]
-generateInhabitingPatterns mode (x:xs) n nabla = do
+generateInhabitingPatterns mode (x:xs) n nabla
+  -- See Note [Retained equalities in uncovered patterns].
+  | let pred_ty = idType x
+  , isNominalEqualityPred pred_ty
+  , anyFreeVarsOfType isRuntimeId pred_ty
+  = do { -- addTyCts substitutes the constructor facts of the retained Ids.
+         -- The inhabitation test then tests the variables whose types change.
+         result <- addPhiCts nabla (unitBag (PhiTyCt pred_ty))
+       ; maybe (pure []) (generateForScrutinee mode x xs n) result }
+  | otherwise = generateForScrutinee mode x xs n nabla
+
+-- | Generate alternatives for one scrutinee in the current refinement.
+generateForScrutinee :: GenerateInhabitingPatternsMode -> Id -> [Id] -> Int -> Nabla -> DsM [Nabla]
+generateForScrutinee mode x xs n nabla = do
   tracePm "generateInhabitingPatterns" (ppr mode <+> ppr n <+> ppr (x:xs) $$ ppr nabla)
-  let VI _ pos neg _ _ = lookupVarInfo (nabla_tm_st nabla) x
+  dependent <- xopt LangExt.DependentTypes <$> getDynFlags
+  let VI{ vi_pos = pos, vi_neg = neg } = lookupVarInfo (nabla_tm_st nabla) x
   case pos of
     _:_ -> do
       -- Example for multiple solutions (must involve a PatSyn):
@@ -1953,13 +2680,39 @@ generateInhabitingPatterns mode (x:xs) n nabla = do
       -> generateInhabitingPatterns mode xs n nabla
       -- When some constructors are impossible or when we don't care for a
       -- minimal cover (Note [Case split inhabiting patterns]), do a case split.
+      -- Also split a retained Id that a later equality argument mentions.
+      -- See Note [Retained equalities in uncovered patterns].
       | not (isEmptyPmAltConSet neg) || mode == CaseSplitTopLevel
+        || (dependent && isRetainedId x && any mentioned_by_evidence xs)
       -> try_instantiate x xs n nabla
       -- Else don't do a case split on this var, just print a wildcard.
       -- But try splitting for the remaining vars, of course
       | otherwise
       -> generateInhabitingPatterns mode xs n nabla
   where
+    -- Only split a retained Id for a later equality argument when the equality
+    -- can actually constrain x. Skip pure alias equalities @x ~# tv@ whose
+    -- target rigid variable @tv@ appears neither in the inert type state nor in
+    -- any other scrutinee in @xs@.
+    mentioned_by_evidence ev_id
+      | let ty = idType ev_id
+      , isNominalEqualityPred ty
+      , anyFreeVarsOfType (== x) ty
+      = case getEqPredTys_maybe ty of
+          Just (Nominal, l, r)
+            | Just tv <- pure_alias_tv (coreFullView l) (coreFullView r)
+            -> tv_is_constrained ev_id tv
+          _ -> True
+      | otherwise = False
+
+    pure_alias_tv (TermVarTy v) (TyVarTy tv) | v == x = Just tv
+    pure_alias_tv (TyVarTy tv) (TermVarTy v) | v == x = Just tv
+    pure_alias_tv _ _ = Nothing
+
+    tv_is_constrained ev_id tv =
+      any (anyFreeVarsOfType (== tv)) (inertGivenPreds (ty_st_inert (nabla_ty_st nabla)))
+      || any (\y -> y /= ev_id && anyFreeVarsOfType (== tv) (idType y)) xs
+
     -- Tries to instantiate a variable by possibly following the chain of
     -- newtypes and then instantiating to all ConLikes of the wrapped type's
     -- minimal residual COMPLETE set.
@@ -1979,20 +2732,28 @@ generateInhabitingPatterns mode (x:xs) n nabla = do
 
           -- Test all COMPLETE sets for inhabitants (n inhs at max). Take care of ⊥.
           clss <- pickApplicableCompleteSets (nabla_ty_st nabla) rep_ty rcm
-          case NE.nonEmpty (uniqDSetToList . cmConLikes <$> clss) of
+          case NE.nonEmpty clss of
             Nothing ->
               -- No COMPLETE sets ==> inhabited
               generateInhabitingPatterns mode xs n newty_nabla
             Just clss -> do
               -- Try each COMPLETE set.
-              nablass' <- forM clss (instantiate_cons y rep_ty xs n newty_nabla)
-              if any null nablass' && vi_bot vi /= IsNotBot
+              nablass' <- forM clss $ \cs ->
+                instantiate_cons y rep_ty xs n newty_nabla (uniqDSetToList (cmConLikes cs))
+              let empty_set = any null nablass'
+              if empty_set && vi_bot vi /= IsNotBot
               then generateInhabitingPatterns mode xs n newty_nabla -- bot is still possible. Display a wildcard!
               else do
                 -- Pick the residual COMPLETE set with the smallest cost (see 'completeSetCost').
                 -- See Note [Prefer in-scope COMPLETE matches].
                 DsGblEnv { ds_gbl_rdr_env = rdr_env } <- getGblEnv
                 let bestSet = map snd $ minimumBy (comparing $ completeSetCost rdr_env) nablass'
+                -- The data constructors come first if they apply. An empty
+                -- cover from them alone does not depend on a pragma.
+                -- See Note [COMPLETE dependencies in shared coverage].
+                let vanilla_empty = null (NE.head nablass') && Just (NE.head clss) == rcm_vanilla rcm
+                when (empty_set && not vanilla_empty) $
+                  markCompleteDependency
                 pure bestSet
 
     -- Instantiates a chain of newtypes, beginning at @x@.
@@ -2031,6 +2792,22 @@ generateInhabitingPatterns mode (x:xs) n nabla = do
         Just nabla' -> generateInhabitingPatterns mode xs n nabla'
       other_cons_nablas <- instantiate_cons x ty xs (n - length con_nablas) nabla cls
       pure (map (Just cl,) con_nablas ++ other_cons_nablas)
+
+{- Note [Retained equalities in uncovered patterns]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A candidate for zipWithExact may assign [] to xs and (:) to ys.
+Its final argument is evidence for sourceLength xs ~ sourceLength ys.
+A dependent case elaborates to a lambda with coercion arguments of the
+same kind, such as co :: n' ~# 'Succ m after a match on VCons.
+Add the predicate of each equality argument to the type oracle, and test
+again the variables whose types change, such as a later Fin n. addTyCts
+specialises the predicate with the constructor facts already chosen for its
+arguments. A retained Id that a later equality argument mentions is split
+into its constructors even without negative information, so that each
+candidate has these facts. Ask the type oracle if the candidate is inhabited
+before counting it towards the limit on reported counterexamples. See Note [Retained constructor values in the type oracle]
+and Note [Retained constructor matrices] in GHC.Tc.Gen.Match.
+-}
 
 -- | If multiple residual COMPLETE sets apply, pick one as follows:
 --

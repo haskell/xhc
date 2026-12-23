@@ -1,0 +1,16 @@
+RetainedConResultIndexBad.hs:14:46: error: [GHC-83605]
+    • Retained fields that appear in a result argument must have closed structural index types,
+      indexed GADT domains, or lifted type-variable domains.
+      Other result arguments must be erased monotypes.
+      The result type is ‘BadFunResult f’.
+      For other results, use an ordinary datatype parameter in the result type.
+      Relate it to the retained fields with an equality context after the fields, for example ‘(n ~ plus m z) =>’.
+    • In the definition of data constructor ‘MkBadFun’
+      In the data type declaration for ‘BadFunResult’
+
+RetainedConResultIndexBad.hs:18:53: error: [GHC-83605]
+    • A forall within the scope of a retained binder is not supported yet.
+    • In the first argument of ‘BadPolyResult’, namely
+        ‘(forall a. a -> a)’
+      In the definition of data constructor ‘MkBadPoly’
+      In the data type declaration for ‘BadPolyResult’

@@ -31,7 +31,6 @@ Executable ghc-pkg
                    binary,
                    ghc-boot,
                    ghc-toolchain,
-                   os-string,
                    bytestring
     if !os(windows)
         Build-Depends: unix

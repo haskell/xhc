@@ -1,0 +1,2 @@
+PASS nullary producers, ordinary patterns and ambiguity controls at -O0
+PASS nullary producers, ordinary patterns and ambiguity controls at -O2

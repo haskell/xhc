@@ -1,0 +1,101 @@
+StrictFieldTermTableFail.hs:10:6: error: [GHC-25897]
+    • Couldn't match type ‘m’ with ‘fk2 (KRZ b) m’
+      Expected: fk2 (KRZ b) m :~: m
+        Actual: m :~: m
+      ‘m’ is a rigid type variable bound by
+        the type signature for:
+          rK :: forall (b :: Bool) (m :: Nat). fk2 (KRZ b) m :~: m
+        at StrictFieldTermTableFail.hs:9:1-56
+    • In the expression: Refl
+      In an equation for ‘rK’: rK = Refl
+    • Relevant bindings include
+        rK :: fk2 (KRZ b) m :~: m
+          (bound at StrictFieldTermTableFail.hs:10:1)
+
+StrictFieldTermTableFail.hs:13:6: error: [GHC-25897]
+    • Couldn't match type ‘m’ with ‘fb (MkSB b) m’
+      Expected: fb (MkSB b) m :~: m
+        Actual: m :~: m
+      ‘m’ is a rigid type variable bound by
+        the type signature for:
+          rB :: forall (b :: Bool) (m :: Nat). fb (MkSB b) m :~: m
+        at StrictFieldTermTableFail.hs:12:1-56
+    • In the expression: Refl
+      In an equation for ‘rB’: rB = Refl
+    • Relevant bindings include
+        rB :: fb (MkSB b) m :~: m
+          (bound at StrictFieldTermTableFail.hs:13:1)
+
+StrictFieldTermTableFail.hs:16:11: error: [GHC-25897]
+    • Couldn't match type ‘m’ with ‘choose (MkBox (Both False b)) m’
+      Expected: choose (MkBox (Both False b)) m :~: m
+        Actual: m :~: m
+      ‘m’ is a rigid type variable bound by
+        the type signature for:
+          rNested :: forall (b :: Bool) (m :: Nat).
+                     choose (MkBox (Both False b)) m :~: m
+        at StrictFieldTermTableFail.hs:15:1-79
+    • In the expression: Refl
+      In an equation for ‘rNested’: rNested = Refl
+    • Relevant bindings include
+        rNested :: choose (MkBox (Both False b)) m :~: m
+          (bound at StrictFieldTermTableFail.hs:16:1)
+
+StrictFieldTermTableFail.hs:29:6: error: [GHC-25897]
+    • Couldn't match type ‘m’ with ‘fa (MkSA x) m’
+      Expected: fa (MkSA x) m :~: m
+        Actual: m :~: m
+      ‘m’ is a rigid type variable bound by
+        the type signature for:
+          rA :: forall (x :: Bool) (m :: Nat). fa (MkSA x) m :~: m
+        at StrictFieldTermTableFail.hs:28:1-56
+    • In the expression: Refl
+      In an equation for ‘rA’: rA = Refl
+    • Relevant bindings include
+        rA :: fa (MkSA x) m :~: m
+          (bound at StrictFieldTermTableFail.hs:29:1)
+
+StrictFieldTermTableFail.hs:32:6: error: [GHC-25897]
+    • Couldn't match type ‘m’ with ‘fi (MkSI i) m’
+      Expected: fi (MkSI i) m :~: m
+        Actual: m :~: m
+      ‘m’ is a rigid type variable bound by
+        the type signature for:
+          rI :: forall (i :: Int) (m :: Nat). fi (MkSI i) m :~: m
+        at StrictFieldTermTableFail.hs:31:1-55
+    • In the expression: Refl
+      In an equation for ‘rI’: rI = Refl
+    • Relevant bindings include
+        rI :: fi (MkSI i) m :~: m
+          (bound at StrictFieldTermTableFail.hs:32:1)
+
+StrictFieldTermTableFail.hs:42:8: error: [GHC-83865]
+    • Couldn't match type: rec (Step Base) m
+                     with: S m
+      Expected: rec (Step Base) m :~: S m
+        Actual: S m :~: S m
+    • In the expression: Refl
+      In an equation for ‘rRec’: rRec = Refl
+    • Relevant bindings include
+        rRec :: rec (Step Base) m :~: S m
+          (bound at StrictFieldTermTableFail.hs:42:1)
+
+StrictFieldTermTableFail.hs:52:9: error: [GHC-25897]
+    • Couldn't match type ‘m’
+                     with ‘wide (MkWide True True True True True True True True True) m’
+      Expected: wide
+                  (MkWide True True True True True True True True True) m
+                :~: m
+        Actual: m :~: m
+      ‘m’ is a rigid type variable bound by
+        the type signature for:
+          rWide :: forall (m :: Nat).
+                   wide (MkWide True True True True True True True True True) m :~: m
+        at StrictFieldTermTableFail.hs:(50,1)-(51,75)
+    • In the expression: Refl
+      In an equation for ‘rWide’: rWide = Refl
+    • Relevant bindings include
+        rWide :: wide
+                   (MkWide True True True True True True True True True) m
+                 :~: m
+          (bound at StrictFieldTermTableFail.hs:52:1)

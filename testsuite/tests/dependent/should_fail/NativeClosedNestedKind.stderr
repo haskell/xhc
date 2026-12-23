@@ -1,0 +1,10 @@
+NativeClosedNestedKind.hs:8:34: error: [GHC-83865]
+    • Expected kind ‘Char’,
+        but ‘Prelude.reverse (Lib.badElement '[1])’ has kind ‘[GHC.Internal.Bignum.Natural.Natural]’
+    • In the first argument of ‘Data.Char.isSpace’, namely
+        ‘(Prelude.reverse (Lib.badElement '[1]))’
+      In the first argument of ‘Proxy’, namely
+        ‘(Data.Char.isSpace (Prelude.reverse (Lib.badElement '[1])))’
+      In the type signature:
+        bad :: Proxy (Data.Char.isSpace (Prelude.reverse (Lib.badElement '[1])))
+

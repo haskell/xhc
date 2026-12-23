@@ -30,7 +30,7 @@ module GHC.Hs (
         module GHC.Parser.Annotation,
 
         HsModule(..), AnnsModule(..),
-        HsParsedModule(..), XModulePs(..), AnnListExportDecl
+        HsParsedModule(..), XModulePs(..), ModuleTrustedPragma(..), AnnListExportDecl
 ) where
 
 -- friends:
@@ -54,11 +54,21 @@ import Language.Haskell.Syntax
 
 -- others:
 import GHC.Utils.Outputable
+import GHC.Types.SourceText (SourceText, pprWithSourceText)
 import GHC.Types.SrcLoc
 import GHC.Unit.Module.Warnings
 
 -- libraries:
 import Data.Data hiding ( Fixity )
+
+-- | A module-header @{-# TRUSTED #-}@ pragma with exact-print annotations.
+data ModuleTrustedPragma
+  = ModuleTrustedPragma !((EpaLocation, EpToken "#-}"), SourceText)
+  deriving Data
+
+instance Outputable ModuleTrustedPragma where
+  ppr (ModuleTrustedPragma (_, src)) =
+    pprWithSourceText src (text "{-# TRUSTED") <+> text "#-}"
 
 -- | Haskell Module extension point: GHC specific
 data XModulePs
@@ -69,6 +79,8 @@ data XModulePs
         -- For incomplete modules (e.g. the output of parseHeader), it is EpNoLayout.
       hsmodDeprecMessage :: !(Maybe (LWarningTxt GhcPs)),
         -- ^ reason\/explanation for warning/deprecation of this module
+      hsmodTrustedPragma :: !(Maybe (LocatedA ModuleTrustedPragma)),
+        -- ^ optional module-header @{-# TRUSTED #-}@ pragma
       hsmodHaddockModHeader :: !(Maybe (LHsDoc GhcPs))
         -- ^ Haddock module info and description, unparsed
    }
@@ -109,6 +121,7 @@ instance Outputable (HsModule GhcPs) where
                              $$ pp_nonnull decls
 
     ppr (HsModule { hsmodExt = XModulePs { hsmodDeprecMessage = deprec
+                                         , hsmodTrustedPragma = trusted
                                          , hsmodHaddockModHeader = mbDoc }
                   , hsmodName = (Just name)
                   , hsmodExports = exports
@@ -127,9 +140,11 @@ instance Outputable (HsModule GhcPs) where
             pp_nonnull decls
           ]
       where
-        pp_header rest = case deprec of
-           Nothing -> pp_modname <+> rest
-           Just d -> vcat [ pp_modname, ppr d, rest ]
+        pp_header rest = case (deprec, trusted) of
+           (Nothing, Nothing) -> pp_modname <+> rest
+           (Just d,  Nothing) -> vcat [ pp_modname, ppr d, rest ]
+           (Nothing, Just t)  -> pp_modname <+> ppr t <+> rest
+           (Just d,  Just t)  -> vcat [ pp_modname, ppr d, ppr t, rest ]
 
         pp_modname = text "module" <+> ppr name
 

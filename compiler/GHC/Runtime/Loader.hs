@@ -141,9 +141,7 @@ initializePlugins hsc_env
   where
     dflags = hsc_dflags hsc_env
     -- dynamic plugins
-    plugin_args = pluginModNameOpts dflags
-    same_args p = paArguments (lpPlugin p) == argumentsForPlugin p plugin_args
-    argumentsForPlugin p = map snd . filter ((== lpModuleName p) . fst)
+    same_args p = paArguments (lpPlugin p) == argumentsForPlugin dflags (lpModuleName p)
     -- external plugins
     check_external_plugin p spec = and
       [ epUnit                p  == esp_unit_id spec
@@ -155,6 +153,12 @@ initializePlugins hsc_env
       (_   , [])  -> False -- some external plugin removed
       ([]  , _ )  -> False -- some external plugin added
       (p:ps,s:ss) -> check_external_plugin p s && check_external_plugins ps ss
+
+-- | Get the options in the order in which the plugin receives them.
+-- DynFlags stores the most recently parsed option first.
+argumentsForPlugin :: DynFlags -> ModuleName -> [CommandLineOption]
+argumentsForPlugin dflags mod_name =
+  reverse [option | (opt_mod_name, option) <- pluginModNameOpts dflags, opt_mod_name == mod_name]
 
 loadPlugins :: HscEnv -> IO ([LoadedPlugin], [LinkableUsage], PkgsLoaded)
 loadPlugins hsc_env
@@ -169,10 +173,7 @@ loadPlugins hsc_env
     to_load = reverse $ pluginModNames dflags
 
     attachOptions mod_nm (plug, mod) =
-        LoadedPlugin (PluginWithArgs plug (reverse options)) mod
-      where
-        options = [ option | (opt_mod_nm, option) <- pluginModNameOpts dflags
-                            , opt_mod_nm == mod_nm ]
+        LoadedPlugin (PluginWithArgs plug (argumentsForPlugin dflags mod_nm)) mod
     loadPlugin = loadPlugin' (mkVarOccFS (fsLit "plugin")) pluginTyConName hsc_env
 
 loadFrontendPlugin :: HscEnv -> ModuleName -> IO (FrontendPlugin, [LinkableUsage], PkgsLoaded)
@@ -283,7 +284,7 @@ getValueSafely hsc_env val_name expected_type = do
     logger = hsc_logger hsc_env
     hooks  = hsc_hooks hsc_env
 
-getHValueSafely :: SafeInterp -> HscEnv -> Name -> Type -> IO (Either Type (HValue, [LinkableUsage], PkgsLoaded))
+getHValueSafely :: Interp -> HscEnv -> Name -> Type -> IO (Either Type (HValue, [LinkableUsage], PkgsLoaded))
 getHValueSafely interp hsc_env val_name expected_type = do
     forceLoadNameModuleInterface hsc_env (text "contains a name used in an invocation of getHValueSafely") val_name
     -- Now look up the names for the value and type constructor in the type environment

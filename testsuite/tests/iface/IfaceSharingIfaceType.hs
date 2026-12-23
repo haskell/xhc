@@ -33,11 +33,11 @@ wordIfaceTy = toIfaceType wordTy
 
 listIntTy = toIfaceType (mkListTy intTy)
 
-funTy = (intTy `mkVisFunTyMany` wordTy `mkVisFunTyMany` mkListTy intTy)
+funTy = (intTy `mkVisFunTyManyU` wordTy `mkVisFunTyManyU` mkListTy intTy)
 
 funIfaceTy = toIfaceType funTy
 
-reallyBigFunTy = toIfaceType (funTy `mkVisFunTyMany` funTy `mkVisFunTyMany` funTy `mkVisFunTyMany` funTy)
+reallyBigFunTy = toIfaceType (funTy `mkVisFunTyManyU` funTy `mkVisFunTyManyU` funTy `mkVisFunTyManyU` funTy)
 
 forallIfaceTy = toIfaceType (dataConType justDataCon)
 

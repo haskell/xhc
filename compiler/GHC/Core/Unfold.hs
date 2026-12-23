@@ -61,7 +61,7 @@ import GHC.Utils.Misc
 import GHC.Utils.Outputable
 
 import qualified Data.ByteString as BS
-import Data.List.NonEmpty (nonEmpty)
+import Data.List.NonEmpty (NonEmpty(..), nonEmpty)
 import qualified Data.List.NonEmpty as NE
 
 -- | Unfolding options
@@ -576,18 +576,28 @@ sizeExpr opts !bOMB_OUT_SIZE top_args expr
     size_up (Type _)   = sizeZero           -- Types cost nothing
     size_up (Coercion _) = sizeZero
     size_up (Lit lit)  = sizeN (litSize lit)
-    size_up (Var f) | isZeroBitId f = sizeZero
+    size_up (Var f) | isZeroBitId f || isProofId f = sizeZero
                       -- Make sure we get constructor discounts even
                       -- on nullary constructors
                     | otherwise       = size_up_call f [] 0
 
+    -- See Note [Erasing a lexical existential] in GHC.CoreToStg.
+    size_up (Pack _ _ payload) = size_up payload
+    size_up (Unpack _ payload package body)
+      | Var{} <- package = size_up body
+      | otherwise = size_up package `addSizeNSD` size_up body
+                    `addSizeN` size_up_alloc payload
+
     size_up (App fun arg)
       | isTyCoArg arg = size_up fun
+      | isZeroBitExpr arg || isProofExpr arg
+                      = size_up_app fun [arg] 1
       | otherwise     = size_up arg  `addSizeNSD`
-                        size_up_app fun [arg] (if isZeroBitExpr arg then 1 else 0)
+                        size_up_app fun [arg] 0
 
     size_up (Lam b e)
-      | isId b && not (isZeroBitId b) = lamScrutDiscount opts (size_up e `addSizeN` 10)
+      | isId b && not (isZeroBitId b) && not (isProofId b)
+      = lamScrutDiscount opts (size_up e `addSizeN` 10)
       | otherwise = size_up e
 
     size_up (Let (NonRec binder rhs) body)
@@ -602,6 +612,10 @@ sizeExpr opts !bOMB_OUT_SIZE top_args expr
 
     size_up (Case e _ _ alts) = case nonEmpty alts of
       Nothing -> size_up e    -- case e of {} never returns, so take size of scrutinee
+      -- See Note [Sizing zero-payload proof types]
+      Just (Alt (DataAlt dc) _ rhs :| [])
+        | isZeroPayloadProofDataCon dc
+        -> size_up e `addSizeNSD` size_up rhs
       Just alts
         | Just v <- is_top_arg e -> -- We are scrutinising an argument variable
           let
@@ -690,7 +704,8 @@ sizeExpr opts !bOMB_OUT_SIZE top_args expr
     -- size_up_app is used when there's ONE OR MORE value args
     size_up_app (App fun arg) args voids
         | isTyCoArg arg                  = size_up_app fun args voids
-        | isZeroBitExpr arg              = size_up_app fun (arg:args) (voids + 1)
+        | isZeroBitExpr arg || isProofExpr arg
+                                         = size_up_app fun (arg:args) (voids + 1)
         | otherwise                      = size_up arg  `addSizeNSD`
                                            size_up_app fun (arg:args) voids
     size_up_app (Var fun)     args voids = size_up_call fun args voids
@@ -764,6 +779,50 @@ sizeExpr opts !bOMB_OUT_SIZE top_args expr
     isZeroBitExpr (Var id)   = isZeroBitId id
     isZeroBitExpr (Tick _ e) = isZeroBitExpr e
     isZeroBitExpr _          = False
+
+    -- See Note [Sizing zero-payload proof types]
+    isProofId id = not (isJoinId id) && isZeroPayloadProofTy (idType id)
+
+    isProofExpr (Var id)     = isProofId id
+    isProofExpr (Tick _ e)   = isProofExpr e
+    isProofExpr (Cast e _)   = isProofExpr e
+    isProofExpr e@(App _ _)
+      | (Var f, args) <- collectArgs e
+      , Just dc <- isDataConWorkId_maybe f
+      , isZeroPayloadProofDataCon dc
+      , all isTyCoArg args   = True
+    isProofExpr _            = False
+
+{- Note [Sizing zero-payload proof types]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In Dependent Haskell, functions frequently take and pattern-match on lifted
+single-constructor equality proofs such as '(:~:)', '(:~~:)', or user-defined
+coercion-only GADTs:
+
+    case pf of { Refl co -> body }
+
+Even though these types have 'LiftedRep', their sole constructor carries only
+zero-bit coercion fields ('isCoVarType') and no runtime payload:
+
+* Charging +10 per proof lambda, +10 per trivial proof argument, and +10 per
+  'Refl' alternative inflates small wrappers past the inlining threshold.
+* Giving a +20 scrutiny discount for matching a single-constructor 'Refl'
+  proof is misleading because the match eliminates neither runtime branches
+  nor heap allocation in the caller (Refl is a static CAF).
+
+'isZeroPayloadProofDataCon' identifies single-constructor non-newtype
+algebraic datatypes whose representation arguments are non-empty and all
+coercion predicates ('isCoVarType'). Requiring at least one coercion field
+avoids altering inlining heuristics for ordinary nullary types such as '()' or
+'Proxy', as well as 'State#' / 'IO' wrappers.
+-}
+
+-- | True if 'ty' is headed by a single-constructor coercion-only proof GADT.
+-- See Note [Sizing zero-payload proof types].
+isZeroPayloadProofTy :: Type -> Bool
+isZeroPayloadProofTy ty = case zeroPayloadProofDataCon_maybe ty of
+  Just _  -> True
+  Nothing -> False
 
 -- | Finds a nominal size of a string literal.
 litSize :: Literal -> Int
@@ -860,6 +919,8 @@ conSize dc n_val_args
   | isUnboxedTupleDataCon dc = SizeIs 0 emptyBag 10
 
   | isUnaryClassDataCon dc = sizeZero
+
+  | isZeroPayloadProofDataCon dc = sizeZero
 
 -- See Note [Constructor size and result discount]
   | otherwise = SizeIs 10 emptyBag 10

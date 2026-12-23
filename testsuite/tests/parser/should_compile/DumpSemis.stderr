@@ -39,13 +39,14 @@
      []
      (Just
       ((,)
-       { DumpSemis.hs:64:1 }
-       { DumpSemis.hs:63:16 })))
+       { DumpSemis.hs:55:1 }
+       { DumpSemis.hs:54:1 })))
     (EpaCommentsBalanced
      []
      []))
    (EpVirtualBraces
     (EpaSpan { DumpSemis.hs:4:1 }))
+   (Nothing)
    (Nothing)
    (Nothing))
   (Just
@@ -163,12 +164,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { DumpSemis.hs:9:5-6 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { DumpSemis.hs:9:5-6 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn
@@ -293,7 +296,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -456,12 +460,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { DumpSemis.hs:14:5-6 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { DumpSemis.hs:14:5-6 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn
@@ -589,7 +595,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -721,12 +728,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { DumpSemis.hs:21:5-6 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { DumpSemis.hs:21:5-6 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn
@@ -845,7 +854,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -1057,7 +1067,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -1167,7 +1178,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -1279,7 +1291,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -1436,11 +1449,13 @@
         (SigD
          (NoExtField)
          (ClassOpSig
-          (AnnSig
-           (EpUniTok
-            (EpaSpan { DumpSemis.hs:29:9-10 })
-            (NormalSyntax))
-           (Nothing)
+          (ClassOpSigAnn
+           (AnnSig
+            (EpUniTok
+             (EpaSpan { DumpSemis.hs:29:9-10 })
+             (NormalSyntax))
+            (Nothing)
+            (Nothing))
            (Nothing))
           (False)
           [(L
@@ -1525,12 +1540,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { DumpSemis.hs:31:3-4 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { DumpSemis.hs:31:3-4 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn
@@ -1787,7 +1804,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { DumpSemis.hs:32:3 })
@@ -1918,7 +1936,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })
@@ -1966,259 +1985,257 @@
                    (EpaComments
                     []))
                   (HsValBinds
-                   (EpTok
-                    (EpaSpan { <no location info> }))
-                   (L
-                    (EpAnn
-                     (EpaSpan { DumpSemis.hs:34:13-31 })
-                     []
-                     (EpaComments
-                      []))
-                    (ValBinds
-                     (AnnList
-                      (EpExplicitBraces
-                       (EpTok (EpaSpan { DumpSemis.hs:34:13 }))
-                       (EpTok (EpaSpan { DumpSemis.hs:34:31 })))
-                      [(EpTok
-                        (EpaSpan { DumpSemis.hs:34:14 }))
-                      ,(EpTok
-                        (EpaSpan { DumpSemis.hs:34:15 }))
-                      ,(EpTok
-                        (EpaSpan { DumpSemis.hs:34:16 }))
-                      ,(EpTok
-                        (EpaSpan { DumpSemis.hs:34:17 }))
-                      ,(EpTok
-                        (EpaSpan { DumpSemis.hs:34:18 }))])
-                     [(VbBind
-                       (L
-                        (EpAnn
-                         (EpaSpan { DumpSemis.hs:34:19-21 })
-                         [(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:34:22 })))
-                         ,(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:34:23 })))]
-                         (EpaComments
-                          []))
-                        (FunBind
-                         (NoExtField)
+                   ((,)
+                    (AnnList
+                     (EpExplicitBraces
+                      (EpTok (EpaSpan { DumpSemis.hs:34:13 }))
+                      (EpTok (EpaSpan { DumpSemis.hs:34:31 })))
+                     [(EpTok
+                       (EpaSpan { DumpSemis.hs:34:14 }))
+                     ,(EpTok
+                       (EpaSpan { DumpSemis.hs:34:15 }))
+                     ,(EpTok
+                       (EpaSpan { DumpSemis.hs:34:16 }))
+                     ,(EpTok
+                       (EpaSpan { DumpSemis.hs:34:17 }))
+                     ,(EpTok
+                       (EpaSpan { DumpSemis.hs:34:18 }))])
+                    (EpTok
+                     (EpaSpan { <no location info> })))
+                   (ValBinds
+                    (NoExtField)
+                    [(VbBind
+                      (L
+                       (EpAnn
+                        (EpaSpan { DumpSemis.hs:34:19-21 })
+                        [(AddSemiAnn
+                          (EpTok
+                           (EpaSpan { DumpSemis.hs:34:22 })))
+                        ,(AddSemiAnn
+                          (EpTok
+                           (EpaSpan { DumpSemis.hs:34:23 })))]
+                        (EpaComments
+                         []))
+                       (FunBind
+                        (NoExtField)
+                        (L
+                         (EpAnn
+                          (EpaSpan { DumpSemis.hs:34:19 })
+                          (NameAnnTrailing
+                           [])
+                          (EpaComments
+                           []))
+                         (Unqual
+                          {OccName: y}))
+                        (MG
+                         ((,)
+                          (FromSource)
+                          (AnnList
+                           (EpNoLayout)
+                           []))
                          (L
                           (EpAnn
-                           (EpaSpan { DumpSemis.hs:34:19 })
-                           (NameAnnTrailing
-                            [])
+                           (EpaSpan { DumpSemis.hs:34:19-21 })
+                           []
                            (EpaComments
                             []))
-                          (Unqual
-                           {OccName: y}))
-                         (MG
-                          ((,)
-                           (FromSource)
-                           (AnnList
-                            (EpNoLayout)
-                            []))
-                          (L
-                           (EpAnn
-                            (EpaSpan { DumpSemis.hs:34:19-21 })
-                            []
-                            (EpaComments
-                             []))
-                           [(L
-                             (EpAnn
-                              (EpaSpan { DumpSemis.hs:34:19-21 })
-                              []
-                              (EpaComments
-                               []))
-                             (Match
-                              (NoExtField)
-                              (FunRhs
-                               (L
-                                (EpAnn
-                                 (EpaSpan { DumpSemis.hs:34:19 })
-                                 (NameAnnTrailing
-                                  [])
-                                 (EpaComments
-                                  []))
-                                (Unqual
-                                 {OccName: y}))
-                               (Prefix)
-                               (NoSrcStrict)
-                               (AnnFunRhs
-                                (EpTok
-                                 (EpaSpan { <no location info> }))
-                                []
-                                []))
+                          [(L
+                            (EpAnn
+                             (EpaSpan { DumpSemis.hs:34:19-21 })
+                             []
+                             (EpaComments
+                              []))
+                            (Match
+                             (NoExtField)
+                             (FunRhs
                               (L
                                (EpAnn
-                                (EpaSpan { <no location info> })
-                                []
+                                (EpaSpan { DumpSemis.hs:34:19 })
+                                (NameAnnTrailing
+                                 [])
                                 (EpaComments
                                  []))
-                               [])
-                              (GRHSs
+                               (Unqual
+                                {OccName: y}))
+                              (Prefix)
+                              (NoSrcStrict)
+                              (AnnFunRhs
+                               (EpTok
+                                (EpaSpan { <no location info> }))
+                               []
+                               []
+                               (Nothing)))
+                             (L
+                              (EpAnn
+                               (EpaSpan { <no location info> })
+                               []
                                (EpaComments
-                                [])
-                               (:|
-                                (L
+                                []))
+                              [])
+                             (GRHSs
+                              (EpaComments
+                               [])
+                              (:|
+                               (L
+                                (EpAnn
+                                 (EpaSpan { DumpSemis.hs:34:20-21 })
+                                 (NoEpAnns)
+                                 (EpaComments
+                                  []))
+                                (GRHS
                                  (EpAnn
                                   (EpaSpan { DumpSemis.hs:34:20-21 })
-                                  (NoEpAnns)
+                                  (GrhsAnn
+                                   (Nothing)
+                                   (Left
+                                    (EpTok
+                                     (EpaSpan { DumpSemis.hs:34:20 }))))
                                   (EpaComments
                                    []))
-                                 (GRHS
+                                 []
+                                 (L
                                   (EpAnn
-                                   (EpaSpan { DumpSemis.hs:34:20-21 })
-                                   (GrhsAnn
-                                    (Nothing)
-                                    (Left
-                                     (EpTok
-                                      (EpaSpan { DumpSemis.hs:34:20 }))))
+                                   (EpaSpan { DumpSemis.hs:34:21 })
+                                   []
                                    (EpaComments
                                     []))
-                                  []
-                                  (L
-                                   (EpAnn
-                                    (EpaSpan { DumpSemis.hs:34:21 })
-                                    []
-                                    (EpaComments
-                                     []))
-                                   (HsOverLit
+                                  (HsOverLit
+                                   (NoExtField)
+                                   (OverLit
                                     (NoExtField)
-                                    (OverLit
-                                     (NoExtField)
-                                     (HsIntegral
-                                      (IL
-                                       (SourceText 2)
-                                       (False)
-                                       (2))))))))
-                                [])
-                               (L
-                                (EpAnn
-                                 (EpaSpan { <no location info> })
-                                 []
-                                 (EpaComments
-                                  []))
-                                (EmptyLocalBinds
-                                 (NoExtField))))))])))))
-                     ,(VbBind
-                       (L
-                        (EpAnn
-                         (EpaSpan { DumpSemis.hs:34:24-26 })
-                         [(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:34:27 })))
-                         ,(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:34:28 })))
-                         ,(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:34:29 })))
-                         ,(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:34:30 })))]
-                         (EpaComments
-                          []))
-                        (FunBind
-                         (NoExtField)
-                         (L
-                          (EpAnn
-                           (EpaSpan { DumpSemis.hs:34:24 })
-                           (NameAnnTrailing
-                            [])
-                           (EpaComments
-                            []))
-                          (Unqual
-                           {OccName: z}))
-                         (MG
-                          ((,)
-                           (FromSource)
-                           (AnnList
-                            (EpNoLayout)
-                            []))
-                          (L
-                           (EpAnn
-                            (EpaSpan { DumpSemis.hs:34:24-26 })
-                            []
-                            (EpaComments
-                             []))
-                           [(L
-                             (EpAnn
-                              (EpaSpan { DumpSemis.hs:34:24-26 })
-                              []
-                              (EpaComments
-                               []))
-                             (Match
-                              (NoExtField)
-                              (FunRhs
-                               (L
-                                (EpAnn
-                                 (EpaSpan { DumpSemis.hs:34:24 })
-                                 (NameAnnTrailing
-                                  [])
-                                 (EpaComments
-                                  []))
-                                (Unqual
-                                 {OccName: z}))
-                               (Prefix)
-                               (NoSrcStrict)
-                               (AnnFunRhs
-                                (EpTok
-                                 (EpaSpan { <no location info> }))
-                                []
-                                []))
+                                    (HsIntegral
+                                     (IL
+                                      (SourceText 2)
+                                      (False)
+                                      (2))))))))
+                               [])
                               (L
                                (EpAnn
                                 (EpaSpan { <no location info> })
                                 []
                                 (EpaComments
                                  []))
-                               [])
-                              (GRHSs
+                               (EmptyLocalBinds
+                                (NoExtField))))))])))))
+                    ,(VbBind
+                      (L
+                       (EpAnn
+                        (EpaSpan { DumpSemis.hs:34:24-26 })
+                        [(AddSemiAnn
+                          (EpTok
+                           (EpaSpan { DumpSemis.hs:34:27 })))
+                        ,(AddSemiAnn
+                          (EpTok
+                           (EpaSpan { DumpSemis.hs:34:28 })))
+                        ,(AddSemiAnn
+                          (EpTok
+                           (EpaSpan { DumpSemis.hs:34:29 })))
+                        ,(AddSemiAnn
+                          (EpTok
+                           (EpaSpan { DumpSemis.hs:34:30 })))]
+                        (EpaComments
+                         []))
+                       (FunBind
+                        (NoExtField)
+                        (L
+                         (EpAnn
+                          (EpaSpan { DumpSemis.hs:34:24 })
+                          (NameAnnTrailing
+                           [])
+                          (EpaComments
+                           []))
+                         (Unqual
+                          {OccName: z}))
+                        (MG
+                         ((,)
+                          (FromSource)
+                          (AnnList
+                           (EpNoLayout)
+                           []))
+                         (L
+                          (EpAnn
+                           (EpaSpan { DumpSemis.hs:34:24-26 })
+                           []
+                           (EpaComments
+                            []))
+                          [(L
+                            (EpAnn
+                             (EpaSpan { DumpSemis.hs:34:24-26 })
+                             []
+                             (EpaComments
+                              []))
+                            (Match
+                             (NoExtField)
+                             (FunRhs
+                              (L
+                               (EpAnn
+                                (EpaSpan { DumpSemis.hs:34:24 })
+                                (NameAnnTrailing
+                                 [])
+                                (EpaComments
+                                 []))
+                               (Unqual
+                                {OccName: z}))
+                              (Prefix)
+                              (NoSrcStrict)
+                              (AnnFunRhs
+                               (EpTok
+                                (EpaSpan { <no location info> }))
+                               []
+                               []
+                               (Nothing)))
+                             (L
+                              (EpAnn
+                               (EpaSpan { <no location info> })
+                               []
                                (EpaComments
-                                [])
-                               (:|
-                                (L
-                                 (EpAnn
-                                  (EpaSpan { DumpSemis.hs:34:25-26 })
-                                  (NoEpAnns)
-                                  (EpaComments
-                                   []))
-                                 (GRHS
-                                  (EpAnn
-                                   (EpaSpan { DumpSemis.hs:34:25-26 })
-                                   (GrhsAnn
-                                    (Nothing)
-                                    (Left
-                                     (EpTok
-                                      (EpaSpan { DumpSemis.hs:34:25 }))))
-                                   (EpaComments
-                                    []))
-                                  []
-                                  (L
-                                   (EpAnn
-                                    (EpaSpan { DumpSemis.hs:34:26 })
-                                    []
-                                    (EpaComments
-                                     []))
-                                   (HsOverLit
-                                    (NoExtField)
-                                    (OverLit
-                                     (NoExtField)
-                                     (HsIntegral
-                                      (IL
-                                       (SourceText 3)
-                                       (False)
-                                       (3))))))))
-                                [])
+                                []))
+                              [])
+                             (GRHSs
+                              (EpaComments
+                               [])
+                              (:|
                                (L
                                 (EpAnn
-                                 (EpaSpan { <no location info> })
-                                 []
+                                 (EpaSpan { DumpSemis.hs:34:25-26 })
+                                 (NoEpAnns)
                                  (EpaComments
                                   []))
-                                (EmptyLocalBinds
-                                 (NoExtField))))))])))))]))))
+                                (GRHS
+                                 (EpAnn
+                                  (EpaSpan { DumpSemis.hs:34:25-26 })
+                                  (GrhsAnn
+                                   (Nothing)
+                                   (Left
+                                    (EpTok
+                                     (EpaSpan { DumpSemis.hs:34:25 }))))
+                                  (EpaComments
+                                   []))
+                                 []
+                                 (L
+                                  (EpAnn
+                                   (EpaSpan { DumpSemis.hs:34:26 })
+                                   []
+                                   (EpaComments
+                                    []))
+                                  (HsOverLit
+                                   (NoExtField)
+                                   (OverLit
+                                    (NoExtField)
+                                    (HsIntegral
+                                     (IL
+                                      (SourceText 3)
+                                      (False)
+                                      (3))))))))
+                               [])
+                              (L
+                               (EpAnn
+                                (EpaSpan { <no location info> })
+                                []
+                                (EpaComments
+                                 []))
+                               (EmptyLocalBinds
+                                (NoExtField))))))])))))])))
                  (L
                   (EpAnn
                    (EpaSpan { DumpSemis.hs:34:35 })
@@ -2302,7 +2319,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { DumpSemis.hs:36:5 })
@@ -2802,7 +2820,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { DumpSemis.hs:46:5 })
@@ -3240,751 +3259,6 @@
               (EpaComments
                []))
              (EmptyLocalBinds
-              (NoExtField))))))])))))
-  ,(L
-    (EpAnn
-     (EpaSpan { DumpSemis.hs:56:1-8 })
-     []
-     (EpaComments
-      []))
-    (SigD
-     (NoExtField)
-     (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { DumpSemis.hs:56:3-4 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
-      []
-      [(L
-        (EpAnn
-         (EpaSpan { DumpSemis.hs:56:1 })
-         (NameAnnTrailing
-          [])
-         (EpaComments
-          []))
-        (Unqual
-         {OccName: g}))]
-      (HsWC
-       (NoExtField)
-       (L
-        (EpAnn
-         (EpaSpan { DumpSemis.hs:56:6-8 })
-         []
-         (EpaComments
-          []))
-        (HsSig
-         (NoExtField)
-         (HsOuterImplicit
-          (NoExtField))
-         (L
-          (EpAnn
-           (EpaSpan { DumpSemis.hs:56:6-8 })
-           []
-           (EpaComments
-            []))
-          (HsTyVar
-           (EpTok
-            (EpaSpan { <no location info> }))
-           (NotPromoted)
-           (L
-            (EpAnn
-             (EpaSpan { DumpSemis.hs:56:6-8 })
-             (NameAnnTrailing
-              [])
-             (EpaComments
-              []))
-            (Unqual
-             {OccName: Int}))))))))))
-  ,(L
-    (EpAnn
-     (EpaSpan { DumpSemis.hs:(57,1)-(59,12) })
-     []
-     (EpaComments
-      []))
-    (ValD
-     (NoExtField)
-     (FunBind
-      (NoExtField)
-      (L
-       (EpAnn
-        (EpaSpan { DumpSemis.hs:57:1 })
-        (NameAnnTrailing
-         [])
-        (EpaComments
-         []))
-       (Unqual
-        {OccName: g}))
-      (MG
-       ((,)
-        (FromSource)
-        (AnnList
-         (EpNoLayout)
-         []))
-       (L
-        (EpAnn
-         (EpaSpan { DumpSemis.hs:(57,1)-(59,12) })
-         []
-         (EpaComments
-          []))
-        [(L
-          (EpAnn
-           (EpaSpan { DumpSemis.hs:(57,1)-(59,12) })
-           []
-           (EpaComments
-            []))
-          (Match
-           (NoExtField)
-           (FunRhs
-            (L
-             (EpAnn
-              (EpaSpan { DumpSemis.hs:57:1 })
-              (NameAnnTrailing
-               [])
-              (EpaComments
-               []))
-             (Unqual
-              {OccName: g}))
-            (Prefix)
-            (NoSrcStrict)
-            (AnnFunRhs
-             (EpTok
-              (EpaSpan { <no location info> }))
-             []
-             []))
-           (L
-            (EpAnn
-             (EpaSpan { <no location info> })
-             []
-             (EpaComments
-              []))
-            [])
-           (GRHSs
-            (EpaComments
-             [])
-            (:|
-             (L
-              (EpAnn
-               (EpaSpan { DumpSemis.hs:(57,3)-(59,12) })
-               (NoEpAnns)
-               (EpaComments
-                []))
-              (GRHS
-               (EpAnn
-                (EpaSpan { DumpSemis.hs:(57,3)-(59,12) })
-                (GrhsAnn
-                 (Nothing)
-                 (Left
-                  (EpTok
-                   (EpaSpan { DumpSemis.hs:57:3 }))))
-                (EpaComments
-                 []))
-               []
-               (L
-                (EpAnn
-                 (EpaSpan { DumpSemis.hs:(57,5)-(59,12) })
-                 []
-                 (EpaComments
-                  []))
-                (HsLet
-                 ((,)
-                  (EpTok
-                   (EpaSpan { DumpSemis.hs:57:5-7 }))
-                  (EpTok
-                   (EpaSpan { DumpSemis.hs:59:5-6 })))
-                 (L
-                  (EpAnn
-                   (EpaSpan { DumpSemis.hs:(57,9)-(58,15) })
-                   []
-                   (EpaComments
-                    []))
-                  (HsValBinds
-                   (EpTok
-                    (EpaSpan { <no location info> }))
-                   (L
-                    (EpAnn
-                     (EpaSpan { DumpSemis.hs:(57,9)-(58,15) })
-                     []
-                     (EpaComments
-                      []))
-                    (ValBinds
-                     (AnnList
-                      (EpVirtualBraces
-                       (EpaSpan { DumpSemis.hs:(57,9)-(58,15) }))
-                      [(EpTok
-                        (EpaSpan { DumpSemis.hs:57:9 }))])
-                     [(VbBind
-                       (L
-                        (EpAnn
-                         (EpaSpan { DumpSemis.hs:57:11-15 })
-                         [(AddSemiAnn
-                           (EpTok
-                            (EpaSpan { DumpSemis.hs:58:9 })))]
-                         (EpaComments
-                          []))
-                        (FunBind
-                         (NoExtField)
-                         (L
-                          (EpAnn
-                           (EpaSpan { DumpSemis.hs:57:11 })
-                           (NameAnnTrailing
-                            [])
-                           (EpaComments
-                            []))
-                          (Unqual
-                           {OccName: x}))
-                         (MG
-                          ((,)
-                           (FromSource)
-                           (AnnList
-                            (EpNoLayout)
-                            []))
-                          (L
-                           (EpAnn
-                            (EpaSpan { DumpSemis.hs:57:11-15 })
-                            []
-                            (EpaComments
-                             []))
-                           [(L
-                             (EpAnn
-                              (EpaSpan { DumpSemis.hs:57:11-15 })
-                              []
-                              (EpaComments
-                               []))
-                             (Match
-                              (NoExtField)
-                              (FunRhs
-                               (L
-                                (EpAnn
-                                 (EpaSpan { DumpSemis.hs:57:11 })
-                                 (NameAnnTrailing
-                                  [])
-                                 (EpaComments
-                                  []))
-                                (Unqual
-                                 {OccName: x}))
-                               (Prefix)
-                               (NoSrcStrict)
-                               (AnnFunRhs
-                                (EpTok
-                                 (EpaSpan { <no location info> }))
-                                []
-                                []))
-                              (L
-                               (EpAnn
-                                (EpaSpan { <no location info> })
-                                []
-                                (EpaComments
-                                 []))
-                               [])
-                              (GRHSs
-                               (EpaComments
-                                [])
-                               (:|
-                                (L
-                                 (EpAnn
-                                  (EpaSpan { DumpSemis.hs:57:13-15 })
-                                  (NoEpAnns)
-                                  (EpaComments
-                                   []))
-                                 (GRHS
-                                  (EpAnn
-                                   (EpaSpan { DumpSemis.hs:57:13-15 })
-                                   (GrhsAnn
-                                    (Nothing)
-                                    (Left
-                                     (EpTok
-                                      (EpaSpan { DumpSemis.hs:57:13 }))))
-                                   (EpaComments
-                                    []))
-                                  []
-                                  (L
-                                   (EpAnn
-                                    (EpaSpan { DumpSemis.hs:57:15 })
-                                    []
-                                    (EpaComments
-                                     []))
-                                   (HsOverLit
-                                    (NoExtField)
-                                    (OverLit
-                                     (NoExtField)
-                                     (HsIntegral
-                                      (IL
-                                       (SourceText 1)
-                                       (False)
-                                       (1))))))))
-                                [])
-                               (L
-                                (EpAnn
-                                 (EpaSpan { <no location info> })
-                                 []
-                                 (EpaComments
-                                  []))
-                                (EmptyLocalBinds
-                                 (NoExtField))))))])))))
-                     ,(VbBind
-                       (L
-                        (EpAnn
-                         (EpaSpan { DumpSemis.hs:58:11-15 })
-                         []
-                         (EpaComments
-                          []))
-                        (FunBind
-                         (NoExtField)
-                         (L
-                          (EpAnn
-                           (EpaSpan { DumpSemis.hs:58:11 })
-                           (NameAnnTrailing
-                            [])
-                           (EpaComments
-                            []))
-                          (Unqual
-                           {OccName: y}))
-                         (MG
-                          ((,)
-                           (FromSource)
-                           (AnnList
-                            (EpNoLayout)
-                            []))
-                          (L
-                           (EpAnn
-                            (EpaSpan { DumpSemis.hs:58:11-15 })
-                            []
-                            (EpaComments
-                             []))
-                           [(L
-                             (EpAnn
-                              (EpaSpan { DumpSemis.hs:58:11-15 })
-                              []
-                              (EpaComments
-                               []))
-                             (Match
-                              (NoExtField)
-                              (FunRhs
-                               (L
-                                (EpAnn
-                                 (EpaSpan { DumpSemis.hs:58:11 })
-                                 (NameAnnTrailing
-                                  [])
-                                 (EpaComments
-                                  []))
-                                (Unqual
-                                 {OccName: y}))
-                               (Prefix)
-                               (NoSrcStrict)
-                               (AnnFunRhs
-                                (EpTok
-                                 (EpaSpan { <no location info> }))
-                                []
-                                []))
-                              (L
-                               (EpAnn
-                                (EpaSpan { <no location info> })
-                                []
-                                (EpaComments
-                                 []))
-                               [])
-                              (GRHSs
-                               (EpaComments
-                                [])
-                               (:|
-                                (L
-                                 (EpAnn
-                                  (EpaSpan { DumpSemis.hs:58:13-15 })
-                                  (NoEpAnns)
-                                  (EpaComments
-                                   []))
-                                 (GRHS
-                                  (EpAnn
-                                   (EpaSpan { DumpSemis.hs:58:13-15 })
-                                   (GrhsAnn
-                                    (Nothing)
-                                    (Left
-                                     (EpTok
-                                      (EpaSpan { DumpSemis.hs:58:13 }))))
-                                   (EpaComments
-                                    []))
-                                  []
-                                  (L
-                                   (EpAnn
-                                    (EpaSpan { DumpSemis.hs:58:15 })
-                                    []
-                                    (EpaComments
-                                     []))
-                                   (HsOverLit
-                                    (NoExtField)
-                                    (OverLit
-                                     (NoExtField)
-                                     (HsIntegral
-                                      (IL
-                                       (SourceText 2)
-                                       (False)
-                                       (2))))))))
-                                [])
-                               (L
-                                (EpAnn
-                                 (EpaSpan { <no location info> })
-                                 []
-                                 (EpaComments
-                                  []))
-                                (EmptyLocalBinds
-                                 (NoExtField))))))])))))]))))
-                 (L
-                  (EpAnn
-                   (EpaSpan { DumpSemis.hs:59:8-12 })
-                   []
-                   (EpaComments
-                    []))
-                  (OpApp
-                   (NoExtField)
-                   (L
-                    (EpAnn
-                     (EpaSpan { DumpSemis.hs:59:8 })
-                     []
-                     (EpaComments
-                      []))
-                    (HsVar
-                     (NoExtField)
-                     (L
-                      (EpAnn
-                       (EpaSpan { DumpSemis.hs:59:8 })
-                       (NameAnnTrailing
-                        [])
-                       (EpaComments
-                        []))
-                      (Unqual
-                       {OccName: x}))))
-                   (L
-                    (EpAnn
-                     (EpaSpan { DumpSemis.hs:59:10 })
-                     []
-                     (EpaComments
-                      []))
-                    (HsVar
-                     (NoExtField)
-                     (L
-                      (EpAnn
-                       (EpaSpan { DumpSemis.hs:59:10 })
-                       (NameAnnTrailing
-                        [])
-                       (EpaComments
-                        []))
-                      (Unqual
-                       {OccName: +}))))
-                   (L
-                    (EpAnn
-                     (EpaSpan { DumpSemis.hs:59:12 })
-                     []
-                     (EpaComments
-                      []))
-                    (HsVar
-                     (NoExtField)
-                     (L
-                      (EpAnn
-                       (EpaSpan { DumpSemis.hs:59:12 })
-                       (NameAnnTrailing
-                        [])
-                       (EpaComments
-                        []))
-                      (Unqual
-                       {OccName: y}))))))))))
-             [])
-            (L
-             (EpAnn
-              (EpaSpan { <no location info> })
-              []
-              (EpaComments
-               []))
-             (EmptyLocalBinds
-              (NoExtField))))))])))))
-  ,(L
-    (EpAnn
-     (EpaSpan { DumpSemis.hs:61:1-8 })
-     []
-     (EpaComments
-      []))
-    (SigD
-     (NoExtField)
-     (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { DumpSemis.hs:61:3-4 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
-      []
-      [(L
-        (EpAnn
-         (EpaSpan { DumpSemis.hs:61:1 })
-         (NameAnnTrailing
-          [])
-         (EpaComments
-          []))
-        (Unqual
-         {OccName: h}))]
-      (HsWC
-       (NoExtField)
-       (L
-        (EpAnn
-         (EpaSpan { DumpSemis.hs:61:6-8 })
-         []
-         (EpaComments
-          []))
-        (HsSig
-         (NoExtField)
-         (HsOuterImplicit
-          (NoExtField))
-         (L
-          (EpAnn
-           (EpaSpan { DumpSemis.hs:61:6-8 })
-           []
-           (EpaComments
-            []))
-          (HsTyVar
-           (EpTok
-            (EpaSpan { <no location info> }))
-           (NotPromoted)
-           (L
-            (EpAnn
-             (EpaSpan { DumpSemis.hs:61:6-8 })
-             (NameAnnTrailing
-              [])
-             (EpaComments
-              []))
-            (Unqual
-             {OccName: Int}))))))))))
-  ,(L
-    (EpAnn
-     (EpaSpan { DumpSemis.hs:(62,1)-(63,16) })
-     []
-     (EpaComments
-      []))
-    (ValD
-     (NoExtField)
-     (FunBind
-      (NoExtField)
-      (L
-       (EpAnn
-        (EpaSpan { DumpSemis.hs:62:1 })
-        (NameAnnTrailing
-         [])
-        (EpaComments
-         []))
-       (Unqual
-        {OccName: h}))
-      (MG
-       ((,)
-        (FromSource)
-        (AnnList
-         (EpNoLayout)
-         []))
-       (L
-        (EpAnn
-         (EpaSpan { DumpSemis.hs:(62,1)-(63,16) })
-         []
-         (EpaComments
-          []))
-        [(L
-          (EpAnn
-           (EpaSpan { DumpSemis.hs:(62,1)-(63,16) })
-           []
-           (EpaComments
-            []))
-          (Match
-           (NoExtField)
-           (FunRhs
-            (L
-             (EpAnn
-              (EpaSpan { DumpSemis.hs:62:1 })
-              (NameAnnTrailing
-               [])
-              (EpaComments
-               []))
-             (Unqual
-              {OccName: h}))
-            (Prefix)
-            (NoSrcStrict)
-            (AnnFunRhs
-             (EpTok
-              (EpaSpan { <no location info> }))
-             []
-             []))
-           (L
-            (EpAnn
-             (EpaSpan { <no location info> })
-             []
-             (EpaComments
-              []))
-            [])
-           (GRHSs
-            (EpaComments
-             [])
-            (:|
-             (L
-              (EpAnn
-               (EpaSpan { DumpSemis.hs:62:3-5 })
-               (NoEpAnns)
-               (EpaComments
-                []))
-              (GRHS
-               (EpAnn
-                (EpaSpan { DumpSemis.hs:62:3-5 })
-                (GrhsAnn
-                 (Nothing)
-                 (Left
-                  (EpTok
-                   (EpaSpan { DumpSemis.hs:62:3 }))))
-                (EpaComments
-                 []))
-               []
-               (L
-                (EpAnn
-                 (EpaSpan { DumpSemis.hs:62:5 })
-                 []
-                 (EpaComments
-                  []))
-                (HsVar
-                 (NoExtField)
-                 (L
-                  (EpAnn
-                   (EpaSpan { DumpSemis.hs:62:5 })
-                   (NameAnnTrailing
-                    [])
-                   (EpaComments
-                    []))
-                  (Unqual
-                   {OccName: i}))))))
-             [])
-            (L
-             (EpAnn
-              (EpaSpan { DumpSemis.hs:63:3-16 })
-              []
-              (EpaComments
-               []))
-             (HsValBinds
-              (EpTok
-               (EpaSpan { DumpSemis.hs:63:3-7 }))
-              (L
-               (EpAnn
-                (EpaSpan { DumpSemis.hs:63:9-16 })
-                []
-                (EpaComments
-                 []))
-               (ValBinds
-                (AnnList
-                 (EpVirtualBraces
-                  (EpaSpan { DumpSemis.hs:63:9-16 }))
-                 [(EpTok
-                   (EpaSpan { DumpSemis.hs:63:9 }))
-                 ,(EpTok
-                   (EpaSpan { DumpSemis.hs:63:10 }))])
-                [(VbBind
-                  (L
-                   (EpAnn
-                    (EpaSpan { DumpSemis.hs:63:12-16 })
-                    []
-                    (EpaComments
-                     []))
-                   (FunBind
-                    (NoExtField)
-                    (L
-                     (EpAnn
-                      (EpaSpan { DumpSemis.hs:63:12 })
-                      (NameAnnTrailing
-                       [])
-                      (EpaComments
-                       []))
-                     (Unqual
-                      {OccName: i}))
-                    (MG
-                     ((,)
-                      (FromSource)
-                      (AnnList
-                       (EpNoLayout)
-                       []))
-                     (L
-                      (EpAnn
-                       (EpaSpan { DumpSemis.hs:63:12-16 })
-                       []
-                       (EpaComments
-                        []))
-                      [(L
-                        (EpAnn
-                         (EpaSpan { DumpSemis.hs:63:12-16 })
-                         []
-                         (EpaComments
-                          []))
-                        (Match
-                         (NoExtField)
-                         (FunRhs
-                          (L
-                           (EpAnn
-                            (EpaSpan { DumpSemis.hs:63:12 })
-                            (NameAnnTrailing
-                             [])
-                            (EpaComments
-                             []))
-                           (Unqual
-                            {OccName: i}))
-                          (Prefix)
-                          (NoSrcStrict)
-                          (AnnFunRhs
-                           (EpTok
-                            (EpaSpan { <no location info> }))
-                           []
-                           []))
-                         (L
-                          (EpAnn
-                           (EpaSpan { <no location info> })
-                           []
-                           (EpaComments
-                            []))
-                          [])
-                         (GRHSs
-                          (EpaComments
-                           [])
-                          (:|
-                           (L
-                            (EpAnn
-                             (EpaSpan { DumpSemis.hs:63:14-16 })
-                             (NoEpAnns)
-                             (EpaComments
-                              []))
-                            (GRHS
-                             (EpAnn
-                              (EpaSpan { DumpSemis.hs:63:14-16 })
-                              (GrhsAnn
-                               (Nothing)
-                               (Left
-                                (EpTok
-                                 (EpaSpan { DumpSemis.hs:63:14 }))))
-                              (EpaComments
-                               []))
-                             []
-                             (L
-                              (EpAnn
-                               (EpaSpan { DumpSemis.hs:63:16 })
-                               []
-                               (EpaComments
-                                []))
-                              (HsOverLit
-                               (NoExtField)
-                               (OverLit
-                                (NoExtField)
-                                (HsIntegral
-                                 (IL
-                                  (SourceText 3)
-                                  (False)
-                                  (3))))))))
-                           [])
-                          (L
-                           (EpAnn
-                            (EpaSpan { <no location info> })
-                            []
-                            (EpaComments
-                             []))
-                           (EmptyLocalBinds
-                            (NoExtField))))))])))))])))))))])))))]))
+              (NoExtField))))))])))))]))
 
 

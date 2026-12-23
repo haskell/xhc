@@ -1,0 +1,56 @@
+--- which names get a stamp
+stamps: N S Want big big gone viaBig
+own: mine
+no stamp for absent
+no stamp for N
+no stamp for x
+no stamp for loop
+--- no change
+up to date
+up to date
+--- a use without a stamp, and an own name
+big: big has no stamp
+mine: mine has no stamp
+--- F stores the stamps, and its import graph does not contain A or B
+stored: N S Want big big gone viaBig
+uses: d:N d:S d:Want d:big d:gone b:viaBig
+no interface
+F: not compiled
+--- the body behind another module
+stamps: viaBig
+big has changed
+up to date
+viaBig: big has changed
+up to date
+F: compiled again
+--- a function that calls a function without a table
+stamps: loop viaLoop
+up to date
+viaLoop: viaLoop has changed
+--- the interpreter, and an old interface next to a newer module
+stamps: Want big viaBig
+up to date
+up to date
+Want: Want has changed
+up to date
+up to date
+--- a synonym
+stamps: Want big viaBig
+Want has changed
+--- a definition is gone
+stamps: gone
+gone is missing
+--- a module is gone
+gone is missing
+--- a name that only optimised code mentions
+the code of f calls H.h
+stamps: h
+-c: not compiled
+--make: not compiled
+--- the declaration of h changes, and nobody compiles G again
+-c: compiled again
+--- the same change, and GHC compiles G again
+the ABI of G changes too
+--- only the stamp differs
+-c: compiled again
+[3 of 3] Compiling I [H changed]

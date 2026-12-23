@@ -26,14 +26,22 @@ module GHC.Core.TyCo.FVs
         addUnivCoDepCoVar, addUnivCoDepHole,
         mapUnivCoDeps, mapUnivCoDepsM, unionUnivCoDeps, minusUnivCoDeps,
         addUnivCoTypeDeps,
-        univCoDepsDeepCoVars, univCoDepsHasHoles,
+        univCoDepsDeepCoVars, univCoDepsDeepHoles, univCoDepsHasHoles,
 
         -- Selective
         someTyCoVarsOfType, someTyCoVarsOfTypes,
 
-        -- CoVars only
+        -- CoVars and CoercionHoles only
         coVarsOfType, coVarsOfTypes,
         coVarsOfCo, coVarsOfCos,
+        coHolesOfType, coHolesOfTypes,
+        coHolesOfCo, coHolesOfCos,
+        tyCoVarsOfCoHoles,
+
+        -- Local Ids (CoVars and local TermVarTy Ids) without TyVar set churn
+        localIdVarsOfType, localIdVarsOfCo,
+        addLocalIdVarsOfType, addLocalIdVarsOfCo,
+        addAllLocalIdVarsOfType, addAllLocalIdVarsOfCo,
 
         -- Selective, deterministic, composable
         shallowSelTypeFV,
@@ -65,7 +73,9 @@ module GHC.Core.TyCo.FVs
 
 import GHC.Prelude
 
-import {-# SOURCE #-} GHC.Core.Type( partitionInvisibleTypes, coreView, rewriterView )
+import {-# SOURCE #-} GHC.Core.Type
+  ( partitionInvisibleTypes, coreView, rewriterView
+  , typeKind, isMatchableFunTy )
 
 import GHC.Builtin.WiredIn.Prim( funTyFlagTyCon )
 
@@ -87,6 +97,7 @@ import GHC.Utils.Misc
 import GHC.Utils.EndoOS
 
 import GHC.Data.Pair
+import GHC.Data.Maybe (orElse)
 
 import Data.Semigroup
 
@@ -101,6 +112,10 @@ import Data.Semigroup
 {- Note [Shallow and deep free variables]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Definitions
+
+Runtime index identifiers are also free variables of types. These occurrences
+record scope dependencies. They do not record runtime usage. A named global
+call has no lexical scope dependency. The interface tracks its defining Name.
 
 * Shallow free variables of a type: the variables
   affected by substitution. Specifically, the (TyVarTy tv)
@@ -270,12 +285,11 @@ deepCosFV   :: [Coercion] -> TyCoFV
 (deepTypeFV, deepTypesFV, deepCoFV, deepCosFV) = foldTyCo deepTcvFolder
 
 deepTcvFolder :: TyCoFolder TyCoFV
-deepTcvFolder = deepFolder (deepUnitFV fvs) fvs addBndrFV
-  where fvs = deepTypeFV . varType
+deepTcvFolder = deepFolder (deepUnitFV (deepTypeFV . varType)) deepTypeFV addBndrFV
 
 deepFolder :: Monoid fv
            => (TyCoVar -> fv)        -- ^ an occurrence of a variable
-           -> (TyCoVar -> fv)        -- ^ the free variables of a variable's type
+           -> (Type -> fv)           -- ^ the free variables of a type
            -> (TyCoVar -> fv -> fv)  -- ^ go under a binder
            -> TyCoFolder fv
 -- A folder computing deep free variables; the occurrence function is one of
@@ -286,15 +300,24 @@ deepFolder :: Monoid fv
 -- led to some big slow downs.  See Note [The one-shot state monad trick]
 -- in GHC.Utils.Monad
 {-# INLINE deepFolder #-}
-deepFolder occ fvs_of_type add_bndr
+deepFolder occ fvs_of_ty add_bndr
   = TyCoFolder { tcf_view = noView  -- See Note [Free vars and synonyms]
                , tcf_tyvar = occ, tcf_covar = occ
-               , tcf_hole  = fvs_of_type . coHoleCoVar
+               , tcf_termvar = scopedTermOccurrence occ
+               , tcf_hole  = \h -> fvs_of_ty (coHoleLhs h) `mappend` fvs_of_ty (coHoleRhs h)
                      -- We don't collect the CoercionHole itself, but we /do/
-                     -- need to collect the free variables of its /kind/
+                     -- need to collect the free variables of its endpoints.
                      -- See Note [CoercionHoles and coercion free variables]
                , tcf_lit   = const mempty
-               , tcf_tycobinder = add_bndr }
+               , tcf_tycobinder = add_bndr
+               , tcf_termbinder = add_bndr }
+
+-- | Collect a lexical index occurrence. A global head has a closed type.
+{-# INLINE scopedTermOccurrence #-}
+scopedTermOccurrence :: Monoid fv => (Id -> fv) -> Id -> fv
+scopedTermOccurrence occ v
+  | isGlobalId v = mempty
+  | otherwise = occ v
 
 deepUnitFV :: (TyCoVar -> TyCoFV) -- ^ the free variables of a variable's type
            -> TyCoVar -> TyCoFV
@@ -342,8 +365,10 @@ shallowCosFV   :: [Coercion] -> TyCoFV
 shallowTcvFolder :: TyCoFolder TyCoFV
 shallowTcvFolder = TyCoFolder { tcf_view = noView  -- See Note [Free vars and synonyms]
                               , tcf_tyvar = do_tcv, tcf_covar = do_tcv
+                              , tcf_termvar = scopedTermOccurrence do_tcv
                               , tcf_hole  = do_hole, tcf_lit = const mempty
-                              , tcf_tycobinder = addBndrFV }
+                              , tcf_tycobinder = addBndrFV
+                              , tcf_termbinder = addBndrFV }
   where
     do_tcv = shallowUnitFV
     do_hole _  = mempty   -- Ignore coercion holes
@@ -445,13 +470,10 @@ univCoDepsSize (UnivCoDeps { ucd_cvs = cvs, ucd_holes = holes })
   = sizeDVarSet cvs + sizeUniqDSet holes
 
 -- | Does the given coercion variable occur in these dependent coercions?
---
--- The 'CoVar' of a dependent 'CoercionHole' counts as an occurrence.
 elemUnivCoDeps :: CoVar -> UnivCoDeps -> Bool
 elemUnivCoDeps _ NoUnivCoDeps = False
-elemUnivCoDeps cv (UnivCoDeps { ucd_cvs = cvs, ucd_holes = holes })
-  =  cv `elemDVarSet` cvs
-  || anyUniqDSet ((== cv) . coHoleCoVar) holes
+elemUnivCoDeps cv (UnivCoDeps { ucd_cvs = cvs })
+  = cv `elemDVarSet` cvs
 
 -- | Build the dependencies of a 'UnivCo': all its coercion variables and
 -- coercion holes, in deterministic order.
@@ -564,12 +586,23 @@ minusUnivCoDeps (UnivCoDeps cvs1 holes1) (UnivCoDeps cvs2 holes2) =
   mkUnivCoDepsSets (cvs1 `minusDVarSet` cvs2) (holes1 `minusUniqDSet` holes2)
 
 -- | The coercion variables a 'UnivCoDeps' depends on, including those free in
--- the kinds of the coercions.
+-- the kinds of the coercions and endpoints of dependent holes.
 univCoDepsDeepCoVars :: UnivCoDeps -> CoVarSet
 univCoDepsDeepCoVars deps
-  = coVarsOfTypes (map varType dep_cvs) `extendVarSetList` dep_cvs
+  = coVarsOfTypes (map varType dep_cvs ++ hole_tys) `extendVarSetList` dep_cvs
   where
-    dep_cvs = univCoDepsShallowCoVars deps
+    dep_cvs  = univCoDepsCoVars deps
+    hole_tys = concatMap (\h -> [coHoleLhs h, coHoleRhs h]) (univCoDepsHoles deps)
+
+-- | The coercion holes a 'UnivCoDeps' depends on, including those free in
+-- the kinds of dependent coercion variables and endpoints of dependent holes.
+univCoDepsDeepHoles :: UnivCoDeps -> CoHoleSet
+univCoDepsDeepHoles deps
+  = coHolesOfTypes (map varType dep_cvs ++ hole_tys) `unionCoHoleSet` mkCoHoleSet dep_holes
+  where
+    dep_cvs   = univCoDepsCoVars deps
+    dep_holes = univCoDepsHoles deps
+    hole_tys  = concatMap (\h -> [coHoleLhs h, coHoleRhs h]) dep_holes
 
 -- | Add the (shallow) coercion variables and coercion holes free in the given
 -- types to the dependencies.
@@ -578,12 +611,6 @@ univCoDepsDeepCoVars deps
 addUnivCoTypeDeps :: [Type] -> UnivCoDeps -> UnivCoDeps
 addUnivCoTypeDeps tys deps
   = runFVAcc (univCoDepsOfTypesFV tys) deps
-
--- | The (shallow) coercion variables a 'UnivCoDeps' depends on, including
--- the 'coHoleCoVar's of the coercion holes.
-univCoDepsShallowCoVars :: UnivCoDeps -> [CoVar]
-univCoDepsShallowCoVars deps =
-  univCoDepsCoVars deps ++ map coHoleCoVar (univCoDepsHoles deps)
 
 -- | Returns free variables of types, including kind variables as
 -- a deterministically ordered list. For type synonyms it does /not/ expand the
@@ -599,8 +626,7 @@ deepDetCoFV    :: Coercion -> DTyCoFV
 
 deepDetTcvFolder :: TyCoFolder DTyCoFV
 -- This one returns a /deterministic/ set
-deepDetTcvFolder = deepFolder (deepDetUnitFV fvs) fvs addBndrFV
-  where fvs = deepDetTypeFV . varType
+deepDetTcvFolder = deepFolder (deepDetUnitFV (deepDetTypeFV . varType)) deepDetTypeFV addBndrFV
 
 deepDetUnitFV :: (TyCoVar -> DTyCoFV) -- ^ the free variables of a variable's type
               -> TyCoVar -> DTyCoFV
@@ -640,10 +666,12 @@ selectiveTcvFolder :: TyCoFolder SelectiveDFV
 selectiveTcvFolder
   = TyCoFolder { tcf_view  = noView  -- See Note [Free vars and synonyms]
                , tcf_tyvar = shallowSelUnitFV, tcf_covar = shallowSelUnitFV
+               , tcf_termvar = scopedTermOccurrence shallowSelUnitFV
                , tcf_hole  = do_hole, tcf_lit = const mempty
-               , tcf_tycobinder = addBndrSelectiveFV }
+               , tcf_tycobinder = addBndrSelectiveFV
+               , tcf_termbinder = addBndrSelectiveFV }
   where
-    do_hole hole = shallowSelTypeFV (varType (coHoleCoVar hole))
+    do_hole hole = shallowSelTypeFV (coHoleLhs hole) `mappend` shallowSelTypeFV (coHoleRhs hole)
 
 shallowSelUnitFV :: TyCoVar -> SelectiveDFV
 shallowSelUnitFV v = MkFV (\env -> EndoOS (do_it env))
@@ -668,8 +696,7 @@ deepSelCoFV   :: Coercion -> SelectiveDFV
 (deepSelTypeFV, _, deepSelCoFV, _) = foldTyCo deepSelectiveTcvFolder
 
 deepSelectiveTcvFolder :: TyCoFolder SelectiveDFV
-deepSelectiveTcvFolder = deepFolder (deepSelUnitFV fvs) fvs addBndrSelectiveFV
-  where fvs = deepSelTypeFV . varType
+deepSelectiveTcvFolder = deepFolder (deepSelUnitFV (deepSelTypeFV . varType)) deepSelTypeFV addBndrSelectiveFV
 
 deepSelUnitFV :: (TyCoVar -> SelectiveDFV) -- ^ the free variables of a variable's type
               -> TyCoVar -> SelectiveDFV
@@ -729,8 +756,10 @@ deepCoVarCosFV :: [Coercion] -> CoVarFV
 deepCoVarFolder :: TyCoFolder CoVarFV
 deepCoVarFolder = TyCoFolder { tcf_view = noView
                              , tcf_tyvar = do_tyvar, tcf_covar = do_covar
+                             , tcf_termvar = deepCoVarTypeFV . varType
                              , tcf_hole  = do_hole, tcf_lit = const mempty
-                             , tcf_tycobinder = addBndrFV }
+                             , tcf_tycobinder = addBndrFV
+                             , tcf_termbinder = addBndrFV }
   where
     do_tyvar _  = mempty
       -- This do_tyvar means we won't see any CoVars in this
@@ -741,9 +770,208 @@ deepCoVarFolder = TyCoFolder { tcf_view = noView
 
     do_covar = deepUnitFV (deepCoVarTypeFV . varType)
 
-    do_hole hole  = do_covar (coHoleCoVar hole)
-      -- We /do/ treat a CoercionHole as a free variable
-      -- See Note [CoercionHoles and coercion free variables]
+    do_hole hole = deepCoVarTypeFV (coHoleLhs hole) `mappend` deepCoVarTypeFV (coHoleRhs hole)
+
+-- | Free coercion holes of a type or coercion, looking deeply into CoVar kinds
+-- and hole endpoints.
+coHolesOfType  :: Type       -> CoHoleSet
+coHolesOfTypes :: [Type]     -> CoHoleSet
+coHolesOfCo    :: Coercion   -> CoHoleSet
+coHolesOfCos   :: [Coercion] -> CoHoleSet
+
+coHolesOfType  ty  = runCoHoles (deepCoHoleTypeFV ty)
+coHolesOfTypes tys = runCoHoles (deepCoHoleTypesFV tys)
+coHolesOfCo    co  = runCoHoles (deepCoHoleCoFV co)
+coHolesOfCos   cos = runCoHoles (deepCoHoleCosFV cos)
+
+-- | Deep free type and coercion variables appearing in the endpoints of the
+-- given coercion holes.
+tyCoVarsOfCoHoles :: CoHoleSet -> TyCoVarSet
+tyCoVarsOfCoHoles holes
+  = tyCoVarsOfTypes [ty | h <- nonDetEltsCoHoleSet holes, ty <- [coHoleLhs h, coHoleRhs h]]
+
+{- Note [Direct local Id collection for RetainedCore annotations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+RetainedCore passes ('GHC.Core.Opt.OccurAnal', 'GHC.Core.FVs.bindsAnnotationVars',
+'GHC.Core.Opt.Simplify', 'GHC.Core.Opt.SetLevels', 'GHC.Core.Opt.WorkWrap')
+query Core annotations exclusively for local 'Id's ('CoVar's and local runtime
+'TermVarTy' references), never for 'TyVar's. Calling 'tyCoVarsOfType' or
+'tyCoVarsOfCo' and filtering with 'isLocalId' allocates large 'VarSet's full of
+'TyVar's and merges them bottom-up at every AST node.
+
+'localIdVarsOfType', 'localIdVarsOfCo', and their strict accumulator variants
+thread a single '!VarSet' directly, never insert 'TyVar's or 'GlobalId's, skip
+re-walking any local 'Id' already present in the accumulator, and still inspect
+'tyVarKind' so dependent kinds mentioning local runtime 'Id's stay sound.
+-}
+
+-- | Collect all free local 'Id's (both 'CoVar's and local 'TermVarTy' 'Id's)
+-- from a 'Type' without building a 'TyVar' set.
+-- See Note [Direct local Id collection for RetainedCore annotations].
+localIdVarsOfType :: Type -> VarSet
+localIdVarsOfType ty = addLocalIdVarsOfType ty emptyVarSet
+
+-- | Collect all free local 'Id's (both 'CoVar's and local 'TermVarTy' 'Id's)
+-- from a 'Coercion' without building a 'TyVar' set.
+-- See Note [Direct local Id collection for RetainedCore annotations].
+localIdVarsOfCo :: Coercion -> VarSet
+localIdVarsOfCo co = addLocalIdVarsOfCo co emptyVarSet
+
+-- | Accumulate free local 'Id's of a 'Type' into an existing 'VarSet'.
+addLocalIdVarsOfType :: Type -> VarSet -> VarSet
+addLocalIdVarsOfType = addLocalIdVarsOfTypeWith True emptyVarSet
+
+-- | Accumulate free local 'Id's of a 'Coercion' into an existing 'VarSet'.
+addLocalIdVarsOfCo :: Coercion -> VarSet -> VarSet
+addLocalIdVarsOfCo = addLocalIdVarsOfCoWith True emptyVarSet
+
+-- | Accumulate all local 'Id's referenced in a 'Type' (even under their own
+-- binders) into an existing 'VarSet'.
+addAllLocalIdVarsOfType :: Type -> VarSet -> VarSet
+addAllLocalIdVarsOfType = addLocalIdVarsOfTypeWith False emptyVarSet
+
+-- | Accumulate all local 'Id's referenced in a 'Coercion' (even under their
+-- own binders) into an existing 'VarSet'.
+addAllLocalIdVarsOfCo :: Coercion -> VarSet -> VarSet
+addAllLocalIdVarsOfCo = addLocalIdVarsOfCoWith False emptyVarSet
+
+addLocalIdVarsOfTypeWith :: Bool -> VarSet -> Type -> VarSet -> VarSet
+addLocalIdVarsOfTypeWith !respect_bvs = go_ty
+  where
+    add_id :: VarSet -> Id -> VarSet -> VarSet
+    add_id !bvs v !acc
+      | not (isLocalId v)                  = acc
+      | respect_bvs && v `elemVarSet` bvs  = acc
+      | v `elemVarSet` acc                 = acc
+      | otherwise =
+          let !acc1 = extendVarSet acc v
+              !acc2 = go_ty bvs (varType v) acc1
+          in case varMultMaybe v of
+               Nothing -> acc2
+               Just m  -> go_ty bvs m acc2
+
+    go_bndr :: VarSet -> Var -> VarSet -> VarSet
+    go_bndr !bvs b !acc =
+      let !acc1 = go_ty bvs (varType b) acc
+      in case varMultMaybe b of
+           Nothing -> acc1
+           Just m  -> go_ty bvs m acc1
+
+    ext_bndr :: VarSet -> Var -> VarSet
+    ext_bndr !bvs b
+      | respect_bvs && isLocalId b = extendVarSet bvs b
+      | otherwise                  = bvs
+
+    go_ty :: VarSet -> Type -> VarSet -> VarSet
+    go_ty !bvs ty !acc = case ty of
+      TyVarTy tv       -> go_ty bvs (tyVarKind tv) acc
+      TermVarTy v      -> add_id bvs v acc
+      TermAppTy f arg  -> go_ty bvs arg (add_id bvs f acc)
+      ClassAppTy _ insts dict operand kind ->
+        go_ty bvs kind (go_ty bvs operand (go_ty bvs dict (go_tys bvs insts acc)))
+      DepDictTy b body ->
+        go_ty (ext_bndr bvs b) body (go_bndr bvs b acc)
+      ExistsTy _ b body ->
+        go_ty (ext_bndr bvs b) body (go_bndr bvs b acc)
+      DepFunTy _ b body ->
+        go_ty (ext_bndr bvs b) body (go_bndr bvs b acc)
+      LitTy _          -> acc
+      AppTy t1 t2      -> go_ty bvs t2 (go_ty bvs t1 acc)
+      CastTy t co      -> go_co bvs co (go_ty bvs t acc)
+      CoercionTy co    -> go_co bvs co acc
+      TyConApp _ tys   -> go_tys bvs tys acc
+      FunTy { ft_ma = ma, ft_mult = w, ft_arg = arg, ft_res = res } ->
+        go_ty bvs res (go_ty bvs w (go_ty bvs arg (go_ty bvs ma acc)))
+      ForAllTy ma (Bndr tv _) inner ->
+        let !acc1 = go_ty bvs (varType tv) (go_ty bvs ma acc)
+            !bvs' = if respect_bvs && isCoVar tv then extendVarSet bvs tv else bvs
+        in go_ty bvs' inner acc1
+
+    go_tys :: VarSet -> [Type] -> VarSet -> VarSet
+    go_tys _    []     !acc = acc
+    go_tys !bvs (t:ts) !acc = go_tys bvs ts (go_ty bvs t acc)
+
+    go_co :: VarSet -> Coercion -> VarSet -> VarSet
+    go_co !bvs co !acc = case co of
+      Refl ty               -> go_ty bvs ty acc
+      GRefl _ ty MRefl      -> go_ty bvs ty acc
+      GRefl _ ty (MCo c)    -> go_co bvs c (go_ty bvs ty acc)
+      TyConAppCo _ _ cos    -> go_cos bvs cos acc
+      AppCo c1 c2           -> go_co bvs c2 (go_co bvs c1 acc)
+      TermAppCo f c         -> go_co bvs c (add_id bvs f acc)
+      DepFunCo _ _ b dom c  ->
+        go_co (ext_bndr bvs b) c (go_mco bvs dom (go_bndr bvs b acc))
+      CoVarCo cv            -> add_id bvs cv acc
+      AxiomCo _ cos         -> go_cos bvs cos acc
+      HoleCo h              -> go_ty bvs (coHoleRhs h) (go_ty bvs (coHoleLhs h) acc)
+      SymCo c               -> go_co bvs c acc
+      TransCo c1 c2         -> go_co bvs c2 (go_co bvs c1 acc)
+      SelCo _ c             -> go_co bvs c acc
+      LRCo _ c              -> go_co bvs c acc
+      InstCo c1 c2          -> go_co bvs c2 (go_co bvs c1 acc)
+      KindCo c              -> go_co bvs c acc
+      SubCo c               -> go_co bvs c acc
+      UnivCo { uco_lty = t1, uco_rty = t2, uco_deps = deps } ->
+        go_deps bvs deps (go_ty bvs t2 (go_ty bvs t1 acc))
+      FunCo { fco_ma = cm, fco_mult = cw, fco_arg = c1, fco_res = c2 } ->
+        go_co bvs c2 (go_co bvs c1 (go_co bvs cw (go_co bvs cm acc)))
+      ForAllCo { fco_tcv = tcv, fco_ma = ma_co, fco_kind = kind_co, fco_body = c } ->
+        let !acc1 = go_ty bvs (varType tcv) (go_mco bvs kind_co (go_co bvs ma_co acc))
+            !bvs' = if respect_bvs && isCoVar tcv then extendVarSet bvs tcv else bvs
+        in go_co bvs' c acc1
+
+    go_mco :: VarSet -> MCoercion -> VarSet -> VarSet
+    go_mco _    MRefl   !acc = acc
+    go_mco !bvs (MCo c) !acc = go_co bvs c acc
+
+    go_cos :: VarSet -> [Coercion] -> VarSet -> VarSet
+    go_cos _    []     !acc = acc
+    go_cos !bvs (c:cs) !acc = go_cos bvs cs (go_co bvs c acc)
+
+    go_deps :: VarSet -> UnivCoDeps -> VarSet -> VarSet
+    go_deps _    NoUnivCoDeps !acc = acc
+    go_deps !bvs (UnivCoDeps { ucd_cvs = cvs, ucd_holes = holes }) !acc =
+      let !acc1 = foldl' (\a cv -> add_id bvs cv a) acc (dVarSetElems cvs)
+      in foldl' (\a h -> go_ty bvs (coHoleRhs h) (go_ty bvs (coHoleLhs h) a))
+                acc1 (uniqDSetToList holes)
+
+addLocalIdVarsOfCoWith :: Bool -> VarSet -> Coercion -> VarSet -> VarSet
+addLocalIdVarsOfCoWith !respect_bvs bvs co acc =
+  addLocalIdVarsOfTypeWith respect_bvs bvs (CoercionTy co) acc
+
+type CoHoleFV = FV BoundVars (EndoOS CoHoleSet)
+
+runCoHoles :: CoHoleFV -> CoHoleSet
+runCoHoles fv = runFVAcc fv emptyCoHoleSet
+
+deepCoHoleTypeFV  :: Type       -> CoHoleFV
+deepCoHoleTypesFV :: [Type]     -> CoHoleFV
+deepCoHoleCoFV    :: Coercion   -> CoHoleFV
+deepCoHoleCosFV   :: [Coercion] -> CoHoleFV
+(deepCoHoleTypeFV, deepCoHoleTypesFV, deepCoHoleCoFV, deepCoHoleCosFV)
+  = foldTyCo deepCoHoleFolder
+
+deepCoHoleFolder :: TyCoFolder CoHoleFV
+deepCoHoleFolder
+  = TyCoFolder { tcf_view       = noView
+               , tcf_tyvar      = const mempty
+               , tcf_covar      = do_covar
+               , tcf_termvar    = deepCoHoleTypeFV . varType
+               , tcf_hole       = do_hole
+               , tcf_lit        = const mempty
+               , tcf_tycobinder = addBndrFV
+               , tcf_termbinder = addBndrFV }
+  where
+    do_covar cv = MkFV $ \bvs -> EndoOS $ \acc ->
+      if cv `elemVarSet` bvs
+        then acc
+        else runFVAcc (deepCoHoleTypeFV (varType cv)) acc
+    do_hole hole = MkFV $ \_ -> EndoOS $ \acc ->
+      if hole `elemCoHoleSet` acc
+        then acc
+        else let acc1 = acc `addRewriter` hole
+                 acc2 = runFVAcc (deepCoHoleTypeFV (coHoleLhs hole)) acc1
+             in runFVAcc (deepCoHoleTypeFV (coHoleRhs hole)) acc2
 
 -------- Accumulating UnivCoDeps -----------
 
@@ -772,11 +1000,13 @@ univCoDepsFolder
     -- The following is incorrect: it ignores CoVars/CoercionHoles in the kinds
     -- of TyVars. This replicates the long-standing wart in 'deepCoVarFolder'.
   , tcf_tyvar      = \ _ -> mempty
+  , tcf_termvar    = univCoDepsOfTypesFV . (:[]) . varType
 
   , tcf_covar      = do_covar
   , tcf_hole       = do_hole
   , tcf_lit        = const mempty
-  , tcf_tycobinder = addBndrFV }
+  , tcf_tycobinder = addBndrFV
+  , tcf_termbinder = addBndrFV }
   where
     do_covar v = MkFV $ \ bvs -> EndoOS (add_covar bvs v)
     do_hole h  = MkFV $ \ _   -> EndoOS (addUnivCoDepHole h)
@@ -816,11 +1046,13 @@ holeSearchFolder
 
     -- Wart (see 'deepCoVarFolder'): don't look into the kinds of TyVars.
   , tcf_tyvar      = \ _ -> mempty
+  , tcf_termvar    = hole_search_ty . varType
 
   , tcf_covar      = do_covar
   , tcf_hole       = do_hole
   , tcf_lit        = const mempty
-  , tcf_tycobinder = addBndrFV }
+  , tcf_tycobinder = addBndrFV
+  , tcf_termbinder = addBndrFV }
   where
     do_covar v = MkFV $ \ bvs -> EndoOS (search_kind bvs v)
     do_hole _  = MkFV $ \ _   -> EndoOS found_hole
@@ -881,15 +1113,24 @@ almost_devoid_co_var_of_co (TyConAppCo _ _ cos) cv
 almost_devoid_co_var_of_co (AppCo co arg) cv
   = almost_devoid_co_var_of_co co cv
   && almost_devoid_co_var_of_co arg cv
-almost_devoid_co_var_of_co (ForAllCo { fco_tcv = v, fco_kind = kind_co, fco_body = co }) cv
-  = almost_devoid_co_var_of_mco kind_co cv
+almost_devoid_co_var_of_co (TermAppCo f co) cv
+  = almost_devoid_co_var_of_type (varType f) cv
+  && almost_devoid_co_var_of_co co cv
+almost_devoid_co_var_of_co (DepFunCo _ _ v domain co) cv
+  = almost_devoid_co_var_of_type (varType v) cv
+  && almost_devoid_co_var_of_mco domain cv
+  && almost_devoid_co_var_of_co co cv
+almost_devoid_co_var_of_co (ForAllCo { fco_tcv = v, fco_ma = ma, fco_kind = kind_co, fco_body = co }) cv
+  = almost_devoid_co_var_of_co ma cv
+  && almost_devoid_co_var_of_mco kind_co cv
   && (v == cv || almost_devoid_co_var_of_co co cv)
-almost_devoid_co_var_of_co (FunCo { fco_mult = w, fco_arg = co1, fco_res = co2 }) cv
-  =  almost_devoid_co_var_of_co w   cv
+almost_devoid_co_var_of_co (FunCo { fco_ma = ma, fco_mult = w, fco_arg = co1, fco_res = co2 }) cv
+  =  almost_devoid_co_var_of_co ma  cv
+  && almost_devoid_co_var_of_co w   cv
   && almost_devoid_co_var_of_co co1 cv
   && almost_devoid_co_var_of_co co2 cv
 almost_devoid_co_var_of_co (CoVarCo v) cv = v /= cv
-almost_devoid_co_var_of_co (HoleCo h)  cv = (coHoleCoVar h) /= cv
+almost_devoid_co_var_of_co (HoleCo _)  _  = True
 almost_devoid_co_var_of_co (AxiomCo _ cs) cv
   = almost_devoid_co_var_of_cos cs cv
 almost_devoid_co_var_of_co (UnivCo { uco_lty = t1, uco_rty = t2, uco_deps = deps }) cv
@@ -921,18 +1162,36 @@ almost_devoid_co_var_of_cos (co:cos) cv
 
 almost_devoid_co_var_of_type :: Type -> CoVar -> Bool
 almost_devoid_co_var_of_type (TyVarTy _) _ = True
+almost_devoid_co_var_of_type (ClassAppTy _ insts dict operand kind) cv
+  = all (flip almost_devoid_co_var_of_type cv) (insts ++ [dict, operand, kind])
+almost_devoid_co_var_of_type (DepDictTy v ty) cv
+  = almost_devoid_co_var_of_type (varType v) cv && almost_devoid_co_var_of_type ty cv
+almost_devoid_co_var_of_type (TermAppTy f arg) cv
+  = almost_devoid_co_var_of_type (varType f) cv
+  && almost_devoid_co_var_of_type arg cv
+almost_devoid_co_var_of_type (TermVarTy v) cv
+  = almost_devoid_co_var_of_type (varType v) cv
+almost_devoid_co_var_of_type (ExistsTy _ v ty) cv
+  = almost_devoid_co_var_of_type (varType v) cv
+  && almost_devoid_co_var_of_type ty cv
+almost_devoid_co_var_of_type (DepFunTy _ v ty) cv
+  = almost_devoid_co_var_of_type (varType v) cv
+  && almost_devoid_co_var_of_type (idMult v) cv
+  && almost_devoid_co_var_of_type ty cv
 almost_devoid_co_var_of_type (TyConApp _ tys) cv
   = almost_devoid_co_var_of_types tys cv
 almost_devoid_co_var_of_type (LitTy {}) _ = True
 almost_devoid_co_var_of_type (AppTy fun arg) cv
   = almost_devoid_co_var_of_type fun cv
   && almost_devoid_co_var_of_type arg cv
-almost_devoid_co_var_of_type (FunTy _ w arg res) cv
-  = almost_devoid_co_var_of_type w cv
+almost_devoid_co_var_of_type (FunTy _ ma w arg res) cv
+  = almost_devoid_co_var_of_type ma cv
+  && almost_devoid_co_var_of_type w cv
   && almost_devoid_co_var_of_type arg cv
   && almost_devoid_co_var_of_type res cv
-almost_devoid_co_var_of_type (ForAllTy (Bndr v _) ty) cv
-  = almost_devoid_co_var_of_type (varType v) cv
+almost_devoid_co_var_of_type (ForAllTy ma (Bndr v _) ty) cv
+  = almost_devoid_co_var_of_type ma cv
+  && almost_devoid_co_var_of_type (varType v) cv
   && (v == cv || almost_devoid_co_var_of_type ty cv)
 almost_devoid_co_var_of_type (CastTy ty co) cv
   = almost_devoid_co_var_of_type ty cv
@@ -966,11 +1225,25 @@ visVarsOfType orig_ty = Pair invis_vars vis_vars
     invis_vars = invis_vars1 `minusVarSet` vis_vars
 
     go (TyVarTy tv)      = Pair (tyCoVarsOfType $ tyVarKind tv) (unitVarSet tv)
+    go (ClassAppTy _ insts dict operand kind) = invisible (tyCoVarsOfTypes (insts ++ [dict, kind])) `mappend` go operand
+    go (DepDictTy v ty) = ((`delVarSet` v) <$> go ty) `mappend` invisible (tyCoVarsOfType (varType v))
+    go (TermAppTy f arg) = go (TermVarTy f) `mappend` go arg
+    go (TermVarTy v)     = scopedTermOccurrence
+                            (\i -> Pair (tyCoVarsOfType (varType i)) (unitVarSet i)) v
+    go (ExistsTy _ v ty)
+      = ((`delVarSet` v) <$> go ty) `mappend`
+        invisible (tyCoVarsOfType $ varType v)
+    go (DepFunTy _ v ty)
+      = go (idMult v) `mappend`
+        ((`delVarSet` v) <$> go ty) `mappend`
+        invisible (tyCoVarsOfType $ varType v)
     go (AppTy t1 t2)     = go t1 `mappend` go t2
     go (TyConApp tc tys) = go_tc tc tys
-    go (FunTy _ w t1 t2) = go w `mappend` go t1 `mappend` go t2
-    go (ForAllTy (Bndr tv _) ty)
-      = ((`delVarSet` tv) <$> go ty) `mappend`
+    go (FunTy _ ma w t1 t2) = invisible (tyCoVarsOfType ma) `mappend`
+                               go w `mappend` go t1 `mappend` go t2
+    go (ForAllTy ma (Bndr tv _) ty)
+      = invisible (tyCoVarsOfType ma) `mappend`
+        ((`delVarSet` tv) <$> go ty) `mappend`
         (invisible (tyCoVarsOfType $ varType tv))
     go (LitTy {}) = mempty
     go (CastTy ty co) = go ty `mappend` invisible (tyCoVarsOfCo co)
@@ -991,6 +1264,29 @@ visVarsOfTypes = foldMap visVarsOfType
 *                                                                      *
 ********************************************************************* -}
 
+{- Note [Matchability and injective variables]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An application determines its function and argument only when the consumed
+kind binder is matchable. A U arrow does not permit this inversion. A forall
+keeps its existing implicit M classification in this stage.
+
+For an oversaturated TyConApp, inspect the residual kind of each application.
+The declared family prefix and its result kind have separate rules. Rebuild
+only the excess arguments as AppTy nodes, then use the same check as AppTy.
+Do not treat every excess family argument as injective. A partial synonym
+also keeps its head until saturation. For example, knowing Drop a in
+`type Drop a b = b` gives no information about a.
+
+A FunTy is a structural application of the FUN constructor. Its metadata is
+injective even when that metadata is U. This does not invert a U function's
+result.
+-}
+
+-- | Test whether an application permits inverse function and argument evidence.
+-- See Note [Matchability and injective variables].
+injectiveAppTy :: Type -> Bool
+injectiveAppTy fun = isMatchableFunTy (typeKind fun)
+
 isInjectiveInType :: TyVar -> Type -> Bool
 -- True <=> tv /definitely/ appears injectively in ty
 -- A bit more efficient that (tv `elemVarSet` injectiveTyVarsOfType ty)
@@ -1001,17 +1297,29 @@ isInjectiveInType tv ty
   where
     go ty | Just ty' <- rewriterView ty = go ty'
     go (TyVarTy tv')                    = tv' == tv
-    go (AppTy f a)                      = go f || go a
-    go (FunTy _ w ty1 ty2)              = go w || go ty1 || go ty2
+    go ClassAppTy{}                     = False
+    go DepDictTy{}                      = False
+    go (TermAppTy {})                   = False
+    go (TermVarTy v)                    = v == tv
+    go (ExistsTy {})                    = False
+    go (DepFunTy _ v ty)                  = go (idMult v) || go (varType v) || (tv /= v && go ty)
+    -- See Note [Matchability and injective variables].
+    go (AppTy f a)                      = injectiveAppTy f && (go f || go a)
+    go (FunTy _ ma w ty1 ty2)           = go ma || go w || go ty1 || go ty2
     go (TyConApp tc tys)                = go_tc tc tys
-    go (ForAllTy (Bndr tv' _) ty)       = go (tyVarKind tv')
+    go (ForAllTy ma (Bndr tv' _) ty)    = go ma || go (tyVarKind tv')
                                           || (tv /= tv' && go ty)
     go LitTy{}                          = False
     go (CastTy ty _)                    = go ty
     go CoercionTy{}                     = False
 
-    go_tc tc tys | isTypeFamilyTyCon tc = False
-                 | otherwise            = any go tys
+    -- See Note [Matchability and injective variables].
+    go_tc tc tys
+      | (args, extra@(_:_)) <- splitAt (tyConArity tc) tys
+      = go (foldl AppTy (TyConApp tc args) extra)
+      | tyConMustBeSaturated tc, tys `lengthLessThan` tyConArity tc = False
+      | isTypeFamilyTyCon tc = False
+      | otherwise           = any go tys
 
 -- | Returns the free variables of a 'Type' that are in injective positions.
 -- Specifically, it finds the free variables while:
@@ -1065,23 +1373,36 @@ inj_vars_of_type look_under_tfs = go
   where
     go ty | Just ty' <- rewriterView ty = go ty'
     go (TyVarTy v)                      = deepUnitFV (go . varType) v
-    go (AppTy f a)                      = go f `mappend` go a
-    go (FunTy _ w ty1 ty2)              = go w `mappend` go ty1 `mappend` go ty2
+    go ClassAppTy{}                     = mempty
+    go DepDictTy{}                      = mempty
+    go (TermAppTy {})                   = mempty
+    go (TermVarTy v)                    = scopedTermOccurrence (deepUnitFV (go . varType)) v
+    go (ExistsTy {})                    = mempty
+    go (DepFunTy _ v ty)                  = go (idMult v) `mappend` go (varType v) `mappend`
+                                          addBndrFV v (go ty)
+    -- See Note [Matchability and injective variables].
+    go (AppTy f a)
+      | injectiveAppTy f               = go f `mappend` go a
+      | otherwise                     = mempty
+    go (FunTy _ ma w ty1 ty2)           = go ma `mappend` go w `mappend` go ty1 `mappend` go ty2
     go (TyConApp tc tys)                = go_tc tc tys
-    go (ForAllTy (Bndr tv _) ty)        = go (tyVarKind tv) `mappend`
+    go (ForAllTy ma (Bndr tv _) ty)     = go ma `mappend` go (tyVarKind tv) `mappend`
                                           addBndrFV tv (go ty)
     go LitTy{}                          = mempty
     go (CastTy ty _)                    = go ty
     go CoercionTy{}                     = mempty
 
+    -- See Note [Matchability and injective variables].
     go_tc tc tys
+      | (args, extra@(_:_)) <- splitAt (tyConArity tc) tys
+      = go (foldl AppTy (TyConApp tc args) extra)
+      | tyConMustBeSaturated tc, tys `lengthLessThan` tyConArity tc
+      = mempty
       | isTypeFamilyTyCon tc
       = if | look_under_tfs
            , Injective flags <- tyConInjectivityInfo tc
            -> mapUnionFV go $
-              filterByList (flags ++ repeat True) tys
-                         -- Oversaturated arguments to a tycon are
-                         -- always injective, hence the repeat True
+              filterByList flags tys
            | otherwise   -- No injectivity info for this type family
            -> mempty
 
@@ -1111,14 +1432,25 @@ invisibleVarsOfType = go
     go ty                  | Just ty' <- coreView ty
                            = go ty'
     go (TyVarTy v)         = go (tyVarKind v)
+    go (ClassAppTy _ insts dict operand kind)
+      = tyCoVarsOfTypes (insts ++ [dict, kind]) `unionVarSet` go operand
+    go (DepDictTy v ty) = tyCoVarsOfType (varType v) `unionVarSet` (go ty `delVarSet` v)
+    go (TermAppTy f arg)   = go (varType f) `unionVarSet` go arg
+    go (TermVarTy v)       = go (varType v)
+    go (ExistsTy _ v ty)
+      = tyCoVarsOfType (varType v) `unionVarSet` (go ty `delVarSet` v)
+    go (DepFunTy _ v ty)
+      = tyCoVarsOfType (varType v) `unionVarSet` go (idMult v) `unionVarSet` (go ty `delVarSet` v)
     go (AppTy f a)         = go f `unionVarSet` go a
-    go (FunTy _ w ty1 ty2) = go ty1 `unionVarSet` go w `unionVarSet` go ty2
-                             -- As per #23764, order is: arg, mult, res.
+    go (FunTy _ ma w ty1 ty2)
+      = go ty1 `unionVarSet` tyCoVarsOfType ma `unionVarSet` go w `unionVarSet` go ty2
+                             -- Keep the arg, mult, res order from #23764.
     go (TyConApp tc tys)   = tyCoVarsOfTypes invisibles `unionVarSet`
                              invisibleVarsOfTypes visibles
       where (invisibles, visibles) = partitionInvisibleTypes tc tys
-    go (ForAllTy (Bndr var _) ty)
-      = tyCoVarsOfType (varType var) `unionVarSet` (go ty `delVarSet` var)
+    go (ForAllTy ma (Bndr var _) ty)
+      = tyCoVarsOfType ma `unionVarSet` tyCoVarsOfType (varType var)
+        `unionVarSet` (go ty `delVarSet` var)
     go LitTy{}             = emptyVarSet
     go (CastTy ty co)      = tyCoVarsOfCo co `unionVarSet` go ty
     go (CoercionTy co)     = tyCoVarsOfCo co
@@ -1168,15 +1500,17 @@ afvFolder :: TyCoFolder (FV (BoundVars, TyCoVar -> Bool) DM.Any)
 afvFolder = TyCoFolder { tcf_view = noView  -- See Note [Free vars and synonyms]
                        , tcf_tyvar = do_tcv
                        , tcf_covar = do_tcv
+                       , tcf_termvar = scopedTermOccurrence do_tcv
                        , tcf_hole  = do_hole
                        , tcf_lit   = const mempty
-                       , tcf_tycobinder = addBndrSelectiveFV }
+                       , tcf_tycobinder = addBndrSelectiveFV
+                       , tcf_termbinder = addBndrSelectiveFV }
   where
     -- Check the variable itself with check_fv,
     -- and check its kind (this is a deep folder)
     do_tcv tcv = MkFV $ \ (bvs,check_fv) ->
                  Any (not (tcv `elemVarSet` bvs) && check_fv tcv)
-    do_hole hole = do_tcv (coHoleCoVar hole)
+    do_hole hole = afv_type (coHoleLhs hole) `mappend` afv_type (coHoleRhs hole)
 
 afv_type  :: Type     -> FV (BoundVars, TyVar -> Bool) DM.Any
 afv_types :: [Type]   -> FV (BoundVars, TyVar -> Bool) DM.Any
@@ -1257,13 +1591,19 @@ tyConsOfType ty
      go :: Type -> UniqSet TyCon  -- The UniqSet does duplicate elim
      go ty | Just ty' <- coreView ty = go ty'
      go (TyVarTy {})                = emptyUniqSet
+     go (ClassAppTy _ insts dict operand kind) = tyConsOfTypes (insts ++ [dict, operand, kind])
+     go (DepDictTy v ty) = go (varType v) `unionUniqSets` go ty
+     go (TermAppTy f arg)           = go (varType f) `unionUniqSets` go arg
+     go (TermVarTy v)               = go (varType v)
+     go (ExistsTy _ v ty)             = go (varType v) `unionUniqSets` go ty
+     go (DepFunTy _ v ty)             = go (idMult v) `unionUniqSets` go (varType v) `unionUniqSets` go ty
      go (LitTy {})                  = emptyUniqSet
      go (TyConApp tc tys)           = go_tc tc `unionUniqSets` tyConsOfTypes tys
      go (AppTy a b)                 = go a `unionUniqSets` go b
-     go (FunTy af w a b)            = go w `unionUniqSets`
+     go (FunTy af ma w a b)         = go ma `unionUniqSets` go w `unionUniqSets`
                                       go a `unionUniqSets` go b
                                       `unionUniqSets` go_tc (funTyFlagTyCon af)
-     go (ForAllTy (Bndr tv _) ty)   = go ty `unionUniqSets` go (varType tv)
+     go (ForAllTy ma (Bndr tv _) ty) = go ma `unionUniqSets` go ty `unionUniqSets` go (varType tv)
      go (CastTy ty co)              = go ty `unionUniqSets` go_co co
      go (CoercionTy co)             = go_co co
 
@@ -1271,10 +1611,12 @@ tyConsOfType ty
      go_co (GRefl _ ty mco)        = go ty `unionUniqSets` go_mco mco
      go_co (TyConAppCo _ tc args)  = go_tc tc `unionUniqSets` go_cos args
      go_co (AppCo co arg)          = go_co co `unionUniqSets` go_co arg
-     go_co (ForAllCo { fco_kind = kind_co, fco_body = co })
-                                   = go_mco kind_co `unionUniqSets` go_co co
-     go_co (FunCo { fco_mult = m, fco_arg = a, fco_res = r })
-                                   = go_co m `unionUniqSets` go_co a `unionUniqSets` go_co r
+     go_co (TermAppCo f co)        = go (varType f) `unionUniqSets` go_co co
+     go_co (DepFunCo _ _ v domain co)  = go (idMult v) `unionUniqSets` go (varType v) `unionUniqSets` go_mco domain `unionUniqSets` go_co co
+     go_co (ForAllCo { fco_ma = ma, fco_kind = kind_co, fco_body = co })
+                                   = go_co ma `unionUniqSets` go_mco kind_co `unionUniqSets` go_co co
+     go_co (FunCo { fco_ma = ma, fco_mult = m, fco_arg = a, fco_res = r })
+                                   = go_co ma `unionUniqSets` go_co m `unionUniqSets` go_co a `unionUniqSets` go_co r
      go_co (AxiomCo ax args)       = go_ax ax `unionUniqSets` go_cos args
      go_co (UnivCo { uco_lty = t1, uco_rty = t2 })
                                    = go t1 `unionUniqSets` go t2
@@ -1300,6 +1642,7 @@ tyConsOfType ty
      go_ax (UnbranchedAxiom ax) = go_tc $ coAxiomTyCon ax
      go_ax (BranchedAxiom ax _) = go_tc $ coAxiomTyCon ax
      go_ax (BuiltInFamRew  bif) = go_tc $ bifrw_fam_tc bif
+     go_ax (BuiltInRule {})     = emptyUniqSet
      go_ax (BuiltInFamInj {})   = emptyUniqSet  -- A free-floating axiom
 
 tyConsOfTypes :: [Type] -> UniqSet TyCon
@@ -1397,22 +1740,53 @@ occCheckExpand vs_to_avoid ty
       | bad_var_occ as tv               = Nothing
       | otherwise                       = return ty
 
+    go cxt (ClassAppTy f insts dict operand kind)
+      = ClassAppTy f <$> traverse (go cxt) insts <*> go cxt dict <*> go cxt operand <*> go cxt kind
+    go cxt@(as, env) (DepDictTy v body)
+      = do { predicate <- go cxt (varType v)
+           ; let v' = setVarType v predicate
+           ; DepDictTy v' <$> go (as `delVarSet` v, extendVarEnv env v v') body }
+    go cxt@(as, env) (TermAppTy f arg)
+      | bad_var_occ as f = Nothing
+      | otherwise = TermAppTy (lookupVarEnv env f `orElse` f) <$> go cxt arg
+
+    go (as, env) ty@(TermVarTy v)
+      | Just v' <- lookupVarEnv env v = return (TermVarTy v')
+      | bad_var_occ as v              = Nothing
+      | otherwise                    = return ty
+
+    go cxt@(as, env) (ExistsTy flag v body)
+       = do { kind' <- go cxt (varType v)
+            ; let v' = setVarType v kind'
+            ; ExistsTy flag v' <$> go (as `delVarSet` v, extendVarEnv env v v') body }
+
+    go cxt@(as, env) (DepFunTy vis v body_ty)
+       = do { arg_ty <- go cxt (varType v)
+            ; mult_ty <- go cxt (idMult v)
+            ; let v'   = setIdMult (setVarType v arg_ty) mult_ty
+                  env' = extendVarEnv env v v'
+                  as'  = as `delVarSet` v
+            ; body' <- go (as', env') body_ty
+            ; return (mkDepFunTyWithVis vis v' body') }
+
     go _   ty@(LitTy {}) = return ty
     go cxt (AppTy ty1 ty2) = do { ty1' <- go cxt ty1
                                 ; ty2' <- go cxt ty2
                                 ; return (AppTy ty1' ty2') }
-    go cxt ty@(FunTy _ w ty1 ty2)
-       = do { w'   <- go cxt w
+    go cxt ty@(FunTy _ ma w ty1 ty2)
+       = do { ma'  <- go cxt ma
+            ; w'   <- go cxt w
             ; ty1' <- go cxt ty1
             ; ty2' <- go cxt ty2
-            ; return (ty { ft_mult = w', ft_arg = ty1', ft_res = ty2' }) }
-    go cxt@(as, env) (ForAllTy (Bndr tv vis) body_ty)
-       = do { ki' <- go cxt (varType tv)
+            ; return (ty { ft_ma = ma', ft_mult = w', ft_arg = ty1', ft_res = ty2' }) }
+    go cxt@(as, env) (ForAllTy ma (Bndr tv vis) body_ty)
+       = do { ma' <- go cxt ma
+            ; ki' <- go cxt (varType tv)
             ; let tv'  = setVarType tv ki'
                   env' = extendVarEnv env tv tv'
                   as'  = as `delVarSet` tv
             ; body' <- go (as', env') body_ty
-            ; return (ForAllTy (Bndr tv' vis) body') }
+            ; return (mkTyCoForAllTy ma' tv' vis body') }
 
     -- For a type constructor application, first try expanding away the
     -- offending variable from the arguments.  If that doesn't work, next
@@ -1472,20 +1846,36 @@ occCheckExpand vs_to_avoid ty
     go_co cxt (SubCo co)                = do { co' <- go_co cxt co
                                              ; return (SubCo co') }
 
-    go_co cxt@(as, env) co@(ForAllCo { fco_tcv = tcv, fco_kind = kind_co, fco_body = body_co })
-      = do { ki' <- go cxt (varType tcv)
+    go_co cxt@(as, env) (TermAppCo f arg_co)
+      | bad_var_occ as f = Nothing
+      | otherwise = TermAppCo (lookupVarEnv env f `orElse` f) <$> go_co cxt arg_co
+
+    go_co cxt@(as, env) (DepFunCo visL visR v domain body_co)
+      = do { arg_ty <- go cxt (varType v)
+           ; mult_ty <- go cxt (idMult v)
+           ; domain' <- go_mco cxt domain
+           ; let v' = setIdMult (setVarType v arg_ty) mult_ty
+                 env' = extendVarEnv env v v'
+                 as' = as `delVarSet` v
+           ; body' <- go_co (as', env') body_co
+           ; return (DepFunCo visL visR v' domain' body') }
+
+    go_co cxt@(as, env) co@(ForAllCo { fco_tcv = tcv, fco_ma = ma_co, fco_kind = kind_co, fco_body = body_co })
+      = do { ma_co' <- go_co cxt ma_co
+           ; ki' <- go cxt (varType tcv)
            ; let tcv' = setVarType tcv ki'
                  env' = extendVarEnv env tcv tcv'
                  as'  = as `delVarSet` tcv
            ; kind_co' <- go_mco cxt kind_co
            ; body' <- go_co (as', env') body_co
-           ; return (co { fco_tcv = tcv', fco_kind = kind_co', fco_body = body' }) }
+           ; return (co { fco_tcv = tcv', fco_ma = ma_co', fco_kind = kind_co', fco_body = body' }) }
 
-    go_co cxt co@(FunCo { fco_mult = w, fco_arg = co1 ,fco_res = co2 })
-      = do { co1' <- go_co cxt co1
+    go_co cxt co@(FunCo { fco_ma = ma, fco_mult = w, fco_arg = co1 ,fco_res = co2 })
+      = do { ma' <- go_co cxt ma
+           ; co1' <- go_co cxt co1
            ; co2' <- go_co cxt co2
            ; w' <- go_co cxt w
-           ; return (co { fco_mult = w', fco_arg = co1', fco_res = co2' })}
+           ; return (co { fco_ma = ma', fco_mult = w', fco_arg = co1', fco_res = co2' })}
 
     go_co cxt (CoVarCo c)               = CoVarCo <$> go_cv cxt c
     go_co cxt co@(HoleCo h)             = co <$ go_hole cxt h
@@ -1516,8 +1906,8 @@ occCheckExpand vs_to_avoid ty
       | bad_var_occ as c              = Nothing
       | otherwise                     = return c
 
-    -- A coercion hole is never expanded, so we only check its variable
+    -- A coercion hole is never expanded, so check its endpoint types directly.
     go_hole :: (VarSet, VarEnv TyCoVar) -> CoercionHole -> Maybe ()
     go_hole (as, _) h
-      | bad_var_occ as (ch_co_var h)  = Nothing
-      | otherwise                     = return ()
+      | anyFreeVarsOfTypes (`elemVarSet` as) [coHoleLhs h, coHoleRhs h] = Nothing
+      | otherwise                                                       = return ()

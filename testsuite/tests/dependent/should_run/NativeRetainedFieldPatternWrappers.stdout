@@ -1,0 +1,6 @@
+(True,False)
+(True,False)
+(Succ (Succ Zero),Succ Zero)
+(True,False)
+(True,False)
+forced

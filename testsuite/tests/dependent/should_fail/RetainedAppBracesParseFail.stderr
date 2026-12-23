@@ -1,0 +1,3 @@
+RetainedAppBracesParseFail.hs:10:15: error: [GHC-58481]
+    parse error on input ‘Zero’
+

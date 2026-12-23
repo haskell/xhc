@@ -1,0 +1,9 @@
+NativeUnsaturatedFamilyNoExt.hs:16:19: error: [GHC-27346]
+    • The type family ‘Id’ should have 1 argument, but has been given none
+    • In the first argument of ‘Apply’, namely ‘Id’
+      In the first argument of ‘Proxy’, namely ‘(Apply Id Int)’
+      In the type signature: p :: Proxy (Apply Id Int)
+    Suggested fix:
+      Use the ‘UnsaturatedTypeFamilies’ extension
+      to write a partial type family application.
+

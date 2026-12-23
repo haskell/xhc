@@ -1,0 +1,6 @@
+NativeDataHeraldNoExplicitNsExp.hs:4:7: error: [GHC-47007]
+    Illegal keyword ‘data’
+    Suggested fix:
+      Perhaps you intended to use the ‘ExplicitNamespaces’ extension (implied by ‘TypeFamilies’,
+                                                                                 ‘TypeOperators’ and ‘DependentTypes’)
+

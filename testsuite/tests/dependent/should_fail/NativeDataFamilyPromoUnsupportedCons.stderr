@@ -1,0 +1,6 @@
+NativeDataFamilyPromoUnsupportedCons.hs:4:16: error: [GHC-28374]
+    • Data constructor ‘MkC’ cannot be used here
+        (it has an unpromotable context ‘Show b’)
+    • In the first argument of ‘At’, namely ‘('MkC 'True)’
+      In the type signature: context :: At ('MkC 'True)
+

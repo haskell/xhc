@@ -1,0 +1,48 @@
+NativeTotalityRejected.hs:15:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘same’ could not be verified as total: recursion does not decrease: ‘same’ -> ‘same’ at 16:17.
+
+NativeTotalityRejected.hs:20:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘ping’ could not be verified as total: recursion does not decrease: ‘ping’ -> ‘pong’ -> ‘ping’ at 20:10.
+
+NativeTotalityRejected.hs:23:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘pong’ could not be verified as total: recursion does not decrease: ‘pong’ -> ‘ping’ -> ‘pong’ at 23:10.
+
+NativeTotalityRejected.hs:27:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘loopA’ could not be verified as total: recursion does not decrease: ‘loopA’ -> ‘loopA’.
+
+NativeTotalityRejected.hs:30:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘loopB’ could not be verified as total: recursion does not decrease: ‘loopB’ -> ‘loopB’.
+
+NativeTotalityRejected.hs:40:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘size’ could not be verified as total: recursive function ‘size’ is used as a value at 40:47.
+
+NativeTotalityRejected.hs:44:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘deferred’ could not be verified as total: deferred type error.
+
+NativeTotalityRejected.hs:50:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘missing’ could not be verified as total: a record construction leaves a field undefined.
+
+NativeTotalityRejected.hs:50:11: warning: [GHC-20125] [-Wmissing-fields (in -Wdefault)]
+    • Fields of ‘P’ not initialised:
+        py :: Nat
+    • In the expression: P {px = Zero}
+      In an equation for ‘missing’: missing = P {px = Zero}
+
+NativeTotalityRejected.hs:53:15: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘fa’ could not be verified as total: uses the partial field selector ‘fa’ at 53:15.
+
+NativeTotalityRejected.hs:56:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘fields’ could not be verified as total: uses the partial field selector ‘fa’ at 56:18.
+
+NativeTotalityRejected.hs:59:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Bad’ is not strictly positive.
+
+NativeTotalityRejected.hs:63:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘selfApp’ could not be verified as total: uses the non-positive type ‘Bad’.
+
+NativeTotalityRejected.hs:66:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘boom’ could not be verified as total: uses the non-positive type ‘Bad’.
+
+NativeTotalityRejected.hs:70:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘loopT’ could not be verified as total: the type-level equations are not certified.
+

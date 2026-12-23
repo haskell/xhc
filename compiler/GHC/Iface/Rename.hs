@@ -33,6 +33,7 @@ import GHC.Types.FieldLabel
 import GHC.Types.Var
 import GHC.Types.Basic
 import GHC.Types.Name
+import GHC.Types.Totality (DFunFieldTotality (..), TotalityAssumptions (..), TotalityInfo (..), TotalityVerdict (..))
 import GHC.Types.Name.Shape
 import GHC.Types.Unique.Supply
 
@@ -46,6 +47,7 @@ import qualified Data.Traversable as T
 
 import Data.IORef
 import Data.Function ((&))
+import Data.List (isPrefixOf)
 
 tcRnMsgMaybe :: IO (Either (Messages TcRnMessage) a) -> TcM a
 tcRnMsgMaybe do_this = do
@@ -131,7 +133,8 @@ rnModExports hsc_env insts iface
 rnDependencies :: Rename Dependencies
 rnDependencies deps0 = do
     deps1  <- dep_orphs_update deps0 (rnDepModules dep_orphs)
-    dep_finsts_update deps1 (rnDepModules dep_finsts)
+    deps2  <- dep_finsts_update deps1 (rnDepModules dep_finsts)
+    dep_rule_mods_update deps2 (rnDepModules dep_rule_mods)
 
 rnDepModules :: (Dependencies -> [Module]) -> [Module] -> ShIfM [Module]
 rnDepModules sel mods = do
@@ -304,7 +307,36 @@ rnIfaceGlobal n = do
     hmap <- getHoleSubst
     let m = nameModule n
         m' = renameHoleModule unit_state hmap m
+        occ = nameOccName n
     case () of
+     _ | isNeverExportedDepOcc occ
+      -> setNameModule (Just m') n
+       | Just term_occ <- sourceTableTermOcc occ
+      -> if not (isHoleModule m)
+           then setNameModule (Just m') n
+           else if m' == iface_semantic_mod && isHoleModule m'
+             then do
+               let probe = mkExternalName (nameUnique n) m' term_occ (nameSrcSpan n)
+               case mb_nsubst >>= (`maybeSubstNameShape` probe) of
+                 Just term' ->
+                   let fam_occ = mkSourceTableOcc (nameOccName term')
+                       fam_tmp = mkExternalName (nameUnique n) (nameModule term') fam_occ (nameSrcSpan n)
+                   in setNameModule (Just (nameModule term')) fam_tmp
+                 Nothing -> setNameModule (Just m') n
+             else do
+               let m'' = if isHoleModule m'
+                           then mkHomeModule home_unit (moduleName m')
+                           else m'
+               iface <- liftIO . initIfaceCheck (text "rnIfaceGlobal") hsc_env
+                               $ loadSysInterface (text "rnIfaceGlobal") m''
+               let nsubst = mkNameShape (moduleName m) (mi_exports iface)
+                   probe  = mkExternalName (nameUnique n) m term_occ (nameSrcSpan n)
+               case maybeSubstNameShape nsubst probe of
+                 Just term' ->
+                   let fam_occ = mkSourceTableOcc (nameOccName term')
+                       fam_tmp = mkExternalName (nameUnique n) (nameModule term') fam_occ (nameSrcSpan n)
+                   in setNameModule (Just (nameModule term')) fam_tmp
+                 Nothing -> setNameModule (Just m') n
        -- Did we encounter {A.T} while renaming p[A=<B>]:A? If so,
        -- do NOT assume B.hi is available.
        -- In this case, rename {A.T} to {B.T} but don't look up exports.
@@ -361,6 +393,26 @@ rnIfaceNeverExported name = do
     -- Doublecheck that this DFun/coercion axiom was, indeed, locally defined.
     massertPpr (iface_semantic_mod == m) (ppr iface_semantic_mod <+> ppr m)
     setNameModule (Just m) name
+
+isNeverExportedDepOcc :: OccName -> Bool
+isNeverExportedDepOcc occ =
+    any (`isPrefixOf` s)
+      [ "$some"
+      , "$lambda"
+      , "$case:"
+      , "$case-node:"
+      , "$case-let-rhs:"
+      , "$signature-lambda:"
+      , "$signature-sum:"
+      , "$depfun$"
+      , "T:#"
+      , "T:$"
+      , "U:"
+      , "D:R:"
+      , "TFCo:R:"
+      ]
+  where
+    s = occNameString occ
 
 -- Note [rnIfaceNeverExported]
 -- ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -501,10 +553,14 @@ rnIfaceDecl = \case
     , ifType      = ty0
     , ifIdDetails = details0
     , ifIdInfo    = info0
+    , ifIdSourceProofRules = deps0
+    , ifIdTotality = tot0
+    , ifIdLogicalResult = lr
     } -> do
     name <-
       case details0 of
         IfDFunId -> rnIfaceNeverExported name0
+        IfSourceDFunId{} -> rnIfaceNeverExported name0
         _ | isDefaultMethodOcc (occName name0)
           -> rnIfaceNeverExported name0
         -- Typeable bindings. See Note [Grand plan for Typeable].
@@ -514,12 +570,17 @@ rnIfaceDecl = \case
     ty      <- rnIfaceType ty0
     details <- rnIfaceIdDetails details0
     info    <- rnIfaceIdInfo info0
+    deps    <- traverse rnSourceProofRule deps0
+    tot     <- rnTotalityInfo tot0
     return $
       IfaceId  -- See Note [Prefer explicit record construction]
         { ifName      = name
         , ifType      = ty
         , ifIdDetails = details
         , ifIdInfo    = info
+        , ifIdSourceProofRules = deps
+        , ifIdTotality = tot
+        , ifIdLogicalResult = lr
         }
   IfaceData
     { ifName       = name0
@@ -533,6 +594,10 @@ rnIfaceDecl = \case
     , ifCons       = cons0
     , ifGadtSyntax = gadt
     , ifParent     = parent0
+    , ifFixpoint   = fixpoint
+    , ifSizeVariances = size_vars
+    , ifAssumedTrusted = assumed_trusted
+    , ifNamedCodataObservations = observations
     } -> do
     name     <- rnIfaceGlobal name0
     binders  <- mapM rnIfaceTyConBinder binders0
@@ -546,7 +611,7 @@ rnIfaceDecl = \case
         { ifName       = name
         , ifKind       = kind
         , ifBinders    = binders
-       , ifNbEtaBinders = nb_eta
+        , ifNbEtaBinders = nb_eta
         , ifResKind    = res_kind
         , ifCType      = ctype
         , ifRoles      = roles
@@ -554,6 +619,10 @@ rnIfaceDecl = \case
         , ifCons       = cons
         , ifGadtSyntax = gadt
         , ifParent     = parent
+        , ifFixpoint   = fixpoint
+        , ifSizeVariances = size_vars
+        , ifAssumedTrusted = assumed_trusted
+        , ifNamedCodataObservations = observations
         }
   IfaceSynonym
     { ifName    = name0
@@ -561,6 +630,7 @@ rnIfaceDecl = \case
     , ifKind    = syn_kind0
     , ifResKind = syn_reskind0
     , ifSynRhs  = syn_rhs0
+    , ifSynSourceProofRules = deps0
     , ifRoles   = roles
     } -> do
       name        <- rnIfaceGlobal name0
@@ -568,6 +638,7 @@ rnIfaceDecl = \case
       syn_kind    <- rnIfaceType syn_kind0
       syn_reskind <- rnIfaceType syn_reskind0
       syn_rhs     <- rnIfaceType syn_rhs0
+      deps        <- traverse rnSourceProofRule deps0
       return $
         IfaceSynonym  -- See Note [Prefer explicit record construction]
           { ifName    = name
@@ -575,6 +646,7 @@ rnIfaceDecl = \case
           , ifKind    = syn_kind
           , ifResKind = syn_reskind
           , ifSynRhs  = syn_rhs
+          , ifSynSourceProofRules = deps
           , ifRoles   = roles
           }
   IfaceFamily
@@ -586,6 +658,7 @@ rnIfaceDecl = \case
     , ifFamFlav = fam_flav0
     , ifResVar  = res_var
     , ifFamInj  = inj
+    , ifFamLogicalResult = lr
     } -> do
       name        <- rnIfaceGlobal name0
       binders     <- mapM rnIfaceTyConBinder binders0
@@ -602,6 +675,7 @@ rnIfaceDecl = \case
           , ifFamFlav = fam_flav
           , ifResVar  = res_var
           , ifFamInj  = inj
+          , ifFamLogicalResult = lr
           }
   IfaceClass
     { ifName    = name0
@@ -628,16 +702,21 @@ rnIfaceDecl = \case
     { ifName       = name0
     , ifTyCon      = tycon0
     , ifAxBranches = ax_branches0
+    , ifAxSourceSpans = spans
+    , ifAxSourceProofRules = deps0
     , ifRole       = role
     } -> do
     name        <- rnIfaceNeverExported name0
     tycon       <- rnIfaceTyCon tycon0
     ax_branches <- mapM rnIfaceAxBranch ax_branches0
+    deps        <- traverse (\(index, rules) -> (index,) <$> traverse rnSourceProofRule rules) deps0
     return $
       IfaceAxiom  -- See Note [Prefer explicit record construction]
         { ifName       = name
         , ifTyCon      = tycon
         , ifAxBranches = ax_branches
+        , ifAxSourceSpans = spans
+        , ifAxSourceProofRules = deps
         , ifRole       = role
         }
   IfacePatSyn
@@ -652,6 +731,7 @@ rnIfaceDecl = \case
     , ifPatTy        = pat_ty0
     , ifPatIsInfix   = is_infix
     , ifFieldLabels  = field_labels
+    , ifPatLateSteps = late_steps
     } -> do
     let rnPat (n, b) = (,) <$> rnIfaceGlobal n <*> pure b
     name           <- rnIfaceGlobal name0
@@ -676,6 +756,7 @@ rnIfaceDecl = \case
         , ifPatTy        = pat_ty
         , ifPatIsInfix   = is_infix
         , ifFieldLabels  = field_labels
+        , ifPatLateSteps = late_steps
         }
 
 rnIfaceClassBody :: Rename IfaceClassBody
@@ -706,10 +787,15 @@ rnIfaceFamTyConFlav (IfaceClosedTypeFamilyTyCon ctf)
         IfaceAbstractClosedTyFamTyCon -> pure IfaceAbstractClosedTyFamTyCon
         IfaceBuiltInClosedTyFamTyCon -> pure IfaceBuiltInClosedTyFamTyCon
         IfaceClosedTyFamTyCon mb_ax -> IfaceClosedTyFamTyCon <$> traverse rn_coax mb_ax
+        IfaceScopedClosedTyFamTyCon owner is_sum ax ->
+          IfaceScopedClosedTyFamTyCon <$> rnIfaceNeverExported owner
+                                     <*> pure is_sum <*> rn_coax ax
+        IfaceLambdaClosedTyFamTyCon ax -> IfaceLambdaClosedTyFamTyCon <$> rn_coax ax
   where
     rn_coax (n, axs) = ((,) <$> rnIfaceNeverExported n
                             <*> mapM rnIfaceAxBranch axs)
 rnIfaceFamTyConFlav IfaceOpenTypeFamilyTyCon = pure IfaceOpenTypeFamilyTyCon
+rnIfaceFamTyConFlav IfaceConstrainedTypeFamilyTyCon = pure IfaceConstrainedTypeFamilyTyCon
 rnIfaceFamTyConFlav IfaceDataFamilyTyCon = pure IfaceDataFamilyTyCon
 
 rnIfaceAT :: Rename IfaceAT
@@ -726,7 +812,7 @@ rnIfaceTyConParent IfNoParent = pure IfNoParent
 rnIfaceConDecls :: Rename IfaceConDecls
 rnIfaceConDecls (IfDataTyCon type_data ds)
     = IfDataTyCon type_data <$> mapM rnIfaceConDecl ds
-rnIfaceConDecls (IfNewTyCon d) = IfNewTyCon <$> rnIfaceConDecl d
+rnIfaceConDecls (IfNewTyCon rep_poly d) = IfNewTyCon rep_poly <$> rnIfaceConDecl d
 rnIfaceConDecls IfAbstractTyCon = pure IfAbstractTyCon
 
 rnIfaceConDecl :: Rename IfaceConDecl
@@ -738,11 +824,15 @@ rnIfaceConDecl
           , ifConEqSpec        = con_eq_spec0
           , ifConCtxt          = con_ctxt0
           , ifConArgTys        = con_arg_tys0
+          , ifConArgBinders    = con_arg_binders
+          , ifConRetainedFlags = con_retained_flags
+          , ifConTeleBndrs     = con_tele0
           , ifConFields        = con_fields0
           , ifConStricts       = con_stricts0
           , ifConWrapper       = con_wrapper
           , ifConInfix         = con_infix
           , ifConSrcStricts    = con_src_stricts
+          , ifConSourceOrder    = source_order
           } ) = do
     let rnIfConEqSpec (n,t) = (,) n <$> rnIfaceType t
         rnIfaceBang (IfUnpackCo co) = IfUnpackCo <$> rnIfaceCo co
@@ -755,6 +845,7 @@ rnIfaceConDecl
     con_eq_spec   <- mapM rnIfConEqSpec con_eq_spec0
     con_ctxt      <- mapM rnIfaceType con_ctxt0
     con_arg_tys   <- mapM rnIfaceScaledType con_arg_tys0
+    con_tele      <- mapM (\(after, bndr) -> (,) after <$> rnIfaceForAllBndr bndr) con_tele0
     con_fields    <- mapM rnFieldLabel con_fields0
     con_stricts   <- mapM rnIfaceBang con_stricts0
     return $
@@ -766,18 +857,23 @@ rnIfaceConDecl
         , ifConEqSpec        = con_eq_spec
         , ifConCtxt          = con_ctxt
         , ifConArgTys        = con_arg_tys
+        , ifConArgBinders    = con_arg_binders
+        , ifConRetainedFlags = con_retained_flags
+        , ifConTeleBndrs     = con_tele
         , ifConFields        = con_fields
         , ifConStricts       = con_stricts
         , ifConWrapper       = con_wrapper
         , ifConInfix         = con_infix
         , ifConSrcStricts    = con_src_stricts
+        , ifConSourceOrder    = source_order
         }
 
 rnIfaceClassOp :: Rename IfaceClassOp
-rnIfaceClassOp (IfaceClassOp n ty dm) =
+rnIfaceClassOp (IfaceClassOp n ty dm hdr) =
     IfaceClassOp <$> rnIfaceGlobal n
                  <*> rnIfaceType ty
                  <*> rnMaybeDefMethSpec dm
+                 <*> pure hdr
 
 rnMaybeDefMethSpec :: Rename (Maybe (DefMethSpec IfaceType))
 rnMaybeDefMethSpec (Just (GenericDM ty)) = Just . GenericDM <$> rnIfaceType ty
@@ -833,8 +929,17 @@ rnIfaceExpr (IfaceCo co) = IfaceCo <$> rnIfaceCo co
 rnIfaceExpr (IfaceTuple sort args) = IfaceTuple sort <$> rnIfaceExprs args
 rnIfaceExpr (IfaceLam lam_bndr expr)
     = IfaceLam <$> rnIfaceLamBndr lam_bndr <*> rnIfaceExpr expr
+rnIfaceExpr (IfacePack schema witness payload)
+    = IfacePack <$> rnIfaceType schema <*> rnIfaceType witness <*> rnIfaceExpr payload
+rnIfaceExpr (IfaceUnpack witness value package body)
+    = IfaceUnpack <$> rnIfaceTvBndr witness <*> rnIfaceIdBndr value
+                  <*> rnIfaceExpr package <*> rnIfaceExpr body
 rnIfaceExpr (IfaceApp fun arg)
     = IfaceApp <$> rnIfaceExpr fun <*> rnIfaceExpr arg
+rnIfaceExpr (IfaceIndexedConArg shape arg) = IfaceIndexedConArg shape <$> rnIfaceExpr arg
+rnIfaceExpr (IfaceRetainedCharArg arg) = IfaceRetainedCharArg <$> rnIfaceExpr arg
+rnIfaceExpr (IfaceRetainedNaturalArg arg) = IfaceRetainedNaturalArg <$> rnIfaceExpr arg
+rnIfaceExpr (IfaceDictApp f dict) = IfaceDictApp <$> rnIfaceExpr f <*> pure dict
 rnIfaceExpr (IfaceCase scrut case_bndr alts)
     = IfaceCase <$> rnIfaceExpr scrut
                 <*> pure case_bndr
@@ -879,6 +984,14 @@ rnIfaceAlt (IfaceAlt conalt names rhs)
 
 rnIfaceConAlt :: Rename IfaceConAlt
 rnIfaceConAlt (IfaceDataAlt data_occ) = IfaceDataAlt <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceDataAltWithProof data_occ) = IfaceDataAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceRetainedSiblingsAltWithProof data_occ) = IfaceRetainedSiblingsAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceIndexedDataAltWithProof data_occ) = IfaceIndexedDataAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceIndexedFieldsAltWithProof data_occ) = IfaceIndexedFieldsAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceIndexedOrdinaryAltWithProof data_occ) = IfaceIndexedOrdinaryAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceIndexedDiagonalAltWithProof data_occ) = IfaceIndexedDiagonalAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceOpaqueOrdinaryAltWithProof data_occ) = IfaceOpaqueOrdinaryAltWithProof <$> rnIfaceGlobal data_occ
+rnIfaceConAlt (IfaceIndexedExistentialAltWithProof data_occ) = IfaceIndexedExistentialAltWithProof <$> rnIfaceGlobal data_occ
 rnIfaceConAlt alt = pure alt
 
 rnIfaceLetBndr :: Rename IfaceLetBndr
@@ -886,7 +999,9 @@ rnIfaceLetBndr (IfLetBndr fs ty info jpi)
     = IfLetBndr fs <$> rnIfaceType ty <*> rnIfaceIdInfo info <*> pure jpi
 
 rnIfaceLamBndr :: Rename IfaceLamBndr
-rnIfaceLamBndr (bndr, oneshot) = (,) <$> rnIfaceBndr bndr <*> pure oneshot
+rnIfaceLamBndr (bndr, oneshot, mode) = do
+    bndr' <- rnIfaceBndr bndr
+    pure (bndr', oneshot, mode)
 
 rnIfaceMCo :: Rename IfaceMCoercion
 rnIfaceMCo IfaceMRefl    = pure IfaceMRefl
@@ -895,7 +1010,10 @@ rnIfaceMCo (IfaceMCo co) = IfaceMCo <$> rnIfaceCo co
 rnIfaceCo :: Rename IfaceCoercion
 rnIfaceCo (IfaceReflCo ty)              = IfaceReflCo <$> rnIfaceType ty
 rnIfaceCo (IfaceGReflCo role ty mco)    = IfaceGReflCo role <$> rnIfaceType ty <*> rnIfaceMCo mco
-rnIfaceCo (IfaceFunCo role w co1 co2)   = IfaceFunCo role <$> rnIfaceCo w <*> rnIfaceCo co1 <*> rnIfaceCo co2
+rnIfaceCo (IfaceFunCo mode role ma w co1 co2) = IfaceFunCo mode role <$> rnIfaceCo ma <*> rnIfaceCo w <*> rnIfaceCo co1 <*> rnIfaceCo co2
+rnIfaceCo (IfaceTermAppCo fun co) = IfaceTermAppCo fun <$> rnIfaceCo co
+rnIfaceCo (IfaceDepFunCo visL visR bndr domain co)
+    = IfaceDepFunCo visL visR <$> rnIfaceIdBndr bndr <*> rnIfaceMCo domain <*> rnIfaceCo co
 rnIfaceCo (IfaceTyConAppCo role tc cos) = IfaceTyConAppCo role <$> rnIfaceTyCon tc <*> mapM rnIfaceCo cos
 rnIfaceCo (IfaceAppCo co1 co2)          = IfaceAppCo <$> rnIfaceCo co1 <*> rnIfaceCo co2
 rnIfaceCo (IfaceFreeCoVar c)            = pure (IfaceFreeCoVar c)
@@ -907,15 +1025,27 @@ rnIfaceCo (IfaceInstCo c1 c2)           = IfaceInstCo <$> rnIfaceCo c1 <*> rnIfa
 rnIfaceCo (IfaceSelCo d c)              = IfaceSelCo d <$> rnIfaceCo c
 rnIfaceCo (IfaceLRCo lr c)              = IfaceLRCo lr <$> rnIfaceCo c
 rnIfaceCo (IfaceSubCo c)                = IfaceSubCo <$> rnIfaceCo c
-rnIfaceCo (IfaceAxiomCo ax cos)         = IfaceAxiomCo ax <$> mapM rnIfaceCo cos
+rnIfaceCo (IfaceAxiomCo ax cos)         = IfaceAxiomCo <$> rnIfaceAxiomRule ax <*> mapM rnIfaceCo cos
 rnIfaceCo (IfaceKindCo c)               = IfaceKindCo <$> rnIfaceCo c
-rnIfaceCo (IfaceForAllCo bndr visL visR co1 co2)
-    = (\bndr' co1' co2' -> IfaceForAllCo bndr' visL visR co1' co2')
-      <$> rnIfaceBndr bndr <*> rnIfaceMCo co1 <*> rnIfaceCo co2
+rnIfaceCo (IfaceForAllCo bndr visL visR ma co1 co2)
+    = (\ma' bndr' co1' co2' -> IfaceForAllCo bndr' visL visR ma' co1' co2')
+      <$> rnIfaceCo ma <*> rnIfaceBndr bndr <*> rnIfaceMCo co1 <*> rnIfaceCo co2
 rnIfaceCo (IfaceUnivCo s r t1 t2 deps)
     = IfaceUnivCo s r <$> rnIfaceType t1 <*> rnIfaceType t2 <*> pure deps
       -- The dependencies are either coercion variables or holes.
       -- These are all local, and thus need no renaming.
+
+rnIfaceAxiomRule :: Rename IfaceAxiomRule
+rnIfaceAxiomRule (IfaceAR_X lcl)    = pure (IfaceAR_X lcl)
+rnIfaceAxiomRule (IfaceAR_B ax idx) = flip IfaceAR_B idx <$> rnIfaceAxiomName ax
+rnIfaceAxiomRule (IfaceAR_U ax)     = IfaceAR_U <$> rnIfaceAxiomName ax
+
+rnIfaceAxiomName :: Name -> ShIfM Name
+rnIfaceAxiomName name = do
+    hmap <- getHoleSubst
+    unit_state <- hsc_units <$> getTopEnv
+    let m' = renameHoleModule unit_state hmap (nameModule name)
+    setNameModule (Just m') name
 
 rnIfaceTyCon :: Rename IfaceTyCon
 rnIfaceTyCon (IfaceTyCon n info)
@@ -925,27 +1055,78 @@ rnIfaceExprs :: Rename [IfaceExpr]
 rnIfaceExprs = mapM rnIfaceExpr
 
 rnIfaceIdDetails :: Rename IfaceIdDetails
-rnIfaceIdDetails (IfRecSelId (Left tc) con naughty fl)
-  = IfRecSelId <$> fmap Left (rnIfaceTyCon tc) <*> rnIfaceGlobal con <*> pure naughty <*> rnFieldLabel fl
-rnIfaceIdDetails (IfRecSelId (Right decl) con naughty fl)
-  = IfRecSelId <$> fmap Right (rnIfaceDecl decl) <*> rnIfaceGlobal con <*> pure naughty <*> rnFieldLabel fl
+rnIfaceIdDetails (IfRecSelId parent con naughty fl table)
+  = IfRecSelId <$> either (fmap Left . rnIfaceTyCon) (fmap Right . rnIfaceDecl) parent
+                <*> rnIfaceGlobal con <*> pure naughty <*> rnFieldLabel fl <*> traverse rnIfaceGlobal table
+rnIfaceIdDetails (IfSourceTableId table origin) = flip IfSourceTableId origin <$> rnIfaceGlobal table
+rnIfaceIdDetails (IfCheckedClosureSourceTableId table helpers) =
+  IfCheckedClosureSourceTableId <$> rnIfaceGlobal table <*> mapM rnIfaceGlobal helpers
+rnIfaceIdDetails (IfSourceDFunId methods literal) =
+  IfSourceDFunId <$> mapM (\(sel, target) -> (,) <$> rnIfaceGlobal sel <*> rnIfaceGlobal target) methods
+                 <*> traverse (\(sel, z, s) -> (,,) <$> rnIfaceGlobal sel <*> rnIfaceGlobal z <*> rnIfaceGlobal s) literal
 rnIfaceIdDetails details
   = pure details
 
+-- | Rename the functions and TyCons that the reasons of a verdict name.
+rnTotalityInfo :: Rename TotalityInfo
+rnTotalityInfo = \case
+  TotalityUnchecked         -> pure TotalityUnchecked
+  TotalityFunInfo v ss fp   -> (\v' -> TotalityFunInfo v' ss fp) <$> rnVerdict v
+  TotalityDFunInfo own fs   -> TotalityDFunInfo <$> rnVerdict own <*> traverse rnField fs
+  TotalityDefault v sel     -> (\v' -> TotalityDefault v' sel) <$> rnVerdict v
+  where
+    rnField (DFunField v fp)         = (\v' -> DFunField v' fp) <$> rnVerdict v
+    rnField (DFunSuperField v fs fp) =
+      (\v' fs' -> DFunSuperField v' fs' fp) <$> rnVerdict v <*> traverse rnField fs
+    rnField f@(DFunParamField _ _)   = pure f
+
+    rnVerdict (VerdictTotal p) = pure (VerdictTotal p)
+    rnVerdict (VerdictProductive p) = pure (VerdictProductive p)
+    rnVerdict (VerdictTotalAssuming ta) = VerdictTotalAssuming <$> rnAssumptions ta
+    rnVerdict (VerdictTotalPendingBoot p ta bs) =
+      VerdictTotalPendingBoot p <$> rnAssumptions ta <*> traverse rnIfaceGlobal bs
+    rnVerdict (VerdictNotTotal k culprit) = VerdictNotTotal k <$> traverse rnIfaceGlobal culprit
+    rnVerdict (VerdictUnknown k culprit)  = VerdictUnknown k <$> traverse rnIfaceGlobal culprit
+
+    rnAssumptions (TotalityAssumptions a b) =
+      TotalityAssumptions <$> traverse (traverse rnIfaceGlobal) a
+                          <*> traverse (traverse rnIfaceGlobal) b
+
+rnSourceProofRule :: Rename IfaceSourceProofRule
+rnSourceProofRule ((owner, first, mapper), args) = do
+  head_info <- (,,) <$> rename_name owner <*> traverse rename_name first <*> pure mapper
+  (head_info,) <$> traverse (traverse rename_name) args
+  where
+    rename_name (mod, occ) = (, occ) <$> rnModule mod
+
 rnIfaceType :: Rename IfaceType
 rnIfaceType (IfaceFreeTyVar n) = pure (IfaceFreeTyVar n)
+rnIfaceType (IfaceFreeTermVar n) = pure (IfaceFreeTermVar n)
 rnIfaceType (IfaceTyVar   n)   = pure (IfaceTyVar n)
+rnIfaceType (IfaceTermVar n)   = pure (IfaceTermVar n)
+rnIfaceType (IfaceNamedTermVar n) = IfaceNamedTermVar <$> rnIfaceGlobal n
+rnIfaceType (IfaceTermAppTy fun arg) = IfaceTermAppTy fun <$> rnIfaceType arg
+rnIfaceType (IfaceFreeTermAppTy fun arg) = IfaceFreeTermAppTy fun <$> rnIfaceType arg
+rnIfaceType (IfaceExistsTy flag bndr body)
+    = IfaceExistsTy flag <$> rnIfaceTvBndr bndr <*> rnIfaceType body
+rnIfaceType (IfaceDepDictTy bndr body)
+    = IfaceDepDictTy <$> rnIfaceIdBndr bndr <*> rnIfaceType body
+rnIfaceType (IfaceClassAppTy method insts dict arg)
+    = IfaceClassAppTy <$> rnIfaceGlobal method <*> traverse rnIfaceType insts
+                      <*> rnIfaceType dict <*> rnIfaceType arg
+rnIfaceType (IfaceDepFunTy vis bndr body)
+    = IfaceDepFunTy vis <$> rnIfaceIdBndr bndr <*> rnIfaceType body
 rnIfaceType (IfaceAppTy t1 t2)
     = IfaceAppTy <$> rnIfaceType t1 <*> rnIfaceAppArgs t2
 rnIfaceType (IfaceLitTy l)         = return (IfaceLitTy l)
-rnIfaceType (IfaceFunTy af w t1 t2)
-    = IfaceFunTy af <$> rnIfaceType w <*> rnIfaceType t1 <*> rnIfaceType t2
+rnIfaceType (IfaceFunTy af ma w t1 t2)
+    = IfaceFunTy af <$> rnIfaceType ma <*> rnIfaceType w <*> rnIfaceType t1 <*> rnIfaceType t2
 rnIfaceType (IfaceTupleTy s i tks)
     = IfaceTupleTy s i <$> rnIfaceAppArgs tks
 rnIfaceType (IfaceTyConApp tc tks)
     = IfaceTyConApp <$> rnIfaceTyCon tc <*> rnIfaceAppArgs tks
-rnIfaceType (IfaceForAllTy tv t)
-    = IfaceForAllTy <$> rnIfaceForAllBndr tv <*> rnIfaceType t
+rnIfaceType (IfaceForAllTy ma tv t)
+    = IfaceForAllTy <$> rnIfaceType ma <*> rnIfaceForAllBndr tv <*> rnIfaceType t
 rnIfaceType (IfaceCoercionTy co)
     = IfaceCoercionTy <$> rnIfaceCo co
 rnIfaceType (IfaceCastTy ty co)

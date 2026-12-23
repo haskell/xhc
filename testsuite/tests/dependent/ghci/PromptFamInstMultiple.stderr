@@ -1,0 +1,5 @@
+
+<interactive>:12:15: error: [GHC-34447]
+    Conflicting family instance declarations:
+      Overlap Int = () -- Defined at <interactive>:12:15
+      Overlap Int = Bool -- Defined at <interactive>:13:15

@@ -1,0 +1,7 @@
+($) :: (a -> b) -> a -> b
+seq :: a -> b -> b
+error :: GHC.Internal.Stack.Types.HasCallStack => [Char] -> a
+undefined :: GHC.Internal.Stack.Types.HasCallStack => a
+($!) :: (a -> b) -> a -> b
+($) :: (a -> b) -> a -> b 	-- Defined in ‘GHC.Internal.Base’
+infixr 0 $

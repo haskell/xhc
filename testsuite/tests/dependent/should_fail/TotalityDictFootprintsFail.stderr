@@ -1,0 +1,26 @@
+TotalityDictFootprintsFail.hs:20:1: error: [GHC-92844]
+    Binding ‘callBad’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityDictFootprintsFailProv.$fPairOpNat’, which is not total (calls a function, which is not total).
+
+TotalityDictFootprintsFail.hs:24:1: error: [GHC-92844]
+    Binding ‘callHide’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityDictFootprintsFailProv.$fPairOpNat’, which is not total (calls a function, which is not total).
+
+TotalityDictFootprintsFail.hs:29:1: error: [GHC-92844]
+    Binding ‘callApply’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityDictFootprintsFailProv.$fPairOpNat’, which is not total (calls a function, which is not total).
+
+TotalityDictFootprintsFail.hs:33:1: error: [GHC-92844]
+    Binding ‘callBranchBad’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityDictFootprintsFailProv.$fPairOpNat’, which is not total (calls a function, which is not total).
+
+TotalityDictFootprintsFail.hs:37:1: error: [GHC-92844]
+    Binding ‘callSuperBad’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityDictFootprintsFailProv.$fSubPairNat’, which is not total (calls a function, which is not total).
+
+TotalityDictFootprintsFail.hs:41:1: error: [GHC-92844]
+    Binding ‘callRuled’ has a TOTAL pragma, but could not be verified as total: calls ‘ruledGood’, which is not total (a rewrite rule can replace its calls) at 41:15.
+
+TotalityDictFootprintsFail.hs:45:1: error: [GHC-92844]
+    Binding ‘callParamLoop’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityDictFootprintsFail.$fPairOpBadLoop’, which is not total (calls ‘$cgoodOp’, which is not total).
+
+TotalityDictFootprintsFail.hs:49:1: error: [GHC-92844]
+    Binding ‘callFromIntegralInt’ has a TOTAL pragma, but could not be verified as total: calls ‘GHC.Internal.Num.$fNumInt’, which is not total (calls a function, which is not total).
+
+TotalityDictFootprintsFail.hs:55:1: error: [GHC-92844]
+    Binding ‘callFmapViaMonadIO’ has a TOTAL pragma, but could not be verified as total: calls ‘GHC.Internal.Base.$fMonadIO’, which is not total (recursion does not decrease).

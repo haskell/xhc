@@ -1,0 +1,2 @@
+Binding ‘badPartialSame’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badPartialGrow’ has a TOTAL pragma, but could not be verified as total

@@ -205,8 +205,8 @@ captureLineSpacing ds = map (\(_,_,x) -> x) $ go (map to ds)
 -- ---------------------------------------------------------------------
 
 captureTypeSigSpacing :: LHsDecl GhcPs -> LHsDecl GhcPs
-captureTypeSigSpacing (L l (SigD x (TypeSig (AnnSig (EpUniTok dca u) mp md) mods ns (HsWC xw ty))))
-  = (L l (SigD x (TypeSig (AnnSig (EpUniTok dca' u) mp md) mods ns (HsWC xw ty'))))
+captureTypeSigSpacing (L l (SigD x (TypeSig (AnnSig (EpUniTok dca u) mp md, modes) mods ns (HsWC xw ty))))
+  = (L l (SigD x (TypeSig (AnnSig (EpUniTok dca' u) mp md, modes) mods ns (HsWC xw ty'))))
   where
     -- we want DPs for the distance from the end of the ns to the
     -- AnnDColon, and to the start of the ty
@@ -504,8 +504,7 @@ balanceCommentsMatch (L l (Match am mctxt pats (GRHSs xg grhss binds)))
 pushTrailingComments :: WithWhere -> EpAnnComments -> LHsLocalBinds GhcPs -> (Bool, LHsLocalBinds GhcPs)
 pushTrailingComments _ _cs b@(L _ EmptyLocalBinds{}) = (False, b)
 pushTrailingComments _ _cs (L _ HsIPBinds{}) = error "TODO: pushTrailingComments:HsIPBinds"
-pushTrailingComments w cs lb@(L l (HsValBinds wt (L llb (ValBinds an _))))
-  = (True, L l' (HsValBinds wt vb))
+pushTrailingComments w cs lb@(L l (HsValBinds (an,wt) _)) = (True, L l' (HsValBinds (an,wt) vb))
   where
     decls = hsDeclsLocalBinds lb
     (l', decls') = case reverse decls of
@@ -513,8 +512,7 @@ pushTrailingComments w cs lb@(L l (HsValBinds wt (L llb (ValBinds an _))))
       (L la d:ds) -> (l, L (addCommentsToEpAnn la cs) d:ds)
     vb = case replaceDeclsValbinds w lb (reverse decls') of
       L _ (HsValBinds _ vb') -> vb'
-      _ -> (L llb (ValBinds an []))
-pushTrailingComments _ _ lb@(L _ (HsValBinds _ (L _ (XValBindsLR _)))) = (False, lb)
+      _ -> ValBinds noExtField []
 
 -- |Prior to moving an AST element, make sure any trailing comments belonging to
 -- it are attached to it, and not the following element. Of necessity this is a
@@ -657,7 +655,7 @@ balanceSameLineComments (L la (Match anm mctxt pats (GRHSs x grhss lb)))
 -- ---------------------------------------------------------------------
 
 addModuleCommentOrigDeltas :: ParsedSource -> ParsedSource
-addModuleCommentOrigDeltas (L l m@(HsModule (XModulePs an _lo _ _) _mn _exps _imps _decls)) = L l (m { hsmodExt = (hsmodExt m){ hsmodAnn = an' } })
+addModuleCommentOrigDeltas (L l m@(HsModule (XModulePs an _lo _ _ _) _mn _exps _imps _decls)) = L l (m { hsmodExt = (hsmodExt m){ hsmodAnn = an' } })
   where
     an' = addCommentOrigDeltasAnn an
 
@@ -781,10 +779,10 @@ class (Data t) => HasDecls t where
 -- ---------------------------------------------------------------------
 
 instance HasDecls ParsedSource where
-  hsDecls (L _ (HsModule (XModulePs _ _lo _ _) _mn _exps _imps decls)) = decls
+  hsDecls (L _ (HsModule (XModulePs _ _lo _ _ _) _mn _exps _imps decls)) = decls
 
-  replaceDecls (L l (HsModule (XModulePs a lo deps haddocks) mname exps imps _decls)) decls
-    = (L l (HsModule (XModulePs a lo deps haddocks) mname exps imps decls))
+  replaceDecls (L l (HsModule (XModulePs a lo deps trusted haddocks) mname exps imps _decls)) decls
+    = (L l (HsModule (XModulePs a lo deps trusted haddocks) mname exps imps decls))
 
 -- ---------------------------------------------------------------------
 
@@ -1011,20 +1009,19 @@ replaceDeclsValbinds :: WithWhere
                      -> LHsLocalBinds GhcPs -> [LHsDecl GhcPs]
                      -> LHsLocalBinds GhcPs
 replaceDeclsValbinds _ (L l _) [] = L (l { entry = noSpanAnchor}) (EmptyLocalBinds NoExtField)
-replaceDeclsValbinds ww (L l (HsValBinds wt (L lb (ValBinds al _)))) new
+replaceDeclsValbinds w (L l (HsValBinds a _)) new
     = let
-        wt' = oldWhereAnnotation wt ww
-      in (L l (HsValBinds wt' (L lb (ValBinds al (map wrapValBind new)))))
+        an = oldWhereAnnotation a w
+      in (L l (HsValBinds an (ValBinds noExtField (map wrapValBind new))))
 replaceDeclsValbinds _ (L _ (HsIPBinds {})) _new    = error "undefined replaceDecls HsIPBinds"
-replaceDeclsValbinds ww (L l _) new
-    = let wt = newWhereAnnotation ww
+replaceDeclsValbinds w (L l (EmptyLocalBinds _)) new
+    = let an = newWhereAnnotation w
           l' = l { entry = EpaDelta noSrcSpan (DifferentLine 1 2) [] }
-          ll' = l { entry = EpaDelta noSrcSpan (SameLine 0) [] }
-          ann_list = AnnList (EpVirtualBraces (EpaDelta noSrcSpan (DifferentLine 1 4) [])) []
-      in (L l' (HsValBinds wt (L ll' (ValBinds ann_list (map wrapValBind new)))))
+      in (L l' (HsValBinds an (ValBinds noExtField (map wrapValBind new))))
 
-oldWhereAnnotation :: EpToken "where" -> WithWhere -> EpToken "where"
-oldWhereAnnotation _w ww  = w'
+oldWhereAnnotation :: (AnnList, EpToken "where")
+  -> WithWhere -> (AnnList, EpToken "where")
+oldWhereAnnotation (an, _w) ww  = (an, w')
   -- TODO: when we set DP (0,0) for the HsValBinds EpEpaLocation,
   -- change the AnnList anchor to have the correct DP too
   where
@@ -1032,10 +1029,14 @@ oldWhereAnnotation _w ww  = w'
       WithWhere -> EpTok (EpaDelta noSrcSpan (SameLine 0) [])
       WithoutWhere -> noEpTok
 
-newWhereAnnotation :: WithWhere -> EpToken "where"
-newWhereAnnotation ww = case ww of
+newWhereAnnotation :: WithWhere -> (AnnList, EpToken "where")
+newWhereAnnotation ww = (an, w)
+  where
+  anc2 = EpaDelta noSrcSpan (DifferentLine 1 4) []
+  w = case ww of
     WithWhere -> EpTok (EpaDelta noSrcSpan (SameLine 0) [])
     WithoutWhere -> noEpTok
+  an = AnnList (EpVirtualBraces anc2) []
 
 -- ---------------------------------------------------------------------
 

@@ -1,0 +1,14 @@
+TerminatingLoop.hs:20:13: error: [GHC-40404]
+    • Reduction stack overflow; size = 21
+      When simplifying the following type:
+        spin
+          (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S Z)))))))))))))))))))))
+    • In the first argument of ‘MkD’, namely ‘Refl’
+      In the expression: MkD Refl
+      In an equation for ‘stuck’: stuck = MkD Refl
+    Suggested fix:
+      Use -freduction-depth=0 to disable this check
+      (any upper bound you could choose might fail unpredictably with
+       minor updates to GHC, so disabling the check is recommended if
+       you're sure that type checking should terminate)
+

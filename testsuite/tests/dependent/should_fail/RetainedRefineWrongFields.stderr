@@ -1,0 +1,43 @@
+RetainedRefineWrongFields.hs:18:31: error: [GHC-05617]
+    • Could not deduce ‘sizeArgs _1 ~ sizeArgs bs’
+      from the context: t ~ Con _ _1
+        bound by a pattern with constructor:
+                   Con :: forall (n :: Nat).
+                          foreach (k :: Nat) -> Args (arity k) n -> Tm n,
+                 in a case alternative
+        at RetainedRefineWrongFields.hs:16:9
+      Expected: sizeTm t :~: S (sizeArgs bs)
+        Actual: sizeTm t :~: sizeTm t
+      Note: GHC cannot determine the arguments of the function ‘sizeArgs’ from its result.
+    • In the third argument of ‘needSize’, namely ‘Refl’
+      In the expression: needSize t bs Refl
+      In a case alternative: Con _ bs -> needSize t bs Refl
+    • Relevant bindings include
+        bs :: Args (arity _2) n
+          (bound at RetainedRefineWrongFields.hs:18:11)
+        u :: Tm n (bound at RetainedRefineWrongFields.hs:14:15)
+        t :: Tm n (bound at RetainedRefineWrongFields.hs:14:13)
+        otherFields :: Tm n -> Tm n -> Bool
+          (bound at RetainedRefineWrongFields.hs:14:1)
+
+RetainedRefineWrongFields.hs:25:16: error: [GHC-83865]
+    • Couldn't match type ‘True’ with ‘False’
+      Expected: True :~: False
+        Actual: True :~: True
+    • In the expression: Refl
+      In a case alternative: Con _ _ -> Refl
+      In the expression:
+        case u of
+          Var _ -> Refl
+          Con _ _ -> Refl
+
+RetainedRefineWrongFields.hs:27:14: error: [GHC-83865]
+    • Couldn't match type ‘False’ with ‘True’
+      Expected: False :~: True
+        Actual: False :~: False
+    • In the expression: Refl
+      In a case alternative: Var _ -> Refl
+      In the expression:
+        case u of
+          Var _ -> Refl
+          Con _ _ -> Refl

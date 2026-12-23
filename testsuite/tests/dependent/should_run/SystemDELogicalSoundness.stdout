@@ -1,0 +1,8 @@
+(Proxy,True,True,False,True)
+PASS ordinary code outside LogicalTypes unchanged
+(True,False,True,False,Proxy,Proxy,True,Proxy,True)
+PASS on-demand positive imports and %P coexistence
+PASS strict positivity and unguarded newtype gates
+PASS TRUSTED datatype gates
+PASS TERMINATING and TRUSTED binding gates
+PASS Variant A predicative universe stratification gates

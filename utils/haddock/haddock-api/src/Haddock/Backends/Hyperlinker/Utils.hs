@@ -27,10 +27,10 @@ module Haddock.Backends.Hyperlinker.Utils
 
 import qualified Data.Array as A
 import GHC
-import GHC.Iface.Ext.Types (HieAST (..), HieArgs (..), HieType (..), HieTypeFlat, TypeIndex)
+import GHC.Iface.Ext.Types (HieAST (..), HieTypeFlat, TypeIndex)
+import GHC.Iface.Ext.Utils (hieTypeNodeToIface)
 import GHC.Iface.Type
-import GHC.Types.Name (getOccFS, getOccString)
-import GHC.Types.Var (TypeOrConstraint (..), VarBndr (..), invisArg, visArg)
+import GHC.Types.Name (getOccString)
 import GHC.Utils.Outputable (SDocContext)
 import qualified GHC.Utils.Outputable as Outputable
 import System.FilePath.Posix ((<.>), (</>))
@@ -149,26 +149,4 @@ recoverFullIfaceTypes sDocContext flattened ast = fmap (printed A.!) ast
     -- The recursion in 'unflattened' is crucial - it's what gives us sharing
     -- between the IfaceType's produced
     unflattened :: A.Array TypeIndex IfaceType
-    unflattened = fmap (\flatTy -> go (fmap (unflattened A.!) flatTy)) flattened
-
-    -- Unfold an 'HieType' whose subterms have already been unfolded
-    go :: HieType IfaceType -> IfaceType
-    go (HTyVarTy n) = IfaceTyVar (mkIfLclName $ getOccFS n)
-    go (HAppTy a b) = IfaceAppTy a (hieToIfaceArgs b)
-    go (HLitTy l) = IfaceLitTy l
-    go (HForAllTy ((n, k), af) t) =
-      let b = (mkIfLclName $ getOccFS n, k)
-       in IfaceForAllTy (Bndr (IfaceTvBndr b) (IfaceForAllTyFlag af)) t
-    go (HFunTy w a b) = IfaceFunTy (visArg TypeLike) w a b -- t1 -> t2
-    go (HQualTy con b) = IfaceFunTy (invisArg TypeLike) many_ty con b -- c => t
-    go (HCastTy a) = a
-    go HCoercionTy = IfaceTyVar $ mkIfLclName "<coercion type>"
-    go (HTyConApp a xs) = IfaceTyConApp a (hieToIfaceArgs xs)
-
-    -- This isn't fully faithful - we can't produce the 'Inferred' case
-    hieToIfaceArgs :: HieArgs IfaceType -> IfaceAppArgs
-    hieToIfaceArgs (HieArgs args) = go' args
-      where
-        go' [] = IA_Nil
-        go' ((True, x) : xs) = IA_Arg x (IfaceForAllTyFlag Required) $ go' xs
-        go' ((False, x) : xs) = IA_Arg x (IfaceForAllTyFlag Specified) $ go' xs
+    unflattened = fmap (hieTypeNodeToIface . fmap (unflattened A.!)) flattened

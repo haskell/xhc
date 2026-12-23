@@ -48,8 +48,10 @@ import GHC.Builtin.PrimOps
 import GHC.Builtin.PrimOps.Ids
 import GHC.Builtin.WiredIn.Types
 import GHC.Builtin.WiredIn.Types.Box ( boxWiredInTyCons )
+import GHC.Builtin.WiredIn.Size ( sizeWiredInTyCons, sizeWiredInIds )
 import GHC.Builtin.WiredIn.TypeLits ( typeNatTyCons )
-import GHC.Builtin.WiredIn.Ids ( wiredInIds, ghcPrimIds )
+import GHC.Builtin.WiredIn.Ids ( ghcPrimIds )
+import qualified GHC.Builtin.WiredIn.Ids as Ids ( wiredInIds )
 import GHC.Builtin.WiredIn.Prim
 import GHC.Builtin.KnownKeys
 
@@ -615,6 +617,9 @@ See also
   - Note [Declarations for wired-in things] in GHC.Tc.TyCl
 -}
 
+wiredInIds :: [Id]
+wiredInIds = Ids.wiredInIds ++ sizeWiredInIds
+
 -- | This list is used to ensure that when you say "Prelude.map" in your source
 -- code, or in an interface file, you get a Name with the correct known key (See
 -- also Note [Overview of known entities] in GHC.Builtin)
@@ -630,6 +635,7 @@ wiredInNames
       concat [ concatMap wired_tycon_kk_names primTyCons
              , concatMap wired_tycon_kk_names wiredInTyCons
              , concatMap wired_tycon_kk_names boxWiredInTyCons
+             , concatMap wired_tycon_kk_names sizeWiredInTyCons
              , concatMap wired_tycon_kk_names typeNatTyCons
              , map idName wiredInIds
              , map idName allThePrimOpIds

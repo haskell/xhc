@@ -352,10 +352,10 @@ hscParsedStmt :: HscEnv
                     , FixityEnv))
 hscParsedStmt hsc_env stmt = runInteractiveHsc hsc_env $ do
   -- Rename and typecheck it
-  (ids, tc_expr, fix_env) <- ioMsgMaybe $ hoistTcRnMessage $ tcRnStmt hsc_env stmt
+  (ids, aliases, tc_expr, fix_env) <- ioMsgMaybe $ hoistTcRnMessage $ tcRnStmtWithAliases hsc_env stmt
 
   -- Desugar it
-  ds_expr <- ioMsgMaybe $ hoistDsMessage $ deSugarExpr hsc_env tc_expr
+  ds_expr <- ioMsgMaybe $ hoistDsMessage $ deSugarExprWithAliases hsc_env aliases tc_expr
   liftIO (lintInteractiveExpr (text "desugar expression") hsc_env ds_expr)
   handleWarnings
 

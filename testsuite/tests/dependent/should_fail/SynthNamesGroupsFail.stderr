@@ -1,0 +1,55 @@
+SynthNamesGroupsFail.hs:27:12: error: [GHC-25897]
+    • Couldn't match type ‘a’ with ‘b’
+      Expected: k SynthNamesGroupsFail.$eta$expr$1$M True :~: f a b a Z
+        Actual: f a b a Z :~: f a b a Z
+      ‘a’ is a rigid type variable bound by
+        the type signature for:
+          wrongEta :: forall (f :: Nat -> Nat -> Nat -> Nat -> Q) (a :: Nat)
+                             (b :: Nat).
+                      k SynthNamesGroupsFail.$eta$expr$1$M True :~: f a b a Z
+        at SynthNamesGroupsFail.hs:(23,1)-(26,34)
+      ‘b’ is a rigid type variable bound by
+        the type signature for:
+          wrongEta :: forall (f :: Nat -> Nat -> Nat -> Nat -> Q) (a :: Nat)
+                             (b :: Nat).
+                      k SynthNamesGroupsFail.$eta$expr$1$M True :~: f a b a Z
+        at SynthNamesGroupsFail.hs:(23,1)-(26,34)
+    • In the expression: Refl
+      In an equation for ‘wrongEta’: wrongEta = Refl
+    • Relevant bindings include
+        wrongEta :: k SynthNamesGroupsFail.$eta$expr$1$M True :~: f a b a Z
+          (bound at SynthNamesGroupsFail.hs:27:1)
+
+SynthNamesGroupsFail.hs:31:13: error: [GHC-83865]
+    • Couldn't match type ‘Char’ with ‘Int’
+      Expected: Proxy Int
+        Actual: Proxy
+                  (SynthNamesGroupsLib.$case:$signature-case:$expression:local-1:0
+                     True)
+    • In the expression: caseChar (Proxy :: Proxy True)
+      In an equation for ‘wrongCase’:
+          wrongCase = caseChar (Proxy :: Proxy True)
+
+SynthNamesGroupsFail.hs:34:14: error: [GHC-83865]
+    • Couldn't match type ‘Char’ with ‘Int’
+      Expected: Proxy Int
+        Actual: Proxy
+                  (SynthNamesGroupsLib.$case:$signature-case:go:local-1:0 True)
+    • In the expression: localChar (Proxy :: Proxy True)
+      In an equation for ‘wrongLocal’:
+          wrongLocal = localChar (Proxy :: Proxy True)
+
+SynthNamesGroupsFail.hs:38:13: error: [GHC-83865]
+    • Couldn't match type ‘Char’ with ‘Int’
+      Expected: Proxy Word
+                -> Proxy (the type case in the signature for ‘method’)
+        Actual: Proxy Word
+                -> Proxy (the type case in the signature for ‘method’)
+    • When checking that instance signature for ‘SynthNamesGroupsFail.method’
+        is more general than its signature in the class
+        Instance sig: Proxy Word
+                      -> Proxy (the type case in the signature for ‘method’)
+           Class sig: Proxy Word
+                      -> Proxy (the type case in the signature for ‘method’)
+      In the instance declaration for ‘D Word’
+

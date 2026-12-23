@@ -95,6 +95,7 @@ module GHC.Unit.Module.Graph
     -- what is currently done but through a better abstraction.
    , mgModSummaries'
    , moduleGraphNodes
+   , moduleGraphNodesKeepingBoot
    , moduleGraphModulesBelow -- needed for 'hptSomeThingsBelowUs',
                              -- but I think we could be more clever and cache
                              -- the graph-ixs of boot modules to efficiently
@@ -455,7 +456,10 @@ moduleNodeInfoMnwib (ModuleNodeCompile ms) = ms_mnwib ms
 -- process the .hs-boot before the .hs, and so the HomePackageTable will always
 -- have the most up to date information.
 mgNodeDependencies :: Bool -> ModuleGraphNode -> [NodeKey]
-mgNodeDependencies drop_hs_boot_nodes = \case
+mgNodeDependencies = mgNodeDependenciesKeepingBoot Set.empty
+
+mgNodeDependenciesKeepingBoot :: Set NodeKey -> Bool -> ModuleGraphNode -> [NodeKey]
+mgNodeDependenciesKeepingBoot keep_boot drop_hs_boot_nodes = \case
     LinkNode deps _uid -> deps
     InstantiationNode uid iuid ->
       [ NodeKey_Module (ModNodeKeyWithUid (GWIB mod NotBoot) uid) | mod <- uniqDSetToList (instUnitHoles iuid) ]
@@ -464,11 +468,9 @@ mgNodeDependencies drop_hs_boot_nodes = \case
       map (drop_hs_boot . edgeTargetKey) deps
     UnitNode { un_deps } -> map NodeKey_ExternalUnit un_deps
   where
-    -- Drop hs-boot nodes by using HsSrcFile as the key
-    hs_boot_key | drop_hs_boot_nodes = NotBoot -- is regular mod or signature
-                | otherwise          = IsBoot
-
-    drop_hs_boot (NodeKey_Module (ModNodeKeyWithUid (GWIB mn IsBoot) uid)) = (NodeKey_Module (ModNodeKeyWithUid (GWIB mn hs_boot_key) uid))
+    drop_hs_boot k@(NodeKey_Module (ModNodeKeyWithUid (GWIB mn IsBoot) uid))
+      | drop_hs_boot_nodes, k `Set.notMember` keep_boot
+      = NodeKey_Module (ModNodeKeyWithUid (GWIB mn NotBoot) uid)
     drop_hs_boot x = x
 
 mgNodeIsModule :: ModuleGraphNode -> Maybe ModuleNodeInfo
@@ -679,19 +681,31 @@ mgModSummaries' = mg_mss
 moduleGraphNodes :: Bool
   -> [ModuleGraphNode]
   -> (Graph SummaryNode, NodeKey -> Maybe SummaryNode)
-moduleGraphNodes drop_hs_boot_nodes summaries =
+moduleGraphNodes = moduleGraphNodesKeepingBoot Set.empty
+
+-- | Construct the graph while keeping specific boot nodes distinct from their
+-- source modules. A partial build can contain a boot node without its source.
+moduleGraphNodesKeepingBoot :: Set NodeKey
+  -> Bool
+  -> [ModuleGraphNode]
+  -> (Graph SummaryNode, NodeKey -> Maybe SummaryNode)
+moduleGraphNodesKeepingBoot keep_boot drop_hs_boot_nodes summaries =
   (graphFromEdgedVerticesUniq nodes, lookup_node)
   where
+    node_dependencies = mgNodeDependenciesKeepingBoot keep_boot drop_hs_boot_nodes
+
     -- Map from module to extra boot summary dependencies which need to be merged in
     (boot_summaries, nodes) = bimap Map.fromList id $ partitionWith go numbered_summaries
 
       where
         go (s, key) =
           case s of
-                ModuleNode __deps ms | isBootModuleNodeInfo ms == IsBoot, drop_hs_boot_nodes
+                ModuleNode __deps ms
+                  | isBootModuleNodeInfo ms == IsBoot, drop_hs_boot_nodes
+                  , mkNodeKey s `Set.notMember` keep_boot
                   -- Using nodeDependencies here converts dependencies on other
                   -- boot files to dependencies on dependencies on non-boot files.
-                  -> Left (moduleNodeInfoModule ms, mgNodeDependencies drop_hs_boot_nodes s)
+                  -> Left (moduleNodeInfoModule ms, node_dependencies s)
                 _ -> normal_case
           where
            normal_case =
@@ -700,7 +714,7 @@ moduleGraphNodes drop_hs_boot_nodes summaries =
 
               in Right $ DigraphNode s key $ out_edge_keys $
                       (fromMaybe [] extra
-                        ++ mgNodeDependencies drop_hs_boot_nodes s)
+                        ++ node_dependencies s)
 
     numbered_summaries = zip summaries [1..]
 
@@ -1046,12 +1060,14 @@ moduleGraphNodesStages summaries =
     -- Case 2a. TemplateHaskellQuotes case  (section 5.6 in the paper)
     classifyDeps (ModuleNodeCompile ms) s (ModuleNodeEdge _ k)
       | not (isExplicitStageMS ms)
-      , not (isTemplateHaskellOrQQNonBoot ms)
+      , not (needsImportCodeNonBoot ms)
       , isTemplateHaskellQuotesMS ms
       = [(k, s') | s' <- nowAndFutureStages s]
-    -- Case 2b. Template haskell is enabled, with implicit stage persistence
+    -- Case 2b. Template haskell or closed calls in dependent types, with
+    -- implicit stage persistence.
+    -- See Note [Code for closed calls in types] in GHC.Driver.Downsweep.
     classifyDeps (ModuleNodeCompile ms) _ (ModuleNodeEdge _ k)
-      | isTemplateHaskellOrQQNonBoot ms
+      | needsImportCodeNonBoot ms
       , not (isExplicitStageMS ms) =
         [(k, s) | s <- allStages]
     -- Case 3. No template haskell, therefore no additional dependencies.

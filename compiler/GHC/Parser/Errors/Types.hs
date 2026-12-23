@@ -332,6 +332,14 @@ data PsMessage
        !Bool           -- ^ "else" semi-colon?
        !(HsCmd GhcPs)  -- ^ "else" expr
 
+   -- | Unexpected semi-colons in a conditional type.
+   | PsErrSemiColonsInCondType
+       !(HsType GhcPs) -- ^ condition
+       !Bool          -- ^ "then" semi-colon?
+       !(HsType GhcPs) -- ^ "then" type
+       !Bool          -- ^ "else" semi-colon?
+       !(HsType GhcPs) -- ^ "else" type
+
    -- | @-operator in a pattern position
    | PsErrAtInPatPos
 
@@ -377,6 +385,10 @@ data PsMessage
    -- | Illegal 'where' keyword in data declaration
    | PsErrIllegalWhereInDataDecl
 
+   | PsErrGAcoDTsDisabled
+
+   | PsErrInvalidGAcoDT !SDoc
+
    -- | Illegal datatype context
    | PsErrIllegalDataTypeContext !(LHsContext GhcPs)
 
@@ -409,6 +421,12 @@ data PsMessage
 
    -- | Multiple names in standalone kind signatures
    | PsErrMultipleNamesInStandaloneKindSignature [LIdP GhcPs]
+
+   -- | A type let signature names a different binding from the next equation.
+   | PsErrTypeLetSignatureMismatch !RdrName !RdrName
+
+   -- | A type let pair pattern binds the same name twice.
+   | PsErrTypeLetDuplicatePairField !RdrName
 
    -- | Illegal import bundle form
    | PsErrIllegalImportBundleForm
@@ -555,6 +573,7 @@ data PsErrParseDetails
 data PsInvalidTypeSignature
   = PsErrInvalidTypeSig_Qualified
   | PsErrInvalidTypeSig_DataCon
+  | PsErrInvalidTypeSig_ClassMethodHeader
   | PsErrInvalidTypeSig_Other
 
 -- | Is the parsed pattern recursive?

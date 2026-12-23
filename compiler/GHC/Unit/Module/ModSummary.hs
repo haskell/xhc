@@ -26,6 +26,7 @@ module GHC.Unit.Module.ModSummary
    , msBytecodeFileOsPath
    , isBootSummary
    , isTemplateHaskellOrQQNonBoot
+   , needsImportCodeNonBoot
    , findTarget
    )
 where
@@ -183,6 +184,15 @@ isTemplateHaskellOrQQNonBoot ms =
   (xopt LangExt.TemplateHaskell (ms_hspp_opts ms)
     || xopt LangExt.QuasiQuotes (ms_hspp_opts ms)) &&
   (isBootSummary ms == NotBoot)
+
+-- | A non-boot module that can run the code of its imports while GHC
+-- checks it: with Template Haskell, with quasi-quotes, or with closed
+-- calls in dependent types.
+-- See Note [Code for closed calls in types] in GHC.Driver.Downsweep.
+needsImportCodeNonBoot :: ModSummary -> Bool
+needsImportCodeNonBoot ms =
+  isTemplateHaskellOrQQNonBoot ms ||
+  (xopt LangExt.DependentTypes (ms_hspp_opts ms) && isBootSummary ms == NotBoot)
 
 ms_mnwib :: ModSummary -> ModuleNameWithIsBoot
 ms_mnwib ms = GWIB (ms_mod_name ms) (isBootSummary ms)

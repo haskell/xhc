@@ -1,0 +1,23 @@
+SizedTypeParamPolarityVoidFail.hs:17:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘Bad’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedTypeParamPolarityVoidFail.hs:34:14: error: [GHC-05617]
+    • Could not solve: SizeSub# (Bad Size0) (Bad (SizeUp Size0))
+        arising from a use of ‘coerceSize’
+    • In the expression:
+        coerceSize @(Bad Size0) @(Bad (SizeUp Size0)) bad0
+      In an equation for ‘bad1’:
+          bad1 = coerceSize @(Bad Size0) @(Bad (SizeUp Size0)) bad0
+      In the expression:
+        let
+          bad0 :: Bad Size0
+          bad0 = MkBad (G1 (G0 elimEmpty))
+          bad1 :: Bad (SizeUp Size0)
+          bad1 = coerceSize @(Bad Size0) @(Bad (SizeUp Size0)) bad0
+        in
+          case bad1 of
+            MkBad (G0 v) -> v
+            MkBad (G1 (G0 f)) -> f (MkNE @(SizeUp Size0) @Size0)
+            MkBad (G1 (G1 g)) -> elimUnit g
+

@@ -1,4 +1,4 @@
 TYPE SIGNATURES
-  showTwo :: forall {a}. Show a => a -> String
+  showTwo :: forall {w}. Show w => w -> String
 Dependent modules: []
-Dependent packages: [(normal, base-4.21.0.0)]
+Dependent packages: [(normal, base-4.23.0.0)]

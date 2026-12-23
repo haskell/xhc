@@ -4143,6 +4143,16 @@ pseudoop "proxy#"
    { Witness for an unboxed 'Proxy#' value, which has no runtime
    representation. }
 
+pseudoop   "requires#"
+   a -> b_reppoly -> b_reppoly
+   { The value of @'requires#' p x@ is @x@. It checks nothing at run time. The first argument
+     is a proof, and GHC does not move the expression out of the scope of this proof. Use it on
+     an operand of an unsafe operation that is safe only because of the proof:
+
+     > readAt p (UnsafeIdx i) (UnsafeArr a) = case indexArray# (requires# p a) i of (# x #) -> x
+
+     Without it, GHC can run the read before the program has checked the proof. }
+
 pseudoop   "seq"
    a -> b_reppoly -> b_reppoly
    { The value of @'seq' a b@ is bottom if @a@ is bottom, and
@@ -4635,6 +4645,29 @@ primop PrefetchValueOp0 "prefetchValue0#" GenPrimOp
    a -> State# s -> State# s
    with effect = ReadWriteEffect
 
+------------------------------------------------------------------------
+section "SIMD vector bit operations"
+------------------------------------------------------------------------
+
+primop VecPopCntOp "popCnt#" GenPrimOp
+   VECTOR -> VECTOR
+   {Count the set bits in each lane.}
+   with vector = [<Word64,Word64#,8>]
+
+primop VecSrlOp "srl#" GenPrimOp
+   VECTOR -> VECTOR -> VECTOR
+   {Shift each lane of the first vector right by the unsigned count in
+    the corresponding lane of the second vector. Shift in zeros.
+    A count of 32 or more gives zero.}
+   with vector = [<Word32,Word32#,16>]
+
+primop VecSllOp "sll#" GenPrimOp
+   VECTOR -> VECTOR -> VECTOR
+   {Shift each lane of the first vector left by the unsigned count in
+    the corresponding lane of the second vector. Shift in zeros.
+    A count of 32 or more gives zero.}
+   with vector = [<Word32,Word32#,16>]
+
 
 -- Note [RuntimeRep polymorphism in continuation-style primops]
 -- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -4663,6 +4696,120 @@ section "RuntimeRep polymorphism in continuation-style primops"
 
   See #21868.
   }
+
+section "SIMD gather and scatter"
+
+primop VecGatherByteArrayOp "gatherArray#" GenPrimOp
+   ByteArray# -> VECTOR -> VECTOR
+   {Read sixteen 32-bit words from an immutable byte array. Each lane
+    gives a zero-based index in units of four bytes. Each index must
+    be less than @2^31@ and must address a complete word in the array.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+        vector = [<Word32,Word32#,16>]
+
+primop VecGatherQdOp "vpgatherqd#" GenPrimOp
+   ByteArray# -> Word64X8# -> Word32X8#
+   {Gather 8 words from an immutable byte array.
+    Supply zero-based indices of complete 4-byte elements below @2^63@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecGatherDqOp "vpgatherdq#" GenPrimOp
+   ByteArray# -> Word32X8# -> Word64X8#
+   {Gather 8 words from an immutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^31@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecGatherQqOp "vpgatherqq#" GenPrimOp
+   ByteArray# -> Word64X8# -> Word64X8#
+   {Gather 8 words from an immutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^63@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecScatterDdOp "vpscatterdd#" GenPrimOp
+   MutableByteArray# s -> Word32X16# -> Word32X16# -> State# s -> State# s
+   {Scatter 16 words to a mutable byte array.
+    Supply zero-based indices of complete 4-byte elements below @2^31@.
+    For repeated indices the highest lane supplies the final value.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = ReadWriteEffect
+        can_fail_warning = YesWarnCanFail
+
+primop VecScatterQdOp "vpscatterqd#" GenPrimOp
+   MutableByteArray# s -> Word64X8# -> Word32X8# -> State# s -> State# s
+   {Scatter 8 words to a mutable byte array.
+    Supply zero-based indices of complete 4-byte elements below @2^63@.
+    For repeated indices the highest lane supplies the final value.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = ReadWriteEffect
+        can_fail_warning = YesWarnCanFail
+
+primop VecScatterDqOp "vpscatterdq#" GenPrimOp
+   MutableByteArray# s -> Word32X8# -> Word64X8# -> State# s -> State# s
+   {Scatter 8 words to a mutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^31@.
+    For repeated indices the highest lane supplies the final value.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = ReadWriteEffect
+        can_fail_warning = YesWarnCanFail
+
+primop VecScatterQqOp "vpscatterqq#" GenPrimOp
+   MutableByteArray# s -> Word64X8# -> Word64X8# -> State# s -> State# s
+   {Scatter 8 words to a mutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^63@.
+    For repeated indices the highest lane supplies the final value.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = ReadWriteEffect
+        can_fail_warning = YesWarnCanFail
+
+primop VecGatherDpsOp "vgatherdps#" GenPrimOp
+   ByteArray# -> Word32X16# -> FloatX16#
+   {Gather 16 single-precision values from an immutable byte array.
+    Supply zero-based indices of complete 4-byte elements below @2^31@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecGatherDpdOp "vgatherdpd#" GenPrimOp
+   ByteArray# -> Word32X8# -> DoubleX8#
+   {Gather 8 double-precision values from an immutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^31@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecGatherQpsOp "vgatherqps#" GenPrimOp
+   ByteArray# -> Word64X8# -> FloatX8#
+   {Gather 8 single-precision values from an immutable byte array.
+    Supply zero-based indices of complete 4-byte elements below @2^63@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecGatherQpdOp "vgatherqpd#" GenPrimOp
+   ByteArray# -> Word64X8# -> DoubleX8#
+   {Gather 8 double-precision values from an immutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^63@.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = CanFail
+
+primop VecScatterDpsOp "vscatterdps#" GenPrimOp
+   MutableByteArray# s -> Word32X16# -> FloatX16# -> State# s -> State# s
+   {Scatter 16 single-precision values to a mutable byte array.
+    Supply zero-based indices of complete 4-byte elements below @2^31@.
+    For repeated indices the highest lane supplies the final value.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = ReadWriteEffect
+        can_fail_warning = YesWarnCanFail
+
+primop VecScatterDpdOp "vscatterdpd#" GenPrimOp
+   MutableByteArray# s -> Word32X8# -> DoubleX8# -> State# s -> State# s
+   {Scatter 8 double-precision values to a mutable byte array.
+    Supply zero-based indices of complete 8-byte elements below @2^31@.
+    For repeated indices the highest lane supplies the final value.
+    Requires the x86-64 native code generator and @-mavx512f@.}
+   with effect = ReadWriteEffect
+        can_fail_warning = YesWarnCanFail
 
 ------------------------------------------------------------------------
 ---                                                                  ---

@@ -1,0 +1,1 @@
+type Chosen b = if b then Int else Char

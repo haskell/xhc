@@ -5855,6 +5855,24 @@ module GHC.Exception.Backtrace.Experimental where
   setBacktraceMechanismState :: BacktraceMechanism -> GHC.Internal.Types.Bool -> GHC.Internal.Types.IO ()
   setCollectExceptionAnnotation :: forall a. GHC.Internal.Exception.Context.ExceptionAnnotation a => (GHC.Internal.Stack.Types.HasCallStack => GHC.Internal.Types.IO a) -> GHC.Internal.Types.IO ()
 
+module GHC.Exists where
+  -- Safety: Safe-Inferred
+  type (/\) :: Constraint -> * -> *
+  data (/\) c a where
+    MkCPair :: forall (c :: Constraint) a. c => a -> (/\) c a
+  type Exists :: forall {k} {m :: GHC.Internal.Types.Matchability}. (k %m -> *) -> *
+  type Exists p = exists (x :: k) | p x
+  Pack :: GHC.Exists.PackTag
+  type role Witness phantom
+  type Witness :: forall {k}. k -> *
+  data Witness a where
+    Witness :: forall {k} (a :: k). Witness a
+  discardEvidence :: forall (c :: Constraint) a. (c /\ a) -> a
+  mapExists :: forall {k} {mp :: GHC.Internal.Types.Matchability} {mq :: GHC.Internal.Types.Matchability} (p :: k %mp -> *) (q :: k %mq -> *). (forall (x :: k) -> p x -> q x) -> (exists (x :: k) | p x) -> exists (x :: k) | q x
+  uncurryExists :: forall {k1} {k2} {m1 :: GHC.Internal.Types.Matchability} {m2 :: GHC.Internal.Types.Matchability} (p :: k1 %m1 -> k2 %m2 -> *) r. (exists (x :: k1) | exists (y :: k2) | p x y) -> (forall (x :: k1) (y :: k2) -> p x y -> r) -> r
+  withEvidence :: forall (c :: Constraint) a r. (c /\ a) -> (c => a -> r) -> r
+  withExists :: forall {k} {m :: GHC.Internal.Types.Matchability} (p :: k %m -> *) r. (exists (x :: k) | p x) -> (forall (x :: k) -> p x -> r) -> r
+
 module GHC.PrimOps where
   -- Safety: Unsafe
   (*#) :: Int# -> Int# -> Int#
@@ -5925,7 +5943,7 @@ module GHC.PrimOps where
   type Down :: * -> *
   newtype Down a = Down {getDown :: a}
   type role FUN nominal representational representational
-  type FUN :: forall (n :: Multiplicity) -> forall {q :: RuntimeRep} {r :: RuntimeRep}. TYPE q -> TYPE r -> *
+  type FUN :: forall (m :: Matchability). forall (n :: Multiplicity) -> forall {q :: RuntimeRep} {r :: RuntimeRep}. TYPE q -> TYPE r -> *
   data FUN n a b
   type Float :: *
   data Float = F# Float#
@@ -6005,6 +6023,10 @@ module GHC.PrimOps where
   type role MVar# nominal representational
   type MVar# :: forall {l :: Levity}. * -> TYPE (BoxedRep l) -> UnliftedType
   data MVar# a b
+  type Matchability :: *
+  data Matchability = Matchable | Unmatchable
+  type Matchable :: Matchability
+  type Matchable = 'Matchable
   MkSolo# :: forall (k :: RuntimeRep) (a :: TYPE k). a -> (# a #)
   type MultMul :: Multiplicity -> Multiplicity -> Multiplicity
   type family MultMul a b where
@@ -6078,6 +6100,8 @@ module GHC.PrimOps where
   type UnliftedRep = BoxedRep Unlifted
   type UnliftedType :: *
   type UnliftedType = TYPE UnliftedRep
+  type Unmatchable :: Matchability
+  type Unmatchable = 'Unmatchable
   type VecCount :: *
   data VecCount = Vec2 | Vec4 | Vec8 | Vec16 | Vec32 | Vec64
   type VecElem :: *
@@ -6226,6 +6250,96 @@ module GHC.PrimOps where
   bitReverse32# :: Word# -> Word#
   bitReverse64# :: Word64# -> Word64#
   bitReverse8# :: Word# -> Word#
+  bitcastDoubleX8ToFloatX16# :: DoubleX8# -> FloatX16#
+  bitcastDoubleX8ToInt16X32# :: DoubleX8# -> Int16X32#
+  bitcastDoubleX8ToInt32X16# :: DoubleX8# -> Int32X16#
+  bitcastDoubleX8ToInt64X8# :: DoubleX8# -> Int64X8#
+  bitcastDoubleX8ToInt8X64# :: DoubleX8# -> Int8X64#
+  bitcastDoubleX8ToWord16X32# :: DoubleX8# -> Word16X32#
+  bitcastDoubleX8ToWord32X16# :: DoubleX8# -> Word32X16#
+  bitcastDoubleX8ToWord64X8# :: DoubleX8# -> Word64X8#
+  bitcastDoubleX8ToWord8X64# :: DoubleX8# -> Word8X64#
+  bitcastFloatX16ToDoubleX8# :: FloatX16# -> DoubleX8#
+  bitcastFloatX16ToInt16X32# :: FloatX16# -> Int16X32#
+  bitcastFloatX16ToInt32X16# :: FloatX16# -> Int32X16#
+  bitcastFloatX16ToInt64X8# :: FloatX16# -> Int64X8#
+  bitcastFloatX16ToInt8X64# :: FloatX16# -> Int8X64#
+  bitcastFloatX16ToWord16X32# :: FloatX16# -> Word16X32#
+  bitcastFloatX16ToWord32X16# :: FloatX16# -> Word32X16#
+  bitcastFloatX16ToWord64X8# :: FloatX16# -> Word64X8#
+  bitcastFloatX16ToWord8X64# :: FloatX16# -> Word8X64#
+  bitcastInt16X32ToDoubleX8# :: Int16X32# -> DoubleX8#
+  bitcastInt16X32ToFloatX16# :: Int16X32# -> FloatX16#
+  bitcastInt16X32ToInt32X16# :: Int16X32# -> Int32X16#
+  bitcastInt16X32ToInt64X8# :: Int16X32# -> Int64X8#
+  bitcastInt16X32ToInt8X64# :: Int16X32# -> Int8X64#
+  bitcastInt16X32ToWord16X32# :: Int16X32# -> Word16X32#
+  bitcastInt16X32ToWord32X16# :: Int16X32# -> Word32X16#
+  bitcastInt16X32ToWord64X8# :: Int16X32# -> Word64X8#
+  bitcastInt16X32ToWord8X64# :: Int16X32# -> Word8X64#
+  bitcastInt32X16ToDoubleX8# :: Int32X16# -> DoubleX8#
+  bitcastInt32X16ToFloatX16# :: Int32X16# -> FloatX16#
+  bitcastInt32X16ToInt16X32# :: Int32X16# -> Int16X32#
+  bitcastInt32X16ToInt64X8# :: Int32X16# -> Int64X8#
+  bitcastInt32X16ToInt8X64# :: Int32X16# -> Int8X64#
+  bitcastInt32X16ToWord16X32# :: Int32X16# -> Word16X32#
+  bitcastInt32X16ToWord32X16# :: Int32X16# -> Word32X16#
+  bitcastInt32X16ToWord64X8# :: Int32X16# -> Word64X8#
+  bitcastInt32X16ToWord8X64# :: Int32X16# -> Word8X64#
+  bitcastInt64X8ToDoubleX8# :: Int64X8# -> DoubleX8#
+  bitcastInt64X8ToFloatX16# :: Int64X8# -> FloatX16#
+  bitcastInt64X8ToInt16X32# :: Int64X8# -> Int16X32#
+  bitcastInt64X8ToInt32X16# :: Int64X8# -> Int32X16#
+  bitcastInt64X8ToInt8X64# :: Int64X8# -> Int8X64#
+  bitcastInt64X8ToWord16X32# :: Int64X8# -> Word16X32#
+  bitcastInt64X8ToWord32X16# :: Int64X8# -> Word32X16#
+  bitcastInt64X8ToWord64X8# :: Int64X8# -> Word64X8#
+  bitcastInt64X8ToWord8X64# :: Int64X8# -> Word8X64#
+  bitcastInt8X64ToDoubleX8# :: Int8X64# -> DoubleX8#
+  bitcastInt8X64ToFloatX16# :: Int8X64# -> FloatX16#
+  bitcastInt8X64ToInt16X32# :: Int8X64# -> Int16X32#
+  bitcastInt8X64ToInt32X16# :: Int8X64# -> Int32X16#
+  bitcastInt8X64ToInt64X8# :: Int8X64# -> Int64X8#
+  bitcastInt8X64ToWord16X32# :: Int8X64# -> Word16X32#
+  bitcastInt8X64ToWord32X16# :: Int8X64# -> Word32X16#
+  bitcastInt8X64ToWord64X8# :: Int8X64# -> Word64X8#
+  bitcastInt8X64ToWord8X64# :: Int8X64# -> Word8X64#
+  bitcastWord16X32ToDoubleX8# :: Word16X32# -> DoubleX8#
+  bitcastWord16X32ToFloatX16# :: Word16X32# -> FloatX16#
+  bitcastWord16X32ToInt16X32# :: Word16X32# -> Int16X32#
+  bitcastWord16X32ToInt32X16# :: Word16X32# -> Int32X16#
+  bitcastWord16X32ToInt64X8# :: Word16X32# -> Int64X8#
+  bitcastWord16X32ToInt8X64# :: Word16X32# -> Int8X64#
+  bitcastWord16X32ToWord32X16# :: Word16X32# -> Word32X16#
+  bitcastWord16X32ToWord64X8# :: Word16X32# -> Word64X8#
+  bitcastWord16X32ToWord8X64# :: Word16X32# -> Word8X64#
+  bitcastWord32X16ToDoubleX8# :: Word32X16# -> DoubleX8#
+  bitcastWord32X16ToFloatX16# :: Word32X16# -> FloatX16#
+  bitcastWord32X16ToInt16X32# :: Word32X16# -> Int16X32#
+  bitcastWord32X16ToInt32X16# :: Word32X16# -> Int32X16#
+  bitcastWord32X16ToInt64X8# :: Word32X16# -> Int64X8#
+  bitcastWord32X16ToInt8X64# :: Word32X16# -> Int8X64#
+  bitcastWord32X16ToWord16X32# :: Word32X16# -> Word16X32#
+  bitcastWord32X16ToWord64X8# :: Word32X16# -> Word64X8#
+  bitcastWord32X16ToWord8X64# :: Word32X16# -> Word8X64#
+  bitcastWord64X8ToDoubleX8# :: Word64X8# -> DoubleX8#
+  bitcastWord64X8ToFloatX16# :: Word64X8# -> FloatX16#
+  bitcastWord64X8ToInt16X32# :: Word64X8# -> Int16X32#
+  bitcastWord64X8ToInt32X16# :: Word64X8# -> Int32X16#
+  bitcastWord64X8ToInt64X8# :: Word64X8# -> Int64X8#
+  bitcastWord64X8ToInt8X64# :: Word64X8# -> Int8X64#
+  bitcastWord64X8ToWord16X32# :: Word64X8# -> Word16X32#
+  bitcastWord64X8ToWord32X16# :: Word64X8# -> Word32X16#
+  bitcastWord64X8ToWord8X64# :: Word64X8# -> Word8X64#
+  bitcastWord8X64ToDoubleX8# :: Word8X64# -> DoubleX8#
+  bitcastWord8X64ToFloatX16# :: Word8X64# -> FloatX16#
+  bitcastWord8X64ToInt16X32# :: Word8X64# -> Int16X32#
+  bitcastWord8X64ToInt32X16# :: Word8X64# -> Int32X16#
+  bitcastWord8X64ToInt64X8# :: Word8X64# -> Int64X8#
+  bitcastWord8X64ToInt8X64# :: Word8X64# -> Int8X64#
+  bitcastWord8X64ToWord16X32# :: Word8X64# -> Word16X32#
+  bitcastWord8X64ToWord32X16# :: Word8X64# -> Word32X16#
+  bitcastWord8X64ToWord64X8# :: Word8X64# -> Word64X8#
   box :: forall {q :: RuntimeRep} (a :: TYPE q). a -> Box a
   breakpoint :: forall a. a -> a
   breakpointCond :: forall a. Bool -> a -> a
@@ -6418,6 +6532,7 @@ module GHC.PrimOps where
   forkOn# :: forall {q :: RuntimeRep} (a :: TYPE q). Int# -> (State# RealWorld -> (# State# RealWorld, a #)) -> State# RealWorld -> (# State# RealWorld, ThreadId# #)
   freezeArray# :: forall {l :: Levity} d (a :: TYPE (BoxedRep l)). MutableArray# d a -> Int# -> Int# -> State# d -> (# State# d, Array# a #)
   freezeSmallArray# :: forall {l :: Levity} d (a :: TYPE (BoxedRep l)). SmallMutableArray# d a -> Int# -> Int# -> State# d -> (# State# d, SmallArray# a #)
+  gatherWord32X16Array# :: ByteArray# -> Word32X16# -> Word32X16#
   geAddr# :: Addr# -> Addr# -> Int#
   geChar# :: Char# -> Char# -> Int#
   geFloat# :: Float# -> Float# -> Int#
@@ -6451,6 +6566,18 @@ module GHC.PrimOps where
   gtWord32# :: Word32# -> Word32# -> Int#
   gtWord64# :: Word64# -> Word64# -> Int#
   gtWord8# :: Word8# -> Word8# -> Int#
+  hmaxDoubleX8# :: DoubleX8# -> Double#
+  hmaxFloatX16# :: FloatX16# -> Float#
+  hmaxInt32X16# :: Int32X16# -> Int32#
+  hmaxInt64X8# :: Int64X8# -> Int64#
+  hminDoubleX8# :: DoubleX8# -> Double#
+  hminFloatX16# :: FloatX16# -> Float#
+  hminInt32X16# :: Int32X16# -> Int32#
+  hminInt64X8# :: Int64X8# -> Int64#
+  hsumDoubleX8# :: DoubleX8# -> Double#
+  hsumFloatX16# :: FloatX16# -> Float#
+  hsumInt32X16# :: Int32X16# -> Int32#
+  hsumInt64X8# :: Int64X8# -> Int64#
   iShiftL# :: Int# -> Int# -> Int#
   iShiftRA# :: Int# -> Int# -> Int#
   iShiftRL# :: Int# -> Int# -> Int#
@@ -7029,6 +7156,7 @@ module GHC.PrimOps where
   popCnt32# :: Word# -> Word#
   popCnt64# :: Word64# -> Word#
   popCnt8# :: Word# -> Word#
+  popCntWord64X8# :: Word64X8# -> Word64X8#
   powerFloat# :: Float# -> Float# -> Float#
   prefetchAddr0# :: forall d. Addr# -> Int# -> State# d -> State# d
   prefetchAddr1# :: forall d. Addr# -> Int# -> State# d -> State# d
@@ -7325,6 +7453,7 @@ module GHC.PrimOps where
   remWord8X16# :: Word8X16# -> Word8X16# -> Word8X16#
   remWord8X32# :: Word8X32# -> Word8X32# -> Word8X32#
   remWord8X64# :: Word8X64# -> Word8X64# -> Word8X64#
+  requires# :: forall {r :: RuntimeRep} a (b :: TYPE r). a -> b -> b
   resizeMutableByteArray# :: forall d. MutableByteArray# d -> Int# -> State# d -> (# State# d, MutableByteArray# d #)
   resizeMutableByteArrayKeepPinnedness# :: forall d. MutableByteArray# d -> Int# -> State# d -> (# State# d, MutableByteArray# d #)
   resizeMutableByteArrayMakeAlignedPinned# :: forall d. MutableByteArray# d -> Int# -> Int# -> State# d -> (# State# d, MutableByteArray# d #)
@@ -7399,6 +7528,7 @@ module GHC.PrimOps where
   sizeofMutableByteArray# :: forall d. MutableByteArray# d -> Int#
   sizeofSmallArray# :: forall {l :: Levity} (a :: TYPE (BoxedRep l)). SmallArray# a -> Int#
   sizeofSmallMutableArray# :: forall {l :: Levity} d (a :: TYPE (BoxedRep l)). SmallMutableArray# d a -> Int#
+  sllWord32X16# :: Word32X16# -> Word32X16# -> Word32X16#
   sortWith :: forall b a. GHC.Internal.Classes.Ord b => (a -> b) -> [a] -> [a]
   spark# :: forall a d. a -> State# d -> (# State# d, a #)
   sqrtDouble# :: Double# -> Double#
@@ -7409,6 +7539,7 @@ module GHC.PrimOps where
   sqrtFloatX16# :: FloatX16# -> FloatX16#
   sqrtFloatX4# :: FloatX4# -> FloatX4#
   sqrtFloatX8# :: FloatX8# -> FloatX8#
+  srlWord32X16# :: Word32X16# -> Word32X16# -> Word32X16#
   stableNameToInt# :: forall {l :: Levity} (a :: TYPE (BoxedRep l)). StableName# a -> Int#
   subInt16# :: Int16# -> Int16# -> Int16#
   subInt32# :: Int32# -> Int32# -> Int32#
@@ -7555,7 +7686,156 @@ module GHC.PrimOps where
   unsafeThawArray# :: forall {l :: Levity} (a :: TYPE (BoxedRep l)) d. Array# a -> State# d -> (# State# d, MutableArray# d a #)
   unsafeThawByteArray# :: forall d. ByteArray# -> State# d -> (# State# d, MutableByteArray# d #)
   unsafeThawSmallArray# :: forall {l :: Levity} (a :: TYPE (BoxedRep l)) d. SmallArray# a -> State# d -> (# State# d, SmallMutableArray# d a #)
+  vblendmpd# :: Word# -> DoubleX8# -> DoubleX8# -> DoubleX8#
+  vblendmps# :: Word# -> FloatX16# -> FloatX16# -> FloatX16#
+  vcmppd# :: DoubleX8# -> DoubleX8# -> Int# -> Word#
+  vcmpps# :: FloatX16# -> FloatX16# -> Int# -> Word#
+  vcompresspd# :: Word# -> DoubleX8# -> DoubleX8#
+  vcompressps# :: Word# -> FloatX16# -> FloatX16#
+  vcvtdq2ps# :: Int32X16# -> FloatX16#
+  vcvtne2ps2bf16# :: FloatX16# -> FloatX16# -> Word16X32#
+  vcvtneps2bf16# :: FloatX16# -> Word16X16#
+  vcvtpd2ps# :: DoubleX8# -> FloatX8#
+  vcvtpd2qq# :: DoubleX8# -> Int64X8#
+  vcvtph2ps# :: Word16X16# -> FloatX16#
+  vcvtps2dq# :: FloatX16# -> Int32X16#
+  vcvtps2pd# :: FloatX8# -> DoubleX8#
+  vcvtps2ph# :: FloatX16# -> Int# -> Word16X16#
+  vcvtqq2pd# :: Int64X8# -> DoubleX8#
+  vcvttpd2qq# :: DoubleX8# -> Int64X8#
+  vcvttps2dq# :: FloatX16# -> Int32X16#
+  vcvtudq2ps# :: Word32X16# -> FloatX16#
+  vdpbf16ps# :: FloatX16# -> Word16X32# -> Word16X32# -> FloatX16#
+  vexpandpd# :: Word# -> DoubleX8# -> DoubleX8#
+  vexpandps# :: Word# -> FloatX16# -> FloatX16#
+  vfmaddsub213pd# :: DoubleX8# -> DoubleX8# -> DoubleX8# -> DoubleX8#
+  vfmaddsub213ps# :: FloatX16# -> FloatX16# -> FloatX16# -> FloatX16#
+  vgatherdpd# :: ByteArray# -> Word32X8# -> DoubleX8#
+  vgatherdps# :: ByteArray# -> Word32X16# -> FloatX16#
+  vgatherqpd# :: ByteArray# -> Word64X8# -> DoubleX8#
+  vgatherqps# :: ByteArray# -> Word64X8# -> FloatX8#
+  vgetexppd# :: DoubleX8# -> DoubleX8#
+  vgetexpps# :: FloatX16# -> FloatX16#
+  vgetmantpd# :: DoubleX8# -> Int# -> DoubleX8#
+  vgetmantps# :: FloatX16# -> Int# -> FloatX16#
+  vgf2p8affineqb# :: Word8X64# -> Word8X64# -> Int# -> Word8X64#
   void# :: (# #)
+  vpaddsb# :: Int8X64# -> Int8X64# -> Int8X64#
+  vpaddsw# :: Int16X32# -> Int16X32# -> Int16X32#
+  vpaddusb# :: Word8X64# -> Word8X64# -> Word8X64#
+  vpaddusw# :: Word16X32# -> Word16X32# -> Word16X32#
+  vpandnd# :: Word32X16# -> Word32X16# -> Word32X16#
+  vpandnq# :: Word64X8# -> Word64X8# -> Word64X8#
+  vpblendmb# :: Word# -> Word8X64# -> Word8X64# -> Word8X64#
+  vpblendmd# :: Word# -> Word32X16# -> Word32X16# -> Word32X16#
+  vpblendmq# :: Word# -> Word64X8# -> Word64X8# -> Word64X8#
+  vpblendmw# :: Word# -> Word16X32# -> Word16X32# -> Word16X32#
+  vpclmulqdq# :: Word64X8# -> Word64X8# -> Int# -> Word64X8#
+  vpcmpb# :: Int8X64# -> Int8X64# -> Int# -> Word#
+  vpcmpd# :: Int32X16# -> Int32X16# -> Int# -> Word#
+  vpcmpeqb# :: Int8X64# -> Int8X64# -> Word#
+  vpcmpeqd# :: Int32X16# -> Int32X16# -> Word#
+  vpcmpeqq# :: Int64X8# -> Int64X8# -> Word#
+  vpcmpeqw# :: Int16X32# -> Int16X32# -> Word#
+  vpcmpgtb# :: Int8X64# -> Int8X64# -> Word#
+  vpcmpgtd# :: Int32X16# -> Int32X16# -> Word#
+  vpcmpgtq# :: Int64X8# -> Int64X8# -> Word#
+  vpcmpgtw# :: Int16X32# -> Int16X32# -> Word#
+  vpcmpq# :: Int64X8# -> Int64X8# -> Int# -> Word#
+  vpcmpub# :: Word8X64# -> Word8X64# -> Int# -> Word#
+  vpcmpud# :: Word32X16# -> Word32X16# -> Int# -> Word#
+  vpcmpuq# :: Word64X8# -> Word64X8# -> Int# -> Word#
+  vpcmpuw# :: Word16X32# -> Word16X32# -> Int# -> Word#
+  vpcmpw# :: Int16X32# -> Int16X32# -> Int# -> Word#
+  vpcompressd# :: Word# -> Word32X16# -> Word32X16#
+  vpcompressq# :: Word# -> Word64X8# -> Word64X8#
+  vpdpbusd# :: Int32X16# -> Word8X64# -> Int8X64# -> Int32X16#
+  vpdpbusds# :: Int32X16# -> Word8X64# -> Int8X64# -> Int32X16#
+  vpdpwssd# :: Int32X16# -> Int16X32# -> Int16X32# -> Int32X16#
+  vpdpwssds# :: Int32X16# -> Int16X32# -> Int16X32# -> Int32X16#
+  vpermb# :: Word8X64# -> Word8X64# -> Word8X64#
+  vpermd# :: Word32X16# -> Word32X16# -> Word32X16#
+  vpermi2b# :: Word8X64# -> Word8X64# -> Word8X64# -> Word8X64#
+  vpermi2d# :: Word32X16# -> Word32X16# -> Word32X16# -> Word32X16#
+  vpermi2pd# :: Word64X8# -> DoubleX8# -> DoubleX8# -> DoubleX8#
+  vpermi2ps# :: Word32X16# -> FloatX16# -> FloatX16# -> FloatX16#
+  vpermi2q# :: Word64X8# -> Word64X8# -> Word64X8# -> Word64X8#
+  vpermi2w# :: Word16X32# -> Word16X32# -> Word16X32# -> Word16X32#
+  vpermpd# :: Word64X8# -> DoubleX8# -> DoubleX8#
+  vpermps# :: Word32X16# -> FloatX16# -> FloatX16#
+  vpermq# :: Word64X8# -> Word64X8# -> Word64X8#
+  vpermw# :: Word16X32# -> Word16X32# -> Word16X32#
+  vpexpandd# :: Word# -> Word32X16# -> Word32X16#
+  vpexpandq# :: Word# -> Word64X8# -> Word64X8#
+  vpgatherdq# :: ByteArray# -> Word32X8# -> Word64X8#
+  vpgatherqd# :: ByteArray# -> Word64X8# -> Word32X8#
+  vpgatherqq# :: ByteArray# -> Word64X8# -> Word64X8#
+  vplzcntd# :: Word32X16# -> Word32X16#
+  vplzcntq# :: Word64X8# -> Word64X8#
+  vpmadd52huq# :: Word64X8# -> Word64X8# -> Word64X8# -> Word64X8#
+  vpmadd52luq# :: Word64X8# -> Word64X8# -> Word64X8# -> Word64X8#
+  vpmaddubsw# :: Word8X64# -> Int8X64# -> Int16X32#
+  vpmaddwd# :: Int16X32# -> Int16X32# -> Int32X16#
+  vpmovb2m# :: Word8X64# -> Word#
+  vpmovd2m# :: Word32X16# -> Word#
+  vpmovdb# :: Word32X16# -> Word8X16#
+  vpmovdw# :: Word32X16# -> Word16X16#
+  vpmovq2m# :: Word64X8# -> Word#
+  vpmovqd# :: Word64X8# -> Word32X8#
+  vpmovsdb# :: Int32X16# -> Int8X16#
+  vpmovsdw# :: Int32X16# -> Int16X16#
+  vpmovsxbd# :: Int8X16# -> Int32X16#
+  vpmovsxbw# :: Int8X32# -> Int16X32#
+  vpmovsxdq# :: Int32X8# -> Int64X8#
+  vpmovsxwd# :: Int16X16# -> Int32X16#
+  vpmovusdb# :: Word32X16# -> Word8X16#
+  vpmovusdw# :: Word32X16# -> Word16X16#
+  vpmovw2m# :: Word16X32# -> Word#
+  vpmovzxbd# :: Word8X16# -> Word32X16#
+  vpmovzxbw# :: Word8X32# -> Word16X32#
+  vpmovzxdq# :: Word32X8# -> Word64X8#
+  vpmovzxwd# :: Word16X16# -> Word32X16#
+  vpmuldq# :: Int32X16# -> Int32X16# -> Int64X8#
+  vpmulhuw# :: Word16X32# -> Word16X32# -> Word16X32#
+  vpmulhw# :: Int16X32# -> Int16X32# -> Int16X32#
+  vpmuludq# :: Word32X16# -> Word32X16# -> Word64X8#
+  vpopcntb# :: Word8X64# -> Word8X64#
+  vpopcntd# :: Word32X16# -> Word32X16#
+  vpopcntw# :: Word16X32# -> Word16X32#
+  vpscatterdd# :: forall d. MutableByteArray# d -> Word32X16# -> Word32X16# -> State# d -> State# d
+  vpscatterdq# :: forall d. MutableByteArray# d -> Word32X8# -> Word64X8# -> State# d -> State# d
+  vpscatterqd# :: forall d. MutableByteArray# d -> Word64X8# -> Word32X8# -> State# d -> State# d
+  vpscatterqq# :: forall d. MutableByteArray# d -> Word64X8# -> Word64X8# -> State# d -> State# d
+  vpslld# :: Word32X16# -> Int# -> Word32X16#
+  vpsllq# :: Word64X8# -> Int# -> Word64X8#
+  vpsllvq# :: Word64X8# -> Word64X8# -> Word64X8#
+  vpsllvw# :: Word16X32# -> Word16X32# -> Word16X32#
+  vpsllw# :: Word16X32# -> Int# -> Word16X32#
+  vpsrad# :: Int32X16# -> Int# -> Int32X16#
+  vpsraq# :: Int64X8# -> Int# -> Int64X8#
+  vpsravd# :: Int32X16# -> Word32X16# -> Int32X16#
+  vpsravq# :: Int64X8# -> Word64X8# -> Int64X8#
+  vpsravw# :: Int16X32# -> Word16X32# -> Int16X32#
+  vpsraw# :: Int16X32# -> Int# -> Int16X32#
+  vpsrld# :: Word32X16# -> Int# -> Word32X16#
+  vpsrlq# :: Word64X8# -> Int# -> Word64X8#
+  vpsrlvq# :: Word64X8# -> Word64X8# -> Word64X8#
+  vpsrlvw# :: Word16X32# -> Word16X32# -> Word16X32#
+  vpsrlw# :: Word16X32# -> Int# -> Word16X32#
+  vpsubsb# :: Int8X64# -> Int8X64# -> Int8X64#
+  vpsubsw# :: Int16X32# -> Int16X32# -> Int16X32#
+  vpsubusb# :: Word8X64# -> Word8X64# -> Word8X64#
+  vpsubusw# :: Word16X32# -> Word16X32# -> Word16X32#
+  vrcp14pd# :: DoubleX8# -> DoubleX8#
+  vrcp14ps# :: FloatX16# -> FloatX16#
+  vrndscalepd# :: DoubleX8# -> Int# -> DoubleX8#
+  vrndscaleps# :: FloatX16# -> Int# -> FloatX16#
+  vrsqrt14pd# :: DoubleX8# -> DoubleX8#
+  vrsqrt14ps# :: FloatX16# -> FloatX16#
+  vscalefpd# :: DoubleX8# -> DoubleX8# -> DoubleX8#
+  vscalefps# :: FloatX16# -> FloatX16# -> FloatX16#
+  vscatterdpd# :: forall d. MutableByteArray# d -> Word32X8# -> DoubleX8# -> State# d -> State# d
+  vscatterdps# :: forall d. MutableByteArray# d -> Word32X16# -> FloatX16# -> State# d -> State# d
   waitRead# :: forall d. Int# -> State# d -> State# d
   waitWrite# :: forall d. Int# -> State# d -> State# d
   word16ToInt16# :: Word16# -> Int16#
@@ -7802,7 +8082,7 @@ module GHC.PrimOps where
   class (a ~ b) => (~) a b
     {-# MINIMAL #-}
   type (~~) :: forall k0 k1. k0 -> k1 -> Constraint
-  class (a ~~ b) => (~~) a b
+  class (~~) a b
     {-# MINIMAL #-}
 
 module GHC.Profiling.Eras where
@@ -7908,6 +8188,64 @@ module GHC.RTS.Flags.Experimental where
   getTickyFlags :: GHC.Internal.Types.IO TickyFlags
   getTraceFlags :: GHC.Internal.Types.IO TraceFlags
 
+module GHC.Sigma where
+  -- Safety: Safe-Inferred
+  type role Sigma nominal representational
+  type Sigma :: forall a -> (a %GHC.Matchability.U -> *) -> *
+  data Sigma a p where
+    Pair :: forall a (p :: a %GHC.Matchability.U -> *). foreach (x :: a) -> p x -> Sigma a p
+  first :: forall a (p :: a %GHC.Matchability.U -> *). Sigma a p -> a
+  second :: forall a (b :: a %GHC.Matchability.U -> *). foreach (p :: Sigma a b) -> b (first p)
+  withSigma :: forall a (p :: a %GHC.Matchability.U -> *) r. Sigma a p -> (foreach (x :: a) -> p x -> r) -> r
+
+module GHC.Sigma.Projection where
+  -- Safety: Safe-Inferred
+  second :: forall a (b :: a %GHC.Matchability.U -> *). foreach (p :: GHC.Sigma.Sigma a b) -> b (GHC.Sigma.first p)
+
+module GHC.Size where
+  -- Safety: Safe-Inferred
+  type role (<#) nominal nominal
+  type (<#) :: forall k. Size -> k -> GHC.Internal.Prim.CONSTRAINT GHC.Internal.Types.ZeroBitRep
+  data (<#) a b
+  type role (<=#) nominal nominal
+  type (<=#) :: forall k. k -> k -> GHC.Internal.Prim.CONSTRAINT GHC.Internal.Types.ZeroBitRep
+  data (<=#) a b
+  type CoInf :: (Size %GHC.Matchability.U -> *) -> *
+  newtype CoInf f = CoInf {unCoInf :: forall (i :: Size). f i}
+  {-# COINDUCTIVE Delayed #-}
+  type role Delayed nominal nominal
+  type Delayed :: forall k. k -> (Size -> *) -> *
+  data Delayed a b = ...
+  type ExtSize :: *
+  data ExtSize
+  type role Fin nominal
+  type Fin :: Size -> ExtSize
+  data Fin a
+  type IndInf :: (Size %GHC.Matchability.U -> *) -> *
+  type IndInf f = exists (i :: Size). f i
+  type Infty :: ExtSize
+  data Infty
+  type Size :: *
+  data Size
+  type Size0 :: Size
+  data Size0
+  type SizeMax :: Size -> Size -> Size
+  type family SizeMax a b
+  type role SizeSub# nominal nominal
+  type SizeSub# :: forall (k :: GHC.Internal.Types.RuntimeRep). TYPE k -> TYPE k -> GHC.Internal.Prim.CONSTRAINT GHC.Internal.Types.ZeroBitRep
+  data SizeSub# a b
+  type role SizeUp nominal
+  type SizeUp :: Size -> Size
+  data SizeUp a
+  closeCo :: forall (a :: ExtSize -> *). (forall (b :: Size). a (Fin b)) -> a Infty
+  closeCo# :: forall (a :: ExtSize -> *). (forall (b :: Size). a (Fin b)) -> a Infty
+  coerceSize :: forall {k :: GHC.Internal.Types.RuntimeRep} (a :: TYPE k) (b :: TYPE k). SizeSub# a b => a -> b
+  coerceSize# :: forall {k :: GHC.Internal.Types.RuntimeRep} (a :: TYPE k) (b :: TYPE k). SizeSub# a b => a -> b
+  delay :: forall {k} (a :: k) (b :: Size -> *). (forall (c :: Size). (c <# a) => b c) -> Delayed a b
+  delay# :: forall {k} (a :: k) (b :: Size -> *). (forall (c :: Size). (c <# a) => b c) -> Delayed a b
+  force :: forall {k} (a :: k) (b :: Size) (c :: Size -> *). (b <# a) => Delayed a c -> c b
+  force# :: forall {k} (a :: k) (b :: Size) (c :: Size -> *). (b <# a) => Delayed a c -> c b
+
 module GHC.Stack.Annotation.Experimental where
   -- Safety: None
   type CallStackAnnotation :: *
@@ -8011,6 +8349,8 @@ module GHC.TypeLits.Experimental where
 
 module GHC.TypeNats.Experimental where
   -- Safety: None
+  type FromNatural :: forall target -> GHC.Internal.Bignum.Natural.Natural -> target
+  type family FromNatural target n
   divSNat :: forall (m :: GHC.Internal.Bignum.Natural.Natural) (n :: GHC.Internal.TypeNats.Nat). (1 GHC.Internal.Data.Type.Ord.<= m) => GHC.Internal.TypeNats.SNat n -> GHC.Internal.TypeNats.SNat m -> GHC.Internal.TypeNats.SNat (GHC.Internal.TypeNats.Div n m)
   log2SNat :: forall (n :: GHC.Internal.Bignum.Natural.Natural). (1 GHC.Internal.Data.Type.Ord.<= n) => GHC.Internal.TypeNats.SNat n -> GHC.Internal.TypeNats.SNat (GHC.Internal.TypeNats.Log2 n)
   minusSNat :: forall (m :: GHC.Internal.TypeNats.Nat) (n :: GHC.Internal.TypeNats.Nat). (m GHC.Internal.Data.Type.Ord.<= n) => GHC.Internal.TypeNats.SNat n -> GHC.Internal.TypeNats.SNat m -> GHC.Internal.TypeNats.SNat (n GHC.Internal.TypeNats.- m)
@@ -13753,6 +14093,8 @@ instance GHC.Internal.Classes.Eq GHC.Internal.IO.MaskingState -- Defined in ‘G
 instance GHC.Internal.Classes.Eq GHC.Internal.RTS.Flags.IoManagerFlag -- Defined in ‘GHC.Internal.RTS.Flags’
 instance GHC.Internal.Classes.Eq GHC.Internal.IO.SubSystem.IoSubSystem -- Defined in ‘GHC.Internal.IO.SubSystem’
 instance GHC.Internal.Classes.Eq GHC.Internal.Stack.Decode.StackEntry -- Defined in ‘GHC.Internal.Stack.Decode’
+instance forall (n :: GHC.Internal.TypeNats.Nat). GHC.Internal.Classes.Eq (GHC.Internal.TypeNats.SNat n) -- Defined in ‘GHC.Internal.TypeNats’
+instance GHC.Internal.Classes.Eq GHC.Internal.TypeNats.SomeNat -- Defined in ‘GHC.Internal.TypeNats’
 instance GHC.Internal.Classes.Ord GHC.Internal.Types.Bool -- Defined in ‘GHC.Internal.Classes’
 instance GHC.Internal.Classes.Ord GHC.Internal.Types.Char -- Defined in ‘GHC.Internal.Classes’
 instance GHC.Internal.Classes.Ord GHC.Internal.Types.Double -- Defined in ‘GHC.Internal.Classes’
@@ -13783,9 +14125,13 @@ instance forall a. GHC.Internal.Classes.Ord (GHC.Internal.Ptr.FunPtr a) -- Defin
 instance forall a. GHC.Internal.Classes.Ord (GHC.Internal.Ptr.Ptr a) -- Defined in ‘GHC.Internal.Ptr’
 instance forall a. GHC.Internal.Classes.Ord a => GHC.Internal.Classes.Ord (GHC.Internal.Base.NonEmpty a) -- Defined in ‘GHC.Internal.Base’
 instance GHC.Internal.Classes.Ord GHC.Internal.Base.Void -- Defined in ‘GHC.Internal.Base’
+instance forall (n :: GHC.Internal.TypeNats.Nat). GHC.Internal.Classes.Ord (GHC.Internal.TypeNats.SNat n) -- Defined in ‘GHC.Internal.TypeNats’
+instance GHC.Internal.Classes.Ord GHC.Internal.TypeNats.SomeNat -- Defined in ‘GHC.Internal.TypeNats’
 instance forall a k (b :: k). GHC.Internal.Data.String.IsString a => GHC.Internal.Data.String.IsString (GHC.Internal.Data.Functor.Const.Const a b) -- Defined in ‘GHC.Internal.Data.String’
 instance forall a. GHC.Internal.Data.String.IsString a => GHC.Internal.Data.String.IsString (GHC.Internal.Data.Functor.Identity.Identity a) -- Defined in ‘GHC.Internal.Data.String’
 instance forall a. (a ~ GHC.Internal.Types.Char) => GHC.Internal.Data.String.IsString [a] -- Defined in ‘GHC.Internal.Data.String’
+instance GHC.Internal.Data.Type.Coercion.TestCoercion GHC.Internal.TypeNats.SNat -- Defined in ‘GHC.Internal.TypeNats’
+instance GHC.Internal.Data.Type.Equality.TestEquality GHC.Internal.TypeNats.SNat -- Defined in ‘GHC.Internal.TypeNats’
 instance forall a. GHC.Internal.Enum.Bounded a => GHC.Internal.Enum.Bounded (GHC.Internal.Data.Ord.Down a) -- Defined in ‘GHC.Internal.Data.Ord’
 instance forall a. (GHC.Internal.Enum.Enum a, GHC.Internal.Enum.Bounded a, GHC.Internal.Classes.Eq a) => GHC.Internal.Enum.Enum (GHC.Internal.Data.Ord.Down a) -- Defined in ‘GHC.Internal.Data.Ord’
 instance GHC.Internal.Enum.Enum GHC.Internal.RTS.Flags.DoCostCentres -- Defined in ‘GHC.Internal.RTS.Flags’
@@ -13825,6 +14171,7 @@ instance forall a. GHC.Internal.Num.Num a => GHC.Internal.Num.Num (GHC.Internal.
 instance forall a. GHC.Internal.Read.Read a => GHC.Internal.Read.Read (GHC.Internal.Data.Ord.Down a) -- Defined in ‘GHC.Internal.Data.Ord’
 instance GHC.Internal.Read.Read GHC.Internal.Stats.GCDetails -- Defined in ‘GHC.Internal.Stats’
 instance GHC.Internal.Read.Read GHC.Internal.Stats.RTSStats -- Defined in ‘GHC.Internal.Stats’
+instance GHC.Internal.Read.Read GHC.Internal.TypeNats.SomeNat -- Defined in ‘GHC.Internal.TypeNats’
 instance forall a. GHC.Internal.Real.Fractional a => GHC.Internal.Real.Fractional (GHC.Internal.Data.Ord.Down a) -- Defined in ‘GHC.Internal.Data.Ord’
 instance forall a. GHC.Internal.Real.Real a => GHC.Internal.Real.Real (GHC.Internal.Data.Ord.Down a) -- Defined in ‘GHC.Internal.Data.Ord’
 instance forall a. GHC.Internal.Real.RealFrac a => GHC.Internal.Real.RealFrac (GHC.Internal.Data.Ord.Down a) -- Defined in ‘GHC.Internal.Data.Ord’
@@ -13854,6 +14201,8 @@ instance GHC.Internal.Show.Show GHC.Internal.Stack.Decode.Pointerness -- Defined
 instance GHC.Internal.Show.Show GHC.Internal.Stack.Decode.StackEntry -- Defined in ‘GHC.Internal.Stack.Decode’
 instance GHC.Internal.Show.Show GHC.Internal.Stats.GCDetails -- Defined in ‘GHC.Internal.Stats’
 instance GHC.Internal.Show.Show GHC.Internal.Stats.RTSStats -- Defined in ‘GHC.Internal.Stats’
+instance forall (n :: GHC.Internal.TypeNats.Nat). GHC.Internal.Show.Show (GHC.Internal.TypeNats.SNat n) -- Defined in ‘GHC.Internal.TypeNats’
+instance GHC.Internal.Show.Show GHC.Internal.TypeNats.SomeNat -- Defined in ‘GHC.Internal.TypeNats’
 instance GHC.Internal.Stack.Annotation.StackAnnotation GHC.Stack.Annotation.Experimental.CallStackAnnotation -- Defined in ‘GHC.Stack.Annotation.Experimental’
 instance GHC.Internal.Stack.Annotation.StackAnnotation GHC.Stack.Annotation.Experimental.ShowAnnotation -- Defined in ‘GHC.Stack.Annotation.Experimental’
 instance GHC.Internal.Stack.Annotation.StackAnnotation GHC.Stack.Annotation.Experimental.StringAnnotation -- Defined in ‘GHC.Stack.Annotation.Experimental’

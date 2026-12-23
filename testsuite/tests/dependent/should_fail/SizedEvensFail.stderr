@@ -1,0 +1,14 @@
+SizedEvensFail.hs:18:53: error: [GHC-05617]
+    • Could not deduce ‘c <# c’ arising from a use of ‘tailS’
+      from the context: c <# i
+        bound by a type expected by the context:
+                   forall (c :: Size).
+                   (c <# i) =>
+                   (type lambda in a field of ‘SCons’) a c
+        at SizedEvensFail.hs:18:34-81
+    • In the second argument of ‘evens’, namely
+        ‘(tailS @j @j (tailS @i @j s))’
+      In the expression: evens @j (tailS @j @j (tailS @i @j s))
+      In the first argument of ‘delay’, namely
+        ‘(\ @j -> evens @j (tailS @j @j (tailS @i @j s)))’
+

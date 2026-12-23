@@ -1,0 +1,53 @@
+NativeNewtypeRCInteractionsFail.hs:18:16: error: [GHC-83865]
+    • Couldn't match expected type ‘Nat’ with actual type ‘WrapT Nat’
+    • In the expression: h
+      In an equation for ‘badReprNom’: badReprNom h = h
+
+NativeNewtypeRCInteractionsFail.hs:22:19: error: [GHC-18872]
+    • Couldn't match representation of type: foreach (w :: WrapT Nat)
+                                             -> Proxy' w -> Int
+                               with that of: foreach (n :: Nat) -> Proxy' n -> Int
+        arising from a use of ‘coerce’
+    • In the expression: coerce h
+      In an equation for ‘badReprCoerce’: badReprCoerce h = coerce h
+
+NativeNewtypeRCInteractionsFail.hs:26:19: error: [GHC-83865]
+    • Couldn't match expected type ‘Wrap2’ with actual type ‘Wrap’
+    • In the expression: h
+      In an equation for ‘badDistinctNt’: badDistinctNt h = h
+
+NativeNewtypeRCInteractionsFail.hs:30:25: error: [GHC-18872]
+    • Couldn't match representation of type: foreach (w :: Wrap)
+                                             -> Proxy' w -> Int
+                               with that of: foreach (w :: Wrap2) -> Proxy' w -> Int
+        arising from a use of ‘coerce’
+    • In the expression: coerce h
+      In an equation for ‘badDistinctNtCoerce’:
+          badDistinctNtCoerce h = coerce h
+
+NativeNewtypeRCInteractionsFail.hs:45:43: error: [GHC-05617]
+    • Could not deduce ‘field ~ MkWrap n0’
+      from the context: e ~ MkExists field _
+        bound by a pattern with constructor:
+                   MkExists :: forall b (p :: b -> *).
+                               foreach (y :: b) -> p y -> Exists p,
+                 in an equation for ‘badLazyNestedNt’
+        at NativeNewtypeRCInteractionsFail.hs:45:1-55
+    • In the expression: MkNtBangRes 0
+      In an equation for ‘badLazyNestedNt’:
+          badLazyNestedNt (MkExists (MkWrap _) _) = MkNtBangRes 0
+    • Relevant bindings include
+        badLazyNestedNt :: foreach (e :: Exists p) -> NtBangRes p e
+          (bound at NativeNewtypeRCInteractionsFail.hs:45:1)
+
+NativeNewtypeRCInteractionsFail.hs:59:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNewtypeRCInteractionsFail.hs:63:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNewtypeRCInteractionsFail.hs:67:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.

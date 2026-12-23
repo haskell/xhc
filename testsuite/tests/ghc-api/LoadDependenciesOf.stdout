@@ -1,0 +1,8 @@
+no home imports
+dependency of ill-typed target
+boot of skipped target
+source import without its real module
+closed dependency loop
+unresolved cycle through requested module
+missing requested module
+multiple targets and dependency recompilation

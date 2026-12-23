@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -Wno-deprecated-flags #-}
 {-# LANGUAGE TypeAbstractions #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE CUSKs #-}

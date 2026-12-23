@@ -5,10 +5,13 @@ A library for the ``worker\/wrapper'' back-end to the strictness analyser
 -}
 
 
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE ViewPatterns #-}
 
 module GHC.Core.Opt.WorkWrap.Utils
    ( WwOpts(..), mkWwBodies, mkWWstr, mkWWstr_one, mkWWcpr_one
+   , WwCallStep(..), replaceTermVarInExpr, applyWwSteps
+   , CprUnpackPlan, PromotedPruneInfo(..), foldCprUnpackPlan
    , needsVoidWorkerArg
    , DataConPatContext(..)
    , UnboxingDecision(..), canUnboxArg
@@ -25,6 +28,7 @@ import GHC.Prelude
 import GHC.Core
 import GHC.Core.Utils
 import GHC.Core.DataCon
+import GHC.Core.FVs ( exprFreeVars )
 import GHC.Core.Make
 import GHC.Core.Subst
 import GHC.Core.Type
@@ -37,34 +41,44 @@ import GHC.Core.TyCon
 import GHC.Core.TyCon.Set
 import GHC.Core.TyCon.RecWalk
 import GHC.Core.SimpleOpt( SimpleOpts )
+import GHC.Core.Opt.OccurAnal (SimplCoreMode(..), canDropNativeLocalBinding)
 
 import GHC.Types.Id
 import GHC.Types.Id.Info
 import GHC.Types.Demand
 import GHC.Types.Cpr
+import GHC.Types.Var ( TerminationMode(LogicalMode), mkTyVar, setVarType, setVarUnique, varMultMaybe, varTermMode )
 import GHC.Types.Var.Env
+import GHC.Types.Var.Set
 import GHC.Types.Basic
+import GHC.Types.Unique.MemoFun ( memoiseUniqueFun )
 import GHC.Types.Unique.Supply
-import GHC.Types.Name ( getOccFS )
+import GHC.Types.Name ( getOccFS, setNameUnique, mkSystemVarName )
 
 import GHC.Data.FastString
 import GHC.Data.OrdList
 import GHC.Data.List.SetOps
 
 import GHC.Builtin.WiredIn.Types ( tupleDataCon )
-import GHC.Builtin.WiredIn.Ids ( voidArgId, voidPrimId )
+import GHC.Builtin.WiredIn.Ids ( proofOfId, proofTokenId, voidArgId, voidPrimId )
+import GHC.Builtin.WiredIn.Prim ( provedTy )
+import GHC.Core.Predicate ( mkNomEqPred )
+import GHC.Core.Termination ( isLogicalProofType )
 
 import GHC.Utils.Misc
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 
+import GHC.Base ( reallyUnsafePtrEquality# )
 import Control.Applicative ( (<|>) )
 import Control.Monad ( zipWithM )
-import Data.List ( unzip4 )
+import Data.List ( unzip5 )
+import Data.Maybe ( isJust )
 
 import GHC.Types.RepType
 import GHC.Unit.Types
 import GHC.Core.TyCo.Rep
+import GHC.Core.TyCo.Compare (eqType)
 
 {-
 ************************************************************************
@@ -148,22 +162,233 @@ data WwOpts
 
   , -- | Generate workers even if the only effect is some args get passed
     -- unlifted. See Note [WW for calling convention]
-    wo_unlift_strict     :: !Bool }
+    wo_unlift_strict     :: !Bool
+  , wo_core_mode         :: !SimplCoreMode
+  , wo_index_uses        :: VarSet }
 
 type WwResult
-  = ([Demand],              -- Demands for worker (value) args
-     JoinArity,             -- Number of worker (type OR value) args
-     Id -> CoreExpr,        -- Wrapper body, lacking only the worker Id
-     CoreExpr -> CoreExpr)  -- Worker body, lacking the original function rhs
+  = ([Demand],                -- Demands for worker (value) args
+     JoinArity,               -- Number of worker (type OR value) args
+     Type,                    -- Worker type
+     Id -> CoreExpr,          -- Wrapper body, lacking only the worker Id
+     CoreExpr -> CoreExpr,    -- Worker body, lacking the original function rhs
+     Maybe PromotedPruneInfo) -- Post-CPR/absence pruning plan for promoted TyVars
+
+-- | Structured CPR result unpacker used to fold known-constructor worker
+-- bodies before checking whether promoted retained type variables survive.
+-- See Note [Promoting dead retained indices to type variables].
+data CprUnpackNode
+  = CprUnpackKeep Id
+  | CprUnpackCon
+      Id               -- ^ Scrutinee binder for this unpacked value
+      DataCon          -- ^ Unboxed product data constructor
+      Coercion         -- ^ Coercion from scrutinee type to the DataCon TyConApp
+      [CprUnpackNode]  -- ^ Sub-unpackers for the constructor fields
+
+-- | Complete CPR unpack plan for a worker body.
+data CprUnpackPlan = CprUnpackPlan
+  { cup_root    :: CprUnpackNode
+  , cup_transit :: [Id]
+  , cup_single  :: !Bool -- ^ True when move_transit_vars returns the lone var directly
+  , cup_res_ty  :: Type  -- ^ Result type of the worker after CPR
+  }
+
+-- | Information needed by 'GHC.Core.Opt.WorkWrap.mkWWBindPair' to drop
+-- promoted retained 'TyVar's that become completely unreferenced after CPR
+-- unboxing or absent-argument elimination.
+-- See Note [Promoting dead retained indices to type variables].
+data PromotedPruneInfo = PromotedPruneInfo
+  { ppi_prom_tvs    :: VarSet
+  , ppi_work_args   :: [Var]
+  , ppi_work_res_ty :: Type
+  , ppi_call_rhs    :: CoreExpr -> CoreExpr
+  , ppi_cpr_plan    :: Maybe CprUnpackPlan
+  , ppi_rebuild     :: VarSet -> ([Demand], JoinArity, Type, Id -> CoreExpr, [Var], CoreExpr -> CoreExpr)
+  }
+
+-- | One argument step when applying a worker body to the original function RHS.
+-- See Note [Promoting dead retained indices to type variables].
+data WwCallStep
+  = WwApplyArg CoreExpr
+  | WwPeelPromote Type
 
 nop_fn :: CoreExpr -> CoreExpr
 nop_fn body = body
 
+replaceTermVarInCo :: Id -> Type -> Coercion -> Coercion
+replaceTermVarInCo target replacement co =
+  case replaceTermVarInType target replacement (CoercionTy co) of
+    CoercionTy co' -> co'
+    _              -> co
+
+-- | Replace every Core annotation occurrence of a promoted runtime binder
+-- @target@ with @replacement@ throughout an expression.
+-- Precondition: @target@ has no free value occurrences in the expression.
+-- See Note [Promoting dead retained indices to type variables].
+replaceTermVarInExpr :: Id -> Type -> CoreExpr -> CoreExpr
+replaceTermVarInExpr target replacement = go
+  where
+    upd_ty = replaceTermVarInType target replacement
+    upd_co = replaceTermVarInCo target replacement
+
+    upd_bndr_ty v
+      | isTyVar v || isCoVar v = setVarType v (upd_ty (varType v))
+      | otherwise = setIdMult (setVarType v (upd_ty (varType v))) (upd_ty (idMult v))
+
+    upd_bndr v
+      | isTyVar v || isCoVar v = upd_bndr_ty v
+      | otherwise              = upd_unf (upd_bndr_ty v)
+
+    upd_occ v
+      | isGlobalId v || v == target = v
+      | otherwise                   = upd_bndr_ty v
+
+    upd_unf v = case realIdUnfolding v of
+      unf@(CoreUnfolding { uf_tmpl = tmpl })
+        -> setIdUnfolding v (unf { uf_tmpl = go tmpl })
+      DFunUnfolding { df_bndrs = bs, df_con = dc, df_args = args }
+        | target `elem` bs -> v
+        | otherwise ->
+            setIdUnfolding v (DFunUnfolding { df_bndrs = map upd_bndr bs
+                                            , df_con   = dc
+                                            , df_args  = map go args })
+      _ -> v
+
+    go (Var v) = Var (upd_occ v)
+    go e@(Lit _) = e
+    go (Type ty) = Type (upd_ty ty)
+    go (Coercion co) = Coercion (upd_co co)
+    go (App f a) = App (go f) (go a)
+    go (Lam b body)
+      | b == target = Lam (upd_bndr_ty b) body
+      | otherwise   = Lam (upd_bndr b) (go body)
+    go (Let (NonRec b rhs) body)
+      | b == target = Let (NonRec (upd_bndr_ty b) (go rhs)) body
+      | otherwise   = Let (NonRec (upd_bndr b) (go rhs)) (go body)
+    go (Let (Rec prs) body)
+      | any (\(b, _) -> b == target) prs
+      = Let (Rec [(upd_bndr_ty b, rhs) | (b, rhs) <- prs]) body
+      | otherwise
+      = Let (Rec [(upd_bndr b, go rhs) | (b, rhs) <- prs]) (go body)
+    go (Case scrut bndr ty alts)
+      | bndr == target
+      = Case (go scrut) (upd_bndr_ty bndr) (upd_ty ty) alts
+      | otherwise
+      = Case (go scrut) (upd_bndr bndr) (upd_ty ty) (map go_alt alts)
+    go (Cast e co) = Cast (go e) (upd_co co)
+    go (Tick t e) = Tick t (go e)
+    go (Pack schema witness payload)
+      = Pack (upd_ty schema) (upd_ty witness) (go payload)
+    go (Unpack witness bndr pkg body)
+      | bndr == target
+      = Unpack (upd_bndr_ty witness) (upd_bndr_ty bndr) (go pkg) body
+      | otherwise
+      = Unpack (upd_bndr witness) (upd_bndr bndr) (go pkg) (go body)
+
+    go_alt (Alt con bs rhs) =
+      let (bs', shadowed) = go_alt_bndrs bs
+      in Alt con bs' (if shadowed then rhs else go rhs)
+
+    go_alt_bndrs [] = ([], False)
+    go_alt_bndrs (b : bs)
+      | b == target = (upd_bndr_ty b : bs, True)
+      | otherwise   = let (bs', sh) = go_alt_bndrs bs in (upd_bndr b : bs', sh)
+
+-- | Peel promoted lambdas from the original function RHS and apply the
+-- remaining worker arguments.
+-- See Note [Promoting dead retained indices to type variables].
+applyWwSteps :: [WwCallStep] -> CoreExpr -> CoreExpr
+applyWwSteps [] expr = expr
+applyWwSteps (WwPeelPromote repl : rest) (Lam b body)
+  = applyWwSteps rest (replaceTermVarInExpr b repl body)
+applyWwSteps (WwApplyArg arg : rest) (Lam b body)
+  | Type ty <- arg, isTyVar b
+  = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` tyCoVarsOfType ty)
+        sub = extendTvSubst (mkEmptySubst in_scope) b ty
+    in applyWwSteps rest (substExpr sub body)
+  | Coercion co <- arg, isCoVar b
+  = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` tyCoVarsOfCo co)
+        sub = extendCvSubst (mkEmptySubst in_scope) b co
+    in applyWwSteps rest (substExpr sub body)
+  | Var v <- arg, isId b
+  = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` unitVarSet v
+                                 `unionVarSet` tyCoVarsOfType (varType v)
+                                 `unionVarSet` tyCoVarsOfType (idMult v))
+        sub = extendIdSubst (mkEmptySubst in_scope) b (Var v)
+    in applyWwSteps rest (substExpr sub body)
+  | isId b
+  = let body' = applyWwSteps rest body
+    in if not (isCoVar b)
+          && isManyTy (idMult b)
+          && (definitelyLiftedType (idType b) || exprOkForSpeculation arg)
+          && not (b `elemVarSet` exprFreeVars body')
+       then body'
+       else bindNonRec b arg body'
+applyWwSteps steps expr
+  | not (any is_peel steps)
+  = mkApps expr [a | WwApplyArg a <- steps]
+  where
+    is_peel WwPeelPromote{} = True
+    is_peel WwApplyArg{}    = False
+applyWwSteps _ expr
+  = pprPanic "applyWwSteps: expected lambda for promoted argument" (ppr expr)
+
+{- Note [Promoting dead retained indices to type variables]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A function with a retained @foreach@ binder can have zero runtime value uses
+of that binder while later argument types, the result type, or Core
+annotations still mention it. For example:
+
+  headVec :: forall a. foreach (n :: Nat) -> Vec a ('S n) -> a
+
+Demand analysis marks @n@ as absent, but 'mkWWstrKeeping' cannot simply drop
+@n@ because @Vec a ('S n)@ still refers to @n@ (and any absent filler such as
+@absentError @(Vec Int n)@ for a dead argument would also mention @n@).
+
+When a retained binder @n@ is absent, unrestricted, non-logical, and has no
+free value uses (or occurs only in promoted slots of saturated self-calls),
+worker/wrapper promotes @n@ to an erased 'TyVar' @n_tv@ in the worker:
+
+  headVec :: forall a. foreach (n :: Nat) -> Vec a ('S n) -> a
+  headVec @a n v = $wheadVec @a @(TermVarTy n) v
+
+  $wheadVec :: forall a (n_tv :: Nat). Vec a ('S n_tv) -> a
+  $wheadVec @a @n_tv v = ...
+
+In the worker body, 'applyWwSteps' peels the promoted lambda @n@ and rewrites
+annotation occurrences of @n@ to @n_tv@ with 'replaceTermVarInExpr'. Later
+arguments whose types mention @n@ keep their @TermVarTy n@ types in the
+wrapper and get updated @n_tv@ types in the worker; if such an argument is
+itself absent, its absent filler uses @n_tv@ and stays well-scoped. No
+'UnivCo' is introduced and Core Lint checks both wrapper and worker directly.
+
+A promoted type variable can become completely unused after worker/wrapper
+unboxes the result with CPR or drops a later absent argument whose type
+mentioned it. For example:
+
+  indexed :: forall a. Num a => foreach (n :: Integer) -> Proxy (fromInteger @a n)
+  indexed _ = Proxy
+
+CPR unboxes @Proxy (fromInteger @a n)@ to @(# #)@ and 'foldCprUnpackPlan'
+folds the worker body to @(##)@. Neither the worker result type nor the folded
+worker body mentions @n_tv@, so 'GHC.Core.Opt.WorkWrap.mkWWBindPair' drops
+@n_tv@ from the worker telescope and omits the type argument from the wrapper
+call:
+
+  $windexed :: forall a. Num a => (# #)
+  $windexed @a $dNum = (##)
+
+For recursive workers, liveness closes over promoted argument slots of
+saturated self-calls and over the kinds of kept promoted type variables, then
+rebuilds the worker and wrapper without the dead type variables.
+-}
 
 mkWwBodies :: WwOpts
            -> Id             -- ^ The original function
            -> Arity          -- ^ Worker/wrapper arity
            -> [Var]          -- ^ Manifest args of original function
+           -> VarSet         -- ^ Arguments whose identity must stay in scope
+           -> VarSet         -- ^ Absent retained arguments to promote to TyVars
            -> Type           -- ^ Result type of the original function,
                              --   after being stripped of args
            -> [Demand]       -- ^ Strictness of original function
@@ -209,7 +434,7 @@ mkWwBodies :: WwOpts
 -- and beta-redexes]), which allows us to apply the same split to function body
 -- and its unfolding(s) alike.
 --
-mkWwBodies opts fun_id ww_arity arg_vars res_ty demands res_cpr
+mkWwBodies opts fun_id ww_arity arg_vars kept_args promote_args res_ty demands res_cpr
   = do  { massertPpr arity_ok
                      (text "wrong wrapper arity" $$ ppr fun_id $$ ppr arg_vars $$ ppr res_ty $$ ppr demands)
 
@@ -222,34 +447,82 @@ mkWwBodies opts fun_id ww_arity arg_vars res_ty demands res_cpr
         ; (subst, cloned_arg_vars) <- cloneBndrsM empty_subst zapped_arg_vars
         ; let res_ty' = substTyUnchecked subst res_ty
               init_str_marks = map (const NotMarkedStrict) cloned_arg_vars
+              keep_indices = mkVarSet [new | (old, new) <- zip arg_vars cloned_arg_vars
+                                          , old `elemVarSet` kept_args]
+              promote_indices = mkVarSet [new | (old, new) <- zip arg_vars cloned_arg_vars
+                                             , old `elemVarSet` promote_args]
 
-        ; (useful1, work_args_str, wrap_fn_str, fn_args)
-             <- -- pprTrace "mkWWbodies" (ppr fun_id $$ ppr (arg_vars `zip` cloned_arg_vars) $$ ppr demands) $
-                mkWWstr opts cloned_arg_vars init_str_marks
-
-        ; let (work_args, work_marks) = unzip work_args_str
+        ; (useful1, work_args_str, work_call_exprs, wrap_fn_str, call_rhs, work_res_ty_in, prom_tvs, dropped_dep_arg) <-
+            if isEmptyVarSet promote_indices
+            then do
+              (u1, w_args_str, w_fn, fn_args) <-
+                mkWWstrKeeping keep_indices opts cloned_arg_vars init_str_marks
+              return ( u1, w_args_str, map (varToCoreExpr . fst) w_args_str
+                     , w_fn, \fn_rhs -> mkApps fn_rhs fn_args, res_ty'
+                     , emptyVarSet, False )
+            else do
+              (u1, w_args_str, w_calls, w_fn, steps, res_ty_w, p_tvs, dropped_dep) <-
+                mkWWstrPromoting keep_indices promote_indices opts cloned_arg_vars init_str_marks res_ty'
+              return ( u1, w_args_str, w_calls, w_fn, applyWwSteps steps, res_ty_w
+                     , p_tvs, dropped_dep )
 
         -- Do CPR w/w.  See Note [Always do CPR w/w]
-        ; (useful2, wrap_fn_cpr, work_fn_cpr) <- mkWWcpr_entry opts res_ty' res_cpr
+        ; (useful2_work, work_res_ty0, wrap_fn_cpr0, work_fn_cpr0, mb_cpr_plan0)
+            <- mkWWcpr_entry opts work_res_ty_in res_cpr
+        ; (useful2, work_res_ty, wrap_fn_cpr, work_fn_cpr, mb_cpr_plan) <-
+            if useful2_work && not (isEmptyVarSet promote_indices)
+            then do
+              (useful2_wrap, _, wrap_fn_cpr_w, _, _) <- mkWWcpr_entry opts res_ty' res_cpr
+              if useful2_wrap
+                then return (usefulSplit, work_res_ty0, wrap_fn_cpr_w, work_fn_cpr0, mb_cpr_plan0)
+                else return (boringSplit, work_res_ty_in, nop_fn, nop_fn, Nothing)
+            else return (useful2_work, work_res_ty0, wrap_fn_cpr0, work_fn_cpr0, mb_cpr_plan0)
 
-        ; let (work_lam_args, work_call_args, work_call_str)
-                | needsVoidWorkerArg fun_id arg_vars work_args
-                = addVoidWorkerArg work_args work_marks
-                | otherwise
-                = (work_args, work_args, work_marks)
+        ; let build_ww drop_tvs =
+                let (w_args_str, w_call_exprs)
+                      | isEmptyVarSet drop_tvs = (work_args_str, work_call_exprs)
+                      | otherwise
+                      = unzip [ (ws, ce)
+                              | (ws@(v, _), ce) <- zip work_args_str work_call_exprs
+                              , not (v `elemVarSet` drop_tvs) ]
+                    (w_args, w_marks) = unzip w_args_str
+                    add_void = needsVoidWorkerArg fun_id arg_vars w_args
+                               || (wo_core_mode opts == RetainedCore &&
+                                   needs_result_arg (reverse w_args) work_res_ty)
+                    (work_lam_args, work_call_args, work_call_str)
+                      | add_void
+                      = addVoidWorkerArg w_args w_call_exprs w_marks
+                      | otherwise
+                      = (w_args, w_call_exprs, w_marks)
 
-              call_work work_fn  = mkVarApps (Var work_fn) work_call_args
-              call_rhs fn_rhs = mkApps fn_rhs fn_args
-                   -- See Note [Join points and beta-redexes] in GHC.Core.Lint
-              wrapper_body = mkLams cloned_arg_vars . wrap_fn_cpr . wrap_fn_str . call_work
-                   -- See Note [Call-by-value for worker args]
-              work_seq_str_flds = mkStrictFieldSeqs (zip work_lam_args work_call_str)
+                    call_work work_fn  = mkApps (Var work_fn) work_call_args
+                         -- See Note [Join points and beta-redexes] in GHC.Core.Lint
+                    wrapper_body = mkLams cloned_arg_vars . wrap_fn_cpr . wrap_fn_str . call_work
+                         -- See Note [Call-by-value for worker args]
+                    work_seq_str_flds = mkStrictFieldSeqs (zip work_lam_args work_call_str)
+                    worker_args_dmds = [ idDemandInfo v | v <- work_lam_args, isId v ]
+                    work_ty = mkLamTypes work_lam_args work_res_ty
+                in ( worker_args_dmds, length work_lam_args, work_ty
+                   , wrapper_body, work_lam_args, work_seq_str_flds )
+
+              (worker_args_dmds, join_arity, work_ty, wrapper_body, work_lam_args, work_seq_str_flds)
+                = build_ww emptyVarSet
               worker_body = mkLams work_lam_args . work_seq_str_flds . work_fn_cpr . call_rhs
-              worker_args_dmds= [ idDemandInfo v | v <- work_call_args, isId v]
+              mb_prune
+                | not (isEmptyVarSet prom_tvs) && (useful2 || dropped_dep_arg)
+                = Just PromotedPruneInfo
+                    { ppi_prom_tvs    = prom_tvs
+                    , ppi_work_args   = work_lam_args
+                    , ppi_work_res_ty = work_res_ty
+                    , ppi_call_rhs    = call_rhs
+                    , ppi_cpr_plan    = mb_cpr_plan
+                    , ppi_rebuild     = build_ww }
+                | otherwise
+                = Nothing
 
         ; if ((useful1 && not only_one_void_argument) || useful2)
-          then return (Just (worker_args_dmds, length work_call_args,
-                       wrapper_body, worker_body))
+          then return (Just (worker_args_dmds, join_arity, work_ty,
+                       wrapper_body, worker_body, mb_prune))
           else return Nothing
         }
         -- We use an INLINE unconditionally, even if the wrapper turns out to be
@@ -260,6 +533,13 @@ mkWwBodies opts fun_id ww_arity arg_vars res_ty demands res_cpr
         -- f's RHS is now trivial (size 1) we still want the __inline__ to prevent
         -- fw from being inlined into f's RHS
   where
+    -- See Note [Unboxed worker results under retained binders].
+    needs_result_arg _ ty | typeKind ty `eqType` liftedTypeKind = False
+    needs_result_arg [] _ = False
+    needs_result_arg (v:vs) ty
+      | isTyVar v || isCoVar v = needs_result_arg vs (mkLamType v ty)
+      | otherwise              = anyFreeVarsOfType (== v) ty
+
     zap_var v | isTyVar v = v
               | otherwise = modifyIdInfo zap_info v
     zap_info info -- See Note [Zap IdInfo on worker args]
@@ -401,16 +681,32 @@ needsVoidWorkerArg fn_id wrap_args work_args
 
 -- | Inserts a `Void#` arg as the last argument.
 -- Why last? See Note [Worker/wrapper needs to add void arg last]
-addVoidWorkerArg :: [Var] -> [StrictnessMark]
-                 -> ( [Var]     -- Lambda bound args
-                    , [Var]     -- Args at call site
+addVoidWorkerArg :: [Var] -> [CoreExpr] -> [StrictnessMark]
+                 -> ( [Var]        -- Lambda bound args
+                    , [CoreExpr]   -- Args at call site
                     , [StrictnessMark]) -- str semantics for the worker args
-addVoidWorkerArg work_args str_marks
+addVoidWorkerArg work_args call_args str_marks
   = ( work_args ++ [voidArgId]
-    , work_args ++ [voidPrimId]
+    , call_args ++ [Var voidPrimId]
     , str_marks ++ [NotMarkedStrict] )
 
 {-
+Note [Unboxed worker results under retained binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Consider a function whose result is a pair indexed by its last argument:
+
+  f :: foreach (xs :: Vec a n) -> (Mark xs, Mark xs)
+
+CPR can return the two fields in an unboxed tuple. But the result of a
+retained binder must have kind Type. Give the worker the following type:
+
+  $wf :: foreach (xs :: Vec a n) -> Void# -> (# Mark xs, Mark xs #)
+
+The wrapper passes void# with the existing worker calling convention.
+Only the innermost value binder can need the extra argument. Every outer
+value binder returns a function of lifted type. Traverse any intervening
+type and coercion binders as mkLamType does when it types the worker.
+
 Note [Protecting the last value argument]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 If the user writes (\_ -> E), they might be intentionally disallowing
@@ -627,6 +923,10 @@ canUnboxArg fam_envs ty (n :* sd)
   -- From here we are strict and not absent
   | Just (tc, tc_args, co) <- normSplitTyConApp_maybe fam_envs ty
   , Just [dc] <- canUnboxTyCon tc  -- tc is never a newtype
+  , canUnboxRetainedDataCon dc
+    -- See Note [Partial worker/wrapper for retained constructors].
+  , not (any isCoVar (dataConExTyCoVars dc))
+    -- The field demands do not describe existential coercion binders.
   , let arity = dataConRepArity dc
   , Just (Unboxed, dmds) <- viewProd arity sd -- See Note [Boxity analysis]
   , dmds `lengthIs` dataConRepArity dc
@@ -648,6 +948,7 @@ canUnboxResult fam_envs ty cpr
   , dcs `lengthAtLeast` con_tag -- This might not be true if we import the
                                 -- type constructor via a .hs-boot file (#8743)
   , let dc = dcs `getNth` (con_tag - fIRST_TAG)
+  , null (dataConRepArgBinders dc) -- Flat worker fields cannot retain scope.
   , null (dataConExTyCoVars dc) -- no existentials;
                                 -- See (CPR1) in Note [Which types are unboxed?]
                                 -- and GHC.Core.Opt.CprAnal.argCprType
@@ -969,19 +1270,135 @@ mkWWstr :: WwOpts
                    [CoreExpr])           -- Reboxed args for the call to the
                                          -- original RHS. Corresponds one-to-one
                                          -- with the wrapper arg vars
-mkWWstr opts args str_marks
+mkWWstr = mkWWstrKeeping emptyVarSet
+
+mkWWstrKeeping :: VarSet -> WwOpts -> [Var] -> [StrictnessMark]
+               -> UniqSM (WwUse, [(Var, StrictnessMark)], CoreExpr -> CoreExpr, [CoreExpr])
+mkWWstrKeeping keep_indices opts args str_marks
   = -- pprTrace "mkWWstr" (ppr args) $
     go args str_marks
   where
     go [] _ = return (boringSplit, [], nop_fn, [])
     go (arg : args) (str:strs)
-      = do { (useful1, args1, wrap_fn1, wrap_arg)  <- mkWWstr_one opts arg str
+      = do { (useful1, args1, wrap_fn1, wrap_arg) <-
+             if arg `elemVarSet` keep_indices
+             then return (boringSplit, [(arg,str)], nop_fn, varToCoreExpr arg)
+             else mkWWstr_one opts arg str
            ; (useful2, args2, wrap_fn2, wrap_args) <- go args strs
            ; return ( useful1 || useful2
                     , args1 ++ args2
                     , wrap_fn1 . wrap_fn2
                     , wrap_arg:wrap_args ) }
     go _ _ = panic "mkWWstr: Impossible - str/arg length mismatch"
+
+-- | Like 'mkWWstrKeeping', but promotes binders in @promote_indices@ to erased
+-- 'TyVar's in the worker while passing @Type (TermVarTy arg)@ from the wrapper.
+-- See Note [Promoting dead retained indices to type variables].
+mkWWstrPromoting
+  :: VarSet
+  -> VarSet
+  -> WwOpts
+  -> [Var]
+  -> [StrictnessMark]
+  -> Type
+  -> UniqSM ( WwUse
+            , [(Var, StrictnessMark)]
+            , [CoreExpr]
+            , CoreExpr -> CoreExpr
+            , [WwCallStep]
+            , Type
+            , VarSet
+            , Bool )
+mkWWstrPromoting keep_indices promote_indices opts orig_args orig_marks orig_res_ty
+  = go [] orig_args orig_marks orig_res_ty
+  where
+    apply_prom prom_map ty
+      = foldl' (\t (orig, repl) -> replaceTermVarInType orig repl t) ty prom_map
+
+    update_work_var prom_map v
+      | isTyVar v || isCoVar v = setVarType v (apply_prom prom_map (varType v))
+      | otherwise = setIdMult (setVarType v (apply_prom prom_map (varType v)))
+                              (apply_prom prom_map (idMult v))
+
+    mentions_prom prom_map v
+      = let fvs = tyCoVarsOfType (varType v)
+                  `unionVarSet` maybe emptyVarSet tyCoVarsOfType (varMultMaybe v)
+        in any (\(orig, _) -> orig `elemVarSet` fvs) prom_map
+
+    go prom_map [] _ res_ty_acc
+      = return (boringSplit, [], [], nop_fn, [], apply_prom prom_map res_ty_acc, emptyVarSet, False)
+    go prom_map (arg : args) (str : strs) res_ty_acc
+      | arg `elemVarSet` promote_indices
+      = do { u <- getUniqueM
+           ; let tv = mkTyVar (setNameUnique (idName arg) u) (apply_prom prom_map (varType arg))
+                 prom_map' = prom_map ++ [(arg, TyVarTy tv)]
+           ; (_, w_args, w_calls, wrap_fn2, steps2, res_ty2, p_tvs2, drop2)
+               <- go prom_map' args strs res_ty_acc
+           ; return ( usefulSplit
+                    , (tv, NotMarkedStrict) : w_args
+                    , Type (TermVarTy arg) : w_calls
+                    , wrap_fn2
+                    , WwPeelPromote (TyVarTy tv) : steps2
+                    , res_ty2
+                    , extendVarSet p_tvs2 tv
+                    , drop2 ) }
+      | isTyVar arg
+      = do { let arg_work = update_work_var prom_map arg
+           ; (useful2, w_args, w_calls, wrap_fn2, steps2, res_ty2, p_tvs2, drop2)
+               <- go prom_map args strs res_ty_acc
+           ; return ( useful2
+                    , (arg_work, NotMarkedStrict) : w_args
+                    , Type (TyVarTy arg) : w_calls
+                    , wrap_fn2
+                    , WwApplyArg (Type (TyVarTy arg_work)) : steps2
+                    , res_ty2
+                    , p_tvs2
+                    , drop2 ) }
+      | arg `elemVarSet` keep_indices
+      = keep_unsplit prom_map arg str args strs res_ty_acc
+      | mentions_prom prom_map arg
+      = let arg_work = update_work_var prom_map arg
+        in if isAbsDmd (idDemandInfo arg_work)
+           then case mkAbsentFiller (wo_module opts) arg_work str of
+                  Just absent_filler -> do
+                    (_, w_args, w_calls, wrap_fn2, steps2, res_ty2, p_tvs2, _)
+                      <- go prom_map args strs res_ty_acc
+                    return ( usefulSplit
+                           , w_args
+                           , w_calls
+                           , wrap_fn2
+                           , WwApplyArg absent_filler : steps2
+                           , res_ty2
+                           , p_tvs2
+                           , True )
+                  Nothing -> keep_unsplit prom_map arg str args strs res_ty_acc
+           else keep_unsplit prom_map arg str args strs res_ty_acc
+      | otherwise
+      = do { (useful1, args1, wrap_fn1, wrap_arg) <- mkWWstr_one opts arg str
+           ; (useful2, w_args, w_calls, wrap_fn2, steps2, res_ty2, p_tvs2, drop2)
+               <- go prom_map args strs res_ty_acc
+           ; return ( useful1 || useful2
+                    , args1 ++ w_args
+                    , map (varToCoreExpr . fst) args1 ++ w_calls
+                    , wrap_fn1 . wrap_fn2
+                    , WwApplyArg wrap_arg : steps2
+                    , res_ty2
+                    , p_tvs2
+                    , drop2 ) }
+    go _ _ _ _ = panic "mkWWstrPromoting: Impossible - str/arg length mismatch"
+
+    keep_unsplit prom_map arg str args strs res_ty_acc = do
+      let arg_work = update_work_var prom_map arg
+      (useful2, w_args, w_calls, wrap_fn2, steps2, res_ty2, p_tvs2, drop2)
+        <- go prom_map args strs res_ty_acc
+      return ( useful2
+             , (arg_work, str) : w_args
+             , varToCoreExpr arg : w_calls
+             , wrap_fn2
+             , WwApplyArg (varToCoreExpr arg_work) : steps2
+             , res_ty2
+             , p_tvs2
+             , drop2 )
 
 ----------------------
 -- mkWWstr_one wrap_var = (useful, work_args, wrap_fn, wrap_arg)
@@ -1003,6 +1420,15 @@ mkWWstr_one :: WwOpts
 mkWWstr_one opts arg str_mark =
   -- pprTrace "mkWWstr_one" (ppr arg <+> (if isId arg then ppr arg_ty  $$ ppr arg_dmd else text "type arg")) $
   case canUnboxArg fam_envs arg_ty arg_dmd of
+    -- The function only mentions the proof. Pass a coercion in its place.
+    -- See Note [Proofs without a size] in GHC.Builtin.WiredIn.Ids.
+    _ | isId arg, varTermMode arg == LogicalMode, isAbsDmd arg_dmd, isLogicalProofType arg_ty -> do
+          uniq <- getUniqueM
+          let token    = mkLocalCoVar (mkSystemVarName uniq (fsLit "proof")) (mkNomEqPred provedTy arg_ty)
+              mention  = mkApps (Var proofTokenId) [Type arg_ty, Var arg]
+              wrap e   = Case mention token (exprType e) [Alt DEFAULT [] e]
+              proof    = mkApps (Var proofOfId) [Type arg_ty, Coercion (mkCoVarCo token)]
+          return (usefulSplit, [(token, NotMarkedStrict)], wrap, proof)
     _ | isTyVar arg -> do_nothing
 
     DropAbsent
@@ -1014,13 +1440,17 @@ mkWWstr_one opts arg str_mark =
       -> return (usefulSplit, [], nop_fn, absent_filler)
       | otherwise -> do_nothing
 
-    DoUnbox dcpc -> -- pprTrace "mkWWstr_one:1" (ppr (dcpc_dc dcpc) <+> ppr (dcpc_tc_args dcpc) $$ ppr (dcpc_args dcpc)) $
-                    unbox_one_arg opts arg dcpc
+    DoUnbox dcpc
+      | wo_core_mode opts == RetainedCore
+        || not (or (dataConKeptFieldFlags (dcpc_dc dcpc)))
+      -- See Note [Partial worker/wrapper for retained constructors].
+      -> unbox_one_arg opts arg dcpc
+      | otherwise -> do_nothing
 
     DontUnbox
       | isStrictDmd arg_dmd || isMarkedStrict str_mark
       , wwUseForUnlifting opts  -- See Note [Worker/wrapper for strict arguments]
-      , not (isFunTy arg_ty)
+      , not (is_fun_or_retained_fun arg_ty)
       , not (isUnliftedType arg_ty) -- Already unlifted!
         -- NB: function arguments have a fixed RuntimeRep,
         -- so it's OK to call isUnliftedType here
@@ -1029,6 +1459,11 @@ mkWWstr_one opts arg str_mark =
       | otherwise -> do_nothing
 
   where
+    is_fun_or_retained_fun ty = case coreFullView ty of
+      FunTy {}     -> True
+      DepFunTy {}  -> True
+      DepDictTy {} -> True
+      _            -> False
     fam_envs   = wo_fam_envs opts
     arg_ty     = idType arg
     arg_dmd    = idDemandInfo arg
@@ -1063,8 +1498,23 @@ unbox_one_arg opts arg_var
              -- See Note [Call-by-value for worker args]
              all_str_marks = (map (const NotMarkedStrict) ex_tvs') ++ con_str_marks
 
+             -- Keep retained fields, dependent dictionaries, and any field
+             -- referenced in a later field's type or multiplicity intact while
+             -- unboxing or dropping independent fields.
+             -- See Note [Partial worker/wrapper for retained constructors].
+             field_ann_fvs = unionVarSets
+               [ tyCoVarsOfType (varType v) `unionVarSet`
+                 maybe emptyVarSet tyCoVarsOfType (varMultMaybe v)
+               | v <- arg_ids' ]
+             field_keep_indices
+               | wo_core_mode opts /= RetainedCore = emptyVarSet
+               | otherwise = mkVarSet
+                   [ v
+                   | (v, is_kept) <- zip arg_ids' (dataConKeptFieldFlags dc ++ repeat False)
+                   , is_kept || v `elemVarSet` field_ann_fvs ]
+
        ; (nested_useful, worker_args, wrap_fn, wrap_args)
-             <- mkWWstr opts (ex_tvs' ++ arg_ids') all_str_marks
+             <- mkWWstrKeeping field_keep_indices opts (ex_tvs' ++ arg_ids') all_str_marks
 
        ; let wrap_arg = mkConApp dc (map Type tc_args ++ wrap_args) `mkCast` mkSymCo co
        -- See Note [Unboxing through unboxed tuples]
@@ -1441,6 +1891,83 @@ dubiousDataConInstArgTys dc tc_args = arg_tys
     -- Then dubiousDataConInstArgTys MkT [Type, Foo] should return
     --        [Foo (ix::Type)], not [Foo (ix::k)]!
 
+-- | True when a constructor's argument telescope can be unpacked in
+-- worker/wrapper while keeping its retained fields intact.
+-- See Note [Partial worker/wrapper for retained constructors].
+canUnboxRetainedDataCon :: DataCon -> Bool
+canUnboxRetainedDataCon dc
+  | null (dataConRepArgBinders dc) = True
+  | otherwise = let (_, _, eq_spec, _, _, _) = dataConFullSig dc
+                in null (dataConRepTeleBndrs dc)
+                   && null eq_spec
+
+-- | One flag per representation argument of 'dc': 'True' for a retained
+-- 'foreach' field or a dictionary slot referenced by a later field's type
+-- or multiplicity, and 'False' for independent fields.
+-- See Note [Partial worker/wrapper for retained constructors].
+dataConKeptFieldFlags :: DataCon -> [Bool]
+dataConKeptFieldFlags dc
+  | null (dataConRepArgBinders dc) && null (dataConOtherTheta dc)
+  = replicate (dataConRepArity dc) False
+  | otherwise
+  = zipWith (||) retained_flags dep_dict_flags
+  where
+    rep_arg_tys = dataConRepArgTys dc
+    retained_flags = case dataConRepFieldBinders dc of
+      []      -> replicate (dataConRepArity dc) False
+      binders -> replicate (length (dataConOtherTheta dc)) False ++ map isJust binders
+
+    rep_ty_flags = go_rep_ty (dataConRepType dc)
+    go_rep_ty ty = case coreFullView ty of
+      ForAllTy _ _ res   -> go_rep_ty res
+      DepDictTy d res    -> (d `elemVarSet` tyCoVarsOfType res) : go_rep_ty res
+      DepFunTy _ _ res   -> True : go_rep_ty res
+      FunTy { ft_res = res } -> False : go_rep_ty res
+      _                  -> []
+
+    -- A dictionary slot can appear in a later field's type or multiplicity
+    -- (for example via 'ClassAppTy'). Mark predicate slots as kept when any
+    -- representation argument type or multiplicity mentions a local
+    -- predicate-typed Id.
+    all_field_fvs = unionVarSets
+      [ tyCoVarsOfType m `unionVarSet` tyCoVarsOfType ty
+      | Scaled m ty <- rep_arg_tys ]
+    has_dict_ref = anyVarSet (\v -> isId v && isPredTy (varType v)) all_field_fvs
+    pred_ref_flags = [ has_dict_ref && isPredTy ty | Scaled _ ty <- rep_arg_tys ]
+
+    dep_dict_flags
+      | rep_ty_flags `lengthIs` dataConRepArity dc
+      = zipWith (||) rep_ty_flags pred_ref_flags
+      | otherwise
+      = pred_ref_flags
+
+{- Note [Partial worker/wrapper for retained constructors]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A single-constructor datatype with retained 'foreach' fields (such as 'Sigma'
+or an indexed container node) or dependent dictionaries ('DepDictTy' /
+'ClassAppTy') can still be unboxed in worker/wrapper as long as it has no
+post-field telescope binders ('dataConRepTeleBndrs') and no GADT equality
+specifications ('dataConEqSpec').
+
+'dataConRepFSInstPat' instantiates the retained field telescope from left to
+right so each later field's type references the fresh Id of every earlier
+retained field. In 'unbox_one_arg', whenever 'wo_core_mode' is 'RetainedCore'
+(even when 'dataConRepArgBinders' is empty, such as a non-'foreach' constructor
+whose dictionary is referenced by a later field's 'ClassAppTy' type), pass the
+kept fields and any field referenced in a later field's type or multiplicity
+('varMultMaybe') as 'keep_indices' to 'mkWWstrKeeping'. Retained fields and
+referenced dictionaries stay boxed and in scope as leading worker parameters
+(forming a valid 'DepFunTy'/'DepDictTy' worker telescope), while independent
+fields (such as strict 'Int' counters or unused payload fields) are unboxed or
+dropped normally.
+
+In 'findTypeShape', map each kept field or referenced dictionary slot
+('dataConKeptFieldFlags') to 'TsUnk' so demand analysis keeps them boxed while
+discovering boxity for independent fields. Gate unboxing of any constructor
+with kept fields in 'mkWWstr_one' on 'RetainedCore' so an ordinary module
+cannot introduce a 'DepFunTy' or 'DepDictTy' worker.
+-}
+
 findTypeShape :: FamInstEnvs -> Type -> TypeShape
 -- Uncover the arrow and product shape of a type
 -- The data type TypeShape is defined in GHC.Types.Demand
@@ -1453,14 +1980,20 @@ findTypeShape fam_envs ty
        -- to look deep into such products -- see #18034
   where
     go rec_tc ty
-       | Just (_, _, _, res) <- splitFunTy_maybe ty
+       | Just (_, _, _, _, res) <- splitFunTy_maybe ty
        = TsFun (go rec_tc res)
 
        | Just (tc, tc_args)  <- splitTyConApp_maybe ty
        = go_tc rec_tc tc tc_args
 
-       | Just (_, ty') <- splitForAllTyCoVar_maybe ty
+       | Just (_ma, _, ty') <- splitForAllTyCoVar_maybe ty
        = go rec_tc ty'
+
+       | DepFunTy _ _ res <- coreFullView ty
+       = TsFun (go rec_tc res)
+
+       | DepDictTy _ res <- coreFullView ty
+       = TsFun (go rec_tc res)
 
        | otherwise
        = TsUnk
@@ -1471,6 +2004,9 @@ findTypeShape fam_envs ty
 
        | not (isNewTyCon tc)
        , Just con <- tyConSingleDataCon_maybe tc
+       , canUnboxRetainedDataCon con
+         -- See Note [Partial worker/wrapper for retained constructors].
+       , not (any isCoVar (dataConExTyCoVars con))
        , Just rec_tc <- if isTupleTyCon tc
                         then Just rec_tc
                         else checkRecTc rec_tc tc
@@ -1481,7 +2017,10 @@ findTypeShape fam_envs ty
          -- don't matter.
          -- We really do encounter existentials here, see
          -- Note [Which types are unboxed?] for an example.
-       = TsProd (map (go rec_tc) (dubiousDataConInstArgTys con tc_args))
+       = let go_field True  _      = TsUnk
+             go_field False arg_ty = go rec_tc arg_ty
+         in TsProd (zipWith go_field (dataConKeptFieldFlags con)
+                                     (dubiousDataConInstArgTys con tc_args))
 
        | Just (ty', _) <- instNewTyCon_maybe tc tc_args
        , Just rec_tc <- checkRecTc rec_tc tc
@@ -1510,6 +2049,37 @@ combineIRDCRs :: [IsRecDataConResult] -> IsRecDataConResult
 combineIRDCRs = foldl' combineIRDCR NonRecursiveOrUnsure
 {-# INLINE combineIRDCRs #-}
 
+-- | The field structure relevant to the recursion search. Constructor
+-- arguments remain lazy, as the search may finish before it needs them.
+data RecFieldShape
+  = RecFieldTyCon TyCon [RecFieldShape]
+  | RecFieldApp RecFieldShape RecFieldShape
+  | RecFieldOther
+
+-- | Keep the field list lazy when the memo table evaluates its value to WHNF.
+data RecFieldShapes = RecFieldShapes DataCon [RecFieldShape]
+
+{- Note [Sharing constructor field shapes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The searches in one analysis pass share a family instance environment.
+They inspect worker fields as declared. Reuse their one-step family reductions
+across roots. The search still decides for each root when to follow constructor
+arguments and fields.
+
+The result memo runs the search only once for each root. Inspect its
+arguments directly. Building a shape tree for that single visit allocates
+heavily on large types (see SimplCastPerf). Only nested constructors can
+be visited from several roots, so cache their shapes. Use the same field
+traversal for both paths.
+
+The boot fallback can leave different representations for the same name in
+one type environment. See Note [Knot-tying fallback on boot] in GHC.Iface.Load.
+A field-cache lookup by Unique only finds a candidate entry. Check that the
+entry has the same DataCon object before reusing its shapes. On a pointer
+comparison miss, compute the shapes from the current DataCon. The result
+memo for the root constructor retains its existing key.
+-}
+
 -- | @isRecDataCon _ fuel dc@, where @tc = dataConTyCon dc@ returns
 --
 --   * @DefinitelyRecursive@ if the analysis found that @tc@ is reachable
@@ -1532,70 +2102,90 @@ combineIRDCRs = foldl' combineIRDCR NonRecursiveOrUnsure
 -- See Note [Detecting recursive data constructors] for which recursive DataCons
 -- we want to flag.
 isRecDataCon :: FamInstEnvs -> IntWithInf -> DataCon -> IsRecDataConResult
-isRecDataCon fam_envs fuel orig_dc
-  | isTupleDataCon orig_dc || isUnboxedSumDataCon orig_dc
-  = NonRecursiveOrUnsure
-  | otherwise
-  = -- pprTraceWith "isRecDataCon" (\answer -> ppr dc <+> dcolon <+> ppr (dataConRepType dc) $$ ppr fuel $$ ppr answer) $
-    go_dc fuel emptyTyConSet orig_dc
+isRecDataCon fam_envs fuel = memoiseUniqueFun go_root
   where
-    go_dc :: IntWithInf -> TyConSet -> DataCon -> IsRecDataConResult
-    go_dc fuel visited_tcs dc =
-      combineIRDCRs [ go_arg_ty fuel visited_tcs arg_ty
-                    | arg_ty <- map scaledThing (dataConRepArgTys dc) ]
+    -- See Note [Sharing constructor field shapes].
+    cached_dc_shapes :: DataCon -> RecFieldShapes
+    cached_dc_shapes = memoiseUniqueFun $ \dc -> RecFieldShapes dc (arg_shapes dc)
 
-    go_arg_ty :: IntWithInf -> TyConSet -> Type -> IsRecDataConResult
-    go_arg_ty fuel visited_tcs ty = -- pprTrace "arg_ty" (ppr ty) $
-      case coreFullView ty of
-        TyConApp tc tc_args -> go_tc_app fuel visited_tcs tc tc_args
-          -- See Note [Detecting recursive data constructors], points (B) and (C)
+    dc_shapes dc = case cached_dc_shapes dc of
+      RecFieldShapes cached_dc shapes
+        | 1# <- reallyUnsafePtrEquality# cached_dc dc -> shapes
+        | otherwise -> arg_shapes dc
 
-        ForAllTy _ ty' -> go_arg_ty fuel visited_tcs ty'
-          -- See Note [Detecting recursive data constructors], point (A)
+    arg_shapes dc = map (arg_shape . scaledThing) (dataConRepArgTys dc)
 
-        CastTy ty' _ -> go_arg_ty fuel visited_tcs ty'
+    arg_shape :: Type -> RecFieldShape
+    arg_shape = fold_field make_tc RecFieldApp RecFieldOther
+      where
+        make_tc tc args = RecFieldTyCon tc (map arg_shape args)
 
-        AppTy f a -> go_arg_ty fuel visited_tcs f `combineIRDCR` go_arg_ty fuel visited_tcs a
-          -- See Note [Detecting recursive data constructors], point (D)
+    -- The caller decides when to inspect the arguments of a TyConApp.
+    {-# INLINE fold_field #-}
+    fold_field :: (TyCon -> [Type] -> a) -> (a -> a -> a) -> a -> Type -> a
+    fold_field on_tc on_app other = go
+      where
+        go ty =
+          case coreFullView ty of
+            TyConApp tc tc_args
+              | Just (HetReduction (Reduction _ rhs) _) <- topReduceTyFamApp_maybe fam_envs tc tc_args
+              -> go rhs
+              | otherwise
+              -> on_tc tc tc_args
+              -- See Note [Detecting recursive data constructors], points (B) and (C)
 
-        FunTy{} -> NonRecursiveOrUnsure
-          -- See Note [Detecting recursive data constructors], point (1)
+            ForAllTy _ _ ty' -> go ty'
+              -- See Note [Detecting recursive data constructors], point (A)
 
-        -- (TyVarTy{} | LitTy{} | CastTy{})
-        _ -> NonRecursiveOrUnsure
+            CastTy ty' _ -> go ty'
 
-    go_tc_app :: IntWithInf -> TyConSet -> TyCon -> [Type] -> IsRecDataConResult
-    go_tc_app fuel visited_tcs tc tc_args =
-      case tyConDataCons_maybe tc of
-        ---_ | pprTrace "tc_app" (vcat [ppr tc, ppr tc_args]) False -> undefined
-        _ | Just (HetReduction (Reduction _ rhs) _) <- topReduceTyFamApp_maybe fam_envs tc tc_args
-          -- This is the only place where we look at tc_args, which might have
-          -- See Note [Detecting recursive data constructors], point (C) and (5)
-          -> go_arg_ty fuel visited_tcs rhs
+            AppTy f a -> on_app (go f) (go a)
+              -- See Note [Detecting recursive data constructors], point (D)
 
-        _ | tc == dataConTyCon orig_dc
-          -> DefinitelyRecursive -- loop found!
+            _ -> other
+              -- See Note [Detecting recursive data constructors], points (1) and (2)
 
-        Just dcs
-          | DefinitelyRecursive <- combineIRDCRs [ go_arg_ty fuel visited_tcs' ty | ty <- tc_args ]
-              -- Check tc_args, See Note [Detecting recursive data constructors], point (5)
-              -- The new visited_tcs', so that we don't recursively check tc,
-              -- promising that we will check it below.
-              -- Do the tc_args check *before* the dcs check below, otherwise
-              -- we might miss an obvious rec occ in tc_args when we run out of
-              -- fuel and respond NonRecursiveOrUnsure instead
-          -> DefinitelyRecursive
+    go_root orig_dc
+      | isTupleDataCon orig_dc || isUnboxedSumDataCon orig_dc
+      = NonRecursiveOrUnsure
+      | otherwise
+      = combineIRDCRs [ go_type fuel emptyTyConSet (scaledThing arg)
+                      | arg <- dataConRepArgTys orig_dc ]
+      where
+        go_type fuel visited_tcs =
+          fold_field (go_tc_app go_type fuel visited_tcs) combineIRDCR NonRecursiveOrUnsure
 
-          | fuel >= 0
-              -- See Note [Detecting recursive data constructors], point (4)
-          , not (tc `elemTyConSet` visited_tcs)
-              -- only need to check tc if we haven't visited it already. NB: original visited_tcs
-          -> combineIRDCRs [ go_dc (subWithInf fuel 1) visited_tcs' dc | dc <- dcs ]
-              -- Finally: check ds
+        go_dc fuel visited_tcs dc =
+          combineIRDCRs [ go_field fuel visited_tcs shape | shape <- dc_shapes dc ]
 
-        _ -> NonRecursiveOrUnsure
-        where
-          visited_tcs' = extendTyConSet visited_tcs tc
+        go_field fuel visited_tcs shape =
+          case shape of
+            RecFieldTyCon tc args -> go_tc_app go_field fuel visited_tcs tc args
+            RecFieldApp f a ->
+              go_field fuel visited_tcs f `combineIRDCR` go_field fuel visited_tcs a
+            RecFieldOther -> NonRecursiveOrUnsure
+
+        go_tc_app :: (IntWithInf -> TyConSet -> a -> IsRecDataConResult)
+                  -> IntWithInf -> TyConSet -> TyCon -> [a] -> IsRecDataConResult
+        go_tc_app go_arg fuel visited_tcs tc args =
+          case tyConDataCons_maybe tc of
+            _ | tc == dataConTyCon orig_dc
+              -> DefinitelyRecursive
+
+            Just dcs
+              | DefinitelyRecursive <- combineIRDCRs [ go_arg fuel visited_tcs' arg | arg <- args ]
+                  -- Check the arguments first, even if the fuel has run out.
+                  -- See Note [Detecting recursive data constructors], point (5).
+              -> DefinitelyRecursive
+
+              | fuel >= 0
+              , not (tc `elemTyConSet` visited_tcs)
+                  -- See Note [Detecting recursive data constructors], point (4).
+              -> combineIRDCRs [ go_dc (subWithInf fuel 1) visited_tcs' dc | dc <- dcs ]
+
+            _ -> NonRecursiveOrUnsure
+          where
+            visited_tcs' = extendTyConSet visited_tcs tc
 
 {-
 ************************************************************************
@@ -1611,8 +2201,10 @@ mkWWcpr_entry
   -> Type                              -- function body
   -> Cpr                               -- CPR analysis results
   -> UniqSM (WwUse,                    -- Is w/w'ing useful?
+             Type,                     -- Result type of the worker body
              CoreExpr -> CoreExpr,     -- New wrapper. 'nop_fn' if not useful
-             CoreExpr -> CoreExpr)     -- New worker.  'nop_fn' if not useful
+             CoreExpr -> CoreExpr,     -- New worker.  'nop_fn' if not useful
+             Maybe CprUnpackPlan)      -- Structured unpack plan when useful
 -- ^ Entrypoint to CPR W/W. See Note [Worker/wrapper for CPR] for an overview.
 mkWWcpr_entry opts body_ty body_cpr = do
     -- Part (1)
@@ -1620,18 +2212,27 @@ mkWWcpr_entry opts body_ty body_cpr = do
     let bind_res_bndr body scope = mkDefaultCase body res_bndr scope
 
     -- Part (2)
-    (useful, fromOL -> transit_vars, rebuilt_result, work_unpack_res) <-
-      mkWWcpr_one opts res_bndr body_cpr
+    (useful, fromOL -> transit_vars, rebuilt_result, work_unpack_res, root_node) <-
+      mkWWcpr_one_plan opts res_bndr body_cpr
 
     -- Part (3)
     let (unbox_transit_tup, transit_tup) = move_transit_vars transit_vars
+        is_single = case transit_vars of
+                      [var] -> varIsHNF var
+                      _     -> False
 
     -- Stacking unboxer (work_fn) and builder (wrap_fn) together
     let wrap_fn      = unbox_transit_tup rebuilt_result                 -- 3 2
         work_fn body = bind_res_bndr body (work_unpack_res transit_tup) -- 1 2 3
+        work_res_ty  = exprType transit_tup
+        plan         = CprUnpackPlan
+                         { cup_root    = root_node
+                         , cup_transit = transit_vars
+                         , cup_single  = is_single
+                         , cup_res_ty  = work_res_ty }
     return $ if not useful
-                then (boringSplit, nop_fn, nop_fn)
-                else (usefulSplit, wrap_fn, work_fn)
+                then (boringSplit, body_ty, nop_fn, nop_fn, Nothing)
+                else (usefulSplit, work_res_ty, wrap_fn, work_fn, Just plan)
 
 -- | Part (1) of Note [Worker/wrapper for CPR].
 mk_res_bndr :: Type -> UniqSM Id
@@ -1649,36 +2250,43 @@ mk_res_bndr body_ty = do
 --      Assumes that the transit vars are in scope
 --   4. The result unpacking expression for the worker. 'nop_fn' if not useful
 --      Brings the transit vars into scope
-type CprWwResultOne  = (WwUse, OrdList Var,  CoreExpr , CoreExpr -> CoreExpr)
-type CprWwResultMany = (WwUse, OrdList Var, [CoreExpr], CoreExpr -> CoreExpr)
+type CprWwResultOne      = (WwUse, OrdList Var,  CoreExpr , CoreExpr -> CoreExpr)
+type CprWwResultOnePlan  = (WwUse, OrdList Var,  CoreExpr , CoreExpr -> CoreExpr, CprUnpackNode)
+type CprWwResultManyPlan = (WwUse, OrdList Var, [CoreExpr], CoreExpr -> CoreExpr, [CprUnpackNode])
 
-mkWWcpr :: WwOpts -> [Id] -> [Cpr] -> UniqSM CprWwResultMany
+mkWWcpr :: WwOpts -> [Id] -> [Cpr] -> UniqSM CprWwResultManyPlan
 mkWWcpr _opts vars []   =
   -- special case: No CPRs means all top (for example from FlatConCpr),
   -- hence stop WW.
-  return (boringSplit, toOL vars, map varToCoreExpr vars, nop_fn)
+  return (boringSplit, toOL vars, map varToCoreExpr vars, nop_fn, map CprUnpackKeep vars)
 mkWWcpr opts  vars cprs = do
   -- No existentials in 'vars'. 'canUnboxResult' should have checked that.
   massertPpr (not (any isTyVar vars)) (ppr vars $$ ppr cprs)
   massertPpr (equalLength vars cprs) (ppr vars $$ ppr cprs)
-  (usefuls, varss, rebuilt_results, work_unpack_ress) <-
-    unzip4 <$> zipWithM (mkWWcpr_one opts) vars cprs
+  (usefuls, varss, rebuilt_results, work_unpack_ress, nodes) <-
+    unzip5 <$> zipWithM (mkWWcpr_one_plan opts) vars cprs
   return ( or usefuls
          , concatOL varss
          , rebuilt_results
-         , foldl' (.) nop_fn work_unpack_ress )
+         , foldl' (.) nop_fn work_unpack_ress
+         , nodes )
 
 mkWWcpr_one :: WwOpts -> Id -> Cpr -> UniqSM CprWwResultOne
 -- ^ See if we want to unbox the result and hand off to 'unbox_one_result'.
-mkWWcpr_one opts res_bndr cpr
+mkWWcpr_one opts res_bndr cpr = do
+  (useful, vars, rebuilt, unpack, _) <- mkWWcpr_one_plan opts res_bndr cpr
+  return (useful, vars, rebuilt, unpack)
+
+mkWWcpr_one_plan :: WwOpts -> Id -> Cpr -> UniqSM CprWwResultOnePlan
+mkWWcpr_one_plan opts res_bndr cpr
   | assert (not (isTyVar res_bndr) ) True
   , DoUnbox dcpc <- canUnboxResult (wo_fam_envs opts) (idType res_bndr) cpr
   = unbox_one_result opts res_bndr dcpc
   | otherwise
-  = return (boringSplit, unitOL res_bndr, varToCoreExpr res_bndr, nop_fn)
+  = return (boringSplit, unitOL res_bndr, varToCoreExpr res_bndr, nop_fn, CprUnpackKeep res_bndr)
 
 unbox_one_result
-  :: WwOpts -> Id -> DataConPatContext Cpr -> UniqSM CprWwResultOne
+  :: WwOpts -> Id -> DataConPatContext Cpr -> UniqSM CprWwResultOnePlan
 -- ^ Implements the main bits of part (2) of Note [Worker/wrapper for CPR]
 unbox_one_result opts res_bndr
                  DataConPatContext { dcpc_dc = dc, dcpc_tc_args = tc_args
@@ -1693,7 +2301,7 @@ unbox_one_result opts res_bndr
         dataConRepFSInstPat (repeat ww_prefix) pat_bndrs_uniqs cprCaseBndrMult dc tc_args
   massert (null _exs) -- Should have been caught by canUnboxResult
 
-  (nested_useful, transit_vars, con_args, work_unbox_res) <-
+  (nested_useful, transit_vars, con_args, work_unbox_res, sub_nodes) <-
     mkWWcpr opts arg_ids arg_cprs
 
   let -- rebuilt_result = (C a b |> sym co)
@@ -1703,12 +2311,113 @@ unbox_one_result opts res_bndr
 
   -- See Note [Unboxing through unboxed tuples]
   return $ if isUnboxedTupleDataCon dc && not nested_useful
-              then ( boringSplit, unitOL res_bndr, Var res_bndr, nop_fn )
+              then ( boringSplit, unitOL res_bndr, Var res_bndr, nop_fn, CprUnpackKeep res_bndr )
               else ( usefulSplit
                    , transit_vars
                    , rebuilt_result
                    , this_work_unbox_res . work_unbox_res
+                   , CprUnpackCon res_bndr dc co sub_nodes
                    )
+
+-- | Push a structured CPR unpack plan into @Case@/@Let@/@Unpack@/@Tick@
+-- branches and fold known-constructor results directly.
+-- See Note [Promoting dead retained indices to type variables].
+foldCprUnpackPlan :: CprUnpackPlan -> CoreExpr -> UniqSM CoreExpr
+foldCprUnpackPlan plan = go_ctx
+  where
+    res_ty    = cup_res_ty plan
+    outer_fvs = tyCoVarsOfType res_ty `unionVarSet` node_fvs (cup_root plan)
+
+    cpr_node_bndr (CprUnpackKeep v)      = v
+    cpr_node_bndr (CprUnpackCon v _ _ _) = v
+
+    node_fvs (CprUnpackKeep v) = tyCoVarsOfType (idType v)
+    node_fvs (CprUnpackCon v _ co subs)
+      = tyCoVarsOfType (idType v)
+        `unionVarSet` tyCoVarsOfCo co
+        `unionVarSet` unionVarSets (map node_fvs subs)
+
+    go_ctx expr = case expr of
+      Let bind body
+        | not (isJoinBind bind)
+        , not (any (`elemVarSet` outer_fvs) (bindersOf bind))
+        -> do
+             body' <- go_ctx body
+             return $ case bind of
+               NonRec b _
+                 | canDropNativeLocalBinding b
+                 , not (b `elemVarSet` exprFreeVars body')
+                 -> body'
+               _ -> Let bind body'
+      Case (Case inner_s inner_b _ [Alt inner_con [] inner_rhs]) outer_b _ [Alt (DataAlt dc) [] outer_rhs]
+        | not (inner_b `elemVarSet` outer_fvs)
+        , not (outer_b `elemVarSet` exprFreeVars outer_rhs)
+        , not (inner_b `elemVarSet` exprFreeVars outer_rhs)
+        , Just [] <- match_con dc [] inner_rhs
+        -> do
+             rhs' <- go_ctx outer_rhs
+             return (Case inner_s inner_b res_ty [Alt inner_con [] rhs'])
+      Case scrut bndr _ alts
+        | not (bndr `elemVarSet` outer_fvs)
+        , not (any (\(Alt _ bs _) -> any (`elemVarSet` outer_fvs) bs) alts)
+        -> do
+             alts' <- mapM (\(Alt con bs rhs) -> Alt con bs <$> go_ctx rhs) alts
+             return (Case scrut bndr res_ty alts')
+      Unpack witness payload pkg body
+        | not (witness `elemVarSet` outer_fvs || payload `elemVarSet` outer_fvs)
+        -> Unpack witness payload pkg <$> go_ctx body
+      Tick tickish body
+        -> Tick tickish <$> go_ctx body
+      _ -> apply_node (cup_root plan) expr (return . build_ret)
+
+    build_ret [a]
+      | cup_single plan = a
+    build_ret actuals
+      = let tys = map idType (cup_transit plan)
+        in mkCoreConApps (tupleDataCon Unboxed (length tys))
+                         (map (Type . getRuntimeRep) tys ++ map Type tys ++ actuals)
+
+    apply_node (CprUnpackKeep _) expr cont
+      = cont [expr]
+    apply_node (CprUnpackCon _ dc co sub_nodes) expr cont
+      | Just val_args <- match_con dc sub_nodes expr
+      = apply_many sub_nodes val_args cont
+      | otherwise
+      = do
+          fresh_fields <- mapM (\n -> setVarUnique (cpr_node_bndr n) <$> getUniqueM) sub_nodes
+          body <- apply_many sub_nodes (map varToCoreExpr fresh_fields) cont
+          return (mkUnpackCase expr co cprCaseBndrMult dc fresh_fields body)
+
+    apply_many []     []     cont = cont []
+    apply_many (n:ns) (a:as) cont =
+      apply_node n a $ \vs1 ->
+        apply_many ns as $ \vs2 ->
+          cont (vs1 ++ vs2)
+    apply_many _ _ _ = panic "foldCprUnpackPlan: field length mismatch"
+
+    match_con dc sub_nodes e =
+      case collectArgs (strip_casts e) of
+        (Var con_id, args)
+          | isDataConWorkId_maybe con_id == Just dc
+          , null (dataConExTyCoVars dc)
+          , null (dataConTheta dc)
+          , null (dataConRepArgBinders dc)
+          , all (\s -> isManyTy (scaledMult s) || isOneTy (scaledMult s))
+                (dataConRepArgTys dc)
+          , let (ty_args, val_args) = span isTypeArg args
+          , ty_args `equalLength` dataConUnivTyVars dc
+          , val_args `equalLength` sub_nodes
+          , all (not . isTyCoArg) val_args
+          , isLazyDataConRep dc
+            || all (\(mark, a) -> not (isMarkedStrict mark) || exprIsHNF a)
+                   (zip (dataConRepStrictness dc) val_args)
+          , all (\(n, a) -> exprType a `eqType` idType (cpr_node_bndr n))
+                (zip sub_nodes val_args)
+          -> Just val_args
+        _ -> Nothing
+      where
+        strip_casts (Cast x _) = strip_casts x
+        strip_casts x          = x
 
 -- | Implements part (3) of Note [Worker/wrapper for CPR].
 --

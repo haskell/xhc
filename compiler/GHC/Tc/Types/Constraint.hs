@@ -1,5 +1,6 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE MultiWayIf #-}
+{-# LANGUAGE PatternSynonyms #-}
 
 -- | This module defines types and simple operations over constraints, as used
 -- in the type-checker and constraint solver.
@@ -50,9 +51,10 @@ module GHC.Tc.Types.Constraint (
 
         -- Holes
         Hole(..), HoleSort(..), isOutOfScopeHole,
-        DelayedError(..), NotConcreteError(..),
+        DelayedError(..), ExpectedSourceDFun(..), mkExpectedSourceDFun, eqExpectedSourceDFun,
+        NotConcreteError(..),
 
-        WantedConstraints(..), insolubleWC, emptyWC, isEmptyWC,
+        WantedConstraints(..), insolubleWC, wcHasExprHole, emptyWC, isEmptyWC,
         isSolvedWC, andWC, unionsWC, mkSimpleWC, mkImplicWC,
         addInsols, dropMisleading, addSimples, addImplics, addHoles,
         addNotConcreteError, addMultiplicityCoercionError, addDelayedErrors,
@@ -70,19 +72,25 @@ module GHC.Tc.Types.Constraint (
         CtLocEnv(..), setCtLocEnvLoc, setCtLocEnvLvl, getCtLocEnvLoc, getCtLocEnvLvl, ctLocEnvInGeneratedCode,
 
         -- CtEvidence
-        CtEvidence(..), TcEvDest(..),
+        CtEvidence(CtGiven, CtWanted), CtEqEndpoints(..), TcEvDest(..),
         isWanted, isGiven,
-        ctEvPred, ctEvLoc, ctEvOrigin, ctEvEqRel,
+        ctEvPred, wantedCtPredType, ctEvEqEndpoints,
+        classifyCtEvidence, traverseCtEvPred,
+        mkWantedEqPred, mkWantedEqPredRole,
+        ctEvLoc, ctEvOrigin, ctEvEqRel,
         ctEvExpr, ctEvTerm,
         ctEvCoercion, wantedCtEvCoercion, givenCtEvCoercion,
         ctEvEvId, wantedCtEvEvId,
         ctEvRewriters, ctEvCoHoleSet, setWantedCtEvRewriters,
+        setCtEvRewriters, setCtEvDest,
         ctEvUnique, tcEvDestUnique,
-        ctEvRewriteRole, ctEvRewriteEqRel, setCtEvPredType, setCtEvLoc,
+        ctEvRewriteRole, ctEvRewriteEqRel,
+        setCtEvPredType, setCtEvEqEndpoints, setCtEvLoc,
         tyCoVarsOfCtEvList, tyCoVarsOfCtEv, tyCoVarsOfCtEvsList,
 
         -- CtEvidence constructors
-        GivenCtEvidence(..), WantedCtEvidence(..),
+        GivenCtEvidence(..), mkGivenCt, mkGivenEqCt,
+        WantedCtEvidence(..), mkWantedCt, mkWantedEqCt,
 
         -- CoHoleSet and CoercionPlusHoles
         --   CoHoleSet(..) is exported concretely only for zonkCoHoleSet
@@ -106,6 +114,7 @@ module GHC.Tc.Types.Constraint (
 import GHC.Prelude
 
 import GHC.Core
+import GHC.Core.Dependent ( hasNativeDependentExpr )
 import GHC.Core.Predicate
 import GHC.Core.Type
 import GHC.Core.Coercion
@@ -126,6 +135,8 @@ import GHC.Tc.Types.ErrCtxt
 import GHC.Tc.Types.CtLoc
 
 import GHC.Builtin.KnownKeys
+import GHC.Builtin.WiredIn.Prim ( eqPrimTyCon, eqReprPrimTyCon )
+import GHC.Builtin.WiredIn.Types ( heqTyCon, unmatchableDataConTy )
 
 import GHC.Types.Var.Set
 import GHC.Types.Name.Reader
@@ -349,7 +360,7 @@ instance Outputable IrredCt where
 data QCInst
   -- | A quantified constraint, of type @forall tvs. context => ty@
   = QCI { qci_ev    :: CtEvidence -- See Note [Ct/evidence invariant]
-        , qci_tvs   :: [TcTyVar]  -- ^ @tvs@
+        , qci_tvs   :: [(Matchability, TcTyVar)] -- ^ Per-binder annotations and @tvs@
         , qci_theta :: TcThetaType
         , qci_body  :: TcPredType -- ^ the body of the @forall@, i.e. @ty@
         , qci_pend_sc :: ExpansionFuel
@@ -372,6 +383,21 @@ instance Outputable QCInst where
 --
 ------------------------------------------------------------------------------
 
+-- | Expected solved dictionary tree for a certified class-method reduction.
+-- See Note [Checked source method evidence] in GHC.Tc.Solver.Solve.
+data ExpectedSourceDFun = ExpectedSourceDFun DFunId [ExpectedSourceDFun]
+
+mkExpectedSourceDFun :: DFunId -> ExpectedSourceDFun
+mkExpectedSourceDFun dfun = ExpectedSourceDFun dfun []
+
+eqExpectedSourceDFun :: ExpectedSourceDFun -> ExpectedSourceDFun -> Bool
+eqExpectedSourceDFun (ExpectedSourceDFun d1 ss1) (ExpectedSourceDFun d2 ss2)
+  = d1 == d2 && equalLength ss1 ss2 && and (zipWith eqExpectedSourceDFun ss1 ss2)
+
+instance Outputable ExpectedSourceDFun where
+  ppr (ExpectedSourceDFun dfun [])   = ppr dfun
+  ppr (ExpectedSourceDFun dfun subs) = parens (ppr dfun <+> sep (map ppr subs))
+
 -- | A delayed error, to be reported after constraint solving, in order to benefit
 -- from deferred unifications.
 data DelayedError
@@ -388,11 +414,27 @@ data DelayedError
     --
     -- See Note [Coercion errors in tcSubMult] in GHC.Tc.Utils.Unify.
 
+  | DE_SourceMethod EvVar ExpectedSourceDFun Name CtLoc
+    -- ^ The actual method dictionary must select the checked source instance tree.
+    -- See Note [Checked source method evidence] in GHC.Tc.Solver.Solve.
+
+  | DE_SourceSuper EvVar Id Name CtLoc
+    -- ^ A ClassAppSuper rewrite equated a Wanted dictionary with a
+    -- superclass-bearing lexical Given. Verify after solving that the Wanted
+    -- dictionary solved to a superclass projection of that Given.
+    -- See Note [Checked source method evidence] in GHC.Tc.Solver.Solve.
+
 
 instance Outputable DelayedError where
   ppr (DE_Hole hole) = ppr hole
   ppr (DE_NotConcrete err) = ppr err
   ppr (DE_Multiplicity co _) = ppr co
+  ppr (DE_SourceMethod ev dfun method _)
+    = text "Source method evidence:" <+> ppr method <+> ppr ev
+      <+> dcolon <+> ppr (varType ev) <+> text "from" <+> ppr dfun
+  ppr (DE_SourceSuper ev super_given method _)
+    = text "Source superclass evidence:" <+> ppr method <+> ppr ev
+      <+> dcolon <+> ppr (varType ev) <+> text "from" <+> ppr super_given
 
 -- | A hole stores the information needed to report diagnostics
 -- about holes in terms (unbound identifiers or underscores) or
@@ -497,6 +539,11 @@ data CtIrredReason
     -- Bool = True <=> insolubility arises from top-level constraints only
     --    See (IFD2) in the Note [Insoluble fundeps]
 
+  | SizeContradictionReason
+    -- ^ A Given @Size@ ordering constraint that forms a negative cycle
+    -- (such as @j <# Size0@ or @i <# i@) with the ambient Given size graph.
+    -- See Note [Difference-constraint solver for SizedTypes] in GHC.Core.Size.
+
 instance Outputable CtIrredReason where
   ppr IrredShapeReason          = text "(irred)"
   ppr (NonCanonicalReason cter) = ppr cter
@@ -505,6 +552,7 @@ instance Outputable CtIrredReason where
   ppr AbstractTyConReason       = text "(abstc)"
   ppr PluginReason              = text "(plugin)"
   ppr (InsolubleFunDepReason _) = text "(fundep)"
+  ppr SizeContradictionReason   = text "(size contradiction)"
 
 -- | Are we sure that more solving will never solve this constraint?
 isInsolubleReason :: CtIrredReason -> Bool
@@ -515,6 +563,7 @@ isInsolubleReason ShapeMismatchReason        = True
 isInsolubleReason AbstractTyConReason        = True
 isInsolubleReason PluginReason               = True
 isInsolubleReason (InsolubleFunDepReason {}) = True
+isInsolubleReason SizeContradictionReason    = True
   -- We only say that insoluble
 
 ------------------------------------------------------------------------------
@@ -664,9 +713,9 @@ Example 2:  a ~ b, where a :: *, b :: k, where k is a kind variable
 
 Note [Ct/evidence invariant]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-If  ct :: Ct, then extra fields of 'ct' cache precisely the ctev_pred field
-of (cc_ev ct), and is fully rewritten wrt the substitution.   Eg for DictCt,
-   ctev_pred (di_ev ct) = (di_cls ct) (di_tys ct)
+If ct :: Ct, then the extra fields of ct cache the predicate of its
+evidence, fully rewritten with respect to the substitution. For DictCt,
+   ctEvPred (di_ev ct) = (di_cls ct) (di_tys ct)
 This holds by construction; look at the unique place where DictCt is
 built (in GHC.Tc.Solver.Dict.canDictNC).
 
@@ -685,9 +734,7 @@ mkGivens :: CtLoc -> [EvId] -> [Ct]
 mkGivens loc ev_ids
   = map mk ev_ids
   where
-    mk ev_id = mkNonCanonical (CtGiven (GivenCt { ctev_evar = ev_id
-                                               , ctev_pred = evVarPred ev_id
-                                               , ctev_loc = loc }))
+    mk ev_id = mkNonCanonical (CtGiven (mkGivenCt loc (evVarPred ev_id) ev_id))
 
 ctEvidence :: Ct -> CtEvidence
 ctEvidence (CQuantCan (QCI { qci_ev = ev }))    = ev
@@ -723,27 +770,22 @@ ctEvId :: HasDebugCallStack => Ct -> EvVar
 ctEvId ct = ctEvEvId (ctEvidence ct)
 
 -- | Returns the evidence 'Id' for the argument 'Ct'
--- when this 'Ct' is a 'Wanted'.
+-- when this 'Ct' is a 'Wanted' backed by an 'EvVarDest'.
 --
--- Returns 'Nothing' otherwise.
+-- Returns 'Nothing' otherwise (including for coercion holes).
 wantedEvId_maybe :: Ct -> Maybe EvVar
 wantedEvId_maybe ct
   = case ctEvidence ct of
-    ctev@(CtWanted {})
-      | otherwise
-      -> Just $ ctEvEvId ctev
-    CtGiven {}
-      -> Nothing
+    CtWanted (WantedCt { ctev_dest = EvVarDest ev }) -> Just ev
+    _                                                -> Nothing
 
 -- | Makes a new equality predicate with the same role as the given
 -- evidence.
 mkTcEqPredLikeEv :: CtEvidence -> TcType -> TcType -> TcType
 mkTcEqPredLikeEv ev
-  = case predTypeEqRel pred of
+  = case ctEvEqRel ev of
       NomEq  -> mkNomEqPred
       ReprEq -> mkReprEqPred
-  where
-    pred = ctEvPred ev
 
 -- | Get the flavour of the given 'Ct'
 ctFlavour :: Ct -> CtFlavour
@@ -867,18 +909,32 @@ tcvs_of_implic :: Implication -> DTyCoFV
 -- Only called on *zonked* things
 tcvs_of_implic (Implic { ic_skols = skols
                        , ic_given = givens
+                       , ic_source_let = source_let
                        , ic_wanted = wanted })
   | isEmptyWC wanted
   = mempty
   | otherwise
   = addBndrsFV skols  $
     addBndrsFV givens $
-    tcvs_of_wc wanted
+    tcvs_of_wc wanted `unionFV` source_let_fvs
+  where
+    source_let_fvs = case source_let of
+      Nothing -> mempty
+      Just (guards, proof) -> deepDetTypeFV (varType proof) `unionFV`
+        mapUnionFV (\(wanted, dfun) -> deepDetTypeFV (varType wanted) `unionFV`
+                                      deepDetTypeFV (varType dfun)) guards
 
 tcvs_of_errs :: DelayedError -> DTyCoFV
 tcvs_of_errs (DE_Hole hole)         = tcvs_of_hole hole
 tcvs_of_errs (DE_NotConcrete {})    = mempty
 tcvs_of_errs (DE_Multiplicity co _) = deepDetCoFV co
+tcvs_of_errs (DE_SourceMethod ev dfun _ _)
+  = deepDetTypeFV (varType ev) `mappend` tcvs_of_expected_dfun dfun
+  where
+    tcvs_of_expected_dfun (ExpectedSourceDFun d subs)
+      = deepDetTypeFV (varType d) `mappend` mapUnionFV tcvs_of_expected_dfun subs
+tcvs_of_errs (DE_SourceSuper ev super_given _ _)
+  = deepDetTypeFV (varType ev) `mappend` deepDetTypeFV (varType super_given)
 
 tcvs_of_hole :: Hole -> DTyCoFV
 tcvs_of_hole (Hole { hole_ty = ty }) = deepDetTypeFV ty
@@ -1105,16 +1161,44 @@ addDelayedErrors :: WantedConstraints -> Bag DelayedError -> WantedConstraints
 addDelayedErrors wc errs
   = wc { wc_errors = errs `unionBags` wc_errors wc }
 
+{- Note [Recovering source method Wanteds]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A DE_SourceMethod check refers to one original dictionary Wanted. Recovery
+must retain that Wanted with the check. Dropping only the Wanted can make a
+valid instance look unproved after an independent expression error.
+
+Collect the checks' evidence Ids once from the captured constraint tree.
+A nested check can refer to a Wanted in an enclosing scope. Retain only
+Wanteds with these exact Ids, and keep their original implication scopes.
+Do not reconstruct evidence or retain unrelated class constraints. The check
+remains mandatory. See Note [Checked source method evidence] in
+GHC.Tc.Solver.Solve.
+-}
+
 dropMisleading :: WantedConstraints -> WantedConstraints
 -- Drop misleading constraints; really just class constraints
 -- See Note [Constraints and errors] in GHC.Tc.Utils.Monad
 --   for why this function is so strange, treating the 'simples'
 --   and the implications differently.  Sigh.
-dropMisleading (WC { wc_simple = simples, wc_impl = implics, wc_errors = errors })
-  = WC { wc_simple = filterBag insolubleWantedCt simples
+dropMisleading wanted@(WC { wc_simple = simples, wc_impl = implics, wc_errors = errors })
+  = WC { wc_simple = filterBag (\ct -> insolubleWantedCt ct || keep_guarded ct) simples
        , wc_impl   = mapBag drop_implic implics
        , wc_errors = filterBag keep_delayed_error errors }
   where
+    -- See Note [Recovering source method Wanteds].
+    guarded_wanteds = collect_guards wanted emptyVarSet
+    collect_guards :: WantedConstraints -> VarSet -> VarSet
+    collect_guards WC { wc_errors = errors, wc_impl = implics } acc
+      = foldr add_guard (foldr (collect_guards . ic_wanted) acc implics) errors
+    add_guard (DE_SourceMethod ev _ _ _) acc = extendVarSet acc ev
+    add_guard (DE_SourceSuper ev _ _ _) acc = extendVarSet acc ev
+    add_guard _ acc = acc
+
+    keep_guarded ct
+      | isEmptyVarSet guarded_wanteds = False
+      | Just ev <- wantedEvId_maybe ct = ev `elemVarSet` guarded_wanteds
+      | otherwise = False
+
     drop_implic implic
       = implic { ic_wanted = drop_wanted (ic_wanted implic) }
     drop_wanted (WC { wc_simple = simples, wc_impl = implics, wc_errors = errors })
@@ -1123,7 +1207,9 @@ dropMisleading (WC { wc_simple = simples, wc_impl = implics, wc_errors = errors 
            , wc_errors  = filterBag keep_delayed_error errors }
 
     keep_ct ct
-      = case classifyPredType (ctPred ct) of
+      | keep_guarded ct = True
+      | otherwise
+      = case classifyCtEvidence (ctEvidence ct) of
            ClassPred cls _ -> isEqualityClass cls
              -- isEqualityClass: see (CERR2) in Note [Constraints and errors]
              --                  in GHC.Tc.Utils.Monad
@@ -1132,6 +1218,8 @@ dropMisleading (WC { wc_simple = simples, wc_impl = implics, wc_errors = errors 
     keep_delayed_error (DE_Hole hole) = isOutOfScopeHole hole
     keep_delayed_error (DE_NotConcrete {}) = True
     keep_delayed_error (DE_Multiplicity {}) = True
+    keep_delayed_error (DE_SourceMethod {}) = True
+    keep_delayed_error (DE_SourceSuper {}) = True
 
 isSolvedStatus :: ImplicStatus -> Bool
 isSolvedStatus (IC_Solved {}) = True
@@ -1174,7 +1262,7 @@ nonDefaultableTyVarsOfWC (WC { wc_simple = simples, wc_impl = implics, wc_errors
         -- so that we deal uniformly with CNonCanonical (which come up in tcRule),
         -- CEqCan (unsolved but potentially soluble, e.g. @alpha[conc] ~# RR@)
         -- and CIrredCan.
-        case classifyPredType $ ctPred ct of
+        case classifyCtEvidence (ctEvidence ct) of
           EqPred NomEq lhs rhs
             | Just tv <- getTyVar_maybe lhs
             , isConcreteTyVar tv
@@ -1192,6 +1280,16 @@ nonDefaultableTyVarsOfWC (WC { wc_simple = simples, wc_impl = implics, wc_errors
             NCE_FRR { nce_frr_origin = frr } -> tyCoVarsOfType (frr_type frr)
       non_defaultable_tvs_of_err (DE_Hole {}) = emptyVarSet
       non_defaultable_tvs_of_err (DE_Multiplicity {}) = emptyVarSet
+      non_defaultable_tvs_of_err (DE_SourceMethod ev _ _ _) = tyCoVarsOfType (varType ev)
+      non_defaultable_tvs_of_err (DE_SourceSuper ev _ _ _) = tyCoVarsOfType (varType ev)
+
+-- | Is there a hole in an expression, also in a nested implication?
+wcHasExprHole :: WantedConstraints -> Bool
+wcHasExprHole WC{wc_impl = implics, wc_errors = errors} =
+    anyBag is_expr_hole errors || anyBag (wcHasExprHole . ic_wanted) implics
+  where
+    is_expr_hole (DE_Hole Hole{hole_sort = ExprHole _}) = True
+    is_expr_hole _                                      = False
 
 insolubleWC :: WantedConstraints -> Bool
 insolubleWC (WC { wc_impl = implics, wc_simple = simples, wc_errors = errors })
@@ -1203,6 +1301,8 @@ insolubleWC (WC { wc_impl = implics, wc_simple = simples, wc_errors = errors })
       is_insoluble (DE_Hole hole) = isOutOfScopeHole hole -- See Note [Insoluble holes]
       is_insoluble (DE_NotConcrete {}) = True
       is_insoluble (DE_Multiplicity {}) = False
+      is_insoluble (DE_SourceMethod {}) = False
+      is_insoluble (DE_SourceSuper {}) = False
 
 insolubleWantedCt :: Ct -> Bool
 -- | Is this a definitely insoluble Wanted constraint?
@@ -1392,12 +1492,26 @@ userTypeError_maybe look_everywhere = go
       -- (UTE1.d) TypeError msg ~ a is only insoluble if 'a' cannot be a type error
       | not look_everywhere
       , tc `hasKey` eqPrimTyConKey || tc `hasKey` eqReprPrimTyConKey
-      , [ ki1, ki2, ty1, ty2 ] <- tys
-      = if | Just msg <- go ki1
-           , isRigidTy ki2
+      , [ ki, ty1, ty2 ] <- tys
+      = if | Just msg <- go ki
            -> Just msg
-           | Just msg <- go ki2
-           , isRigidTy ki1
+           | Just msg <- go ty1
+           , isRigidTy ty2
+           -> Just msg
+           | Just msg <- go ty2
+           , isRigidTy ty1
+           -> Just msg
+           | otherwise
+           -> Nothing
+
+      | not look_everywhere
+      , tc `hasKey` heqTyConKey
+      , [ k1, k2, ty1, ty2 ] <- tys
+      = if | Just msg <- go k1
+           , isRigidTy k2
+           -> Just msg
+           | Just msg <- go k2
+           , isRigidTy k1
            -> Just msg
            | Just msg <- go ty1
            , isRigidTy ty2
@@ -1420,10 +1534,21 @@ userTypeError_maybe look_everywhere = go
       = foldr (firstJust . go) Nothing (drop (tyConArity tc) tys)
       | otherwise
       = foldr (firstJust . go) Nothing tys
-    go (ForAllTy (Bndr tv _) ty) = go (tyVarKind tv) `firstJust` go ty
-    go (FunTy { ft_mult = mult, ft_arg = arg, ft_res = res })
+    go (ForAllTy ma (Bndr tv _) ty) = go ma `firstJust` go (tyVarKind tv) `firstJust` go ty
+    go (TermVarTy v) = go (varType v)
+    go (TermAppTy _ arg)
+      | not look_everywhere = Nothing
+      | otherwise = go arg
+    go (DepDictTy v ty) = go (varType v) `firstJust` go ty
+    go (ClassAppTy _ insts dict operand kind)
+      | not look_everywhere = Nothing
+      | otherwise = firstJusts (map go (insts ++ [dict, operand, kind]))
+    go (DepFunTy _ v ty) = go (varType v) `firstJust` go ty
+    go (ExistsTy _ v ty) = go (varType v) `firstJust` go ty
+    go (FunTy { ft_ma = ma, ft_mult = mult, ft_arg = arg, ft_res = res })
       = firstJusts
-          [ go mult
+          [ go ma
+          , go mult
           , go (typeKind arg)
           , go (typeKind res)
           , go arg
@@ -1495,6 +1620,11 @@ data Implication
                                  --   (order does not matter)
                                  -- See Invariant (GivenInv) in GHC.Tc.Utils.TcType
 
+      ic_source_let :: Maybe ([(EvVar, Id)], CoVar),
+                                 -- Optional checked local alias evidence.
+                                 -- See Note [Conditional source let evidence]
+                                 -- in GHC.Tc.Solver.Solve.
+
       ic_given_eqs :: HasGivenEqs,  -- Are there Given equalities here?
 
       ic_warn_inaccessible :: Bool,
@@ -1532,6 +1662,7 @@ implicationPrototype ct_loc_env
               -- The rest have sensible default values
             , ic_skols       = []
             , ic_given       = []
+            , ic_source_let  = Nothing
             , ic_wanted      = emptyWC
             , ic_given_eqs   = MaybeGivenEqs
             , ic_status      = IC_Unsolved }
@@ -1858,7 +1989,9 @@ approx_wc incl_nq encl_eqs skol_tvs (WC { wc_simple = simples, wc_impl = implics
            -- See `given_insols` in GHC.Tc.Solver.Solve.solveImplication
        | insolubleCt ct                       = acc  -- See (W5)
        | pred_tvs `intersectsVarSet` skol_tvs = acc
-       | incl_nq || is_quantifiable pred      = add_to_quant
+       | hasNativeDependentExpr (Type pred)    = add_to_no_quant
+           -- See Note [Retained residual constraints].
+       | incl_nq || is_quantifiable ct        = add_to_quant
        | otherwise                            = add_to_no_quant
        where
          pred     = ctPred ct
@@ -1866,8 +1999,8 @@ approx_wc incl_nq encl_eqs skol_tvs (WC { wc_simple = simples, wc_impl = implics
          add_to_quant    = (ct `consBag` quant, no_quant)
          add_to_no_quant = (quant, no_quant `unionVarSet` pred_tvs)
 
-    is_quantifiable pred
-       = case classifyPredType pred of
+    is_quantifiable ct
+       = case classifyCtEvidence (ctEvidence ct) of
            -- See the classification in Note [ApproximateWC]
            EqPred eq_rel ty1 ty2
              | encl_eqs  -> False  -- encl_eqs: See Wrinkle (W1)
@@ -1886,17 +2019,36 @@ approx_wc incl_nq encl_eqs skol_tvs (WC { wc_simple = simples, wc_impl = implics
 
            IrredPred {}  -> True  -- See Wrinkle (W2)
 
-           ForAllPred {} -> warnPprTrace True "Unexpected ForAllPred" (ppr pred) $
+           ForAllPred {} -> warnPprTrace True "Unexpected ForAllPred" (ppr (ctPred ct)) $
                             False  -- See Wrinkle (W4)
 
     -- See Note [Quantifying over equality constraints]
-    quantify_equality NomEq  ty1 ty2 = quant_fun ty1 || quant_fun ty2
-    quantify_equality ReprEq _   _   = True
+    quantify_equality NomEq  ty1 ty2
+      = (quant_fun ty1 || quant_fun ty2) && isJust (boxEqPred NomEq ty1 ty2)
+    quantify_equality ReprEq ty1 ty2
+      = isJust (boxEqPred ReprEq ty1 ty2)
 
     quant_fun ty
       = case tcSplitTyConApp_maybe ty of
           Just (tc, _) -> isTypeFamilyTyCon tc
           _              -> False
+
+{- Note [Retained residual constraints]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained runtime Id is not an ordinary skolem in ic_skols. An application-local
+implication can therefore contain a predicate whose runtime indices are not
+trapped by skol_tvs. Do not float or generalize that predicate through this
+approximation. The inferred binder type can be ordinary String even when its
+residual predicate contains a runtime index, so the inferred-type gate in
+GHC.Tc.Gen.Bind does not suffice.
+
+Exclude native predicates even when incl_nq is True. Add their free variables to
+no_quant so ordinary meta-variables in these predicates stay monomorphic. Leave
+the original Wanted in its implication for solving and located diagnostics.
+Check the full predicate, including closed retained function arguments and
+synonym definitions. A free-runtime-Id check alone would miss those types.
+Ordinary predicates keep the existing approximation rules.
+-}
 
 {- Note [ApproximateWC]
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -2124,6 +2276,8 @@ checkSkolInfoAnon sk1 sk2 = go sk1 sk2
     go (PatSkol c1 _)       (PatSkol c2 _)       = getName c1 == getName c2
        -- Too tedious to compare the HsMatchContexts
     go (UnifyForAllSkol t1) (UnifyForAllSkol t2) = t1 `tcEqType` t2
+    go ExistsUnpackSkol     ExistsUnpackSkol     = True
+    go ExistsUnpackSkol     (UnifyForAllSkol _)  = True
     go ReifySkol            ReifySkol            = True
     go RuntimeUnkSkol       RuntimeUnkSkol       = True
     go ArrowReboundIfSkol   ArrowReboundIfSkol   = True
@@ -2183,7 +2337,7 @@ pprEvVarWithType v = ppr v <+> dcolon <+> pprType (evVarPred v)
 
 
 wrapType :: Type -> [TyVar] -> [PredType] -> Type
-wrapType ty skols givens = mkSpecForAllTys skols $ mkPhiTy givens ty
+wrapType ty skols givens = mkSpecForAllTys [(unmatchableDataConTy, tv) | tv <- skols] $ mkPhiTy givens ty
 
 
 {-
@@ -2195,20 +2349,19 @@ wrapType ty skols givens = mkSpecForAllTys skols $ mkPhiTy givens ty
 
 Note [CtEvidence invariants]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-The `ctev_pred` field of a `CtEvidence` is a just a cache for the type
-of the evidence. More precisely:
+The predicate of a CtEvidence agrees with the type of its evidence.
+More precisely, during solving:
 
-* For Givens, `ctev_pred` = `varType ctev_evar`
-* For Wanteds, `ctev_pred` = `evDestType ctev_dest`
+* For Givens, `ctEvPred` = `varType ctev_evar`
+  See Note [Given equality predicates].
+* For Wanteds, `ctEvPred` agrees with `ctev_dest`:
+  - For `EvVarDest evVar`, `ctEvPred` = `varType evVar`.
+  - For `HoleDest hole`, `ctEvPred` = `mkWantedEqPred rel (coHoleLhs hole) (coHoleRhs hole)`.
+  See Note [Wanted equality predicates].
 
-where
-
-  evDestType :: TcEvDest -> TcType
-  evDestType (EvVarDest evVar)       = varType evVar
-  evDestType (HoleDest coercionHole) = varType (coHoleCoVar coercionHole)
-
-The invariant is maintained by `setCtEvPredType`, the only function that
-updates the `ctev_pred` field of a `CtEvidence`.
+During solving, setCtEvPredType updates the predicate and evidence
+together. zonkCtEvidence produces a zonked predicate for reporting
+and plugin use. The evidence is zonked separately.
 
 Why is the invariant important? Because when the evidence is a coercion, it may
 be used in (CastTy ty co); and then we may call `typeKind` on that type (e.g.
@@ -2225,7 +2378,54 @@ and expect a zonked result.  (For example, in the kind-check
 of `eqType`.)
 
 The safest thing is simply to keep `ctev_evar`/`ctev_dest` in sync
-with `ctev_pred`, as stated in `Note [CtEvidence invariants]`.
+with the predicate, as stated in Note [CtEvidence invariants].
+
+Note [Typed evidence records]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Plugins can construct, match, and update GivenCt and WantedCt records.
+Keep their fields and constructors on the public CtGiven and CtWanted
+patterns. A constraint constructed with either pattern uses the supplied
+predicate type. For an equality created from endpoints, the solver stores
+those endpoints in CtEvidence and the public record supplies a lazy typed
+view. The Wanted record shares the type in the destination's CoVar.
+
+Solver operations that update a location, destination, rewriter set, or
+predicate keep the structured information with the new evidence. Zonk the
+endpoints and update the typed view together when reporting the constraint.
+See Note [CtEvidence invariants].
+
+Note [Wanted equality predicates]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An equality created from an equality role and two endpoints stores
+these fields directly. The solver can classify them as an EqPred
+without building a primitive equality type and then taking it apart.
+This prepares for #17368, where a heterogeneous solver equality will
+have no corresponding primitive type.
+
+mkWantedEqCt uses a coercion hole as its evidence destination. The type
+of its current CoVar is the type of the equality that fills it. Rewriting with
+reflexive evidence updates both the structured predicate and the type of
+that CoVar. Neither update changes the hole's identity or contents.
+
+mkWantedCt retains the supplied predicate type. This includes predicates
+supplied by plugins and types that can change shape as metavariables are
+filled. Zonk a structured equality's endpoints directly. Zonk a type
+supplied at the typed boundary as a whole.
+
+Note [Given equality predicates]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The selector for a Given (~) or Coercible dictionary yields a primitive
+equality. Each dictionary quantifies one kind for both endpoints. The
+kind equality derived from a heterogeneous Given also has endpoints of
+one kind. mkGivenEqCt checks the bound CoVar's primitive equality type
+and stores its role and endpoints. The typed view retains the CoVar's
+original type. The solver can classify the predicate from the endpoints.
+
+Given (~~) and Givens supplied as predicate types keep their typed
+representation. A predicate update keeps a structured Given only when
+the new equality still has one kind for both endpoints. Zonk a structured
+Given by zonking its endpoints. See Note [CtEvidence invariants].
+This increment keeps the typed binders that currently carry evidence.
 
 Note [Bind new Givens immediately]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2280,29 +2480,150 @@ data TcEvDest
               -- See Note [Coercion holes] in GHC.Core.TyCo.Rep
 
 data CtEvidence
-  = CtGiven  GivenCtEvidence
-  | CtWanted WantedCtEvidence
+  = CtGivenInternal CtEqEndpoints GivenCtEvidence
+  | CtWantedInternal CtEqEndpoints WantedCtEvidence
 
--- | Evidence for a Given constraint
+-- | The equality endpoints stored in structured solver evidence.
+data CtEqEndpoints
+  = NoCtEqEndpoints
+  | CtEqEndpoints EqRel TcType TcType
+
+-- | Access a Given through its typed evidence record.
+pattern CtGiven :: GivenCtEvidence -> CtEvidence
+pattern CtGiven given <- CtGivenInternal _ given
+  where CtGiven given = CtGivenInternal NoCtEqEndpoints given
+
+-- | Access a Wanted through its typed evidence record.
+pattern CtWanted :: WantedCtEvidence -> CtEvidence
+pattern CtWanted wanted <- CtWantedInternal _ wanted
+  where CtWanted wanted = CtWantedInternal (wantedEqEndpoints wanted) wanted
+
+wantedEqEndpoints :: WantedCtEvidence -> CtEqEndpoints
+wantedEqEndpoints (WantedCt { ctev_dest = HoleDest hole })
+  = CtEqEndpoints rel (coHoleLhs hole) (coHoleRhs hole)
+  where
+    rel = case coHoleRole hole of
+      Nominal          -> NomEq
+      Representational -> ReprEq
+      Phantom          -> panic "wantedEqEndpoints: phantom role"
+wantedEqEndpoints _ = NoCtEqEndpoints
+
+{-# COMPLETE CtGiven, CtWanted #-}
+
+-- | Evidence for a Given constraint.
 data GivenCtEvidence =
   GivenCt
-    { ctev_pred :: TcPredType      -- See Note [Ct/evidence invariant]
-    , ctev_evar :: EvVar           -- See Note [CtEvidence invariants]
+    { ctev_pred :: TcPredType   -- See Note [Typed evidence records]
+    , ctev_evar :: EvVar        -- See Note [CtEvidence invariants]
     , ctev_loc  :: CtLoc }
 
--- | Evidence for a Wanted constraint
+-- | Create evidence for a Given supplied as a predicate type.
+mkGivenCt :: CtLoc -> TcPredType -> EvVar -> GivenCtEvidence
+mkGivenCt loc pred evar = GivenCt pred evar loc
+
+-- | Create structured evidence from a homogeneous primitive CoVar.
+-- See Note [Given equality predicates].
+mkGivenEqCt :: HasDebugCallStack => CtLoc -> CoVar -> CtEvidence
+mkGivenEqCt loc co_var
+  | isCoVar co_var
+  , EqPred rel lhs rhs <- classifyPredType pred
+  , typeKind lhs `tcEqType` typeKind rhs
+  = CtGivenInternal (CtEqEndpoints rel lhs rhs) (GivenCt pred co_var loc)
+  | otherwise
+  = pprPanic "mkGivenEqCt: expected a homogeneous coercion variable"
+             (ppr co_var <+> dcolon <+> ppr pred)
+  where
+    pred = varType co_var
+
+-- | Evidence for a Wanted constraint.
 data WantedCtEvidence =
   WantedCt
-    { ctev_pred      :: TcPredType   -- See Note [Ct/evidence invariant]
+    { ctev_pred      :: TcPredType   -- See Note [Typed evidence records]
     , ctev_dest      :: TcEvDest     -- See Note [CtEvidence invariants]
     , ctev_loc       :: CtLoc
     , ctev_rewriters :: CoHoleSet }  -- See (WRW1) in
-                                     -- Note [Wanteds rewrite Wanteds: rewriter-sets]
+                                       -- Note [Wanteds rewrite Wanteds: rewriter-sets]
+
+-- | Create evidence for a Wanted supplied as a predicate type.
+mkWantedCt :: CtLoc -> CoHoleSet -> TcPredType -> TcEvDest -> WantedCtEvidence
+mkWantedCt loc rewriters pred dest = WantedCt pred dest loc rewriters
+
+-- | Build a predicate type for a Wanted equality.
+-- Use the homogeneous primitive equality when both endpoint kinds agree.
+-- Fall back to '(~~)' as a display and variable carrier when endpoint kinds
+-- differ (#17368); solver consumers must inspect 'classifyCtEvidence' or
+-- 'ctEvEqEndpoints' rather than 'classifyPredType' on 'ctEvPred'.
+mkWantedEqPred :: EqRel -> TcType -> TcType -> TcPredType
+mkWantedEqPred rel lhs rhs
+  | k1 `eqType` k2 = mkTyConApp eq_tc [k1, lhs, rhs]
+  | otherwise      = mkTyConApp heqTyCon [k1, k2, lhs, rhs]
+  where
+    k1 = typeKind lhs
+    k2 = typeKind rhs
+    eq_tc = case rel of
+      NomEq  -> eqPrimTyCon
+      ReprEq -> eqReprPrimTyCon
+
+-- | Build a well-kinded predicate type for a Wanted equality at the given role.
+mkWantedEqPredRole :: Role -> TcType -> TcType -> TcPredType
+mkWantedEqPredRole Nominal          = mkWantedEqPred NomEq
+mkWantedEqPredRole Representational = mkWantedEqPred ReprEq
+mkWantedEqPredRole Phantom          = panic "mkWantedEqPredRole: phantom role"
+
+-- | Create evidence for a Wanted equality with a matching coercion hole.
+mkWantedEqCt :: CtLoc -> CoHoleSet -> Role -> TcType -> TcType
+             -> CoercionHole -> CtEvidence
+mkWantedEqCt loc rewriters role lhs rhs hole =
+  CtWantedInternal (CtEqEndpoints rel lhs rhs)
+                   (WantedCt (mkWantedEqPred rel lhs rhs) (HoleDest hole) loc rewriters)
+  where
+    rel = case role of
+      Nominal          -> NomEq
+      Representational -> ReprEq
+      Phantom          -> panic "mkWantedEqCt: phantom role"
+
+-- | View the predicate of a Wanted as its current evidence type.
+wantedCtPredType :: WantedCtEvidence -> TcPredType
+wantedCtPredType (WantedCt { ctev_pred = pred }) = pred
+
+-- | Get the stored equality endpoints of evidence, when available.
+ctEvEqEndpoints :: CtEvidence -> CtEqEndpoints
+ctEvEqEndpoints (CtGivenInternal eq _) = eq
+ctEvEqEndpoints (CtWantedInternal eq _) = eq
+
+-- | Classify evidence without rebuilding the type of a structured equality.
+classifyCtEvidence :: HasDebugCallStack => CtEvidence -> Pred
+classifyCtEvidence ev =
+  case ctEvEqEndpoints ev of
+    CtEqEndpoints rel lhs rhs -> EqPred rel lhs rhs
+    NoCtEqEndpoints -> classifyPredType (ctEvPred ev)
+
+-- | Apply a type traversal to the predicate without changing its evidence.
+traverseCtEvPred :: Applicative f
+                 => (TcType -> f TcType) -> CtEvidence -> f CtEvidence
+traverseCtEvPred f ev =
+  case ctEvEqEndpoints ev of
+    NoCtEqEndpoints -> set_pred NoCtEqEndpoints <$> f (ctEvPred ev)
+    CtEqEndpoints rel lhs rhs -> set_eq rel <$> f lhs <*> f rhs
+  where
+    set_eq rel lhs rhs = case ev of
+      CtGiven (GivenCt _ evar loc) ->
+        CtGivenInternal (CtEqEndpoints rel lhs rhs)
+                        (GivenCt (mkEqPred rel lhs rhs) evar loc)
+      CtWanted (WantedCt _ dest loc rwrs) ->
+        CtWantedInternal (CtEqEndpoints rel lhs rhs)
+                         (WantedCt (mkWantedEqPred rel lhs rhs) dest loc rwrs)
+
+    set_pred eq pred = case ev of
+      CtGiven (GivenCt _ evar loc) ->
+        CtGivenInternal eq (GivenCt pred evar loc)
+      CtWanted (WantedCt _ dest loc rwrs) ->
+        CtWantedInternal eq (WantedCt pred dest loc rwrs)
 
 ctEvPred :: CtEvidence -> TcPredType
 -- The predicate of a flavor
-ctEvPred (CtGiven (GivenCt { ctev_pred = pred }))  = pred
-ctEvPred (CtWanted (WantedCt { ctev_pred = pred })) = pred
+ctEvPred (CtGiven (GivenCt { ctev_pred = pred })) = pred
+ctEvPred (CtWanted wanted) = wantedCtPredType wanted
 
 ctEvLoc :: CtEvidence -> CtLoc
 ctEvLoc (CtGiven (GivenCt { ctev_loc = loc }))  = loc
@@ -2313,7 +2634,10 @@ ctEvOrigin = ctLocOrigin . ctEvLoc
 
 -- | Get the equality relation relevant for a 'CtEvidence'
 ctEvEqRel :: HasDebugCallStack => CtEvidence -> EqRel
-ctEvEqRel = predTypeEqRel . ctEvPred
+ctEvEqRel ev =
+  case ctEvEqEndpoints ev of
+    CtEqEndpoints rel _ _ -> rel
+    NoCtEqEndpoints -> predTypeEqRel (ctEvPred ev)
 
 -- | Get the rewrite-role relevant for a 'CtEvidence'
 -- See Note [The rewrite-role of a constraint]
@@ -2324,7 +2648,7 @@ ctEvRewriteEqRel :: CtEvidence -> EqRel
 -- ^ Return the rewrite-role of an abitrary CtEvidence
 -- See Note [The rewrite-role of a constraint]
 -- We return ReprEq for (a ~R# b) and NomEq for all other preds
-ctEvRewriteEqRel = predTypeEqRel . ctEvPred
+ctEvRewriteEqRel = ctEvEqRel
 
 ctEvTerm :: CtEvidence -> EvTerm
 ctEvTerm ev = EvExpr (ctEvExpr ev)
@@ -2347,9 +2671,21 @@ wantedCtHasNoRewriters :: WantedCtEvidence -> Bool
 wantedCtHasNoRewriters (WantedCt { ctev_rewriters = rws })
   = isEmptyCoHoleSet rws
 
--- | Set the rewriter set of a Wanted constraint.
+-- | Set the rewriter set of a Wanted record.
 setWantedCtEvRewriters :: WantedCtEvidence -> CoHoleSet -> WantedCtEvidence
-setWantedCtEvRewriters ev rs = ev { ctev_rewriters = rs }
+setWantedCtEvRewriters ev rws = ev { ctev_rewriters = rws }
+
+-- | Set the rewriter set of a Wanted. Return Given evidence as supplied.
+setCtEvRewriters :: CtEvidence -> CoHoleSet -> CtEvidence
+setCtEvRewriters (CtWantedInternal eq wanted) rws =
+  CtWantedInternal eq (setWantedCtEvRewriters wanted rws)
+setCtEvRewriters given _ = given
+
+-- | Set a Wanted's destination after cloning it with the same predicate type.
+setCtEvDest :: CtEvidence -> TcEvDest -> CtEvidence
+setCtEvDest (CtWantedInternal eq wanted) dest =
+  CtWantedInternal eq (wanted { ctev_dest = dest })
+setCtEvDest given _ = given
 
 ctEvCoHoleSet :: CtEvidence -> CoHoleSet
 -- Returns the set of holes (empty or singleton) for the evidence itself
@@ -2406,35 +2742,79 @@ ctEvUnique :: CtEvidence -> Unique
 ctEvUnique (CtGiven (GivenCt { ctev_evar = ev }))     = varUnique ev
 ctEvUnique (CtWanted (WantedCt { ctev_dest = dest })) = tcEvDestUnique dest
 
-tcEvDestVar :: TcEvDest -> EvVar
+tcEvDestVar :: HasDebugCallStack => TcEvDest -> EvVar
 tcEvDestVar (EvVarDest ev_var) = ev_var
-tcEvDestVar (HoleDest co_hole) = coHoleCoVar co_hole
+tcEvDestVar (HoleDest co_hole) = pprPanic "tcEvDestVar: HoleDest" (ppr co_hole)
 
 tcEvDestUnique :: TcEvDest -> Unique
-tcEvDestUnique dest = varUnique (tcEvDestVar dest)
+tcEvDestUnique (EvVarDest ev_var) = varUnique ev_var
+tcEvDestUnique (HoleDest co_hole) = getUnique co_hole
 
 
 setCtEvLoc :: CtEvidence -> CtLoc -> CtEvidence
-setCtEvLoc (CtGiven (GivenCt pred evar _)) loc = CtGiven (GivenCt pred evar loc)
-setCtEvLoc (CtWanted (WantedCt pred dest _ rwrs)) loc = CtWanted (WantedCt pred dest loc rwrs)
+setCtEvLoc (CtGivenInternal eq (GivenCt pred evar _)) loc =
+  CtGivenInternal eq (GivenCt pred evar loc)
+setCtEvLoc (CtWantedInternal eq (WantedCt pred dest _ rwrs)) loc =
+  CtWantedInternal eq (WantedCt pred dest loc rwrs)
+
+-- | Update the endpoints of an equality 'CtEvidence' without changing its
+-- coercion hole or evidence variable identity.
+setCtEvEqEndpoints :: HasDebugCallStack => CtEvidence -> TcType -> TcType -> CtEvidence
+setCtEvEqEndpoints ev@(CtGivenInternal _ (GivenCt _ evar loc)) nlhs nrhs
+  = CtGivenInternal (CtEqEndpoints rel nlhs nrhs)
+                    (GivenCt new_pred (setVarType evar new_pred) loc)
+  where
+    rel      = ctEvEqRel ev
+    new_pred = mkEqPred rel nlhs nrhs
+setCtEvEqEndpoints ev@(CtWantedInternal _ (WantedCt _ dest loc rwrs)) nlhs nrhs
+  = CtWantedInternal (CtEqEndpoints rel nlhs nrhs)
+                     (WantedCt new_pred new_dest loc rwrs)
+  where
+    rel      = ctEvEqRel ev
+    new_pred = mkWantedEqPred rel nlhs nrhs
+    new_dest = case dest of
+      EvVarDest evar -> EvVarDest (setVarType evar new_pred)
+      HoleDest h     -> HoleDest  (setCoHoleTypes h nlhs nrhs)
 
 -- | Set the type of CtEvidence.
 --
 -- This function ensures that the invariants on 'CtEvidence' hold, by updating
--- the evidence and the ctev_pred in sync with each other.
+-- the evidence and the predicate together.
 -- See Note [CtEvidence invariants].
 setCtEvPredType :: HasDebugCallStack => CtEvidence -> Type -> CtEvidence
-setCtEvPredType (CtGiven old_ev@(GivenCt { ctev_evar = ev })) new_pred
-  = CtGiven (old_ev { ctev_pred = new_pred
-                    , ctev_evar = setVarType ev new_pred })
-
-setCtEvPredType (CtWanted old_ev@(WantedCt { ctev_dest = dest })) new_pred
-  = CtWanted (old_ev { ctev_pred = new_pred
-                     , ctev_dest = new_dest })
+setCtEvPredType (CtGivenInternal old_eq (GivenCt _ ev loc)) new_pred
+  = CtGivenInternal new_eq (GivenCt new_pred (setVarType ev new_pred) loc)
   where
+    new_eq
+      | CtEqEndpoints {} <- old_eq
+      , EqPred rel lhs rhs <- classifyPredType new_pred
+      , typeKind lhs `tcEqType` typeKind rhs
+      = CtEqEndpoints rel lhs rhs
+      | otherwise = NoCtEqEndpoints
+
+setCtEvPredType (CtWantedInternal old_eq (WantedCt _ dest loc rwrs)) new_pred
+  = CtWantedInternal new_eq (WantedCt new_pred new_dest loc rwrs)
+  where
+    new_eq = case dest of
+      HoleDest h ->
+        let rel = case old_eq of
+              CtEqEndpoints r _ _ -> r
+              NoCtEqEndpoints     -> case coHoleRole h of
+                Nominal          -> NomEq
+                Representational -> ReprEq
+                Phantom          -> panic "setCtEvPredType: phantom role"
+        in case classifyPredType new_pred of
+             EqPred rel' lhs rhs -> CtEqEndpoints rel' lhs rhs
+             ClassPred cls [_, _, lhs, rhs]
+               | cls `hasKey` heqTyConKey -> CtEqEndpoints rel lhs rhs
+             _ -> pprPanic "setCtEvPredType: non-equality predicate for HoleDest" (ppr new_pred)
+      EvVarDest {} -> NoCtEqEndpoints
+
     new_dest = case dest of
       EvVarDest ev -> EvVarDest (setVarType ev new_pred)
-      HoleDest h   -> HoleDest  (setCoHoleType h new_pred)
+      HoleDest h   -> HoleDest $ case new_eq of
+        CtEqEndpoints _ lhs rhs -> setCoHoleTypes h lhs rhs
+        NoCtEqEndpoints -> pprPanic "setCtEvPredType: non-equality predicate for HoleDest" (ppr new_pred)
 
 instance Outputable TcEvDest where
   ppr (HoleDest h)   = text "hole" <> ppr h

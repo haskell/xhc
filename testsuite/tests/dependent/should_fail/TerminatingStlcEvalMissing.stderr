@@ -1,0 +1,10 @@
+TerminatingStlcEvalMissing.hs:82:13: error: [GHC-70566]
+    • Cannot reduce the open call to ‘eval’ in a type.
+        Reduction did not produce a supplied rigid variable, an application of a supplied type-level callback, or a finite constructor value with supported fields.
+    • In the first argument of ‘(:~:)’, namely
+        ‘eval (App (Lam body) e2)’
+      In the type signature:
+        betaStep :: forall arg res. foreach (body :: Expr [arg] res) ->
+                                    foreach (e2 :: Expr [] arg) ->
+                                    eval (App (Lam body) e2) :~: eval (substE LZ e2 body)
+

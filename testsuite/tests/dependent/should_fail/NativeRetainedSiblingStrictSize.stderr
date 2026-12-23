@@ -1,0 +1,17 @@
+NativeRetainedSiblingStrictSize.hs:11:36: error: [GHC-05617]
+    • Could not deduce ‘forceLetters ('Columns _ xs _1) ~ _’
+      from the context: p ~ 'Columns _ xs _1
+        bound by a pattern with constructor:
+                   Columns :: foreach (n :: Nat)
+                              -> Vec Char n -> Vec Bool n -> Columns,
+                 in an equation for ‘strictSizeProof’
+        at NativeRetainedSiblingStrictSize.hs:11:1-37
+      Expected: Vec Char (forceLetters ('Columns _ xs _1))
+        Actual: Vec Char _
+    • In the expression: xs
+      In an equation for ‘strictSizeProof’:
+          strictSizeProof (Columns _ xs _) = xs
+    • Relevant bindings include
+        xs :: Vec Char _
+          (bound at NativeRetainedSiblingStrictSize.hs:11:28)
+

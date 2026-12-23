@@ -1,0 +1,20 @@
+StrictNewtypeLargeElimFail.hs:25:6: error: [GHC-83865]
+    • Couldn't match type ‘f (MkSB (MkN b))’ with ‘Int’
+      Expected: f (MkSB (MkN b)) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rF’: rF = Refl
+    • Relevant bindings include
+        rF :: f (MkSB (MkN b)) :~: Int
+          (bound at StrictNewtypeLargeElimFail.hs:25:1)
+
+StrictNewtypeLargeElimFail.hs:28:6: error: [GHC-83865]
+    • Couldn't match type ‘g (MkSC (MkN b))’ with ‘Bool’
+      Expected: g (MkSC (MkN b)) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rG’: rG = Refl
+    • Relevant bindings include
+        rG :: g (MkSC (MkN b)) :~: Bool
+          (bound at StrictNewtypeLargeElimFail.hs:28:1)
+

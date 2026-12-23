@@ -1,0 +1,14 @@
+Target :: *
+data Target :: HasValue
+Target
+Target
+Param :: k -> *
+(:+) :: *
+True
+()
+[]
+Just True
+(True,False)
+True
+Plain :: *
+Disabled

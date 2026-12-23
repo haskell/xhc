@@ -1,0 +1,6 @@
+CoinductiveRequiresSizedTypesFail.hs:4:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘Stream’:
+      COINDUCTIVE pragmas require the SizedTypes extension.
+    Suggested fix:
+      Perhaps you intended to use the ‘SizedTypes’ extension
+

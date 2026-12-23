@@ -1,0 +1,4 @@
+Binding ‘badEqA’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badEqB’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badSwapA’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badSwapB’ has a TOTAL pragma, but could not be verified as total

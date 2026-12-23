@@ -1,6 +1,5 @@
 {-# LANGUAGE ScopedTypeVariables, StandaloneDeriving, DeriveGeneric,
-    TupleSections, RecordWildCards, InstanceSigs, CPP, RankNTypes,
-    OverloadedRecordDot #-}
+    TupleSections, RecordWildCards, InstanceSigs, CPP, RankNTypes #-}
 {-# OPTIONS_GHC -fno-warn-name-shadowing #-}
 
 -- |
@@ -96,7 +95,6 @@ import GHCi.Message
 import GHCi.RemoteTypes
 import GHC.Serialized
 
-import Control.Monad (join)
 import Control.Exception
 import Control.Monad.IO.Class (MonadIO (..))
 import Data.Binary
@@ -116,8 +114,8 @@ import qualified GHC.Boot.TH.Monad as TH
 import Unsafe.Coerce
 
 -- | Create a new instance of 'QState'
-initQState :: Pipe -> InboxId -> QState
-initQState p ii = QState M.empty Nothing ii p
+initQState :: Pipe -> QState
+initQState p = QState M.empty Nothing p
 
 -- | The monad in which we run TH computations on the server
 newtype GHCiQ a = GHCiQ { runGHCiQ :: IORef QState -> IO a }
@@ -155,22 +153,12 @@ noLoc = TH.Loc "<no file>" "<no package>" "<no module>" (0,0) (0,0)
 
 -- | Send a 'THMessage' to GHC and return the result.
 ghcCmd :: Binary a => THMessage (THResult a) -> GHCiQ a
-ghcCmd m = GHCiQ $ \ sRef -> handleTHResult sRef =<< join (ghcCmdResult sRef m)
-
--- | Throws 'GHCiQException' on 'THException'.
-handleTHResult :: IORef QState -> THResult a -> IO a
-handleTHResult sRef r = do
- s <- readIORef sRef
- case r of
-  THException str -> throwIO (GHCiQException s str)
-  THComplete res -> return res
-
--- | Like 'ghcCmd' but returns the 'THResult a' as-is.
-ghcCmdResult :: Binary a => IORef QState -> THMessage (THResult a) -> IO (IO (THResult a))
-ghcCmdResult sRef m = do
+ghcCmd m = GHCiQ $ \sRef -> do
   s <- readIORef sRef
-  remoteTHCall' (qsPipe s) (qsInboxId s) m
-
+  r <- remoteTHCall (qsPipe s) m
+  case r of
+    THException str -> throwIO (GHCiQException s str)
+    THComplete res -> return res
 
 instance MonadIO GHCiQ where
   liftIO m = GHCiQ $ \_ -> m
@@ -191,7 +179,7 @@ runQinGHCiQ (TH.Q m) = GHCiQ $ \sRef -> m (metaHandlersGHCiQ (runInIO sRef))
     runInIO sRef (GHCiQ m) = m sRef
 
 metaHandlersGHCiQ :: (forall x. GHCiQ x -> IO x) -> TH.MetaHandlers
-metaHandlersGHCiQ runInIO = TH.forceMetaHandlersArgs $ TH.MetaHandlers {
+metaHandlersGHCiQ runInIO = TH.MetaHandlers {
     mLiftIO = id
   , mFail = runInIO . fail
   , mNewName = \str -> runInIO $ ghcCmd (NewName str)
@@ -200,9 +188,9 @@ metaHandlersGHCiQ runInIO = TH.forceMetaHandlersArgs $ TH.MetaHandlers {
   -- See Note [TH recover with -fexternal-interpreter] in GHC.Tc.Gen.Splice
   , mRecover = \h a -> runInIO $ GHCiQ $ \sRef -> mask $ \unmask -> do
       s <- readIORef sRef
-      remoteTHCall (qsPipe s) (qsInboxId s) StartRecover
+      remoteTHCall (qsPipe s) StartRecover
       e <- try $ unmask $ runGHCiQ (runQinGHCiQ a <* ghcCmd FailIfErrs) sRef
-      remoteTHCall (qsPipe s) (qsInboxId s) (EndRecover (isLeft e))
+      remoteTHCall (qsPipe s) (EndRecover (isLeft e))
       case e of
         Left GHCiQException{} ->
           runGHCiQ (runQinGHCiQ h) sRef
@@ -224,10 +212,8 @@ metaHandlersGHCiQ runInIO = TH.forceMetaHandlersArgs $ TH.MetaHandlers {
   , mAddTempFile = \suffix -> runInIO $ ghcCmd (AddTempFile suffix)
   , mAddTopDecls = \decls -> runInIO $ ghcCmd (AddTopDecls decls)
   , mAddForeignFilePath = \lang fp -> runInIO $ ghcCmd (AddForeignFilePath lang fp)
-  , mAddModFinalizer = \fin -> runInIO $ GHCiQ $ \sRef -> do
-      waitReply <- bracketOnError (mkRemoteRef fin) freeRemoteRef $
-        ghcCmdResult sRef . AddModFinalizer
-      handleTHResult sRef =<< waitReply
+  , mAddModFinalizer = \fin -> runInIO $ GHCiQ (\_ -> mkRemoteRef fin) >>=
+                         ghcCmd . AddModFinalizer
   , mAddCorePlugin = \str -> runInIO $ ghcCmd (AddCorePlugin str)
   , mGetQ = runInIO $ do
     s <- getState
@@ -246,29 +232,29 @@ metaHandlersGHCiQ runInIO = TH.forceMetaHandlersArgs $ TH.MetaHandlers {
 -- a new IORef QState, and return a RemoteRef to it.
 startTH :: IO (RemoteRef (IORef QState))
 startTH = do
-  r <- newIORef (initQState (error "startTH: no pipe") (error "startTH: no inbox id"))
+  r <- newIORef (initQState (error "startTH: no pipe"))
   mkRemoteRef r
 
 -- | Runs the mod finalizers.
 --
 -- The references must be created on the caller process.
-runModFinalizerRefs :: Pipe -> InboxId
-                    -> (IORef QState)
-                    -> [TH.Q ()]
+runModFinalizerRefs :: Pipe -> RemoteRef (IORef QState)
+                    -> [RemoteRef (TH.Q ())]
                     -> IO ()
-runModFinalizerRefs pipe ii qstateref qs = do
+runModFinalizerRefs pipe rstate qrefs = do
+  qs <- mapM localRef qrefs
+  qstateref <- localRef rstate
   qstate <- readIORef qstateref
-  qstate' <- newIORef $ qstate { qsInboxId = ii, qsPipe = pipe }
+  qstate' <- newIORef $ qstate { qsPipe = pipe }
   _ <- runGHCiQ (runQinGHCiQ $ sequence_ qs) qstate'
   return ()
 
 -- | The implementation of the 'RunTH' message
 runTH
   :: Pipe
-  -> InboxId
-  -> (IORef QState)
+  -> RemoteRef (IORef QState)
       -- ^ The TH state, created by 'startTH'
-  -> HValue
+  -> HValueRef
       -- ^ The splice to run
   -> THResultType
       -- ^ What kind of splice it is
@@ -277,22 +263,25 @@ runTH
   -> IO ByteString
       -- ^ Returns an (encoded) result that depends on the THResultType
 
-runTH pipe ii rstate hv ty mb_loc = do
+runTH pipe rstate rhv ty mb_loc = do
+  hv <- localRef rhv
   case ty of
-    THExp -> runTHQ pipe ii rstate mb_loc (unsafeCoerce hv :: TH.Q TH.Exp)
-    THPat -> runTHQ pipe ii rstate mb_loc (unsafeCoerce hv :: TH.Q TH.Pat)
-    THType -> runTHQ pipe ii rstate mb_loc (unsafeCoerce hv :: TH.Q TH.Type)
-    THDec -> runTHQ pipe ii rstate mb_loc (unsafeCoerce hv :: TH.Q [TH.Dec])
+    THExp -> runTHQ pipe rstate mb_loc (unsafeCoerce hv :: TH.Q TH.Exp)
+    THPat -> runTHQ pipe rstate mb_loc (unsafeCoerce hv :: TH.Q TH.Pat)
+    THType -> runTHQ pipe rstate mb_loc (unsafeCoerce hv :: TH.Q TH.Type)
+    THDec -> runTHQ pipe rstate mb_loc (unsafeCoerce hv :: TH.Q [TH.Dec])
     THAnnWrapper -> do
-      case unsafeCoerce hv :: AnnotationWrapper of
+      hv <- unsafeCoerce <$> localRef rhv
+      case hv :: AnnotationWrapper of
         AnnotationWrapper thing -> return $!
           LB.toStrict (runPut (put (toSerialized serializeWithData thing)))
 
 -- | Run a Q computation.
 runTHQ
-  :: Binary a => Pipe -> InboxId -> (IORef QState) -> Maybe TH.Loc -> TH.Q a
+  :: Binary a => Pipe -> RemoteRef (IORef QState) -> Maybe TH.Loc -> TH.Q a
   -> IO ByteString
-runTHQ pipe ii qstateref mb_loc ghciq = do
-  modifyIORef' qstateref (\qstate -> qstate { qsLocation = mb_loc, qsInboxId = ii, qsPipe = pipe })
+runTHQ pipe rstate mb_loc ghciq = do
+  qstateref <- localRef rstate
+  modifyIORef' qstateref (\qstate -> qstate { qsLocation = mb_loc, qsPipe = pipe })
   r <- runGHCiQ (runQinGHCiQ ghciq) qstateref
   return $! LB.toStrict (runPut (put r))

@@ -5,6 +5,7 @@ module GHC.Iface.Recomp.Binary
   ( -- * Computing fingerprints
     fingerprintBinMem
   , computeFingerprint
+  , fingerprintWriter
   , putNameLiterally
   ) where
 
@@ -31,9 +32,16 @@ computeFingerprint :: (Binary a)
                    => (WriteBinHandle -> Name -> IO ())
                    -> a
                    -> Fingerprint
-computeFingerprint put_nonbinding_name a = unsafePerformIO $ do
+computeFingerprint put_nonbinding_name a =
+    unsafePerformIO $ fingerprintWriter put_nonbinding_name (\bh -> put_ bh a)
+
+-- | Fingerprint what an action writes.
+fingerprintWriter :: (WriteBinHandle -> Name -> IO ())
+                  -> (WriteBinHandle -> IO ())
+                  -> IO Fingerprint
+fingerprintWriter put_nonbinding_name write = do
     bh <- fmap set_user_data $ openBinMem (3*1024) -- just less than a block
-    put_ bh a
+    write bh
     fingerprintBinMem bh
   where
     set_user_data bh = setWriterUserData bh $ mkWriterUserData

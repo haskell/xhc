@@ -1,0 +1,5 @@
+NativeClosedCallRule.hs:11:6: error: [GHC-83605]
+    • A rewrite rule can change the result of ‘polyId’, which GHC uses to check a dependent type.
+    • In the first argument of ‘(:~:)’, namely ‘polyId (rname One)’
+      In the type signature: t :: polyId (rname One) :~: One
+

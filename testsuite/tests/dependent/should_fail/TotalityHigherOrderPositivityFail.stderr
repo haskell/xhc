@@ -1,0 +1,6 @@
+Datatype ‘BadNegCont’ is not strictly positive
+Datatype ‘BadSelfApp’ is not strictly positive
+Datatype ‘BadApplyEq’ is not strictly positive
+Datatype ‘BadWrappedCompound’ is not strictly positive
+Datatype ‘BadRiskyTheta’ is not strictly positive
+Datatype ‘BadHigherKindList’ is not strictly positive

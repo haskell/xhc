@@ -1,0 +1,6 @@
+PASS nominal
+PASS repr
+PASS phantom
+PASS family-rhs
+PASS var-rhs
+PASS mismatch

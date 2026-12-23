@@ -1,0 +1,29 @@
+SizedExtKindFail.hs:8:21: error: [GHC-83865]
+    • Expected kind ‘Size’, but ‘Infty’ has kind ‘ExtSize’
+    • In the first argument of ‘(<#)’, namely ‘Infty’
+      In the type signature: badInftyLtInfty :: (Infty <# Infty) => ()
+
+SizedExtKindFail.hs:12:39: error: [GHC-83865]
+    • Expected kind ‘Size’, but ‘Infty’ has kind ‘ExtSize’
+    • In the first argument of ‘(<#)’, namely ‘Infty’
+      In the type signature:
+        badInftyLtFin :: forall (i :: Size). (Infty <# Fin i) => ()
+
+SizedExtKindFail.hs:16:53: error: [GHC-83865]
+    • Expected kind ‘Size’, but ‘Infty’ has kind ‘ExtSize’
+    • In the first argument of ‘SizeUp’, namely ‘Infty’
+      In the first argument of ‘f’, namely ‘(SizeUp Infty)’
+      In the type signature:
+        badUpInfty :: forall (f :: Size -> Type). f (SizeUp Infty) -> ()
+
+SizedExtKindFail.hs:20:14: error: [GHC-92856]
+    • Invalid kind argument ‘*’ for sized primitive ‘<=#’.
+      Expected kind 'Size' or 'ExtSize'.
+    • In the type signature: badLeKind :: (Int <=# Int) => ()
+
+SizedExtKindFail.hs:24:19: error: [GHC-92856]
+    • Invalid kind argument ‘*’ for sized primitive ‘Delayed’.
+      Expected kind 'Size' or 'ExtSize'.
+    • In the type signature:
+        badDelayedKind :: Delayed Int (\j -> Int) -> Int
+

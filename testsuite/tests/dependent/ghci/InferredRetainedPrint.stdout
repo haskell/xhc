@@ -1,0 +1,6 @@
+skipInferred
+  :: forall a.
+     foreach {m :: Nat}.
+     foreach (n :: Nat). Vec a m -> Vec a n -> (Nat, Nat)
+onlyInferred :: forall a. foreach {k :: Nat}. Vec a k -> Nat
+(S Z,Z)

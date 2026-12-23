@@ -1,0 +1,24 @@
+NativeRetainedReflGivenCycleFail.hs:17:43: error: [GHC-05617]
+    • Could not deduce ‘S (S (S e)) ~ e’
+      from the context: S (S e) ~ c
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in an equation for ‘loop’
+        at NativeRetainedReflGivenCycleFail.hs:17:12-15
+      or from: S (S c) ~ d
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in an equation for ‘loop’
+        at NativeRetainedReflGivenCycleFail.hs:17:17-20
+      or from: S (S d) ~ e
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in an equation for ‘loop’
+        at NativeRetainedReflGivenCycleFail.hs:17:22-25
+      Expected: Box c
+        Actual: Box (S d)
+    • In the second argument of ‘same’, namely ‘bd’
+      In the expression: same bc bd
+      In an equation for ‘loop’:
+          loop _ _ _ Refl Refl Refl bc bd = same bc bd
+

@@ -142,16 +142,6 @@ AC_ARG_WITH([gmp],
     [GMP_ENABLED=YES],
     [GMP_ENABLED=NO])
 
-dnl The package's bignum-gmp flag also enables the GMP backend, so that a
-dnl build of the package that sets the flag doesn't also have to pass
-dnl --with-gmp. Cabal gives a configure script the value of each of the
-dnl package's flags in an environment variable. For the bignum-gmp flag,
-dnl the variable is CABAL_FLAG_bignum_gmp, and it is 1 when the flag is set.
-if test "$CABAL_FLAG_bignum_gmp" = 1
-then
-    GMP_ENABLED=YES
-fi
-
 AC_ARG_WITH([gmp-includes],
   [AS_HELP_STRING([--with-gmp-includes],
     [directory containing gmp.h])],
@@ -206,12 +196,6 @@ dnl--------------------------------------------------------------------
    then
        AC_MSG_RESULT([no])
        AC_CHECK_HEADER([gmp.h], , [AC_MSG_ERROR([Cannot find gmp.h])])
-       dnl The package's C code includes ghc-gmp.h rather than gmp.h. With
-       dnl the system's GMP, ghc-gmp.h just includes the system's gmp.h, so
-       dnl configure can make it. With the in-tree GMP, ghc-gmp.h is a copy of
-       dnl the gmp.h of the GMP that the build system builds, so the build
-       dnl system has to provide it.
-       AC_CONFIG_FILES([include/ghc-gmp.h:gmp/ghc-gmp.h])
    else
        AC_MSG_RESULT([yes])
        HaveSecurePowm=1
@@ -396,23 +380,10 @@ AS_IF([test "x$with_libcharset" != xno],
 
 fi
 
-dnl The test programs below include md5.h by its path in the source
-dnl directory, because configure may run in a different directory. Cabal,
-dnl for example, runs it in the package's build directory. On Windows,
-dnl configure runs in MSYS2's shell, and $srcdir is an MSYS path such as
-dnl /C/ghc/libraries/ghc-internal. The C compiler is a native Windows
-dnl program that doesn't understand MSYS paths, so cygpath converts the
-dnl path to the form C:/ghc/libraries/ghc-internal.
-md5_h="$srcdir/include/md5.h"
-if (cygpath --version) >/dev/null 2>&1
-then
-    md5_h=`cygpath -m "$md5_h"`
-fi
-
 dnl Calling AC_CHECK_TYPE(T) makes AC_CHECK_SIZEOF(T) abort on failure
 dnl instead of considering sizeof(T) as 0.
-AC_CHECK_TYPE([struct MD5Context], [], [AC_MSG_ERROR([internal error])], [#include "$md5_h"])
-AC_CHECK_SIZEOF([struct MD5Context], [], [#include "$md5_h"])
+AC_CHECK_TYPE([struct MD5Context], [], [AC_MSG_ERROR([internal error])], [#include "include/md5.h"])
+AC_CHECK_SIZEOF([struct MD5Context], [], [#include "include/md5.h"])
 
 AC_SUBST(EXTRA_LIBS)
 AC_CONFIG_FILES([ghc-internal.buildinfo include/HsIntegerGmp.h])

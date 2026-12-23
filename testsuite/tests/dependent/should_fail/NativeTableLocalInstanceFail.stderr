@@ -1,0 +1,5 @@
+NativeTableLocalInstanceFail.hs:9:12: error: [GHC-39999]
+    • No instance for ‘Show Colour’ arising from a use of ‘show’
+    • In the expression: show c
+      In an equation for ‘name’: name c = show c
+

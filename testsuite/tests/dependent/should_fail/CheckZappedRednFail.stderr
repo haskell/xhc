@@ -1,0 +1,40 @@
+CheckZappedRednFail.hs:41:53: error: [GHC-83865]
+    • Couldn't match type: CheckZappedRednFail.runHask
+                             (compHask (MkHask id) (MkHask id)) x
+                     with: CheckZappedRednFail.runHask (MkHask id) x
+      Expected: CheckZappedRednFail.runHask
+                  (compHask (MkHask id) (MkHask id)) x
+                :~: CheckZappedRednFail.runHask (MkHask id) x
+        Actual: CheckZappedRednFail.runHask
+                  (compHask (MkHask id) (MkHask id)) x
+                :~: CheckZappedRednFail.runHask
+                      (compHask (MkHask id) (MkHask id)) x
+      Note: ‘CheckZappedRednFail.runHask’ is a non-injective type family.
+    • In the expression: Refl
+      In the first argument of ‘MkIsCatIso’, namely ‘(\ _ -> Refl)’
+      In the third argument of ‘MkHaskCatIso’, namely
+        ‘(MkIsCatIso (\ _ -> Refl) (\ _ -> Refl))’
+    • Relevant bindings include
+        haskIsoRefl :: HaskCatIso a a
+          (bound at CheckZappedRednFail.hs:41:1)
+
+CheckZappedRednFail.hs:41:66: error: [GHC-83865]
+    • Couldn't match type: CheckZappedRednFail.runHask
+                             (compHask (MkHask id) (MkHask id)) x1
+                     with: CheckZappedRednFail.runHask (MkHask id) x1
+      Expected: CheckZappedRednFail.runHask
+                  (compHask (MkHask id) (MkHask id)) x1
+                :~: CheckZappedRednFail.runHask (MkHask id) x1
+        Actual: CheckZappedRednFail.runHask
+                  (compHask (MkHask id) (MkHask id)) x1
+                :~: CheckZappedRednFail.runHask
+                      (compHask (MkHask id) (MkHask id)) x1
+      Note: ‘CheckZappedRednFail.runHask’ is a non-injective type family.
+    • In the expression: Refl
+      In the second argument of ‘MkIsCatIso’, namely ‘(\ _ -> Refl)’
+      In the third argument of ‘MkHaskCatIso’, namely
+        ‘(MkIsCatIso (\ _ -> Refl) (\ _ -> Refl))’
+    • Relevant bindings include
+        haskIsoRefl :: HaskCatIso a a
+          (bound at CheckZappedRednFail.hs:41:1)
+

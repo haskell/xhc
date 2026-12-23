@@ -1,0 +1,12 @@
+Datatype ‘BadEqPoly’ is not strictly positive
+Datatype ‘BadEqNoEqSpec’ is not strictly positive
+Datatype ‘BadEqSingleField’ is not strictly positive
+Datatype ‘BadAssoc’ is not strictly positive
+Datatype ‘BadAssocNoEqSpec’ is not strictly positive
+Datatype ‘BadChain’ is not strictly positive
+Datatype ‘BadRetained’ is not strictly positive
+Datatype ‘BadExArrow’ is not strictly positive
+Datatype ‘BadBox’ is not strictly positive
+Datatype ‘WrapAssoc’ is not strictly positive
+Datatype ‘EqMor’ is not strictly positive
+Datatype ‘InitialMor’ is not strictly positive

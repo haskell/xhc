@@ -49,6 +49,7 @@
    (EpVirtualBraces
     (EpaSpan { AnnotationNoListTuplePuns.hs:5:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -245,6 +246,7 @@
      []))
    (EpVirtualBraces
     (EpaSpan { AnnotationNoListTuplePuns.ppr.hs:4:1 }))
+   (Nothing)
    (Nothing)
    (Nothing))
   (Just

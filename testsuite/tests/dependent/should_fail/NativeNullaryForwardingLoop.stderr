@@ -1,0 +1,8 @@
+NativeNullaryForwardingLoop.hs:11:3: error: [GHC-22979]
+    • The type-family application ‘Back’
+        is no smaller than the LHS of the family instance ‘Loop’
+    • In the equations for closed type family ‘Loop’
+      In the type family declaration for ‘Loop’
+    Suggested fix:
+      Perhaps you intended to use the ‘UndecidableInstances’ extension
+

@@ -52,6 +52,7 @@ import GHC.Platform
 import GHC.Utils.Monad ( MonadIO(liftIO), mapMaybeM )
 
 import GHC.Driver.Main
+import GHC.Driver.NativeNatTransport (hscCompileNativeNatModule)
 import GHC.Driver.Env hiding ( Hsc )
 import GHC.Driver.Errors
 import GHC.Driver.Errors.Types
@@ -112,6 +113,7 @@ import GHC.Types.Unique.DSet
 import GHC.Unit
 import GHC.Unit.Env
 import GHC.Unit.Finder
+import GHC.Unit.Module.ModDetails ( md_types )
 import GHC.Unit.Module.ModSummary
 import GHC.Unit.Module.ModIface
 import GHC.Unit.Module.Status
@@ -238,10 +240,14 @@ compileOne' mHscMessage
 
    debugTraceMsg logger 2 (text "compile: input file" <+> text input_fnpp)
 
-   unless (gopt Opt_KeepHiFiles lcl_dflags) $
+   -- The checked native route requires persistent outputs. Its mode check
+   -- can refuse the flags below. Do not schedule an existing pair for
+   -- deletion before that check runs.
+   unless (gopt Opt_CheckedNativeNatTransport lcl_dflags) $ do
+     unless (gopt Opt_KeepHiFiles lcl_dflags) $
              addFilesToClean tmpfs TFL_CurrentModule $
                  [ml_hi_file $ ms_location summary]
-   unless (gopt Opt_KeepOFiles lcl_dflags) $
+     unless (gopt Opt_KeepOFiles lcl_dflags) $
              addFilesToClean tmpfs TFL_GhcSession $
                  [ml_obj_file $ ms_location summary]
 
@@ -254,7 +260,12 @@ compileOne' mHscMessage
    (iface, linkable) <- runPipeline (hsc_hooks plugin_hsc_env) pipeline
    -- See Note [ModDetails and --make mode]
    details <- initModDetails plugin_hsc_env iface
-   linkable' <- initWholeCoreBindings plugin_hsc_env iface details linkable
+   linkable0 <- initWholeCoreBindings plugin_hsc_env iface details linkable
+   linkable' <- case homeMod_bytecode linkable0 of
+     Just _  -> pure linkable0
+     Nothing -> do
+       mb_bc <- loadIfaceByteCodeLazy plugin_hsc_env iface location (md_types details)
+       pure $! linkable0 { homeMod_bytecode = mb_bc }
    return $! HomeModInfo iface details linkable'
 
  where lcl_dflags  = ms_hspp_opts summary
@@ -880,8 +891,10 @@ fullPipeline pipe_env hsc_env pp_fn src_flavour = do
 
 -- | Everything after preprocess
 hscPipeline :: P m => PipeEnv -> (HscEnv, ModSummary, HscRecompStatus) -> m (ModIface, RecompLinkables)
-hscPipeline pipe_env (hsc_env_with_plugins, mod_sum, hsc_recomp_status) = do
-  case hsc_recomp_status of
+hscPipeline pipe_env (hsc_env_with_plugins, mod_sum, hsc_recomp_status)
+  | gopt Opt_CheckedNativeNatTransport (ms_hspp_opts mod_sum) =
+      liftIO (hscCompileNativeNatModule pipe_env hsc_env_with_plugins mod_sum hsc_recomp_status)
+  | otherwise = case hsc_recomp_status of
     HscUpToDate iface mb_linkable -> return (iface, mb_linkable)
     HscRecompNeeded mb_old_hash ->
       MC.mask $ \ restore -> do

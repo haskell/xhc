@@ -1,0 +1,14 @@
+TotalityNestedEqFail.hs:13:1: error: [GHC-92844]
+    Binding ‘sameRhs’ has a TOTAL pragma, but could not be verified as total: missing cases: Refl.
+
+TotalityNestedEqFail.hs:19:1: error: [GHC-92844]
+    Binding ‘diffArg’ has a TOTAL pragma, but could not be verified as total: missing cases: Refl.
+
+TotalityNestedEqFail.hs:25:1: error: [GHC-92844]
+    Binding ‘diffFun’ has a TOTAL pragma, but could not be verified as total: missing cases: Refl.
+
+TotalityNestedEqFail.hs:31:1: error: [GHC-92844]
+    Binding ‘varRhs’ has a TOTAL pragma, but could not be verified as total: missing cases: Refl.
+
+TotalityNestedEqFail.hs:36:1: error: [GHC-92844]
+    Binding ‘singleUnmatchable’ has a TOTAL pragma, but could not be verified as total: missing cases: Refl.

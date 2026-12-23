@@ -1,0 +1,222 @@
+poly_rec_hole_fits.hs:10:22: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _top :: Nested [a] -> Int
+      Where: ‘a’ is a rigid type variable bound by
+               the type signature for:
+                 depth :: forall a. Nested a -> Int
+               at poly_rec_hole_fits.hs:8:1-24
+      Or perhaps ‘_top’ is mis-spelled, or not in scope
+    • In the second argument of ‘(+)’, namely ‘_top n’
+      In the expression: 1 + _top n
+      In an equation for ‘depth’: depth (Nest n) = 1 + _top n
+    • Relevant bindings include
+        n :: Nested [a] (bound at poly_rec_hole_fits.hs:10:13)
+        depth :: Nested a -> Int (bound at poly_rec_hole_fits.hs:9:1)
+      Valid hole fits include
+        depth :: forall a. Nested a -> Int
+          with depth @[a]
+          (bound at poly_rec_hole_fits.hs:9:1)
+        depthTwin :: forall a. Nested a -> Int
+          with depthTwin @[a]
+          (defined at poly_rec_hole_fits.hs:6:1)
+        outer :: forall a. Nested a -> Int
+          with outer @[a]
+          (bound at poly_rec_hole_fits.hs:13:1)
+        shadow :: forall a. Nested a -> Int
+          with shadow @[a]
+          (bound at poly_rec_hole_fits.hs:28:1)
+        withForwardSib :: forall a. Nested a -> Int
+          with withForwardSib @[a]
+          (bound at poly_rec_hole_fits.hs:20:1)
+
+poly_rec_hole_fits.hs:17:23: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _loc :: Nested [b] -> Int
+      Where: ‘b’ is a rigid type variable bound by
+               the type signature for:
+                 go :: forall b. Nested b -> Int
+               at poly_rec_hole_fits.hs:15:5-25
+      Or perhaps ‘_loc’ is mis-spelled, or not in scope
+    • In the second argument of ‘(+)’, namely ‘_loc n’
+      In the expression: 1 + _loc n
+      In an equation for ‘go’: go (Nest n) = 1 + _loc n
+    • Relevant bindings include
+        n :: Nested [b] (bound at poly_rec_hole_fits.hs:17:14)
+        go :: Nested b -> Int (bound at poly_rec_hole_fits.hs:16:5)
+        x :: Nested a (bound at poly_rec_hole_fits.hs:13:7)
+        outer :: Nested a -> Int (bound at poly_rec_hole_fits.hs:13:1)
+      Valid hole fits include
+        depth :: forall a. Nested a -> Int
+          with depth @[b]
+          (defined at poly_rec_hole_fits.hs:9:1)
+        depthTwin :: forall a. Nested a -> Int
+          with depthTwin @[b]
+          (defined at poly_rec_hole_fits.hs:6:1)
+        outer :: forall a. Nested a -> Int
+          with outer @[b]
+          (bound at poly_rec_hole_fits.hs:13:1)
+        shadow :: forall a. Nested a -> Int
+          with shadow @[b]
+          (bound at poly_rec_hole_fits.hs:28:1)
+        withForwardSib :: forall a. Nested a -> Int
+          with withForwardSib @[b]
+          (bound at poly_rec_hole_fits.hs:20:1)
+        go :: forall b. Nested b -> Int
+          with go @[b]
+          (bound at poly_rec_hole_fits.hs:16:5)
+
+poly_rec_hole_fits.hs:23:22: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _sib :: Nested [a1] -> Int
+      Where: ‘a1’ is a rigid type variable bound by
+               the inferred type of g :: Nested a1 -> Int
+               at poly_rec_hole_fits.hs:(22,5)-(23,27)
+      Or perhaps ‘_sib’ is mis-spelled, or not in scope
+    • In the second argument of ‘(+)’, namely ‘_sib n’
+      In the expression: 1 + _sib n
+      In an equation for ‘g’: g (Nest n) = 1 + _sib n
+    • Relevant bindings include
+        n :: Nested [a1] (bound at poly_rec_hole_fits.hs:23:13)
+        g :: Nested a1 -> Int (bound at poly_rec_hole_fits.hs:22:5)
+        sib :: forall b. Nested b -> Int
+          (bound at poly_rec_hole_fits.hs:25:5)
+        x :: Nested a (bound at poly_rec_hole_fits.hs:20:16)
+        withForwardSib :: Nested a -> Int
+          (bound at poly_rec_hole_fits.hs:20:1)
+      Valid hole fits include
+        depth :: forall a. Nested a -> Int
+          with depth @[a1]
+          (defined at poly_rec_hole_fits.hs:9:1)
+        depthTwin :: forall a. Nested a -> Int
+          with depthTwin @[a1]
+          (defined at poly_rec_hole_fits.hs:6:1)
+        outer :: forall a. Nested a -> Int
+          with outer @[a1]
+          (defined at poly_rec_hole_fits.hs:13:1)
+        shadow :: forall a. Nested a -> Int
+          with shadow @[a1]
+          (bound at poly_rec_hole_fits.hs:28:1)
+        withForwardSib :: forall a. Nested a -> Int
+          with withForwardSib @[a1]
+          (bound at poly_rec_hole_fits.hs:20:1)
+        sib :: forall b. Nested b -> Int
+          with sib @[a1]
+          (bound at poly_rec_hole_fits.hs:25:5)
+
+poly_rec_hole_fits.hs:28:17: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _shad :: Int
+      Or perhaps ‘_shad’ is mis-spelled, or not in scope
+    • In an equation for ‘shadow’: shadow shadow = _shad
+    • Relevant bindings include
+        shadow :: Nested a (bound at poly_rec_hole_fits.hs:28:8)
+      Valid hole fits include
+        maxBound :: forall a. Bounded a => a
+          with maxBound @Int
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+        minBound :: forall a. Bounded a => a
+          with minBound @Int
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+
+poly_rec_hole_fits.hs:31:17: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _shad_where :: Bool -> Bool
+      Or perhaps ‘_shad_where’ is mis-spelled, or not in scope
+    • In an equation for ‘shadowWhere’:
+          shadowWhere x
+            = _shad_where
+            where
+                x :: a -> a
+                x y = y
+    • Relevant bindings include
+        x :: forall a. a -> a (bound at poly_rec_hole_fits.hs:34:5)
+        shadowWhere :: Int -> Bool -> Bool
+          (bound at poly_rec_hole_fits.hs:31:1)
+      Valid hole fits include
+        x :: forall a. a -> a
+          with x @Bool
+          (bound at poly_rec_hole_fits.hs:34:5)
+        not :: Bool -> Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Classes’))
+        id :: forall a. a -> a
+          with id @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Base’))
+        pred :: forall a. Enum a => a -> a
+          with pred @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+        succ :: forall a. Enum a => a -> a
+          with succ @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+
+poly_rec_hole_fits.hs:39:27: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _shad_where_sib :: Bool -> Bool
+      Or perhaps ‘_shad_where_sib’ is mis-spelled, or not in scope
+    • In the expression: _shad_where_sib :: Bool -> Bool
+      In the expression:
+        if b then (_shad_where_sib :: Bool -> Bool) else helper True
+      In an equation for ‘helper’:
+          helper b
+            = if b then (_shad_where_sib :: Bool -> Bool) else helper True
+    • Relevant bindings include
+        b :: Bool (bound at poly_rec_hole_fits.hs:39:12)
+        helper :: Bool -> Bool -> Bool
+          (bound at poly_rec_hole_fits.hs:39:5)
+        x :: Int (bound at poly_rec_hole_fits.hs:37:16)
+        shadowWhereSib :: Int -> Bool -> Bool
+          (bound at poly_rec_hole_fits.hs:37:1)
+      Valid hole fits include
+        x :: forall a. a -> a
+          with x @Bool
+          (bound at poly_rec_hole_fits.hs:41:5)
+        not :: Bool -> Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Classes’))
+        id :: forall a. a -> a
+          with id @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Base’))
+        pred :: forall a. Enum a => a -> a
+          with pred @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+        succ :: forall a. Enum a => a -> a
+          with succ @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+
+poly_rec_hole_fits.hs:46:34: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _shad_where_lam :: Bool -> Bool
+      Or perhaps ‘_shad_where_lam’ is mis-spelled, or not in scope
+    • In the expression: _shad_where_lam :: Bool -> Bool
+      In the expression:
+        (\ x -> (_shad_where_lam :: Bool -> Bool)) (0 :: Int)
+      In the expression:
+        if b then
+            (\ x -> (_shad_where_lam :: Bool -> Bool)) (0 :: Int)
+        else
+            helper True
+    • Relevant bindings include
+        x :: Int (bound at poly_rec_hole_fits.hs:46:28)
+        b :: Bool (bound at poly_rec_hole_fits.hs:46:12)
+        helper :: Bool -> Bool -> Bool
+          (bound at poly_rec_hole_fits.hs:46:5)
+        shadowWhereLam :: Int -> Bool -> Bool
+          (bound at poly_rec_hole_fits.hs:44:1)
+      Valid hole fits include
+        not :: Bool -> Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Classes’))
+        id :: forall a. a -> a
+          with id @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Base’))
+        pred :: forall a. Enum a => a -> a
+          with pred @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+        succ :: forall a. Enum a => a -> a
+          with succ @Bool
+          (imported from ‘Prelude’
+           (and originally defined in ‘GHC.Internal.Enum’))
+

@@ -1,0 +1,35 @@
+PASS native entry transport.s | transport_info
+PASS native entry copy.s | transportCopy_info
+PASS native entry elements.s | transportElements_info
+PASS native entry numeral.s | transportNumeral_info
+PASS native entry successor.s | transportSuccessor_info
+PASS native entry nested.s | transportNested_info
+PASS native entry fiber.s | transportFiber_info
+PASS native entry double.s | transportDouble_info
+PASS native entry reset.s | transportReset_info
+PASS native entry unmatchable.s | transportUnmatchable_info
+PASS native entry list.s | transportList_info
+PASS native entry assoc.s | transportAssoc_info
+REJECT wrongParameterBase.s | expected a common finite base over the rigid parameters
+REJECT blockedAssoc.s | parameterized Nat induction requires one binary closed family with two equations
+REJECT refinedAssoc.s | binary Nat family does not reduce at a constructor with a rigid parameter
+REJECT partialAssoc.s | parameterized Nat induction requires one binary closed family with two equations
+REJECT otherFiber.s | expected both payloads to use the same indexed type constructor
+REJECT tooLargeNumeral.s | fixed Nat numeral exceeds the native literal bound
+REJECT alienZero.s | expected a fixed finite Nat argument or a unique owned FromNatural equation
+REJECT overlappingZero.s | expected a fixed finite Nat argument or a unique owned FromNatural equation
+REJECT programmatic.s | expected a specified logical Nat binder and a specified programmatic binder
+REJECT wrongStep.s | invalid nominal Nat induction premise: steps use different successor contexts
+REJECT wrongPredecessor.s | invalid nominal Nat induction premise
+REJECT hiddenStep.s | invalid nominal Nat induction premise
+REJECT differentBase.s | expected a common finite base reduct
+REJECT discardedHead.s | list induction step must preserve the data fields and recurse on the tail
+REJECT wrongListTail.s | list induction step must preserve the data fields and recurse on the tail
+REJECT swappedFields.s | list induction step must preserve the data fields and recurse on the tail
+REJECT nonfinite.s | expected a common finite base reduct
+REJECT no-code.s | unsupported producer mode
+REJECT llvm.s | unsupported producer mode
+PASS native entry transport-o1.s | transport_info
+PASS native entry transport-o2.s | transport_info
+REJECT after native emission | existing.s
+REJECT after native emission | absent.s

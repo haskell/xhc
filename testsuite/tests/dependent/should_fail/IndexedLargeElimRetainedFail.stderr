@@ -1,0 +1,35 @@
+IndexedLargeElimRetainedFail.hs:30:6: error: [GHC-83865]
+    • Couldn't match type ‘f k’ with ‘Bool’
+      Expected: f k :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rK’: rK = Refl
+    • Relevant bindings include
+        rK :: f k :~: Bool (bound at IndexedLargeElimRetainedFail.hs:30:1)
+
+IndexedLargeElimRetainedFail.hs:34:7: error: [GHC-83865]
+    • Couldn't match type ‘f3 (RKS m)’ with ‘Bool’
+      Expected: f3 (RKS m) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rF3’: rF3 = Refl
+    • Relevant bindings include
+        rF3 :: f3 (RKS m) :~: Bool
+          (bound at IndexedLargeElimRetainedFail.hs:34:1)
+
+IndexedLargeElimRetainedFail.hs:37:6: error: [GHC-83865]
+    • Couldn't match type ‘fm RKZ’ with ‘Int’
+      Expected: fm RKZ :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rM’: rM = Refl
+
+IndexedLargeElimRetainedFail.hs:45:6: error: [GHC-83865]
+    • Couldn't match type ‘fc k’ with ‘Bool’
+      Expected: fc k :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rC’: rC = Refl
+    • Relevant bindings include
+        rC :: fc k :~: Bool (bound at IndexedLargeElimRetainedFail.hs:45:1)
+

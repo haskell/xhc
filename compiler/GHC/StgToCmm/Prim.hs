@@ -47,6 +47,7 @@ import GHC.Runtime.Heap.Layout
 import GHC.Data.FastString
 import GHC.Utils.Misc
 import GHC.Utils.Panic
+import qualified Data.List as List
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe
 
@@ -1042,6 +1043,21 @@ emitPrimOp cfg primop =
     ty :: CmmType
     ty = vecCmmType vcat n w
 
+  VecGatherByteArrayOp {} -> vecMemOp VPGATHERDD
+  VecGatherQdOp           -> vecMemOp VPGATHERQD
+  VecGatherDqOp           -> vecMemOp VPGATHERDQ
+  VecGatherQqOp           -> vecMemOp VPGATHERQQ
+  VecScatterDdOp          -> vecMemOp VPSCATTERDD
+  VecScatterQdOp          -> vecMemOp VPSCATTERQD
+  VecScatterDqOp          -> vecMemOp VPSCATTERDQ
+  VecScatterQqOp          -> vecMemOp VPSCATTERQQ
+  VecGatherDpsOp          -> vecMemOp VGATHERDPS
+  VecGatherDpdOp          -> vecMemOp VGATHERDPD
+  VecGatherQpsOp          -> vecMemOp VGATHERQPS
+  VecGatherQpdOp          -> vecMemOp VGATHERQPD
+  VecScatterDpsOp         -> vecMemOp VSCATTERDPS
+  VecScatterDpdOp         -> vecMemOp VSCATTERDPD
+
   (VecIndexByteArrayOp vcat n w) -> \args -> inlinePrimop $ \res0 -> do
     checkVecCompatibility cfg vcat n w
     doIndexByteArrayOp Nothing ty res0 args
@@ -1634,6 +1650,30 @@ emitPrimOp cfg primop =
   (VecAndOp  _ n w) -> opTranslate (MO_V_And n w)
   (VecOrOp   _ n w) -> opTranslate (MO_V_Or  n w)
   (VecXorOp  _ n w) -> opTranslate (MO_V_Xor n w)
+  (VecPopCntOp cat n w) -> vectorBits cat n w MO_V_PopCnt
+  (VecSrlOp    cat n w) -> vectorBits cat n w MO_VU_Shr
+  (VecSllOp    cat n w) -> vectorBits cat n w MO_V_Shl
+
+  VecBitcastOp {} -> \[arg] -> inlinePrimop $ \[res] -> do
+    checkSimdFeature Feat_AVX512F
+    let ty = localRegType res
+        elt = vecElemType ty
+        cast = if isFloatType elt then MO_VF_Bitcast else MO_V_Bitcast
+    emitAssign (CmmLocal res) (CmmMachOp (cast (vecLength ty) (typeWidth elt)) [arg])
+
+  SimdOp simd -> \args -> inlinePrimop $ \[res] -> do
+    checkSimdFeature (simdOpFeature simd)
+    let lower imm = emitAssign (CmmLocal res) . CmmMachOp (MO_Simd simd imm)
+    case simdOpImmediate simd of
+      Nothing -> lower Nothing args
+      Just values -> case reverse args of
+        CmmLit (CmmInt i _) : operands
+          | i `elem` values -> lower (Just (fromInteger i)) (reverse operands)
+        _ -> pgmErrorDoc "SIMD immediate:" $
+               ppr primop <+> text "requires a final Int# literal"
+               <+> case values of
+                     [0,1,16,17] -> text "in {0, 1, 16, 17}."
+                     _ -> text "between 0 and" <+> ppr (List.maximum values)
 
   -- Vector FMA instructions
   VecFMAdd  _ n w -> fmaOp FMAdd  n w
@@ -1885,6 +1925,30 @@ emitPrimOp cfg primop =
     let stmt = mkAssign (CmmLocal res) (CmmMachOp mop args)
     emit stmt
 
+  -- | Check even functions that receive vectors without a load or pack.
+  vectorBits :: PrimOpVecCat -> Length -> Width -> (Length -> Width -> MachOp)
+             -> [CmmExpr] -> PrimopCmmEmit
+  vectorBits cat n w op args = inlinePrimop $ \[res] -> do
+    checkVecCompatibility cfg cat n w
+    emit (mkAssign (CmmLocal res) (CmmMachOp (op n w) args))
+
+  -- | Check every operation, including those that consume a register
+  -- argument directly. GFNI and VPCLMULQDQ also need the foundation flag.
+  checkSimdFeature :: CpuFeature -> FCode ()
+  checkSimdFeature feature = do
+    unless (stgToCmmX86_64Ncg cfg) $
+      sorryDoc "SIMD:" (ppr primop <+> text "requires the x86-64 native code generator.")
+    checkVecCompatibility cfg WordVec 16 W32
+    let enabled = case stgToCmmCpuFeatures cfg of
+          X86CpuFeatures feats -> case feature of
+            Feat_AVX512F   -> True
+            Feat_GFNI      -> x86Gfni feats
+            Feat_VPCLMULQDQ -> x86Vpclmulqdq feats
+            _ -> feature `elem` maybe [] avx512Features (x86Avx512Exts (x86SseAvx feats))
+          _ -> False
+    unless enabled $
+      sorryDoc "SIMD:" (ppr primop <+> text ("requires -m" ++ fst (cpuFeatureFlag feature) ++ "."))
+
   opTranslate64
     :: MachOp
     -> CallishMachOp
@@ -1927,6 +1991,28 @@ emitPrimOp cfg primop =
         f res_ty regs
         emitReturn (map (CmmReg . CmmLocal) regs)
     }
+
+  -- The CPU sign-extends each 32-bit index. Use the same extension
+  -- before the unsigned bounds comparison. Check every lane before
+  -- the first access, so a failed check leaves the array unchanged.
+  vecMemOp :: VecMemOp -> [CmmExpr] -> PrimopCmmEmit
+  vecMemOp op (arr : indices : values) = inlinePrimop $ \results -> do
+    unless (stgToCmmX86_64Ncg cfg) $
+      sorry "Vector gather and scatter require the x86-64 native code generator."
+    checkVecCompatibility cfg WordVec 16 W32
+    let (ixTy, valTy) = vecMemTypes op
+        n = vecLength ixTy
+        w = typeWidth (vecElemType ixTy)
+        elemTy = vecElemType valTy
+        checkLane i = doByteArrayBoundsCheck idx arr elemTy elemTy
+          where
+            lane = CmmMachOp (MO_V_Extract n w) [indices, CmmLit (CmmInt i W32)]
+            idx | w == W32 = CmmMachOp (mo_s_32ToWord platform) [lane]
+                | otherwise = lane
+    whenCheckBounds $ mapM_ checkLane [0..toInteger n - 1]
+    let payload = cmmOffsetB platform arr (arrWordsHdrSize profile)
+    emitPrimCall results (MO_VecMem op) (payload : indices : values)
+  vecMemOp _ _ = panic "vecMemOp: missing array or index vector"
 
   inlinePrimop :: ([LocalReg] -> FCode ()) -> PrimopCmmEmit
   inlinePrimop f = inlinePrimopWithReturnType (const f)
@@ -2705,6 +2791,11 @@ checkVecCompatibility cfg vcat l w =
       | otherwise
       = case stgToCmmCpuFeatures cfg of
           X86CpuFeatures feats
+            -- See Note [Preserving wide vector registers] in GHC.CmmToAsm.X86.Instr.
+            | floatElems, vecWidth == W256
+            , not (stgToCmmAllowAvxFloat256 cfg)
+            , x86AvxEnabled feats, not (x86Avx2Enabled feats)
+            -> Just "256-bit floating-point vectors with AVX but without AVX2 require the x86-64 native code generator."
             | x86SseAvx feats `sseAvxVersionIncludes` required
             -> Nothing
             | otherwise

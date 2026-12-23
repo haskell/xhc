@@ -1,0 +1,5 @@
+NativeIndexedFinConstructorsBad.hs:13:37: error: [GHC-83865]
+    • Expected kind ‘[a0]’, but ‘True’ has kind ‘Bool’
+    • In the first argument of ‘sourceLength’, namely ‘True’
+      In the first argument of ‘Proxy’, namely ‘(sourceLength True)’
+      In the type ‘Proxy (sourceLength True)’

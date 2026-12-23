@@ -4,13 +4,14 @@ T18467.hs:10:7: warning: [GHC-83865] [-Wdeferred-type-errors (in -Wdefault)]
       In an equation for ‘g’: g z = x :: Int
 
 T18467.hs:13:29: warning: [GHC-25897] [-Wdeferred-type-errors (in -Wdefault)]
-    • Couldn't match expected type ‘[a1]’ with actual type ‘a1’
-      ‘a1’ is a rigid type variable bound by
-        the inferred type of t :: a1 -> (a, [a1])
+    • Couldn't match expected type ‘[p1]’ with actual type ‘p1’
+      ‘p1’ is a rigid type variable bound by
+        the inferred type of t :: p1 -> (p, [p1])
         at T18467.hs:13:11-30
     • In the second argument of ‘(:)’, namely ‘y’
       In the expression: y : y
       In the expression: (v, y : y)
     • Relevant bindings include
-        y :: a1 (bound at T18467.hs:13:16)
-        t :: a1 -> (a, [a1]) (bound at T18467.hs:13:11)
+        y :: p1 (bound at T18467.hs:13:16)
+        t :: p1 -> (p, [p1]) (bound at T18467.hs:13:11)
+

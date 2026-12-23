@@ -2,6 +2,7 @@ module GHC.Types.TypeEnv
    ( TypeEnv
    , emptyTypeEnv
    , lookupTypeEnv
+   , restoreSourceTableId
    , mkTypeEnv
    , typeEnvFromEntities
    , mkTypeEnvWithImplicits
@@ -32,6 +33,7 @@ import GHC.Core.TyCon
 import GHC.Types.Name
 import GHC.Types.Name.Env
 import GHC.Types.Var
+import GHC.Types.Id.Info (IdDetails(..), SourceDFun(sdf_owner), sourceProofRuleInfo, setSourceProofRuleInfo)
 import GHC.Types.TyThing
 
 -- | A map from 'Name's to 'TyThing's, constructed by typechecking
@@ -79,6 +81,24 @@ typeEnvFromEntities ids tcs patsyns famInsts =
   all_tcs = tcs ++ famInstsRepTyCons famInsts
 
 lookupTypeEnv = lookupNameEnv
+
+-- | Restore the semantic details of a checked source binder after desugaring.
+-- Preserve the occurrence's own type, multiplicity and optimisation information.
+-- See Note [Certifying source equations from Core] in GHC.Tc.Gen.SourceTable.
+restoreSourceTableId :: TypeEnv -> Id -> Id
+restoreSourceTableId types fun
+  | isLocalId fun, isExternalName (getName fun)
+  , Just (AnId owner) <- lookupTypeEnv types (getName fun)
+  = let with_details = case idDetails owner of
+          details@(SourceTableId name _ _) | name == getName fun -> setIdDetails fun details
+          details@(UninterpTableId name _ _) | name == getName fun -> setIdDetails fun details
+          details@(CheckedClosureSourceTableId name _ _) | name == getName fun -> setIdDetails fun details
+          details@(DFunId _ (Just source)) | sdf_owner source == getName fun -> setIdDetails fun details
+          _ -> fun
+        deps = sourceProofRuleInfo (idInfo owner)
+    in if null deps then with_details
+       else lazySetIdInfo with_details (setSourceProofRuleInfo (idInfo with_details) deps)
+  | otherwise = fun
 
 -- Extend the type environment
 extendTypeEnv :: TypeEnv -> TyThing -> TypeEnv

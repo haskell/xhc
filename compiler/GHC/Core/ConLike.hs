@@ -35,9 +35,11 @@ import GHC.Prelude
 import GHC.Core.DataCon
 import GHC.Core.Multiplicity
 import GHC.Core.PatSyn
-import GHC.Core.TyCo.Rep (Type, ThetaType)
-import GHC.Core.TyCon (tyConDataCons)
-import GHC.Core.Type(mkTyConApp, tyCoVarsOfType)
+import GHC.Core.TyCo.FVs (tyCoVarsOfCo)
+import GHC.Core.TyCo.Rep (Type(..), ThetaType)
+import GHC.Core.TyCon (TyCon, tyConDataCons, tyConArity, synTyConRhs_maybe)
+import GHC.Core.TyCon.Set
+import GHC.Core.Type(mkTyConApp, tyCoVarsOfType, typeKind, isMatchableFunTy, coreView)
 import GHC.Types.Unique
 import GHC.Types.Name
 import GHC.Types.Name.Reader
@@ -160,13 +162,13 @@ conLikeUserTyVarBinders :: ConLike -> [TyVarBinder]
 conLikeUserTyVarBinders (RealDataCon data_con) =
     dataConUserTyVarBinders data_con
 conLikeUserTyVarBinders (PatSynCon pat_syn) =
-    tyVarSpecToBinders $
     patSynUnivTyVarBinders pat_syn ++ patSynExTyVarBinders pat_syn
     -- The order here is because of the order in `GHC.Tc.TyCl.PatSyn`.
 
 -- | Existentially quantified type/coercion variables
 conLikeExTyCoVars :: ConLike -> [TyCoVar]
-conLikeExTyCoVars (RealDataCon dcon1) = dataConExTyCoVars dcon1
+conLikeExTyCoVars (RealDataCon dcon1) = ex_tvs
+  where (_, ex_tvs, _, _, _, _) = dataConFullSig dcon1
 conLikeExTyCoVars (PatSynCon psyn1)   = patSynExTyVars psyn1
 
 conLikeName :: ConLike -> Name
@@ -260,5 +262,72 @@ isExistentialRecordField field_ty con =
        -- GHC.Core.PatSyn, so no need to check them.
   where
     field_ty_tvs = tyCoVarsOfType field_ty
-    res_ty_tvs   = tyCoVarsOfType data_ty
+    res_ty_tvs   = recordSelectorResultVars data_ty
     (univ_tvs, _, _, _, _, _, data_ty) = conLikeFullSig con
+
+-- | Collect result variables for the record-selector classification.
+-- See Note [Naughty record selectors] in GHC.Tc.TyCl.Utils.
+recordSelectorResultVars :: Type -> VarSet
+recordSelectorResultVars = snd . go
+  where
+    go :: Type -> (Bool, VarSet)
+    go ty@(TyConApp tc _)
+      | synonymMayHideOpaqueApplication tc
+      , Just rhs <- coreView ty
+      , result@(True, _) <- go rhs
+      = result
+    go (AppTy fun arg)
+      | isMatchableFunTy (typeKind fun) = unions [go fun, go arg]
+      | otherwise = (True, emptyVarSet)
+    go (TyConApp tc args)
+      | (prefix, extra@(_:_)) <- splitAt (tyConArity tc) args
+      = go (foldl AppTy (mkTyConApp tc prefix) extra)
+      | otherwise = unions (map go args)
+    go (TyVarTy tv) = unions [(False, unitVarSet tv), go (varType tv)]
+    go (FunTy _ ma mult arg res) = unions (map go [ma, mult, arg, res])
+    go (ForAllTy ma (Bndr tv _) body)
+      = let (opaque, vars) = go body
+        in unions [go ma, go (varType tv), (opaque, vars `delVarSet` tv)]
+    go (CastTy ty co) = unions [go ty, (False, tyCoVarsOfCo co)]
+    go (DepFunTy _ binder body)
+      = let (opaque, vars) = go body
+        in unions [go (varType binder), (opaque, vars `delVarSet` binder)]
+    go (TermAppTy fun arg)
+      = unions [go (TermVarTy fun), go arg]
+    go (TermVarTy var) = unions [(False, unitVarSet var), go (varType var)]
+    go ty = (False, tyCoVarsOfType ty)
+
+    unions results = (any fst results, unionVarSets (map snd results))
+
+-- | Inspect synonym bodies without substituting their application arguments.
+-- See Note [Naughty record selectors] in GHC.Tc.TyCl.Utils.
+synonymMayHideOpaqueApplication :: TyCon -> Bool
+synonymMayHideOpaqueApplication tc
+  | Just rhs <- synTyConRhs_maybe tc
+  = snd (scan (extendTyConSet emptyTyConSet tc) rhs)
+  | otherwise = False
+  where
+    scan seen (AppTy fun arg)
+      | not (isMatchableFunTy (typeKind fun)) = (seen, True)
+      | otherwise = scan_many seen [fun, arg]
+    scan seen (TyConApp tc args)
+      | (prefix, extra@(_:_)) <- splitAt (tyConArity tc) args
+      = scan seen (foldl AppTy (mkTyConApp tc prefix) extra)
+      | not (tc `elemTyConSet` seen)
+      , Just rhs <- synTyConRhs_maybe tc
+      = scan_many (extendTyConSet seen tc) (rhs : args)
+      | otherwise = scan_many seen args
+    scan seen (TyVarTy tv) = scan seen (varType tv)
+    scan seen (FunTy _ ma mult arg res) = scan_many seen [ma, mult, arg, res]
+    scan seen (ForAllTy ma (Bndr tv _) body) = scan_many seen [ma, varType tv, body]
+    scan seen (CastTy ty _) = scan seen ty
+    scan seen (DepFunTy _ binder body) = scan_many seen [varType binder, body]
+    scan seen (TermAppTy fun arg) = scan_many seen [varType fun, arg]
+    scan seen (TermVarTy var) = scan seen (varType var)
+    scan seen _ = (seen, False)
+
+    scan_many seen [] = (seen, False)
+    scan_many seen (ty : tys)
+      = case scan seen ty of
+          (seen', False) -> scan_many seen' tys
+          result -> result

@@ -21,7 +21,7 @@ import System.Environment
 import GHC
   ( runGhc, getSessionDynFlags, getLogger )
 import GHC.Builtin.WiredIn.Types
-  ( maybeTyCon, tupleTyCon, mkBoxedTupleTy )
+  ( maybeTyCon, tupleTyCon, mkBoxedTupleTy, unmatchableDataConTy )
 import GHC.Core
   ( Expr(Coercion) )
 import GHC.Core.Coercion
@@ -117,8 +117,8 @@ co1 =
     -- forallCo = <forall a b. (a, b) -> a>_N
     forallCo =
       mkReflCo Nominal $
-        mkSpecForAllTys [a, b] $
-          mkVisFunTyMany
+        mkSpecForAllTys [(unmatchableDataConTy, a), (unmatchableDataConTy, b)] $
+          mkVisFunTyManyU
             (mkBoxedTupleTy [mkTyVarTy a, mkTyVarTy b])
             (mkTyVarTy a)
 
@@ -155,7 +155,7 @@ co2 =
 
     -- g :: (forall (cv  :: k1 ~# Type). x |> cv) 
     --   ~# (forall (cv' :: k2 ~# Type). x |> (sel 2 hk ; cv' ; sym (sel 3 hk)))
-    g   = mkForAllCo cv vis vis (MCo hk) body
+    g   = mkForAllCo cv vis vis (mkNomReflCo unmatchableDataConTy) (MCo hk) body
     vis = coreTyLamForAllTyFlag
 
     -- two distinct coercions to instantiate at

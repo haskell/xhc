@@ -33,7 +33,7 @@ module Language.Haskell.TH where
   type CodeQ :: forall (r :: GHC.Internal.Types.RuntimeRep). TYPE r -> *
   type CodeQ = Code Q
   type Con :: *
-  data Con = NormalC Name [BangType] | RecC Name [VarBangType] | InfixC BangType Name BangType | ForallC [TyVarBndr Specificity] Cxt Con | GadtC [Name] [BangType] Type | RecGadtC [Name] [VarBangType] Type
+  data Con = NormalC Name [BangType] | RecC Name [VarBangType] | InfixC BangType Name BangType | ForallC [TyVarBndr Specificity] Cxt Con | GadtC [Name] [BangType] Type | RecGadtC [Name] [VarBangType] Type | ForallMatchC Type Con | RetainedGadtC [Name] [RetainedGadtArg] Type | ModifiedC [Type] Con
   type ConQ :: *
   type ConQ = Q Con
   type Cxt :: *
@@ -68,6 +68,8 @@ module Language.Haskell.TH where
     | PatSynD Name PatSynArgs PatSynDir Pat
     | PatSynSigD Name PatSynType
     | ImplicitParamBindD GHC.Internal.Base.String Exp
+    | ClassMethodHeaderD [(BndrVis, Name)] Dec
+    | ModifiedD [Type] Dec
   type DecQ :: *
   type DecQ = Q Dec
   type DecidedStrictness :: *
@@ -128,6 +130,7 @@ module Language.Haskell.TH where
     | ForallE [TyVarBndr Specificity] Exp
     | ForallVisE [TyVarBndr ()] Exp
     | ConstrainedE [Exp] Exp
+    | ForallMatchE Type Exp
   type ExpQ :: *
   type ExpQ = Q Exp
   type Extension :: *
@@ -270,6 +273,14 @@ module Language.Haskell.TH where
     | ImplicitStagePersistence
     | QualifiedStrings
     | LazyFieldAnnotations
+    | DependentTypes
+    | UnsaturatedTypeFamilies
+    | ClassMethodHeaders
+    | SizedTypes
+    | LogicalTypes
+    | LogicalData
+    | Logical
+    | GAcoDTs
   type FamilyResultSig :: *
   data FamilyResultSig = NoSig | KindSig Kind | TyVarSig (TyVarBndr ())
   type FamilyResultSigQ :: *
@@ -329,7 +340,7 @@ module Language.Haskell.TH where
   type ParentName :: *
   type ParentName = Name
   type Pat :: *
-  data Pat = LitP Lit | VarP Name | TupP [Pat] | UnboxedTupP [Pat] | UnboxedSumP Pat SumAlt SumArity | ConP Name [Type] [Pat] | InfixP Pat Name Pat | UInfixP Pat Name Pat | ParensP Pat | TildeP Pat | BangP Pat | AsP Name Pat | WildP | RecP Name [FieldPat] | ListP [Pat] | SigP Pat Type | ViewP Exp Pat | TypeP Type | InvisP Type | OrP (GHC.Internal.Base.NonEmpty Pat)
+  data Pat = LitP Lit | VarP Name | TupP [Pat] | UnboxedTupP [Pat] | UnboxedSumP Pat SumAlt SumArity | ConP Name [Type] [Pat] | InfixP Pat Name Pat | UInfixP Pat Name Pat | ParensP Pat | TildeP Pat | BangP Pat | AsP Name Pat | WildP | RecP Name [FieldPat] | ListP [Pat] | SigP Pat Type | ViewP Exp Pat | TypeP Type | InvisP Type | OrP (GHC.Internal.Base.NonEmpty Pat) | ModifiedP [Type] Pat
   type PatQ :: *
   type PatQ = Q Pat
   type PatSynArgs :: *
@@ -365,6 +376,8 @@ module Language.Haskell.TH where
   data Range = FromR Exp | FromThenR Exp Exp | FromToR Exp Exp | FromThenToR Exp Exp Exp
   type RangeQ :: *
   type RangeQ = Q Range
+  type RetainedGadtArg :: *
+  data RetainedGadtArg = GadtValueArg Bang Type Type | GadtIndexArg Name Type | GadtInvisibleArgs Type [TyVarBndr Specificity] | GadtRequiredArgs Type [TyVarBndr ()] | GadtContextArgs Cxt
   type Role :: *
   data Role = NominalR | RepresentationalR | PhantomR | InferR
   type RuleBndr :: *
@@ -420,7 +433,43 @@ module Language.Haskell.TH where
   type TyVarBndrVis :: *
   type TyVarBndrVis = TyVarBndr BndrVis
   type Type :: *
-  data Type = ForallT [TyVarBndr Specificity] Cxt Type | ForallVisT [TyVarBndr ()] Type | AppT Type Type | AppKindT Type Kind | SigT Type Kind | VarT Name | ConT Name | PromotedT Name | InfixT Type Name Type | UInfixT Type Name Type | PromotedInfixT Type Name Type | PromotedUInfixT Type Name Type | ParensT Type | TupleT GHC.Internal.Types.Int | UnboxedTupleT GHC.Internal.Types.Int | UnboxedSumT SumArity | ArrowT | MulArrowT | EqualityT | ListT | PromotedTupleT GHC.Internal.Types.Int | PromotedNilT | PromotedConsT | StarT | ConstraintT | LitT TyLit | WildCardT | ImplicitParamT GHC.Internal.Base.String Type
+  data Type
+    = ForallT [TyVarBndr Specificity] Cxt Type
+    | ForallVisT [TyVarBndr ()] Type
+    | AppT Type Type
+    | AppKindT Type Kind
+    | SigT Type Kind
+    | VarT Name
+    | ConT Name
+    | PromotedT Name
+    | InfixT Type Name Type
+    | UInfixT Type Name Type
+    | PromotedInfixT Type Name Type
+    | PromotedUInfixT Type Name Type
+    | ParensT Type
+    | TupleT GHC.Internal.Types.Int
+    | UnboxedTupleT GHC.Internal.Types.Int
+    | UnboxedSumT SumArity
+    | ArrowT
+    | MulArrowT
+    | EqualityT
+    | ListT
+    | PromotedTupleT GHC.Internal.Types.Int
+    | PromotedNilT
+    | PromotedConsT
+    | StarT
+    | ConstraintT
+    | LitT TyLit
+    | WildCardT
+    | ImplicitParamT GHC.Internal.Base.String Type
+    | ForallMatchT Type Type
+    | ForEachT (GHC.Internal.Maybe.Maybe Specificity) Name Type Type Type
+    | IndexVarT Name
+    | CaseT Type [TypeCaseAlt]
+    | LetT Name Type Type
+    | LamT [Name] Type
+  type TypeCaseAlt :: *
+  data TypeCaseAlt = TypeCaseAlt Type Type
   type TypeFamilyHead :: *
   data TypeFamilyHead = TypeFamilyHead Name [TyVarBndr BndrVis] FamilyResultSig (GHC.Internal.Maybe.Maybe InjectivityAnn)
   type TypeQ :: *
@@ -456,10 +505,12 @@ module Language.Haskell.TH where
   cApi :: Callconv
   cCall :: Callconv
   caseE :: forall (m :: * -> *). Quote m => m Exp -> [m Match] -> m Exp
+  caseT :: forall (m :: * -> *). Quote m => m Type -> [m TypeCaseAlt] -> m Type
   charL :: GHC.Internal.Types.Char -> Lit
   charPrimL :: GHC.Internal.Types.Char -> Lit
   charTyLit :: forall (m :: * -> *). Quote m => GHC.Internal.Types.Char -> m TyLit
   classD :: forall (m :: * -> *). Quote m => m Cxt -> Name -> [TyVarBndr BndrVis] -> [FunDep] -> [m Dec] -> m Dec
+  classMethodHeaderD :: forall (m :: * -> *). Quote m => [(BndrVis, Name)] -> m Dec -> m Dec
   classP :: forall (m :: * -> *). Quote m => Name -> [m Type] -> m Pred
   clause :: forall (m :: * -> *). Quote m => [m Pat] -> m Body -> [m Dec] -> m Clause
   closedTypeFamilyD :: forall (m :: * -> *). Quote m => Name -> [TyVarBndr BndrVis] -> FamilyResultSig -> GHC.Internal.Maybe.Maybe InjectivityAnn -> [m TySynEqn] -> m Dec
@@ -491,9 +542,14 @@ module Language.Haskell.TH where
   fieldExp :: forall (m :: * -> *). Quote m => Name -> m Exp -> m (Name, Exp)
   fieldPat :: forall (m :: * -> *). Quote m => Name -> m Pat -> m FieldPat
   floatPrimL :: GHC.Internal.Real.Rational -> Lit
+  forEachT :: forall (m :: * -> *). Quote m => BndrVis -> Name -> m Type -> m Type -> m Type
+  forEachWithT :: forall (m :: * -> *). Quote m => GHC.Internal.Maybe.Maybe Specificity -> Name -> m Type -> m Type -> m Type -> m Type
   forImpD :: forall (m :: * -> *). Quote m => Callconv -> Safety -> GHC.Internal.Base.String -> Name -> m Type -> m Dec
   forallC :: forall (m :: * -> *). Quote m => [TyVarBndr Specificity] -> m Cxt -> m Con -> m Con
   forallE :: forall (m :: * -> *). Quote m => [m (TyVarBndr Specificity)] -> m Exp -> m Exp
+  forallMatchC :: forall (m :: * -> *). Quote m => m Type -> m Con -> m Con
+  forallMatchE :: forall (m :: * -> *). Quote m => m Type -> m Exp -> m Exp
+  forallMatchT :: forall (m :: * -> *). Quote m => m Type -> m Type -> m Type
   forallT :: forall (m :: * -> *). Quote m => [TyVarBndr Specificity] -> m Cxt -> m Type -> m Type
   forallVisE :: forall (m :: * -> *). Quote m => [m (TyVarBndr ())] -> m Exp -> m Exp
   forallVisT :: forall (m :: * -> *). Quote m => [m (TyVarBndr ())] -> m Type -> m Type
@@ -509,6 +565,11 @@ module Language.Haskell.TH where
   funD_doc :: Name -> [Q Clause] -> GHC.Internal.Maybe.Maybe GHC.Internal.Base.String -> [GHC.Internal.Maybe.Maybe GHC.Internal.Base.String] -> Q Dec
   funDep :: [Name] -> [Name] -> FunDep
   gadtC :: forall (m :: * -> *). Quote m => [Name] -> [m GHC.Internal.TH.Syntax.StrictType] -> m Type -> m Con
+  gadtContextArgs :: forall (m :: * -> *). Quote m => m Cxt -> m RetainedGadtArg
+  gadtIndexArg :: forall (m :: * -> *). Quote m => Name -> m Type -> m RetainedGadtArg
+  gadtInvisibleArgs :: forall (m :: * -> *). Quote m => m Type -> [m (TyVarBndr Specificity)] -> m RetainedGadtArg
+  gadtRequiredArgs :: forall (m :: * -> *). Quote m => m Type -> [m (TyVarBndr ())] -> m RetainedGadtArg
+  gadtValueArg :: forall (m :: * -> *). Quote m => m Bang -> m Type -> m Type -> m RetainedGadtArg
   getDoc :: DocLoc -> Q (GHC.Internal.Maybe.Maybe GHC.Internal.Base.String)
   getFieldE :: forall (m :: * -> *). Quote m => m Exp -> GHC.Internal.Base.String -> m Exp
   guardedB :: forall (m :: * -> *). Quote m => [m (Guard, Exp)] -> m Body
@@ -517,6 +578,7 @@ module Language.Haskell.TH where
   implicitParamBindD :: forall (m :: * -> *). Quote m => GHC.Internal.Base.String -> m Exp -> m Dec
   implicitParamT :: forall (m :: * -> *). Quote m => GHC.Internal.Base.String -> m Type -> m Type
   implicitParamVarE :: forall (m :: * -> *). Quote m => GHC.Internal.Base.String -> m Exp
+  indexVarT :: forall (m :: * -> *). Quote m => Name -> m Type
   inferR :: Role
   inferredSpec :: Specificity
   infixApp :: forall (m :: * -> *). Quote m => m Exp -> m Exp -> m Exp -> m Exp
@@ -550,8 +612,10 @@ module Language.Haskell.TH where
   lamCaseE :: forall (m :: * -> *). Quote m => [m Match] -> m Exp
   lamCasesE :: forall (m :: * -> *). Quote m => [m Clause] -> m Exp
   lamE :: forall (m :: * -> *). Quote m => [m Pat] -> m Exp -> m Exp
+  lamT :: forall (m :: * -> *). Quote m => [Name] -> m Type -> m Type
   letE :: forall (m :: * -> *). Quote m => [m Dec] -> m Exp -> m Exp
   letS :: forall (m :: * -> *). Quote m => [m Dec] -> m Stmt
+  letT :: forall (m :: * -> *). Quote m => Name -> m Type -> m Type -> m Type
   liftCode :: forall (r :: GHC.Internal.Types.RuntimeRep) (a :: TYPE r) (m :: * -> *). m (TExp a) -> Code m a
   listE :: forall (m :: * -> *). Quote m => [m Exp] -> m Exp
   listK :: Kind
@@ -568,6 +632,9 @@ module Language.Haskell.TH where
   mdoE :: forall (m :: * -> *). Quote m => [m Stmt] -> m Exp
   mkBytes :: GHC.Internal.ForeignPtr.ForeignPtr GHC.Internal.Word.Word8 -> GHC.Internal.Types.Word -> GHC.Internal.Types.Word -> GHC.Internal.TH.Syntax.Bytes
   mkName :: GHC.Internal.Base.String -> Name
+  modifiedC :: forall (m :: * -> *). Quote m => [m Type] -> m Con -> m Con
+  modifiedD :: forall (m :: * -> *). Quote m => [m Type] -> m Dec -> m Dec
+  modifiedP :: forall (m :: * -> *). Quote m => [m Type] -> m Pat -> m Pat
   moduleAnnotation :: AnnTarget
   mulArrowT :: forall (m :: * -> *). Quote m => m Type
   multiIfE :: forall (m :: * -> *). Quote m => [m (Guard, Exp)] -> m Exp
@@ -652,6 +719,7 @@ module Language.Haskell.TH where
   reportError :: GHC.Internal.Base.String -> Q ()
   reportWarning :: GHC.Internal.Base.String -> Q ()
   representationalR :: Role
+  retainedGadtC :: forall (m :: * -> *). Quote m => [Name] -> [m RetainedGadtArg] -> m Type -> m Con
   roleAnnotD :: forall (m :: * -> *). Quote m => Name -> [Role] -> m Dec
   ruleVar :: forall (m :: * -> *). Quote m => Name -> m RuleBndr
   runIO :: forall a. GHC.Internal.Types.IO a -> Q a
@@ -692,6 +760,7 @@ module Language.Haskell.TH where
   tySynInstD :: forall (m :: * -> *). Quote m => m TySynEqn -> m Dec
   tyVarSig :: TyVarBndr () -> FamilyResultSig
   typeAnnotation :: Name -> AnnTarget
+  typeCaseAlt :: forall (m :: * -> *). Quote m => m Type -> m Type -> m TypeCaseAlt
   typeDataD :: forall (m :: * -> *). Quote m => Name -> [TyVarBndr BndrVis] -> GHC.Internal.Maybe.Maybe Kind -> [m Con] -> m Dec
   typeDataD_doc :: Name -> [Q (TyVarBndr BndrVis)] -> GHC.Internal.Maybe.Maybe (Q Kind) -> [(Q Con, GHC.Internal.Maybe.Maybe GHC.Internal.Base.String, [GHC.Internal.Maybe.Maybe GHC.Internal.Base.String])] -> GHC.Internal.Maybe.Maybe GHC.Internal.Base.String -> Q Dec
   typeE :: forall (m :: * -> *). Quote m => m Type -> m Exp
@@ -881,6 +950,14 @@ module Language.Haskell.TH.LanguageExtensions where
     | ImplicitStagePersistence
     | QualifiedStrings
     | LazyFieldAnnotations
+    | DependentTypes
+    | UnsaturatedTypeFamilies
+    | ClassMethodHeaders
+    | SizedTypes
+    | LogicalTypes
+    | LogicalData
+    | Logical
+    | GAcoDTs
 
 module Language.Haskell.TH.Lib where
   -- Safety: Safe
@@ -991,10 +1068,12 @@ module Language.Haskell.TH.Lib where
   cApi :: GHC.Internal.TH.Syntax.Callconv
   cCall :: GHC.Internal.TH.Syntax.Callconv
   caseE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Exp -> [m GHC.Internal.TH.Syntax.Match] -> m GHC.Internal.TH.Syntax.Exp
+  caseT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> [m GHC.Internal.TH.Syntax.TypeCaseAlt] -> m GHC.Internal.TH.Syntax.Type
   charL :: GHC.Internal.Types.Char -> GHC.Internal.TH.Syntax.Lit
   charPrimL :: GHC.Internal.Types.Char -> GHC.Internal.TH.Syntax.Lit
   charTyLit :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.Types.Char -> m GHC.Internal.TH.Syntax.TyLit
   classD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Cxt -> GHC.Internal.TH.Syntax.Name -> [GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.BndrVis] -> [GHC.Internal.TH.Syntax.FunDep] -> [m GHC.Internal.TH.Syntax.Dec] -> m GHC.Internal.TH.Syntax.Dec
+  classMethodHeaderD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [(GHC.Internal.TH.Syntax.BndrVis, GHC.Internal.TH.Syntax.Name)] -> m GHC.Internal.TH.Syntax.Dec -> m GHC.Internal.TH.Syntax.Dec
   classP :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> [m GHC.Internal.TH.Syntax.Type] -> m GHC.Internal.TH.Syntax.Pred
   clause :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Pat] -> m GHC.Internal.TH.Syntax.Body -> [m GHC.Internal.TH.Syntax.Dec] -> m GHC.Internal.TH.Syntax.Clause
   closedTypeFamilyD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> [GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.BndrVis] -> GHC.Internal.TH.Syntax.FamilyResultSig -> GHC.Internal.Maybe.Maybe GHC.Internal.TH.Syntax.InjectivityAnn -> [m GHC.Internal.TH.Syntax.TySynEqn] -> m GHC.Internal.TH.Syntax.Dec
@@ -1024,9 +1103,14 @@ module Language.Haskell.TH.Lib where
   fieldExp :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Exp -> m (GHC.Internal.TH.Syntax.Name, GHC.Internal.TH.Syntax.Exp)
   fieldPat :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Pat -> m GHC.Internal.TH.Syntax.FieldPat
   floatPrimL :: GHC.Internal.Real.Rational -> GHC.Internal.TH.Syntax.Lit
+  forEachT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.BndrVis -> GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
+  forEachWithT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.Maybe.Maybe GHC.Internal.TH.Syntax.Specificity -> GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
   forImpD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Callconv -> GHC.Internal.TH.Syntax.Safety -> GHC.Internal.Base.String -> GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Dec
   forallC :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.Specificity] -> m GHC.Internal.TH.Syntax.Cxt -> m GHC.Internal.TH.Syntax.Con -> m GHC.Internal.TH.Syntax.Con
   forallE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m (GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.Specificity)] -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp
+  forallMatchC :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Con -> m GHC.Internal.TH.Syntax.Con
+  forallMatchE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp
+  forallMatchT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
   forallT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.Specificity] -> m GHC.Internal.TH.Syntax.Cxt -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
   forallVisE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m (GHC.Internal.TH.Syntax.TyVarBndr ())] -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp
   forallVisT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m (GHC.Internal.TH.Syntax.TyVarBndr ())] -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
@@ -1042,12 +1126,18 @@ module Language.Haskell.TH.Lib where
   funD_doc :: GHC.Internal.TH.Syntax.Name -> [GHC.Internal.TH.Monad.Q GHC.Internal.TH.Syntax.Clause] -> GHC.Internal.Maybe.Maybe GHC.Internal.Base.String -> [GHC.Internal.Maybe.Maybe GHC.Internal.Base.String] -> GHC.Internal.TH.Monad.Q GHC.Internal.TH.Syntax.Dec
   funDep :: [GHC.Internal.TH.Syntax.Name] -> [GHC.Internal.TH.Syntax.Name] -> GHC.Internal.TH.Syntax.FunDep
   gadtC :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [GHC.Internal.TH.Syntax.Name] -> [m GHC.Internal.TH.Syntax.StrictType] -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Con
+  gadtContextArgs :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Cxt -> m GHC.Internal.TH.Syntax.RetainedGadtArg
+  gadtIndexArg :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.RetainedGadtArg
+  gadtInvisibleArgs :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> [m (GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.Specificity)] -> m GHC.Internal.TH.Syntax.RetainedGadtArg
+  gadtRequiredArgs :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> [m (GHC.Internal.TH.Syntax.TyVarBndr ())] -> m GHC.Internal.TH.Syntax.RetainedGadtArg
+  gadtValueArg :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Bang -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.RetainedGadtArg
   getFieldE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Exp -> GHC.Internal.Base.String -> m GHC.Internal.TH.Syntax.Exp
   guardedB :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m (GHC.Internal.TH.Syntax.Guard, GHC.Internal.TH.Syntax.Exp)] -> m GHC.Internal.TH.Syntax.Body
   implBidir :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.PatSynDir
   implicitParamBindD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.Base.String -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Dec
   implicitParamT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.Base.String -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
   implicitParamVarE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.Base.String -> m GHC.Internal.TH.Syntax.Exp
+  indexVarT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Type
   inferR :: GHC.Internal.TH.Syntax.Role
   inferredSpec :: GHC.Internal.TH.Syntax.Specificity
   infixApp :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp
@@ -1078,8 +1168,10 @@ module Language.Haskell.TH.Lib where
   lamCaseE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Match] -> m GHC.Internal.TH.Syntax.Exp
   lamCasesE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Clause] -> m GHC.Internal.TH.Syntax.Exp
   lamE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Pat] -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp
+  lamT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [GHC.Internal.TH.Syntax.Name] -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
   letE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Dec] -> m GHC.Internal.TH.Syntax.Exp -> m GHC.Internal.TH.Syntax.Exp
   letS :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Dec] -> m GHC.Internal.TH.Syntax.Stmt
+  letT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type
   listE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Exp] -> m GHC.Internal.TH.Syntax.Exp
   listK :: GHC.Internal.TH.Syntax.Kind
   listP :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Pat] -> m GHC.Internal.TH.Syntax.Pat
@@ -1090,6 +1182,9 @@ module Language.Haskell.TH.Lib where
   match :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Pat -> m GHC.Internal.TH.Syntax.Body -> [m GHC.Internal.TH.Syntax.Dec] -> m GHC.Internal.TH.Syntax.Match
   mdoE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Stmt] -> m GHC.Internal.TH.Syntax.Exp
   mkBytes :: GHC.Internal.ForeignPtr.ForeignPtr GHC.Internal.Word.Word8 -> GHC.Internal.Types.Word -> GHC.Internal.Types.Word -> GHC.Internal.TH.Syntax.Bytes
+  modifiedC :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Type] -> m GHC.Internal.TH.Syntax.Con -> m GHC.Internal.TH.Syntax.Con
+  modifiedD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Type] -> m GHC.Internal.TH.Syntax.Dec -> m GHC.Internal.TH.Syntax.Dec
+  modifiedP :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m GHC.Internal.TH.Syntax.Type] -> m GHC.Internal.TH.Syntax.Pat -> m GHC.Internal.TH.Syntax.Pat
   moduleAnnotation :: GHC.Internal.TH.Syntax.AnnTarget
   mulArrowT :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type
   multiIfE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [m (GHC.Internal.TH.Syntax.Guard, GHC.Internal.TH.Syntax.Exp)] -> m GHC.Internal.TH.Syntax.Exp
@@ -1151,6 +1246,7 @@ module Language.Haskell.TH.Lib where
   recUpdE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Exp -> [m (GHC.Internal.TH.Syntax.Name, GHC.Internal.TH.Syntax.Exp)] -> m GHC.Internal.TH.Syntax.Exp
   recordPatSyn :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [GHC.Internal.TH.Syntax.Name] -> m GHC.Internal.TH.Syntax.PatSynArgs
   representationalR :: GHC.Internal.TH.Syntax.Role
+  retainedGadtC :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => [GHC.Internal.TH.Syntax.Name] -> [m GHC.Internal.TH.Syntax.RetainedGadtArg] -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Con
   roleAnnotD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> [GHC.Internal.TH.Syntax.Role] -> m GHC.Internal.TH.Syntax.Dec
   ruleVar :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> m GHC.Internal.TH.Syntax.RuleBndr
   safe :: GHC.Internal.TH.Syntax.Safety
@@ -1187,6 +1283,7 @@ module Language.Haskell.TH.Lib where
   tySynInstD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.TySynEqn -> m GHC.Internal.TH.Syntax.Dec
   tyVarSig :: GHC.Internal.TH.Syntax.TyVarBndr () -> GHC.Internal.TH.Syntax.FamilyResultSig
   typeAnnotation :: GHC.Internal.TH.Syntax.Name -> GHC.Internal.TH.Syntax.AnnTarget
+  typeCaseAlt :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.TypeCaseAlt
   typeDataD :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => GHC.Internal.TH.Syntax.Name -> [GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.BndrVis] -> GHC.Internal.Maybe.Maybe GHC.Internal.TH.Syntax.Kind -> [m GHC.Internal.TH.Syntax.Con] -> m GHC.Internal.TH.Syntax.Dec
   typeDataD_doc :: GHC.Internal.TH.Syntax.Name -> [GHC.Internal.TH.Monad.Q (GHC.Internal.TH.Syntax.TyVarBndr GHC.Internal.TH.Syntax.BndrVis)] -> GHC.Internal.Maybe.Maybe (GHC.Internal.TH.Monad.Q GHC.Internal.TH.Syntax.Kind) -> [(GHC.Internal.TH.Monad.Q GHC.Internal.TH.Syntax.Con, GHC.Internal.Maybe.Maybe GHC.Internal.Base.String, [GHC.Internal.Maybe.Maybe GHC.Internal.Base.String])] -> GHC.Internal.Maybe.Maybe GHC.Internal.Base.String -> GHC.Internal.TH.Monad.Q GHC.Internal.TH.Syntax.Dec
   typeE :: forall (m :: * -> *). GHC.Internal.TH.Monad.Quote m => m GHC.Internal.TH.Syntax.Type -> m GHC.Internal.TH.Syntax.Exp
@@ -1408,7 +1505,7 @@ module Language.Haskell.TH.Syntax where
   type Code :: (* -> *) -> forall (r :: GHC.Internal.Types.RuntimeRep). TYPE r -> *
   newtype Code m a = Code {examineCode :: m (TExp a)}
   type Con :: *
-  data Con = NormalC Name [BangType] | RecC Name [VarBangType] | InfixC BangType Name BangType | ForallC [TyVarBndr Specificity] Cxt Con | GadtC [Name] [BangType] Type | RecGadtC [Name] [VarBangType] Type
+  data Con = NormalC Name [BangType] | RecC Name [VarBangType] | InfixC BangType Name BangType | ForallC [TyVarBndr Specificity] Cxt Con | GadtC [Name] [BangType] Type | RecGadtC [Name] [VarBangType] Type | ForallMatchC Type Con | RetainedGadtC [Name] [RetainedGadtArg] Type | ModifiedC [Type] Con
   type Cxt :: *
   type Cxt = [Pred]
   type Dec :: *
@@ -1439,6 +1536,8 @@ module Language.Haskell.TH.Syntax where
     | PatSynD Name PatSynArgs PatSynDir Pat
     | PatSynSigD Name PatSynType
     | ImplicitParamBindD GHC.Internal.Base.String Exp
+    | ClassMethodHeaderD [(BndrVis, Name)] Dec
+    | ModifiedD [Type] Dec
   type DecidedStrictness :: *
   data DecidedStrictness = DecidedLazy | DecidedStrict | DecidedUnpack
   type DerivClause :: *
@@ -1487,6 +1586,7 @@ module Language.Haskell.TH.Syntax where
     | ForallE [TyVarBndr Specificity] Exp
     | ForallVisE [TyVarBndr ()] Exp
     | ConstrainedE [Exp] Exp
+    | ForallMatchE Type Exp
   type Extension :: *
   data Extension
     = Cpp
@@ -1627,6 +1727,14 @@ module Language.Haskell.TH.Syntax where
     | ImplicitStagePersistence
     | QualifiedStrings
     | LazyFieldAnnotations
+    | DependentTypes
+    | UnsaturatedTypeFamilies
+    | ClassMethodHeaders
+    | SizedTypes
+    | LogicalTypes
+    | LogicalData
+    | Logical
+    | GAcoDTs
   type FamilyResultSig :: *
   data FamilyResultSig = NoSig | KindSig Kind | TyVarSig (TyVarBndr ())
   type FieldExp :: *
@@ -1690,7 +1798,7 @@ module Language.Haskell.TH.Syntax where
   type ParentName :: *
   type ParentName = Name
   type Pat :: *
-  data Pat = LitP Lit | VarP Name | TupP [Pat] | UnboxedTupP [Pat] | UnboxedSumP Pat SumAlt SumArity | ConP Name [Type] [Pat] | InfixP Pat Name Pat | UInfixP Pat Name Pat | ParensP Pat | TildeP Pat | BangP Pat | AsP Name Pat | WildP | RecP Name [FieldPat] | ListP [Pat] | SigP Pat Type | ViewP Exp Pat | TypeP Type | InvisP Type | OrP (GHC.Internal.Base.NonEmpty Pat)
+  data Pat = LitP Lit | VarP Name | TupP [Pat] | UnboxedTupP [Pat] | UnboxedSumP Pat SumAlt SumArity | ConP Name [Type] [Pat] | InfixP Pat Name Pat | UInfixP Pat Name Pat | ParensP Pat | TildeP Pat | BangP Pat | AsP Name Pat | WildP | RecP Name [FieldPat] | ListP [Pat] | SigP Pat Type | ViewP Exp Pat | TypeP Type | InvisP Type | OrP (GHC.Internal.Base.NonEmpty Pat) | ModifiedP [Type] Pat
   type PatSynArgs :: *
   data PatSynArgs = PrefixPatSyn [Name] | InfixPatSyn Name Name | RecordPatSyn [Name]
   type PatSynDir :: *
@@ -1745,6 +1853,8 @@ module Language.Haskell.TH.Syntax where
     {-# MINIMAL newName #-}
   type Range :: *
   data Range = FromR Exp | FromThenR Exp Exp | FromToR Exp Exp | FromThenToR Exp Exp Exp
+  type RetainedGadtArg :: *
+  data RetainedGadtArg = GadtValueArg Bang Type Type | GadtIndexArg Name Type | GadtInvisibleArgs Type [TyVarBndr Specificity] | GadtRequiredArgs Type [TyVarBndr ()] | GadtContextArgs Cxt
   type Role :: *
   data Role = NominalR | RepresentationalR | PhantomR | InferR
   type RuleBndr :: *
@@ -1780,7 +1890,43 @@ module Language.Haskell.TH.Syntax where
   type TyVarBndr :: * -> *
   data TyVarBndr flag = PlainTV Name flag | KindedTV Name flag Kind
   type Type :: *
-  data Type = ForallT [TyVarBndr Specificity] Cxt Type | ForallVisT [TyVarBndr ()] Type | AppT Type Type | AppKindT Type Kind | SigT Type Kind | VarT Name | ConT Name | PromotedT Name | InfixT Type Name Type | UInfixT Type Name Type | PromotedInfixT Type Name Type | PromotedUInfixT Type Name Type | ParensT Type | TupleT GHC.Internal.Types.Int | UnboxedTupleT GHC.Internal.Types.Int | UnboxedSumT SumArity | ArrowT | MulArrowT | EqualityT | ListT | PromotedTupleT GHC.Internal.Types.Int | PromotedNilT | PromotedConsT | StarT | ConstraintT | LitT TyLit | WildCardT | ImplicitParamT GHC.Internal.Base.String Type
+  data Type
+    = ForallT [TyVarBndr Specificity] Cxt Type
+    | ForallVisT [TyVarBndr ()] Type
+    | AppT Type Type
+    | AppKindT Type Kind
+    | SigT Type Kind
+    | VarT Name
+    | ConT Name
+    | PromotedT Name
+    | InfixT Type Name Type
+    | UInfixT Type Name Type
+    | PromotedInfixT Type Name Type
+    | PromotedUInfixT Type Name Type
+    | ParensT Type
+    | TupleT GHC.Internal.Types.Int
+    | UnboxedTupleT GHC.Internal.Types.Int
+    | UnboxedSumT SumArity
+    | ArrowT
+    | MulArrowT
+    | EqualityT
+    | ListT
+    | PromotedTupleT GHC.Internal.Types.Int
+    | PromotedNilT
+    | PromotedConsT
+    | StarT
+    | ConstraintT
+    | LitT TyLit
+    | WildCardT
+    | ImplicitParamT GHC.Internal.Base.String Type
+    | ForallMatchT Type Type
+    | ForEachT (GHC.Internal.Maybe.Maybe Specificity) Name Type Type Type
+    | IndexVarT Name
+    | CaseT Type [TypeCaseAlt]
+    | LetT Name Type Type
+    | LamT [Name] Type
+  type TypeCaseAlt :: *
+  data TypeCaseAlt = TypeCaseAlt Type Type
   type TypeFamilyHead :: *
   data TypeFamilyHead = TypeFamilyHead Name [TyVarBndr BndrVis] FamilyResultSig (GHC.Internal.Maybe.Maybe InjectivityAnn)
   type Uniq :: *
@@ -1988,6 +2134,7 @@ instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.Phases -- Defined in ‘
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.PkgName -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.Pragma -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.Range -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.RetainedGadtArg -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.Role -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.RuleBndr -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.RuleMatch -- Defined in ‘GHC.Internal.TH.Syntax’
@@ -2000,6 +2147,7 @@ instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.TyLit -- Defined in ‘G
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.TySynEqn -- Defined in ‘GHC.Internal.TH.Syntax’
 instance forall flag. GHC.Internal.Classes.Eq flag => GHC.Internal.Classes.Eq (GHC.Internal.TH.Syntax.TyVarBndr flag) -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.Type -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.TypeCaseAlt -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.TH.Syntax.TypeFamilyHead -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Eq GHC.Internal.LanguageExtensions.Extension -- Defined in ‘GHC.Internal.LanguageExtensions’
 instance GHC.Internal.Classes.Eq GHC.Internal.ForeignSrcLang.ForeignSrcLang -- Defined in ‘GHC.Internal.ForeignSrcLang’
@@ -2046,6 +2194,7 @@ instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.Phases -- Defined in �
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.PkgName -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.Pragma -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.Range -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.RetainedGadtArg -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.Role -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.RuleBndr -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.RuleMatch -- Defined in ‘GHC.Internal.TH.Syntax’
@@ -2058,6 +2207,7 @@ instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.TyLit -- Defined in ‘
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.TySynEqn -- Defined in ‘GHC.Internal.TH.Syntax’
 instance forall flag. GHC.Internal.Classes.Ord flag => GHC.Internal.Classes.Ord (GHC.Internal.TH.Syntax.TyVarBndr flag) -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.Type -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.TypeCaseAlt -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.TH.Syntax.TypeFamilyHead -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Classes.Ord GHC.Internal.LanguageExtensions.Extension -- Defined in ‘GHC.Internal.LanguageExtensions’
 instance GHC.Internal.Control.Monad.Fail.MonadFail GHC.Internal.TH.Monad.Q -- Defined in ‘GHC.Internal.TH.Monad’
@@ -2109,6 +2259,7 @@ instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.Phases -- Defined 
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.PkgName -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.Pragma -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.Range -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.RetainedGadtArg -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.Role -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.RuleBndr -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.RuleMatch -- Defined in ‘GHC.Internal.TH.Syntax’
@@ -2121,6 +2272,7 @@ instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.TyLit -- Defined i
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.TySynEqn -- Defined in ‘GHC.Internal.TH.Syntax’
 instance forall flag. GHC.Internal.Generics.Generic (GHC.Internal.TH.Syntax.TyVarBndr flag) -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.Type -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.TypeCaseAlt -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.TH.Syntax.TypeFamilyHead -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Generics.Generic GHC.Internal.LanguageExtensions.Extension -- Defined in ‘GHC.Internal.LanguageExtensions’
 instance GHC.Internal.Generics.Generic GHC.Internal.ForeignSrcLang.ForeignSrcLang -- Defined in ‘GHC.Internal.ForeignSrcLang’
@@ -2167,6 +2319,7 @@ instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.Phases -- Defined in ‘G
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.PkgName -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.Pragma -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.Range -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.RetainedGadtArg -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.Role -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.RuleBndr -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.RuleMatch -- Defined in ‘GHC.Internal.TH.Syntax’
@@ -2179,6 +2332,7 @@ instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.TyLit -- Defined in ‘GH
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.TySynEqn -- Defined in ‘GHC.Internal.TH.Syntax’
 instance forall flag. GHC.Internal.Show.Show flag => GHC.Internal.Show.Show (GHC.Internal.TH.Syntax.TyVarBndr flag) -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.Type -- Defined in ‘GHC.Internal.TH.Syntax’
+instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.TypeCaseAlt -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.TH.Syntax.TypeFamilyHead -- Defined in ‘GHC.Internal.TH.Syntax’
 instance GHC.Internal.Show.Show GHC.Internal.LanguageExtensions.Extension -- Defined in ‘GHC.Internal.LanguageExtensions’
 instance GHC.Internal.Show.Show GHC.Boot.TH.Ppr.ForallVisFlag -- Defined in ‘GHC.Boot.TH.Ppr’
@@ -2246,6 +2400,7 @@ instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.PkgName -- Defined in 
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.Pragma -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.Range -- Defined in ‘GHC.Internal.TH.Lift’
 instance forall a. GHC.Internal.Real.Integral a => GHC.Internal.TH.Lift.Lift (GHC.Internal.Real.Ratio a) -- Defined in ‘GHC.Internal.TH.Lift’
+instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.RetainedGadtArg -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.Role -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.RuleBndr -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.RuleMatch -- Defined in ‘GHC.Internal.TH.Lift’
@@ -2265,6 +2420,7 @@ instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.TyLit -- Defined in �
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.TySynEqn -- Defined in ‘GHC.Internal.TH.Lift’
 instance forall a. GHC.Internal.TH.Lift.Lift a => GHC.Internal.TH.Lift.Lift (GHC.Internal.TH.Syntax.TyVarBndr a) -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.Type -- Defined in ‘GHC.Internal.TH.Lift’
+instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.TypeCaseAlt -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.TH.Syntax.TypeFamilyHead -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift () -- Defined in ‘GHC.Internal.TH.Lift’
 instance GHC.Internal.TH.Lift.Lift GHC.Internal.Base.Void -- Defined in ‘GHC.Internal.TH.Lift’

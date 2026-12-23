@@ -1,0 +1,10 @@
+no rule: proof accepted
+no rule, --make: proof accepted
+rule below, loaded by an unrelated binding: proof refused, GHC-83865
+rule below, loaded by an unrelated binding, --make: proof refused, GHC-83865
+rule below, not loaded: proof refused, GHC-83865
+rule below, not loaded, --make: proof refused, GHC-83865
+rule not below: proof accepted
+rule not below, --make: proof accepted
+rule not below, loaded for another module: proof accepted
+rule not below, loaded for another module, --make: proof accepted

@@ -1,0 +1,3 @@
+<no location info>: error: [GHC-47213]
+    A module with retained dependent types does not support compilation without an object or bytecode backend.
+

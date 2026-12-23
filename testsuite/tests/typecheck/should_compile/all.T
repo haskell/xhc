@@ -398,6 +398,7 @@ test('hole_constraints_nested', normal, compile, ['-fdefer-type-errors -fno-max-
 test('valid_hole_fits', extra_files(['ValidHoleFits.hs']),
     multimod_compile, ['valid_hole_fits','-fdefer-type-errors -fno-max-valid-hole-fits'])
 test('local_hole_fits', normal, compile, ['-fdefer-type-errors -fno-max-valid-hole-fits'])
+test('poly_rec_hole_fits', normal, compile, ['-fdefer-typed-holes -fno-max-valid-hole-fits'])
 test('subsumption_sort_hole_fits', normalise_version('ghc-internal', 'base'), compile, ['-fdefer-type-errors -fno-max-valid-hole-fits -fsort-by-subsumption-hole-fits'])
 test('valid_hole_fits_interactions', normal, compile, ['-fdefer-type-errors -fno-max-valid-hole-fits'])
 test('refinement_hole_fits', normal, compile, ['-fdefer-type-errors -fno-max-valid-hole-fits -fno-max-refinement-hole-fits -frefinement-level-hole-fits=2'])
@@ -519,7 +520,7 @@ test('T11699', normal, compile, [''])
 test('T11512', normal, compile, [''])
 test('T11754', normal, compile, [''])
 test('T11766', normal, compile, [''])
-test('T11811', normal, compile, [''])
+test('T11811', normal, compile, ['-Wno-cusks'])
 test('T11793', normal, compile, [''])
 test('T11348', normal, compile, [''])
 test('T11947', normal, compile, [''])
@@ -895,7 +896,10 @@ test('T26030', normal, compile, [''])
 test('QualifiedRecordUpdate',
     [ extra_files(['QualifiedRecordUpdate_aux.hs']) ]
     , multimod_compile, ['QualifiedRecordUpdate', '-v0'])
-test('CoerceToVDQ', normal, compile, ['-dlint'])
+# Under Proposal #242, data family S0Inhabitant fixes S0 to matchable (@M),
+# while `forall t. t -> t` is unmatchable (@U), and matchability equality is
+# nominal. See IMPLEMENTATION-NOTES.md (M1) and CoerceToVDQUnmatchable.
+test('CoerceToVDQ', expect_fail, compile, ['-dlint'])
 test('T22762', normal, compile, ['-dlint'])
 test('T23171', normal, compile, [''])
 test('T23192', normal, compile, [''])
@@ -976,3 +980,4 @@ test('T27994',  normal, compile, [''])
 test('T27994a', normal, compile, [''])
 test('T27994b', normal, compile, [''])
 test('T28135', normal, compile, [''])
+test('RetainedKeywordOff', normal, compile, [''])

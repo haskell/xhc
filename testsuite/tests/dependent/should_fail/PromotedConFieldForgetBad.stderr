@@ -1,0 +1,26 @@
+PromotedConFieldForgetBad.hs:18:24: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Unmatchable’
+                     with ‘GHC.Internal.Types.Matchable’
+      Expected kind ‘Nat %M -> Nat’,
+        but ‘succN’ has kind ‘Nat %GHC.Internal.Types.Unmatchable -> Nat’
+    • In the first argument of ‘MkW’, namely ‘succN’
+      In the type ‘MkW succN’
+      In the type synonym declaration for ‘BadFunction’
+
+PromotedConFieldForgetBad.hs:20:40: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Unmatchable’
+                     with ‘GHC.Internal.Types.Matchable’
+      Expected kind ‘Nat %M -> Nat’, but ‘g’ has kind ‘Nat %U -> Nat’
+    • In the first argument of ‘MkW’, namely ‘g’
+      In the type ‘MkW g’
+      In the type synonym declaration for ‘BadVar’
+
+PromotedConFieldForgetBad.hs:26:53: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Matchable’
+                     with ‘GHC.Internal.Types.Unmatchable’
+      Expected kind ‘Nat %U -> Nat %M -> Nat’,
+        but ‘g’ has kind ‘Nat %M -> Nat %U -> Nat’
+    • In the first argument of ‘MkW2’, namely ‘g’
+      In the type ‘MkW2 g’
+      In the type synonym declaration for ‘BadLater’
+

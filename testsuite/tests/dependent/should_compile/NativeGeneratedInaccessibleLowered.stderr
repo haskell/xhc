@@ -1,0 +1,10 @@
+NativeGeneratedInaccessibleLowered.hs:39:25: warning: [GHC-40564] [-Winaccessible-code (in -Wdefault)]
+    Inaccessible code in
+      a pattern with constructor: TVar :: Ty Var, in a case alternative
+    Couldn't match type ‘Lam _2’ with ‘Var’
+
+NativeGeneratedInaccessibleLowered.hs:46:34: warning: [GHC-40564] [-Winaccessible-code (in -Wdefault)]
+    Inaccessible code in
+      a pattern with constructor: TVar :: Ty Var, in a case alternative
+    Couldn't match type ‘Lam _’ with ‘Var’
+

@@ -1,0 +1,23 @@
+NativeNestedRetainedLinearFail.hs:25:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNestedRetainedLinearFail.hs:30:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNestedRetainedLinearFail.hs:35:1: error: [GHC-83605]
+    Retained constructor fields and later retained variables require bare variable patterns or wildcards.
+    For this combination of patterns, use unrestricted arguments or match the remaining arguments inside the constructor branch.
+
+NativeNestedRetainedLinearFail.hs:40:21: error: [GHC-18872]
+    • Couldn't match type ‘Many’ with ‘One’
+        arising from a non-linear pattern ‘_’
+    • In the pattern: _
+      In an equation for ‘dropLinear’: dropLinear (x : []) _ = x
+
+NativeNestedRetainedLinearFail.hs:45:21: error: [GHC-18872]
+    • Couldn't match type ‘Many’ with ‘One’
+        arising from multiplicity of ‘t’
+    • In an equation for ‘dupLinear’:
+          dupLinear (True, _) t = (useDTok t, useDTok t)

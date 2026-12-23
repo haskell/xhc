@@ -1,0 +1,8 @@
+NativeModifierPolymorphicKind.hs:11:6: error: [GHC-10545]
+    • Modifier %Nothing has polymorphic kind ‘forall a. Maybe a’
+    • In the type signature: f :: Int %Nothing -> Bool
+
+NativeModifierPolymorphicKind.hs:14:6: error: [GHC-10545]
+    • Modifier %Proxy has polymorphic kind ‘forall {k}. k -> *’
+    • In the type signature: g :: Int %Proxy -> Bool
+

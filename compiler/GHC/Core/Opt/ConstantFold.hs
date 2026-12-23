@@ -32,6 +32,12 @@ import GHC.Platform
 import GHC.Float
 
 import GHC.Builtin.WiredIn.Ids ( unboxedUnitExpr )
+import GHC.Core.Coercion ( mkCoVarCo, mkUnivCo )
+import GHC.Core.Coercion.Axiom ( Role(..) )
+import GHC.Core.TyCo.FVs ( tyCoVarsOfCoDSet, tyCoVarsOfTypeDSet )
+import GHC.Core.TyCo.Rep ( UnivCoProvenance(..) )
+import GHC.Types.Var ( CoVar, isCoVar )
+import GHC.Types.Var.Set ( dVarSetElems, mkDVarSet )
 import GHC.Types.Id
 import GHC.Types.Literal
 import GHC.Types.Literal.Floating
@@ -60,6 +66,7 @@ import GHC.Builtin.PrimOps ( PrimOp(..), tagToEnumKey )
 import GHC.Builtin.PrimOps.Ids (primOpId)
 import GHC.Builtin.WiredIn.Types
 import GHC.Builtin.WiredIn.Prim
+import GHC.Builtin.WiredIn.Size ( coerceSizePrimId, sizeSubTransId )
 import GHC.Builtin.KnownKeys
 
 import GHC.Cmm.MachOp ( FMASign(..) )
@@ -2200,9 +2207,83 @@ builtinRules
                   divIntIdKey 2 divIntRule
     , mkBasicRule (fsLit "modInt#")
                   modIntIdKey 2 modIntRule
+    , mkBasicRule (fsLit "coerceSize#")
+                  coerceSizePrimIdKey 5 coerceSizeRule
+    , mkBasicRule (fsLit "requires#")
+                  requiresIdKey 5 requiresRule
+    , mkBasicRule (fsLit "proofToken#")
+                  proofTokenIdKey 2 proofTokenRule
+    , mkBasicRule (fsLit "forceDelay#")
+                  forcePrimIdKey 6 forceDelayRule
     ]
  ++ builtinBignumRules
 {-# NOINLINE builtinRules #-}
+
+-- | Drop @requires#@ if its proof has no condition: nothing in the proof is local. Then the
+-- mark keeps no evidence. See Note [requires# magic] in
+-- GHC.Builtin.WiredIn.Ids and Note [Conditions of an erased proof] in GHC.Core.Opt.Pipeline.
+requiresRule :: RuleM CoreExpr
+requiresRule = do
+  [Type _, Type _, Type _, proof, x] <- getArgs
+  ISE _ id_unf <- getInScopeEnv
+  guard (evidenceConditions id_unf proof == Just [])
+  return x
+
+-- | The mention of a proof is a coercion that depends on the conditions of the proof. See Note
+-- [Proofs without a size] in GHC.Builtin.WiredIn.Ids.
+proofTokenRule :: RuleM CoreExpr
+proofTokenRule = do
+  [Type ty, proof] <- getArgs
+  ISE _ id_unf <- getInScopeEnv
+  Just deps <- pure (evidenceConditions id_unf proof)
+  return (Coercion (mkUnivCo (PluginProv "erase-total-proof") (map mkCoVarCo deps) Nominal provedTy ty))
+
+-- | The coercion variables that a proof uses. Nothing if the proof uses a local value. Then GHC
+-- does not know its conditions.
+evidenceConditions :: IdUnfoldingFun -> CoreExpr -> Maybe [CoVar]
+evidenceConditions id_unf = fmap (dVarSetElems . mkDVarSet) . go
+  where
+    go expr = case expr of
+      Var v | isCoVar v                                  -> Just [v]
+            | isGlobalId v                               -> Just []
+            | Just rhs <- expandUnfolding_maybe (id_unf v) -> go rhs
+      App fun arg -> (++) <$> go fun <*> go arg
+      Cast e co   -> (conditions co ++) <$> go e
+      Coercion co -> Just (conditions co)
+      Type ty     -> Just (coVars (tyCoVarsOfTypeDSet ty))
+      Tick _ e    -> go e
+      _           -> Nothing
+    conditions = coVars . tyCoVarsOfCoDSet
+    coVars     = filter isCoVar . dVarSetElems
+
+-- | Reflexivity elimination and transitivity fusion for @coerceSize#@.
+coerceSizeRule :: RuleM CoreExpr
+coerceSizeRule = do
+  [Type r, Type a, Type b, ev2, x] <- getArgs
+  if a `eqType` b
+    then return x
+    else case collectArgs x of
+           (Var f, [Type r0, Type a0, Type b0, ev1, x0])
+             | f `hasKey` coerceSizePrimIdKey
+             , r0 `eqType` r
+             , b0 `eqType` a
+             -> let ev12 = Var sizeSubTransId `mkTyApps` [r, a0, a, b] `App` ev1 `App` ev2
+                in return (Var coerceSizePrimId `mkTyApps` [r, a0, b] `App` ev12 `App` x0)
+           _ -> mzero
+
+-- | Cancel an unshared direct @force# (delay# g)@ redex. Never unfolds a
+-- shared 'Var' binding of a 'Delayed' thunk, so call-by-need sharing holds.
+forceDelayRule :: RuleM CoreExpr
+forceDelayRule = do
+  [Type k, Type i, Type j, Type f, ev, d] <- getArgs
+  case collectArgs d of
+    (Var del, [Type k', Type i', Type f', g])
+      | del `hasKey` delayPrimIdKey
+      , k' `eqType` k
+      , i' `eqType` i
+      , f' `eqType` f
+      -> return (g `App` Type j `App` ev)
+    _ -> mzero
 -- There is no benefit to inlining these yet, despite this, GHC produces
 -- unfoldings for this regardless since the floated list entries look small.
 
@@ -2701,8 +2782,10 @@ match_inline :: CFRuleFun CoreExpr
 match_inline _ _ _ (Type _ : e : _) = go e
   -- Maybe Monad ahead:
   where
-    go (Var f)      = -- Ignore the IdUnfoldingFun here!
-                      (maybeUnfoldingTemplate (realIdUnfolding f))
+    go (Var f)
+      | let unf = realIdUnfolding f  -- Ignore the IdUnfoldingFun here.
+      , not (isRetainedUserUnfolding unf)
+      = maybeUnfoldingTemplate unf
     go (App f a)    = do { f' <- go f; pure $ App f' a }
     -- inline (f |> co)
     go (Cast e co)  = do { app <- go e; pure (Cast app co) }

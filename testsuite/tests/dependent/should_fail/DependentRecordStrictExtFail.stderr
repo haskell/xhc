@@ -1,0 +1,4 @@
+DependentRecordStrictExtFail.hs:13:5: error: [GHC-83605]
+    A dependent record declaration is not supported with -XStrict.
+    Use -XStrictData instead.
+

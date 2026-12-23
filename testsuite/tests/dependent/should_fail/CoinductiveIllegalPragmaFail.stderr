@@ -1,0 +1,19 @@
+CoinductiveIllegalPragmaFail.hs:4:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘MyNew’:
+      COINDUCTIVE pragmas are not allowed on newtype declarations.
+
+CoinductiveIllegalPragmaFail.hs:7:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘MySyn’:
+      COINDUCTIVE pragmas are not allowed on type synonym declarations.
+
+CoinductiveIllegalPragmaFail.hs:10:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘MyClass’:
+      COINDUCTIVE pragmas are not allowed on class declarations.
+
+CoinductiveIllegalPragmaFail.hs:14:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘MyFam’:
+      COINDUCTIVE pragmas are not allowed on type or data family declarations.
+
+CoinductiveIllegalPragmaFail.hs:17:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘MyTypeData’:
+      COINDUCTIVE pragmas are not allowed on type data declarations.

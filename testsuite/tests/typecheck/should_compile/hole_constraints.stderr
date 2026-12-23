@@ -8,7 +8,7 @@ hole_constraints.hs:8:6: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Relevant bindings include
         f1 :: a (bound at hole_constraints.hs:8:1)
       Constraints include Eq a (from hole_constraints.hs:7:1-15)
-      Valid hole fits include f1 :: a
+      Valid hole fits include f1 :: forall a. Eq a => a
 
 hole_constraints.hs:12:6: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Found hole: _ :: a
@@ -23,8 +23,8 @@ hole_constraints.hs:12:6: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         Show a (from hole_constraints.hs:11:1-25)
         Eq a (from hole_constraints.hs:11:1-25)
       Valid hole fits include
-        f2 :: a
         f1 :: forall a. Eq a => a
+        f2 :: forall a. (Show a, Eq a) => a
 
 hole_constraints.hs:16:35: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Found hole: _ :: [a]

@@ -1,0 +1,45 @@
+NativeOpenMatchabilityWrongCong.hs:16:32: error: [GHC-05617]
+    • Could not deduce ‘add n (add m p1) ~ add m (add n p1)’
+      from the context: m ~ S m1
+        bound by a pattern with constructor: S :: Nat -> Nat,
+                 in an equation for ‘wrongAssoc’
+        at NativeOpenMatchabilityWrongCong.hs:16:1-48
+      Expected: add (add m n) p1 :~: add m (add n p1)
+        Actual: add (add n m) p1 :~: add n (add m p1)
+      Note: GHC cannot determine the arguments of the function ‘add’ from its result.
+    • In the second argument of ‘cong’, namely ‘(wrongAssoc n m p)’
+      In the expression: cong S (wrongAssoc n m p)
+      In an equation for ‘wrongAssoc’:
+          wrongAssoc (S m) n p = cong S (wrongAssoc n m p)
+
+NativeOpenMatchabilityWrongCong.hs:20:24: error: [GHC-83865]
+    • Couldn't match type: add m1 x
+                     with: addRight m1 x
+      Expected: addRight m1 x :~: addRight m1 y
+        Actual: add m1 x :~: add m1 y
+    • In the expression: cong (add m) eq
+      In an equation for ‘wrongSource’:
+          wrongSource m _ _ eq = cong (add m) eq
+    • Relevant bindings include
+        eq :: x :~: y (bound at NativeOpenMatchabilityWrongCong.hs:20:19)
+
+NativeOpenMatchabilityWrongCong.hs:31:17: error: [GHC-25897]
+    • Couldn't match type ‘q’ with ‘p’
+      Expected: ReadProof (Proof p) :~: q
+        Actual: q :~: q
+      ‘q’ is a rigid type variable bound by
+        the type signature for:
+          wrongPreserve :: forall (p :: Checked True) (q :: Checked True).
+                           ReadProof (Proof p) :~: q
+        at NativeOpenMatchabilityWrongCong.hs:30:1-100
+      ‘p’ is a rigid type variable bound by
+        the type signature for:
+          wrongPreserve :: forall (p :: Checked True) (q :: Checked True).
+                           ReadProof (Proof p) :~: q
+        at NativeOpenMatchabilityWrongCong.hs:30:1-100
+    • In the expression: Refl
+      In an equation for ‘wrongPreserve’: wrongPreserve = Refl
+    • Relevant bindings include
+        wrongPreserve :: ReadProof (Proof p) :~: q
+          (bound at NativeOpenMatchabilityWrongCong.hs:31:1)
+

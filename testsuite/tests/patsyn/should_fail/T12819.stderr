@@ -1,3 +1,4 @@
+T12819.hs:8:16: error: [GHC-27346]
+    • The type family ‘F’ should have 1 argument, but has been given none
+    • In the first argument of ‘T’, namely ‘F’
 
-T12819.hs:8:1: error: [GHC-27346]
-    The type family ‘F’ should have 1 argument, but has been given none

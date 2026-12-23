@@ -1,0 +1,14 @@
+SizedNonInspectionFail.hs:9:3: error: [GHC-92853]
+    • Illegal inspection of 'Size' or 'ExtSize' in instance or family equation for ‘BadMatch’.
+      Pattern ‘Size0’ matches a size constructor or expression.
+      Size parameters must be linear type variables.
+    • In the equations for closed type family ‘BadMatch’
+      In the type family declaration for ‘BadMatch’
+
+SizedNonInspectionFail.hs:12:3: error: [GHC-92853]
+    • Illegal inspection of 'Size' or 'ExtSize' in instance or family equation for ‘BadNonLin’.
+      Size variable ‘i’ appears more than once in the pattern.
+      Size parameters must be linear type variables.
+    • In the equations for closed type family ‘BadNonLin’
+      In the type family declaration for ‘BadNonLin’
+

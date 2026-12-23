@@ -203,9 +203,9 @@ class Parser {
   }
 }
 
-// Parse the dylink.0 section of a wasm module
-async function parseDyLink0(reader) {
-  const p0 = new Parser(makeStreamConsumer(reader));
+// Parse the dylink.0 section of a wasm module from a Parser consumer callback.
+async function parseDyLink0Consumer(cb) {
+  const p0 = new Parser(cb);
   // magic, version
   await p0.skip(8);
   // section id
@@ -275,6 +275,16 @@ async function parseDyLink0(reader) {
   }
 
   return r;
+}
+
+// Parse the dylink.0 section of a wasm module from a ReadableStream reader.
+async function parseDyLink0(reader) {
+  return parseDyLink0Consumer(makeStreamConsumer(reader));
+}
+
+// Parse the dylink.0 section of a wasm module from an in-memory Uint8Array.
+async function parseDyLink0Buffer(buf) {
+  return parseDyLink0Consumer(makeBufferConsumer(buf));
 }
 
 // Formats a server.address() result to a URL origin with correct
@@ -430,6 +440,17 @@ export class DyLDBrowserHost {
     throw new Error(
       `findSystemLibrary(${f}): not found in ${[...this.#rpaths]}`
     );
+  }
+
+  async fetchWasmBytes(p) {
+    const entry = this.#readFile(p);
+    if (!entry) {
+      throw new Error(`fetchWasmBytes(${p}): not found in /`);
+    }
+    const data = entry.data;
+    // It's only fetched once, take the chance to prune it in vfs to save memory
+    entry.data = new Uint8Array();
+    return data;
   }
 
   async fetchWasm(p) {
@@ -950,13 +971,34 @@ class DyLD {
       p = await this.findSystemLibrary(p);
     }
 
-    const resp = await this.#rpc.fetchWasm(p);
-    const resp2 = resp.clone();
-    const modp = WebAssembly.compileStreaming(resp);
-    // Parse dylink.0 from the raw buffer, not via
-    // WebAssembly.Module.customSections(). This should return asap
-    // without waiting for rest of the wasm module binary data.
-    const r = await parseDyLink0(resp2.body.getReader());
+    let modp;
+    let r;
+    if (typeof this.#rpc.fetchWasmBytes === "function") {
+      // Compile directly from the in-memory VFS buffer. Wrapping large .so
+      // files in Response + resp.clone() pins cloned buffers in Chromium's
+      // 2 GiB per-BrowserContext BlobStorageContext and aborts compilation
+      // with "TypeError: network error" when several tabs start together.
+      const bytes = await this.#rpc.fetchWasmBytes(p);
+      r = await parseDyLink0Buffer(bytes);
+      modp = WebAssembly.compile(bytes);
+      // Suppress unhandled rejections if an error aborts #downsweep before await modp.
+      modp.catch(() => {});
+    } else {
+      const resp = await this.#rpc.fetchWasm(p);
+      const resp2 = resp.clone();
+      modp = WebAssembly.compileStreaming(resp);
+      // Suppress unhandled rejections if parseDyLink0 or #downsweep throws before await modp.
+      modp.catch(() => {});
+      // Parse dylink.0 from the raw buffer, not via
+      // WebAssembly.Module.customSections(). This should return asap
+      // without waiting for rest of the wasm module binary data.
+      const reader = resp2.body.getReader();
+      try {
+        r = await parseDyLink0(reader);
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+    }
     r.modp = modp;
     r.soname = soname;
     let acc = [];

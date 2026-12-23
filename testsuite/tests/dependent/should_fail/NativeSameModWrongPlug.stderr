@@ -1,0 +1,12 @@
+NativeSameModWrongPlug.hs:104:13: error: [GHC-83865]
+    • Couldn't match type: plug c (UApp t t)
+                     with: plug c t
+      Expected: plug (CLam c) t :~: ULam (plug c t)
+        Actual: plug (CLam c) t :~: plug (CLam c) t
+      Note: GHC cannot determine the arguments of the function ‘plug’ from its result.
+    • In the expression: Refl
+      In an equation for ‘plugLamEq’: plugLamEq = Refl
+    • Relevant bindings include
+        plugLamEq :: plug (CLam c) t :~: ULam (plug c t)
+          (bound at NativeSameModWrongPlug.hs:104:1)
+

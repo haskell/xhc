@@ -1,0 +1,38 @@
+PASS one-shot checked transport with separate interface and object directories
+PASS unchanged producer is reused, changing the opt-in flag forces a recheck
+PASS assembler and proof failure preserve the existing pair
+PASS missing interface forces recovery with an existing object
+PASS unsupported modes and artifact collisions are refused
+PASS one-shot check-only revalidates a stale proof and preserves the native pair
+PASS command-line and module-local check-only preserve explicit output paths
+PASS rejected preprocessing preserves the existing native pair
+PASS mixed check-only graph writes no interface or object and then builds native code
+PASS mixed --make graph -O0 (17,27,True,True)
+PASS mixed --make graph -O2 (17,27,True,True)
+PASS mixed --make open-index equality -O0
+PASS source-hidden logical callback proof and lazy row demand -O0
+PASS mixed --make open-index equality -O2
+PASS source-hidden logical callback proof and lazy row demand -O2
+REJECT direct Refl at the open family index
+PASS rejected temporary outputs preserve the existing --make pair
+PASS source-hidden doubling transport -O0 (17,19)
+PASS source-hidden doubling transport -O2 (17,19)
+PASS source-hidden list transport -O0 ([False,True],[False])
+REJECT programmatic tail, punned type constructor and partial list field
+PASS source-hidden list transport NoListTuplePuns ([False,True],[False])
+PASS source-hidden list transport -O2 ([False,True],[False])
+REJECT reordered logical association parameters
+PASS source-hidden associativity transport -O0 [7,8]
+PASS source-hidden associativity transport -O2 [7,8]
+REJECT same-typed bottom witness for boxed reflection
+PASS source-hidden boxed equality -O0 cold and seq/case Refl
+PASS source-hidden boxed equality -O2 cold and seq/case Refl
+REJECT boxed list theorem whose step drops the head
+PASS source-hidden boxed list equality -O0
+PASS source-hidden boxed list equality -O2
+REJECT reordered logical parameters for boxed associativity
+PASS source-hidden boxed associativity and successor -O0 case Refl
+PASS source-hidden boxed associativity and successor -O2 case Refl
+REJECT recursive helper and nonlocal witness and preserve checked native pair
+PASS source-hidden ordinary helper with checked transport -O0
+PASS source-hidden ordinary helper with checked transport -O2

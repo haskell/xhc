@@ -1,0 +1,11 @@
+NativeClosedUninterpSafeFail.hs:14:11: error: [GHC-05617]
+    • Could not deduce ‘toUpper 'q' ~ 'Q'’
+      from the context: c ~ 'q'
+        bound by the type signature for:
+                   badSafe :: forall (c :: Char). (c ~ 'q') => toUpper c :~: 'Q'
+        at NativeClosedUninterpSafeFail.hs:13:1-61
+      Expected: toUpper c :~: 'Q'
+        Actual: 'Q' :~: 'Q'
+    • In the expression: Refl
+      In an equation for ‘badSafe’: badSafe = Refl
+

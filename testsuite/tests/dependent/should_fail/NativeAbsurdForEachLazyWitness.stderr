@@ -1,0 +1,7 @@
+NativeAbsurdForEachLazyWitness.hs:6:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘lazyWitnessBad’:
+        Patterns of type ‘Nat’, ‘Nat’, ‘m :~: n’ not matched:
+            Zero (Succ _) _
+            (Succ _) Zero _
+

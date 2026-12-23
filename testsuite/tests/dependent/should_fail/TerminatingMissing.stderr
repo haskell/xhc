@@ -1,0 +1,12 @@
+TerminatingMissing.hs:24:12: error: [GHC-83865]
+    • Couldn't match type: log2 (S (S (S (S Z))))
+                     with: S (S Z)
+      Expected: log2 (S (S (S (S Z)))) :~: S (S Z)
+        Actual: S (S Z) :~: S (S Z)
+    • In the first argument of ‘MkD’, namely ‘Refl’
+      In the expression: MkD Refl
+      In an equation for ‘four’: four = MkD Refl
+    Suggested fix:
+      No checked equations are available for this call to ‘log2’.
+      If the arguments are already closed where the call is written,
+      try importing its definition from another module.

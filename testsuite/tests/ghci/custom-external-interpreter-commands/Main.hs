@@ -9,11 +9,9 @@ import Control.Monad (void)
 import Data.Word (Word8)
 import GHCi.Message
   ( Message(..)
-  , CustomMessageMethods(..)
   , mkPipeFromHandles
   , remoteCall
   , Pipe
-  , closePipe
   )
 import GHCi.Server
   ( CustomMessageHandler
@@ -52,7 +50,6 @@ import System.Process
   , waitForProcess
   , ProcessHandle
   )
-import System.Process.CommunicationHandle
 import Text.Read (readMaybe)
 
 --------------------------------------------------------------------------------
@@ -147,7 +144,7 @@ customMessage :: (Show a, Bin.Binary a) => Pipe -> ClientCommand a -> IO a
 customMessage pipe c = do
   let payload = encodeLazy (Some @Bin.Binary c)
   putStrLn $ "Sending: " ++ show c
-  respBytes <- remoteCall pipe (CustomMessage customTag payload (CustomMessageMethods $ \ _ -> [])) (const $ pure ())
+  respBytes <- remoteCall pipe (CustomMessage customTag payload)
   case decodeLazy respBytes of
     Left err -> error $ "Decode error: " ++ err
     Right res -> pure res
@@ -156,32 +153,35 @@ customMessage pipe c = do
 runClient :: Int -> IO ()
 runClient input = do
   serverExe <- getExecutablePath
-  withServer serverExe $ \pipe -> do
+  withServer serverExe $ \hFromServer hToServer -> do
+    pipe <- mkPipeFromHandles hFromServer hToServer
     res  <- customMessage pipe (SquareCommand input)
     putStrLn $ "Square returned: " ++ show res
     res2  <- customMessage pipe (MulCommand 2 res)
     putStrLn $ "Mul returned: " ++ show res2
 
-withServer :: FilePath -> (Pipe -> IO a) -> IO a
+withServer :: FilePath -> (Handle -> Handle -> IO a) -> IO a
 withServer serverExe action = do
-  (ghcRead, serverWrite) <- createWeReadTheyWritePipe
-  (serverRead, ghcWrite) <- createTheyReadWeWritePipe
-  let inherited = [serverWrite, serverRead]
-  let args = ["server"] ++ map show inherited
+  (ghcRead, serverWrite) <- createPipe
+  (serverRead, ghcWrite) <- createPipe
+  mapM_ (\h -> setFdOption h CloseOnExec False) [serverWrite, serverRead]
+  let args = ["server", show serverWrite, show serverRead]
   (_, _, _, ph) <- createProcess (proc serverExe args)
     { std_in  = Inherit
     , std_out = Inherit
     , std_err = Inherit
     }
-  mapM_ closeCommunicationHandle inherited
-  bracket (mkHandles ghcRead ghcWrite >>= uncurry mkPipeFromHandles)
-          (\pipe -> do
-             closePipe pipe
+  bracket (mkHandles ghcRead ghcWrite)
+          (\(hFromServer, hToServer) -> do
+             hClose hFromServer
+             hClose hToServer
              terminateProcess ph
              void (waitForProcess ph))
-          (\pipe -> action pipe)
+          (\(hFromServer, hToServer) -> action hFromServer hToServer)
   where
-    mkHandles hR hW = do
+    mkHandles r w = do
+      hR <- fdToHandle r
+      hW <- fdToHandle w
       mapM_ (`hSetBuffering` NoBuffering) [hR, hW]
       mapM_ (`hSetBinaryMode` True) [hR, hW]
       pure (hR, hW)

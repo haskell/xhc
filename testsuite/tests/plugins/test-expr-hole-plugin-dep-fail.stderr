@@ -1,0 +1,11 @@
+test-expr-hole-plugin-dep-fail.hs:20:15: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _dep_fail :: Int
+      Or perhaps ‘_dep_fail’ is mis-spelled, or not in scope
+    • In an equation for ‘testDepFail’: testDepFail = _dep_fail
+    • Relevant bindings include
+        testDepFail :: Int
+          (bound at test-expr-hole-plugin-dep-fail.hs:20:1)
+      Valid hole fits include
+        goodInt
+        goodInt
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)

@@ -1,0 +1,61 @@
+ZapCheckCastKind.hs:34:9: error: [GHC-83865]
+    • Couldn't match type: FObj f1 a0
+                     with: FObj f1 a
+      Expected: Pin homC homD f1 g
+                -> Pin homC homD f2 g
+                -> EqMor
+                     homD
+                     (FObj f1 a)
+                     (FObj (CompF f1 (CompF g f1 homD) homC) a)
+                     (Base homD (FObj f1 a) (FObj (CompF f1 (CompF g f1 homD) homC) a))
+                     (CompMor
+                        homD
+                        (FObj f1 a)
+                        (FObj (CompF f1 (CompF g f2 homD) homC) a)
+                        (FObj (CompF f1 (CompF g f1 homD) homC) a)
+                        (FMap
+                           f1
+                           homC
+                           homD
+                           (FObj (CompF g f2 homD) a)
+                           (FObj (CompF g f1 homD) a)
+                           (FMap g homD homC (FObj f2 a) (FObj f1 a) (Nt homD f2 f1 a)))
+                        (Base homD (FObj f1 a) (FObj (CompF f1 (CompF g f2 homD) homC) a)))
+        Actual: Pin homC homD f1 g
+                -> Pin homC homD f2 g
+                -> EqMor
+                     homD
+                     (FObj f1 a0)
+                     (FObj (CompF f1 (CompF g f1 homD) homC) a0)
+                     (Base
+                        homD (FObj f1 a0) (FObj (CompF f1 (CompF g f1 homD) homC) a0))
+                     (CompMor
+                        homD
+                        (FObj f1 a0)
+                        (FObj (CompF f1 (CompF g f2 homD) homC) a0)
+                        (FObj (CompF f1 (CompF g f1 homD) homC) a0)
+                        (FMap
+                           f1
+                           homC
+                           homD
+                           (FObj (CompF g f2 homD) a0)
+                           (FObj (CompF g f1 homD) a0)
+                           (FMap g homD homC (FObj f2 a0) (FObj f1 a0) (Nt homD f2 f1 a0)))
+                        (Base
+                           homD (FObj f1 a0) (FObj (CompF f1 (CompF g f2 homD) homC) a0)))
+      Note: ‘FObj’ is a non-injective type family.
+      The type variable ‘a0’ is ambiguous
+    • In the ambiguity check for ‘step’
+      To defer the ambiguity check to use sites, enable AllowAmbiguousTypes
+      In the type signature:
+        step :: forall {objC}
+                       {objD}
+                       {homC :: objC -> objC -> Type}
+                       {homD :: objD -> objD -> Type}
+                       {f1 :: Type}
+                       {f2 :: Type}
+                       {g :: Type}
+                       (a :: objC). Pin homC homD f1 g
+                                    -> Pin homC homD f2 g
+                                       -> EqMor homD (FObj @objC @objD f1 a) (FObj (CompF f1 (CompF g f1 homD) homC) a) (Base homD (FObj @objC @objD f1 a) (FObj (CompF f1 (CompF g f1 homD) homC) a)) (CompMor homD (FObj @objC @objD f1 a) (FObj (CompF f1 (CompF g f2 homD) homC) a) (FObj (CompF f1 (CompF g f1 homD) homC) a) (FMap f1 homC homD (FObj (CompF g f2 homD) a) (FObj (CompF g f1 homD) a) (FMap g homD homC (FObj @objC @objD f2 a) (FObj @objC @objD f1 a) (Nt homD f2 f1 a))) (Base homD (FObj @objC @objD f1 a) (FObj (CompF f1 (CompF g f2 homD) homC) a)))
+

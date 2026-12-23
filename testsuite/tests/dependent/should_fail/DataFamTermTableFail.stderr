@@ -1,0 +1,54 @@
+DataFamTermTableFail.hs:10:9: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘f x n’
+      Expected: f x n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          rigid :: forall (x :: DF Bool) (n :: Nat). f x n :~: n
+        at DataFamTermTableFail.hs:9:1-54
+    • In the expression: Refl
+      In an equation for ‘rigid’: rigid = Refl
+    • Relevant bindings include
+        rigid :: f x n :~: n (bound at DataFamTermTableFail.hs:10:1)
+
+DataFamTermTableFail.hs:13:11: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘missing DT n’
+      Expected: missing DT n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          partial :: forall (n :: Nat). missing DT n :~: n
+        at DataFamTermTableFail.hs:12:1-48
+    • In the expression: Refl
+      In an equation for ‘partial’: partial = Refl
+    • Relevant bindings include
+        partial :: missing DT n :~: n
+          (bound at DataFamTermTableFail.hs:13:1)
+
+DataFamTermTableFail.hs:16:14: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘unknown x n’
+      Expected: unknown x n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          unresolved :: forall a (x :: DF a) (n :: Nat). unknown x n :~: n
+        at DataFamTermTableFail.hs:15:1-74
+    • In the expression: Refl
+      In an equation for ‘unresolved’: unresolved = Refl
+    • Relevant bindings include
+        unresolved :: unknown x n :~: n
+          (bound at DataFamTermTableFail.hs:16:1)
+
+DataFamTermTableFail.hs:19:14: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘strict (DIJ b) n’
+      Expected: strict (DIJ b) n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          rigidField :: forall (b :: Bool) (n :: Nat). strict (DIJ b) n :~: n
+        at DataFamTermTableFail.hs:18:1-67
+    • In the expression: Refl
+      In an equation for ‘rigidField’: rigidField = Refl
+    • Relevant bindings include
+        rigidField :: strict (DIJ b) n :~: n
+          (bound at DataFamTermTableFail.hs:19:1)

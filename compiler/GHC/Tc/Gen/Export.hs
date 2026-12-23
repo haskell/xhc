@@ -28,6 +28,7 @@ import GHC.Core.TyCon
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 import GHC.Utils.Misc (fuzzyLookup)
+import GHC.Utils.Lexeme (okConOcc)
 import GHC.Core.ConLike
 import GHC.Core.PatSyn
 import GHC.Data.Maybe
@@ -227,6 +228,7 @@ rnExports explicit_mod exports
         ; let real_exports
                  | explicit_mod = exports
                  | has_main
+                 , not (isInteractiveModule this_mod && xopt LangExt.DependentTypes dflags)
                           = Just [noLocA (IEVar Nothing
                                      (noLocA (IEName noExtField $ noLocA default_main)) Nothing)]
                         -- ToDo: the 'noLoc' here is unhelpful if 'main'
@@ -234,7 +236,17 @@ rnExports explicit_mod exports
                  | otherwise = Nothing
 
         -- Rename the export list
-        ; let do_it = exports_from_avail real_exports rdr_env imports this_mod
+        ; export_env <- if xopt LangExt.GAcoDTs dflags
+            then do
+              coinductive <- readTcRef (tcg_coinductive tcg_env)
+              let is_storage gre = isDataConName (greName gre)
+                    && maybe False (isCodataDecl coinductive) (greParent_maybe gre)
+                    && not (okConOcc (occNameString (greOccName gre)))
+              case [owner | (owner, _, CodataDeclaration{}) <- nonDetNameEnvElts coinductive] of
+                [] -> pure rdr_env
+                _ -> pure (mkGlobalRdrEnv (filter (not . is_storage) (globalRdrEnvElts rdr_env)))
+            else pure rdr_env
+        ; let do_it = exports_from_avail real_exports export_env imports this_mod
         ; (rn_exports, default_env, final_avails, new_export_warns)
             <- if hsc_src == HsigFile
                 then do (mb_r, msgs) <- tryTc do_it
@@ -245,10 +257,15 @@ rnExports explicit_mod exports
 
         -- Final processing
         ; let final_ns = availsToNameSet final_avails
+        ; dependent <- xoptM LangExt.DependentTypes
+        ; let withheld = case rn_exports of
+                Just items | dependent -> Just (withheldBodies this_mod items)
+                _                      -> Nothing
 
         ; traceRn "rnExports: Exports:" (ppr final_avails)
 
         ; return (tcg_env { tcg_exports    = final_avails
+                          , tcg_withheld_bodies = withheld
                           , tcg_rn_exports = case tcg_rn_exports tcg_env of
                                                 Nothing -> Nothing
                                                 Just _  -> rn_exports
@@ -259,6 +276,22 @@ rnExports explicit_mod exports
                                       usesOnly final_ns
                           , tcg_warns = insertWarnExports
                                         warns new_export_warns}) }
+
+-- | The local functions that the export list exports by name only.
+-- An item @f (..)@, or @module M@ for this module, exports the body.
+-- See Note [Exporting function bodies] in "GHC.Tc.Gen.SourceTable".
+withheldBodies :: Module -> [(LIE GhcRn, Avails)] -> NameSet
+withheldBodies this_mod items =
+    filterNameSet (nameIsLocalOrFrom this_mod) (plain `minusNameSet` bodies)
+  where
+    plain = mkNameSet [lieWrappedName n | (L _ (IEVar _ n _), _) <- items]
+    bodies = mkNameSet [ lieWrappedName n | (L _ (IEThingAll _ _ n _), _) <- items
+                                          , let v = lieWrappedName n
+                                          , isVarName v || isFieldName v ]
+             `unionNameSet`
+             unionNameSets [ availsToNameSet avails
+                           | (L _ (IEModuleContents _ (L _ m)), avails) <- items
+                           , hsModuleName m == moduleName this_mod ]
 
 -- | List of names and the information about their warnings
 --   (warning, export list item span)
@@ -542,6 +575,7 @@ exports_from_avail (Just rdr_items) rdr_env imports this_mod
                let avail = availFromGRE gre
                    name = greName gre
 
+               warn_punned_export l gre
                checkThLocalNameNoLift $ ieLWrappedUserRdrName l gre
                occs' <- check_occs occs ie [gre]
                (export_warn_spans', dont_warn_export', warn_txt_rn)
@@ -591,6 +625,7 @@ exports_from_avail (Just rdr_items) rdr_env imports this_mod
                     occs' <- check_occs occs ie [gre]
                     return (Just avail, occs', exp_dflts)
 
+               warn_punned_export l gre
                checkThLocalNameNoLift (ieLWrappedUserRdrName l gre)
                (export_warn_spans', dont_warn_export', warn_txt_rn)
                  <- process_warning export_warn_spans
@@ -614,11 +649,16 @@ exports_from_avail (Just rdr_items) rdr_env imports this_mod
           } (L loc ie@(IEThingAll x ns_spec l doc))
         = do mb_gre <- lookupGreAvailRn (ieLWrappedNameWhatLooking l) $ lieWrappedName l
              for mb_gre $ \ par -> do
-               all_kids <- lookup_ie_kids_all ie ns_spec l par
+               -- A function exported with its body has no children.
+               -- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable
+               let is_body = isVarName (greName par) || isFieldName (greName par)
+               all_kids <- if is_body then return []
+                           else lookup_ie_kids_all ie ns_spec l par
                let name = greName par
                    all_gres = par : all_kids
                    all_names = map greName all_gres
 
+               warn_punned_export l par
                checkThLocalNameNoLift (ieLWrappedUserRdrName l par)
                occs' <- check_occs occs ie all_gres
                (export_warn_spans', dont_warn_export', warn_txt_rn)
@@ -634,7 +674,7 @@ exports_from_avail (Just rdr_items) rdr_env imports this_mod
                               , expacc_warn_spans = export_warn_spans'
                               , expacc_dont_warn  = dont_warn_export' }
                       , L loc (IEThingAll x' (rnNamespaceSpecifier ns_spec) (replaceLWrappedName l name) doc')
-                      , Just $ AvailTC name all_names )
+                      , Just $ if is_body then Avail name else AvailTC name all_names )
 
     lookup_ie expacc@ExportAccum{
             expacc_exp_occs   = occs,
@@ -658,6 +698,7 @@ exports_from_avail (Just rdr_items) rdr_env imports this_mod
                    all_gres = par : all_kids
                    all_names = map greName all_gres
 
+               warn_punned_export l par
                checkThLocalNameNoLift (ieLWrappedUserRdrName l par)
                occs' <- check_occs occs ie all_gres
                (export_warn_spans', dont_warn_export', warn_txt_rn)
@@ -791,6 +832,10 @@ exports_from_avail (Just rdr_items) rdr_env imports this_mod
     -- In an export item M.T(A,B,C), we want to treat the uses of
     -- A,B,C as if they were M.A, M.B, M.C
     -- Happily pickGREs does just the right thing
+    warn_punned_export :: LIEWrappedName GhcPs -> GlobalRdrElt -> RnM ()
+    warn_punned_export (L _ (IEName _ rdr)) = warnGlobalPunUse rdr
+    warn_punned_export _ = const (pure ())
+
     addUsedKids :: RdrName -> [GlobalRdrElt] -> RnM ()
     addUsedKids parent_rdr kid_gres
       = addUsedGREs ExportDeprecationWarnings (pickGREs parent_rdr kid_gres)
@@ -833,7 +878,8 @@ If the module has a main function in scope:
    This has the effect to mark the main function and all top level
    functions called directly or indirectly via main as 'used',
    and later on, unused top-level functions can be reported correctly.
-   There is no distinction between GHC and GHCi.
+   A module that GHCi loads gets the same header as in GHC.
+   A GHCi prompt module under DependentTypes does not, see below.
 If the module has several main functions in scope:
    Then generate a header as above. The ambiguity is reported later in
    module  `GHC.Tc.Module` function `check_main`.
@@ -844,6 +890,16 @@ If the module has NO main function:
    In GHC, however, the 'has-main-module' check in GHC.Tc.Module.checkMain
    fires, and we get the error:
       The IO action 'main' is not defined in module 'Main'
+
+Under DependentTypes, a GHCi prompt module gets no implicit header, also
+when a main function is in scope. Later prompt commands can use every
+top-level definition of the prompt module, so it exports all of them. The
+DependentTypes source-table finisher in GHC.Tc.Module publishes the
+equations of exported functions only. Thus a main function from a loaded
+module must not change which prompt definitions can occur in the types of
+later commands. Without DependentTypes, the prompt module gets the header
+as before, so -Wmissing-export-lists does not report prompt declarations
+when a main function is in scope.
 -}
 
 

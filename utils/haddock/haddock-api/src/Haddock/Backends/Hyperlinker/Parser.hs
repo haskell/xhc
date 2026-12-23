@@ -213,6 +213,9 @@ classify tok =
     ITvia -> TkKeyword
     ITwhere -> TkKeyword
     ITforall{} -> TkKeyword
+    ITforeach -> TkKeyword
+    ITexists -> TkKeyword
+    ITsome -> TkKeyword
     ITexport -> TkKeyword
     ITlabel -> TkKeyword
     ITdynamic -> TkKeyword
@@ -251,6 +254,11 @@ classify tok =
     ITline_prag{} -> TkPragma
     ITcolumn_prag{} -> TkPragma
     ITscc_prag{} -> TkPragma
+    ITterminating_prag{} -> TkPragma
+    ITtotal_prag{} -> TkPragma
+    ITpartial_prag{} -> TkPragma
+    ITcoinductive_prag{} -> TkPragma
+    ITtrusted_prag{} -> TkPragma
     ITunpack_prag{} -> TkPragma
     ITnounpack_prag{} -> TkPragma
     ITann_prag{} -> TkPragma
@@ -391,6 +399,11 @@ inPragma False tok =
     ITline_prag{} -> True
     ITcolumn_prag{} -> True
     ITscc_prag{} -> True
+    ITterminating_prag{} -> True
+    ITtotal_prag{} -> True
+    ITpartial_prag{} -> True
+    ITcoinductive_prag{} -> True
+    ITtrusted_prag{} -> True
     ITunpack_prag{} -> True
     ITnounpack_prag{} -> True
     ITann_prag{} -> True

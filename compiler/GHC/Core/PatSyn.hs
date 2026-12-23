@@ -9,7 +9,7 @@
 
 module GHC.Core.PatSyn (
         -- * Main data types
-        PatSyn(..), PatSynMatcher, PatSynBuilder, mkPatSyn,
+        PatSyn(..), PatSynLateStep(..), PatSynMatcher, PatSynBuilder, mkPatSyn,
 
         -- ** Type deconstruction
         patSynName, patSynArity, patSynVisArity,
@@ -19,6 +19,8 @@ module GHC.Core.PatSyn (
         patSynMatcher, patSynBuilder,
         patSynUnivTyVarBinders, patSynExTyVars, patSynExTyVarBinders,
         patSynSig, patSynSigBndr,
+        splitPatSynUniversals, splitPatSynExistentials, splitPatSynProvided,
+        mkPatSynArgType, foldPatSynSteps,
         patSynInstArgTys, patSynInstResTy, patSynFieldLabels,
         patSynFieldType,
 
@@ -26,6 +28,8 @@ module GHC.Core.PatSyn (
     ) where
 
 import GHC.Prelude
+
+import {-# SOURCE #-} GHC.Builtin.WiredIn.Types ( unmatchableDataConTy )
 
 import GHC.Core.Type
 import GHC.Core.TyCo.Ppr
@@ -35,12 +39,14 @@ import GHC.Types.Basic
 import GHC.Types.Var
 import GHC.Types.FieldLabel
 
+import GHC.Utils.Binary
 import GHC.Utils.Misc
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 
 import Language.Haskell.Syntax.Basic (FieldLabelString(..))
 
+import Control.DeepSeq (NFData (..))
 import qualified Data.Data as Data
 import Data.Function
 import Data.List (find)
@@ -52,6 +58,36 @@ import Data.List (find)
 *                                                                      *
 ************************************************************************
 -}
+
+-- | One source-order step in the argument spine of a pattern synonym
+-- after the leading universal/required and existential/provided groups.
+data PatSynLateStep
+  = PatSynLateVal !Int
+    -- ^ Consume the next @n@ value arguments from 'psArgs'.
+  | PatSynLateUniv !Int
+    -- ^ Consume the next @n@ late universal binders from the suffix of 'psUnivTyVars'.
+  | PatSynLateEx !Int
+    -- ^ Consume the next @n@ late existential binders from the suffix of 'psExTyVars'.
+  | PatSynLateProv !Int
+    -- ^ Consume the next @n@ late provided constraints from the suffix of 'psProvTheta'.
+  deriving (Eq, Ord)
+
+instance NFData PatSynLateStep where
+  rnf step = step `seq` ()
+
+instance Binary PatSynLateStep where
+  put_ bh (PatSynLateVal n)  = putByte bh 0 >> put_ bh n
+  put_ bh (PatSynLateUniv n) = putByte bh 1 >> put_ bh n
+  put_ bh (PatSynLateEx n)   = putByte bh 2 >> put_ bh n
+  put_ bh (PatSynLateProv n) = putByte bh 3 >> put_ bh n
+  get bh = do
+    tag <- getByte bh
+    case tag of
+      0 -> PatSynLateVal  <$> get bh
+      1 -> PatSynLateUniv <$> get bh
+      2 -> PatSynLateEx   <$> get bh
+      3 -> PatSynLateProv <$> get bh
+      _ -> fail ("Invalid PatSynLateStep tag: " ++ show tag)
 
 -- | Pattern Synonym
 --
@@ -72,13 +108,14 @@ data PatSyn
                                        -- psArgs
 
         -- Universally-quantified type variables
-        psUnivTyVars  :: [InvisTVBinder],
+        psUnivTyVars  :: [TyVarBinder],
+        psLateSteps   :: [PatSynLateStep], -- Source order for interleaved late groups
 
         -- Required dictionaries (may mention psUnivTyVars)
         psReqTheta    :: ThetaType,
 
         -- Existentially-quantified type vars
-        psExTyVars    :: [InvisTVBinder],
+        psExTyVars    :: [TyVarBinder],
 
         -- Provided dictionaries (may mention psUnivTyVars or psExTyVars)
         psProvTheta   :: ThetaType,
@@ -379,10 +416,11 @@ instance Data.Data PatSyn where
 -- | Build a new pattern synonym
 mkPatSyn :: Name
          -> Bool                 -- ^ Is the pattern synonym declared infix?
-         -> ([InvisTVBinder], ThetaType) -- ^ Universally-quantified type
-                                         -- variables and required dicts
-         -> ([InvisTVBinder], ThetaType) -- ^ Existentially-quantified type
-                                         -- variables and provided dicts
+         -> [PatSynLateStep]     -- ^ Source-order steps for interleaved late groups
+         -> ([TyVarBinder], ThetaType) -- ^ Universally-quantified type
+                                       -- variables and required dicts
+         -> ([TyVarBinder], ThetaType) -- ^ Existentially-quantified type
+                                       -- variables and provided dicts
          -> [FRRType]            -- ^ Original arguments
          -> Type                 -- ^ Original result type
          -> PatSynMatcher        -- ^ Matcher
@@ -392,7 +430,7 @@ mkPatSyn :: Name
          -> PatSyn
  -- NB: The univ and ex vars are both in PiTyVarBinder form and TyVar form for
  -- convenience. All the TyBinders should be Named!
-mkPatSyn name declared_infix
+mkPatSyn name declared_infix late_steps
          (univ_tvs, req_theta)
          (ex_tvs, prov_theta)
          orig_args
@@ -400,6 +438,7 @@ mkPatSyn name declared_infix
          matcher builder field_labels
     = MkPatSyn {psName = name, psUnique = getUnique name,
                 psUnivTyVars = univ_tvs,
+                psLateSteps = late_steps,
                 psExTyVars = ex_tvs,
                 psProvTheta = prov_theta, psReqTheta = req_theta,
                 psInfix = declared_infix,
@@ -428,7 +467,8 @@ patSynVisArity :: PatSyn -> VisArity
 patSynVisArity ps = n_of_required_ty_args + n_of_val_args
   where
     n_of_val_args = psArity ps
-    n_of_required_ty_args = 0   -- no visible forall in pattern synonyms yet (#23704)
+    n_of_required_ty_args = count (isVisibleForAllTyFlag . binderFlag)
+                                  (psUnivTyVars ps ++ psExTyVars ps)
 
 -- | Is this a \'vanilla\' pattern synonym (no existentials, no provided constraints)?
 isVanillaPatSyn :: PatSyn -> Bool
@@ -447,16 +487,16 @@ patSynFieldType ps label
       Just (_, ty) -> ty
       Nothing -> pprPanic "dataConFieldType" (ppr ps <+> ppr label)
 
-patSynUnivTyVarBinders :: PatSyn -> [InvisTVBinder]
+patSynUnivTyVarBinders :: PatSyn -> [TyVarBinder]
 patSynUnivTyVarBinders = psUnivTyVars
 
 patSynExTyVars :: PatSyn -> [TyVar]
 patSynExTyVars ps = binderVars (psExTyVars ps)
 
-patSynExTyVarBinders :: PatSyn -> [InvisTVBinder]
+patSynExTyVarBinders :: PatSyn -> [TyVarBinder]
 patSynExTyVarBinders = psExTyVars
 
-patSynSigBndr :: PatSyn -> ([InvisTVBinder], ThetaType, [InvisTVBinder], ThetaType, [Scaled Type], Type)
+patSynSigBndr :: PatSyn -> ([TyVarBinder], ThetaType, [TyVarBinder], ThetaType, [Scaled Type], Type)
 patSynSigBndr (MkPatSyn { psUnivTyVars = univ_tvs, psExTyVars = ex_tvs
                         , psProvTheta = prov, psReqTheta = req
                         , psArgs = arg_tys, psResultTy = res_ty })
@@ -465,6 +505,58 @@ patSynSigBndr (MkPatSyn { psUnivTyVars = univ_tvs, psExTyVars = ex_tvs
 patSynSig :: PatSyn -> ([TyVar], ThetaType, [TyVar], ThetaType, [Scaled Type], Type)
 patSynSig ps = let (u_tvs, req, e_tvs, prov, arg_tys, res_ty) = patSynSigBndr ps
                in (binderVars u_tvs, req, binderVars e_tvs, prov, arg_tys, res_ty)
+
+-- | Split matcher universals into the prefix and interleaved suffix.
+splitPatSynUniversals :: [PatSynLateStep] -> [bndr] -> ([bndr], [bndr])
+splitPatSynUniversals steps tvs =
+  splitAt (length tvs - sum [n | PatSynLateUniv n <- steps]) tvs
+
+-- | Split matcher existentials into the prefix and interleaved suffix.
+splitPatSynExistentials :: [PatSynLateStep] -> [bndr] -> ([bndr], [bndr])
+splitPatSynExistentials steps tvs =
+  splitAt (length tvs - sum [n | PatSynLateEx n <- steps]) tvs
+
+-- | Split provided constraints into the prefix and interleaved suffix.
+splitPatSynProvided :: [PatSynLateStep] -> [pred] -> ([pred], [pred])
+splitPatSynProvided steps preds =
+  splitAt (length preds - sum [n | PatSynLateProv n <- steps]) preds
+
+-- | Fold the value, type-binder, and provided-constraint steps of an ordered
+-- pattern synonym signature.
+foldPatSynSteps
+  :: ([arg] -> a -> a)
+  -> ([bndr] -> a -> a)
+  -> ([bndr] -> a -> a)
+  -> ([pred] -> a -> a)
+  -> [PatSynLateStep]
+  -> [arg] -> [bndr] -> [bndr] -> [pred] -> a -> a
+foldPatSynSteps val univ ex prov = go
+  where
+    go [] args [] [] [] res = val args res
+    go (PatSynLateVal n : steps) args us es ps res =
+      let (before, after) = splitAt n args
+      in val before (go steps after us es ps res)
+    go (PatSynLateUniv n : steps) args us es ps res =
+      let (group, later) = splitAt n us
+      in univ group (go steps args later es ps res)
+    go (PatSynLateEx n : steps) args us es ps res =
+      let (group, later) = splitAt n es
+      in ex group (go steps args us later ps res)
+    go (PatSynLateProv n : steps) args us es ps res =
+      let (group, later) = splitAt n ps
+      in prov group (go steps args us es later res)
+    go [] _ _ _ _ _ = panic "foldPatSynSteps: unplaced late signature items"
+
+-- | Rebuild the public signature between its leading contexts and result.
+mkPatSynArgType
+  :: [PatSynLateStep]
+  -> [Type] -> [TyVarBinder] -> [TyVarBinder] -> ThetaType -> Type -> Type
+mkPatSynArgType =
+  foldPatSynSteps
+    mkVisFunTysManyU
+    (mkForAllTys . map (unmatchableDataConTy,))
+    (mkForAllTys . map (unmatchableDataConTy,))
+    mkInvisFunTys
 
 patSynMatcher :: PatSyn -> PatSynMatcher
 patSynMatcher = psMatcher
@@ -508,14 +600,18 @@ patSynInstResTy (MkPatSyn { psName = name, psUnivTyVars = univ_tvs
 -- | Print the type of a pattern synonym. The foralls are printed explicitly
 pprPatSynType :: PatSyn -> SDoc
 pprPatSynType (MkPatSyn { psUnivTyVars = univ_tvs,  psReqTheta  = req_theta
+                        , psLateSteps  = late_steps
                         , psExTyVars   = ex_tvs,    psProvTheta = prov_theta
-                        , psArgs       = orig_args, psResultTy = orig_res_ty })
-  = sep [ pprForAll $ tyVarSpecToBinders univ_tvs
+                        , psArgs       = orig_args, psResultTy  = orig_res_ty })
+  = sep [ pprForAll early_tvs
         , pprThetaArrowTy req_theta
         , ppWhen insert_empty_ctxt $ parens empty <+> darrow
         , pprType sigma_ty ]
   where
-    sigma_ty = mkInvisForAllTys ex_tvs $
-               mkInvisFunTys prov_theta $
-               mkVisFunTysMany orig_args orig_res_ty
-    insert_empty_ctxt = null req_theta && not (null prov_theta && null ex_tvs)
+    (early_tvs,  late_tvs)  = splitPatSynUniversals   late_steps univ_tvs
+    (early_ex,   late_ex)   = splitPatSynExistentials late_steps ex_tvs
+    (early_prov, late_prov) = splitPatSynProvided     late_steps prov_theta
+    sigma_ty = mkForAllTys [(unmatchableDataConTy, tv) | tv <- early_ex] $
+               mkInvisFunTys early_prov $
+               mkPatSynArgType late_steps orig_args late_tvs late_ex late_prov orig_res_ty
+    insert_empty_ctxt = null req_theta && not (null early_prov && null early_ex)

@@ -1,0 +1,37 @@
+NativeNewtypeLazyRefineFail.hs:28:36: error: [GHC-83865]
+    • Couldn't match type ‘w’ with ‘MkWrap n’
+      Expected: Proxy (MkWrap n)
+        Actual: Proxy w
+    • In the second argument of ‘useWrap’, namely ‘p’
+      In the expression: useWrap n p
+      In an equation for ‘badLazyEq’:
+          badLazyEq (MkWrap n) p = useWrap n p
+    • Relevant bindings include
+        p :: Proxy w (bound at NativeNewtypeLazyRefineFail.hs:28:22)
+
+NativeNewtypeLazyRefineFail.hs:32:25: error: [GHC-83865]
+    • Couldn't match type ‘w1’ with ‘MkWrap n1’
+      Expected: Proxy (MkWrap n1)
+        Actual: Proxy w1
+    • In the second argument of ‘useWrap’, namely ‘p’
+      In the expression: useWrap n p
+      In a case alternative: MkWrap n -> useWrap n p
+    • Relevant bindings include
+        p :: Proxy w1 (bound at NativeNewtypeLazyRefineFail.hs:31:15)
+
+NativeNewtypeLazyRefineFail.hs:35:36: error: [GHC-83865]
+    • Couldn't match type ‘w2’ with ‘MkWrap n2’
+      Expected: Proxy (MkWrap n2)
+        Actual: Proxy w2
+    • In the second argument of ‘useWrap’, namely ‘p’
+      In the expression: useWrap n p
+      In an equation for ‘badTilde’: badTilde ~(MkWrap n) p = useWrap n p
+    • Relevant bindings include
+        p :: Proxy w2 (bound at NativeNewtypeLazyRefineFail.hs:35:22)
+
+NativeNewtypeLazyRefineFail.hs:38:15: error: [GHC-83605]
+    A retained constructor match requires unguarded equations.
+    Repeated constructors need a later ordinary pattern to distinguish the equations.
+
+NativeNewtypeLazyRefineFail.hs:41:15: error: [GHC-83605]
+    The retained argument currently requires a bare variable pattern or a wildcard.

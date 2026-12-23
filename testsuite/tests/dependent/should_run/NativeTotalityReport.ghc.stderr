@@ -1,0 +1,20 @@
+
+==================== Totality ====================
+plus: total
+appendVec: total
+lookupVec: total
+congSucc: total
+plusAssoc: total
+stepHelper: total
+callsCheckedHelper: total
+divergentHelper: unknown (recursion does not decrease: ‘divergentHelper’ -> ‘divergentHelper’ at 68:21)
+callsDivergentHelper: unknown (calls ‘divergentHelper’, which is not total (recursion does not decrease: ‘divergentHelper’ -> ‘divergentHelper’) at 73:33)
+loop: unknown (recursion does not decrease: ‘loop’ -> ‘loop’ at 77:10)
+apply: total
+headOnly: unknown (missing cases: [])
+revExternal: total
+evenN: total
+oddN: total
+main: unknown (calls ‘headOnly’, which is not total (missing cases: []) at 110:25)
+
+

@@ -33,6 +33,7 @@ module GHC.Hs.Utils(
   mkHsPar, mkHsApp, mkHsAppWith, mkHsApps, mkHsAppsWith, mkHsSyntaxApps,
   mkHsAppType, mkHsAppTypes, mkHsCaseAlt,
   mkSimpleMatch, unguardedGRHSs, unguardedRHS,
+  lazyLetRhs, unguardedRhs, returnsLocal,
   mkMatchGroup, mkLamCaseMatchGroup, mkMatch, mkPrefixFunRhs, mkHsLam, mkHsIf,
   mkHsWrap, mkLHsWrap, mkHsWrapCo, mkHsWrapCoR, mkLHsWrapCo,
   mkHsDictLet, mkHsLams,
@@ -201,6 +202,27 @@ unguardedRHS :: Anno (GRHS (GhcPass p) (LocatedA (body (GhcPass p))))
              -> NonEmpty (LGRHS (GhcPass p) (LocatedA (body (GhcPass p))))
 unguardedRHS an loc rhs = NE.singleton $ L (noAnnSrcSpan loc) (GRHS an [] rhs)
 
+-- | Read a single lazy value equation without guards or local declarations.
+lazyLetRhs :: MatchGroup (GhcPass p) (LHsExpr (GhcPass p)) -> Maybe (LHsExpr (GhcPass p))
+lazyLetRhs MG { mg_alts = L _ [L _ match] }
+  | Match { m_ctxt = FunRhs { mc_strictness = NoSrcStrict }, m_pats = L _ []
+          , m_grhss = grhss } <- match
+  = unguardedRhs grhss
+lazyLetRhs _ = Nothing
+
+-- | Read one right-hand side without guards or local declarations.
+unguardedRhs :: GRHSs (GhcPass p) (LHsExpr (GhcPass p)) -> Maybe (LHsExpr (GhcPass p))
+unguardedRhs GRHSs { grhssGRHSs = L _ (GRHS _ [] rhs) NE.:| []
+                   , grhssLocalBinds = L _ EmptyLocalBinds{} } = Just rhs
+unguardedRhs _ = Nothing
+
+-- | Recognise the result of a forwarding let or case.
+-- See Note [Repacking through a local binding] in GHC.Tc.Gen.Expr.
+returnsLocal :: Name -> LHsExpr GhcRn -> Bool
+returnsLocal name expr = case unLoc (stripParensLHsExpr expr) of
+  HsVar _ ref -> unLocWithUserRdr ref == name
+  _ -> False
+
 type AnnoBody p body
   = ( XMG (GhcPass p) (LocatedA (body (GhcPass p))) ~ (Origin, MatchGroupAnn)
     , Anno [LocatedA (Match (GhcPass p) (LocatedA (body (GhcPass p))))] ~ SrcSpanAnnA
@@ -253,7 +275,7 @@ mkHsAppsWith
 mkHsAppsWith mkLocated = foldl' (mkHsAppWith mkLocated)
 
 mkHsAppType :: LHsExpr GhcRn -> LHsWcType GhcRn -> LHsExpr GhcRn
-mkHsAppType e t = addCLocA t_body e (HsAppType noExtField e paren_wct)
+mkHsAppType e t = addCLocA t_body e (HsAppType Nothing e paren_wct)
   where
     t_body    = hswc_body t
     paren_wct = t { hswc_body = t_body }
@@ -737,10 +759,58 @@ mkBigLHsPatTup = mkChunkified mkLHsPatTup
 hsTypeToHsSigType :: LHsType GhcPs -> LHsSigType GhcPs
 hsTypeToHsSigType lty@(L loc ty) = case ty of
   HsForAllTy { hst_tele = HsForAllInvis { hsf_xinvis = an
+                                        , hsf_matchability = ma
                                         , hsf_invis_bndrs = bndrs }
              , hst_body = body }
-    -> L loc $ mkHsExplicitSigType an bndrs body
+    -> L loc $ HsSig noExtField (HsOuterExplicit an ma bndrs) body
+  -- An outermost invisible foreach is an explicit invisible quantifier too.
+  -- See Note [Implicit quantification under an outermost foreach].
+  HsForEachTy { hst_xforeach = ann }
+    | hsForEachVisibility ann == DepFunInvisible
+    -> L (l2l loc) $ HsSig noExtField (HsOuterExplicit noAnn Nothing []) lty
   _ -> L (l2l loc) $ mkHsImplicitSigType lty -- The annotations are in lty, erase them from loc
+
+{- Note [Implicit quantification under an outermost foreach]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC Proposal #378 contradicts itself here. Section 4.8 gives
+
+  vReplicateImplicit :: foreach (n :: Nat). a -> Vec n a
+  vReplicateImplicit @Zero     _ = Nil
+  vReplicateImplicit @(Succ _) x = x :> vReplicateImplicit x
+
+This works only if the implicit a is not a specified binder before n, or
+@Zero would bind a. But section 4.14 says of
+
+  quickLength :: forall (a :: Type). foreach (n :: Nat). Vec a n -> Nat
+
+"The forall a. is necessary in quickLength is necessary because of the
+forall-or-nothing rule". Then the 4.8 signature is ill-formed, because a
+is not bound.
+
+Accepted proposals settle it. #99 makes every user-written type variable
+specified; only braces make one inferred. #448 puts implicitly quantified
+variables at the top of a signature. #155, the source of the @Zero form,
+binds only specified variables with @. So with an implicit a, @Zero binds
+a. #378 (section 4.4) classifies foreach . as invisible, and GHC's
+forall-or-nothing rule applies to an "outermost, explicit, invisible"
+quantifier (User's Guide, explicit_forall.rst). So GHC follows section
+4.14 and these proposals:
+
+* An outermost invisible foreach . is an explicit invisible quantifier.
+  hsTypeToHsSigType gives the signature an explicit outer telescope with
+  no binders, so the renamer quantifies nothing implicitly. The 4.8
+  signature is rejected; write forall {a}. foreach (n :: Nat). a -> Vec n a,
+  or bind a with forall a. before or after the foreach.
+* An outermost visible foreach -> does not trigger the rule, as for
+  forall ->. Implicit variables stay first and specified.
+
+The 4.8 example is an erratum. We rejected two alternatives. Inferred
+specificity for implicit variables next to a foreach contradicts #99.
+Placing implicit variables after the foreach binders contradicts #448.
+Observable consequence: @ at call sites and in patterns never meets an
+implicit variable of such a signature, because there is none.
+docs/dependent-haskell/PROPOSAL-378.md records this inconsistency.
+-}
 
 -- | Convert an 'LHsType' to an 'LHsSigWcType'.
 hsTypeToHsSigWcType :: LHsType GhcPs -> LHsSigWcType GhcPs
@@ -779,9 +849,9 @@ mkClassOpSigs :: [LSig GhcPs] -> [LSig GhcPs]
 mkClassOpSigs = map mkClassOpSig
 
 mkClassOpSig :: LSig GhcPs -> LSig GhcPs
-mkClassOpSig (L loc (TypeSig anns _ nms ty))
-  -- This drops modifiers, but they can't be parsed here anyway.
-  = L loc (ClassOpSig anns False nms (dropWildCards ty))
+mkClassOpSig (L loc (TypeSig (anns, []) _ nms ty))
+  -- Class signatures have no declaration-mode prefix.
+  = L loc (ClassOpSig (ClassOpSigAnn anns Nothing) False nms (dropWildCards ty))
 mkClassOpSig sig = sig
 
 -- | Type ascription: (e :: ty)
@@ -1062,8 +1132,8 @@ collectLocalBinders :: (IsPass idL, CollectPass (GhcPass idL))
                     -> HsLocalBindsLR (GhcPass idL) (GhcPass idR)
                     -> [IdP (GhcPass idL)]
 collectLocalBinders flag = \case
-    HsValBinds _ (L _ binds) -> collectHsIdBinders flag binds
-                              -- No pattern synonyms here
+    HsValBinds _ binds -> collectHsIdBinders flag binds
+                          -- No pattern synonyms here
     HsIPBinds {}       -> []
     EmptyLocalBinds _  -> []
 
@@ -1240,6 +1310,7 @@ collectPatsBinders flag pats = foldr (collect_lpat flag) [] pats
 -- CollNoDictBinders   |  no      |    no     |    yes    |  any  |
 -- CollWithDictBinders |  yes     |    no     |    yes    | GhcTc |
 -- CollVarTyVarBinders |  no      |    yes    |    yes    | GhcRn |
+-- CollExplicitBinders | no      |  explicit |    yes    | GhcRn |
 --
 -- See Note [Dictionary binders in ConPatOut]
 data CollectFlag p where
@@ -1249,6 +1320,8 @@ data CollectFlag p where
     CollWithDictBinders :: CollectFlag GhcTc
     -- | Collect variable and type variable binders, but no evidence binders
     CollVarTyVarBinders :: CollectFlag GhcRn
+    -- | Collect term variables and explicit type variables in type patterns
+    CollExplicitBinders :: CollectFlag GhcRn
 
 
 collect_lpat :: forall p. CollectPass p
@@ -1283,9 +1356,8 @@ collect_pat flag pat bndrs = case pat of
   NPat {}               -> bndrs
   NPlusKPat _ n _ _ _ _ -> unXRec @p n : bndrs
   SigPat _ pat sig      -> case flag of
-    CollNoDictBinders   -> collect_lpat flag pat bndrs
-    CollWithDictBinders -> collect_lpat flag pat bndrs
     CollVarTyVarBinders -> collect_lpat flag pat bndrs ++ collectPatSigBndrs sig
+    _                   -> collect_lpat flag pat bndrs
   XPat ext              -> collectXXPat @p flag ext bndrs
   SplicePat ext _       -> collectXSplicePat @p flag ext bndrs
   EmbTyPat _ tp         -> collect_ty_pat_bndrs flag tp bndrs
@@ -1294,10 +1366,10 @@ collect_pat flag pat bndrs = case pat of
 
   -- See Note [Dictionary binders in ConPatOut]
   ConPat {pat_args=ps}  -> case flag of
-    CollNoDictBinders   -> foldr (collect_lpat flag) bndrs (hsConPatArgs ps)
     CollWithDictBinders -> foldr (collect_lpat flag) bndrs (hsConPatArgs ps)
                            ++ collectEvBinders (cpt_binds (pat_con_ext pat))
-    CollVarTyVarBinders -> foldr (collect_lpat flag) bndrs (hsConPatArgs ps)
+                           ++ concatMap (collectEvBinders . snd) (cpt_ordered_binds (pat_con_ext pat))
+    _                   -> foldr (collect_lpat flag) bndrs (hsConPatArgs ps)
 
 collectEvBinders :: TcEvBinds -> [Id]
 collectEvBinders (EvBinds bs)   = foldr add_ev_bndr [] bs
@@ -1307,6 +1379,7 @@ collect_ty_pat_bndrs :: CollectFlag p -> HsTyPat (NoGhcTc p) -> [IdP p] -> [IdP 
 collect_ty_pat_bndrs CollNoDictBinders _ bndrs = bndrs
 collect_ty_pat_bndrs CollWithDictBinders _ bndrs = bndrs
 collect_ty_pat_bndrs CollVarTyVarBinders tp bndrs = collectTyPatBndrs tp ++ bndrs
+collect_ty_pat_bndrs CollExplicitBinders (HsTP (HsTPRn _ _ exp_tvs) _) bndrs = exp_tvs ++ bndrs
 
 collectTyPatBndrs :: HsTyPat GhcRn -> [Name]
 collectTyPatBndrs (HsTP (HsTPRn nwcs imp_tvs exp_tvs) _) = nwcs ++ imp_tvs ++ exp_tvs
@@ -1341,6 +1414,7 @@ instance IsPass p => CollectPass (GhcPass p) where
       GhcTc -> case ext of
         CoPat _ pat _      -> collect_pat flag pat
         ExpansionPat _ pat -> collect_pat flag pat
+        NativeExistsPat _ _ _ _ pat -> collect_pat flag pat
   collectXXHsBindsLR ext =
     case ghcPass @p of
       GhcPs -> dataConCantHappen ext
@@ -1816,7 +1890,7 @@ lStmtsImplicits = hs_lstmts
     hs_stmt (TransStmt { trS_stmts = stmts }) = hs_lstmts stmts
     hs_stmt (RecStmt { recS_stmts = L _ ss }) = hs_lstmts ss
 
-    hs_local_binds (L _ (HsValBinds _ (L _ val_binds))) = hsValBindsImplicits val_binds
+    hs_local_binds (L _ (HsValBinds _ val_binds)) = hsValBindsImplicits val_binds
     hs_local_binds (L _ (HsIPBinds {}))           = []
     hs_local_binds (L _ (EmptyLocalBinds _))      = []
 

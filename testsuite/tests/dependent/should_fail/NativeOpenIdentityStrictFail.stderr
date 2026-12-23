@@ -1,0 +1,10 @@
+NativeOpenIdentityStrictFail.hs:19:16: error: [GHC-83865]
+    • Couldn't match expected type: Omitted.identity a
+                  with actual type: Omitted.identity a0
+      Note: ‘Omitted.identity’ is a non-injective type family.
+      The type variable ‘a0’ is ambiguous
+    • In the ambiguity check for ‘missingBody’
+      To defer the ambiguity check to use sites, enable AllowAmbiguousTypes
+      In the type signature:
+        missingBody :: forall a. Num a => Omitted.identity a
+

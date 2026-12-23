@@ -1,0 +1,20 @@
+TotalityInstancesFail.hs:64:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useLoop’ could not be verified as total: calls ‘$csz’, which is not total (recursion does not decrease: ‘$csz’ -> ‘$csz’).
+
+TotalityInstancesFail.hs:67:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useBottom’ could not be verified as total: calls ‘$csz’, which is not total (calls ‘error’, which is not total (calls ‘GHC.Internal.Prim.raise#’)).
+
+TotalityInstancesFail.hs:70:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useMissing’ could not be verified as total: calls ‘$csz’, which is not total (missing cases: B2).
+
+TotalityInstancesFail.hs:73:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useParamBad’ could not be verified as total: calls ‘TotalityInstancesFail.$fSizeBadLoop’, which is not total (calls ‘$csz’, which is not total).
+
+TotalityInstancesFail.hs:76:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useCircDefault’ could not be verified as total: calls ‘$cmeq’, which is not total (recursion does not decrease: ‘$cmeq’ -> ‘$cmneq’ -> ‘$cmeq’).
+
+TotalityInstancesFail.hs:79:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘usePolyPartial’ could not be verified as total: calls ‘TotalityInstancesFail.$fPairOpNat’, which is not total (calls ‘$cbadOp’, which is not total).
+
+TotalityInstancesFail.hs:82:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useUnchecked’ could not be verified as total: uses the unchecked instance ‘C T’.

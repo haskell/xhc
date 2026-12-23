@@ -1,0 +1,51 @@
+(1,2)
+(1,2)
+True
+O0 rejects PartialClient for the expected reason
+O0 rejects ProgrammaticIntroduction for the expected reason
+O0 rejects LogicalTypesIntroduction for the expected reason
+O0 rejects RawEstablish for the expected reason
+O0 rejects ImportedProof for the expected reason
+O0 rejects ReturnHandle for the expected reason
+O0 rejects AliasHandle for the expected reason
+O0 rejects BoxHandle for the expected reason
+O0 rejects InventHandle for the expected reason
+O0 rejects GenericArrowEscape for the expected reason
+O0 rejects GenericEscape for the expected reason
+O0 rejects PartialWitness for the expected reason
+O0 rejects PartialBody for the expected reason
+O0 rejects PartialEndpoint for the expected reason
+(1,2)
+(1,2)
+True
+O1 rejects PartialClient for the expected reason
+O1 rejects ProgrammaticIntroduction for the expected reason
+O1 rejects LogicalTypesIntroduction for the expected reason
+O1 rejects RawEstablish for the expected reason
+O1 rejects ImportedProof for the expected reason
+O1 rejects ReturnHandle for the expected reason
+O1 rejects AliasHandle for the expected reason
+O1 rejects BoxHandle for the expected reason
+O1 rejects InventHandle for the expected reason
+O1 rejects GenericArrowEscape for the expected reason
+O1 rejects GenericEscape for the expected reason
+O1 rejects PartialWitness for the expected reason
+O1 rejects PartialBody for the expected reason
+O1 rejects PartialEndpoint for the expected reason
+(1,2)
+(1,2)
+True
+O2 rejects PartialClient for the expected reason
+O2 rejects ProgrammaticIntroduction for the expected reason
+O2 rejects LogicalTypesIntroduction for the expected reason
+O2 rejects RawEstablish for the expected reason
+O2 rejects ImportedProof for the expected reason
+O2 rejects ReturnHandle for the expected reason
+O2 rejects AliasHandle for the expected reason
+O2 rejects BoxHandle for the expected reason
+O2 rejects InventHandle for the expected reason
+O2 rejects GenericArrowEscape for the expected reason
+O2 rejects GenericEscape for the expected reason
+O2 rejects PartialWitness for the expected reason
+O2 rejects PartialBody for the expected reason
+O2 rejects PartialEndpoint for the expected reason

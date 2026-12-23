@@ -348,6 +348,14 @@ floatExpr (Type ty) = (zeroStats, emptyFloats, Type ty)
 floatExpr (Coercion co) = (zeroStats, emptyFloats, Coercion co)
 floatExpr (Lit lit) = (zeroStats, emptyFloats, Lit lit)
 
+-- SetLevels pins bindings inside Pack and inside the Unpack body, while
+-- allowing bindings to float out of the Unpack package operand.
+-- See Note [Floating bindings across erased packages] in GHC.Core.Opt.SetLevels.
+floatExpr e@Pack{}   = (zeroStats, emptyFloats, deTagExpr e)
+floatExpr (Unpack (TB w _) (TB p _) pkg body)
+  = case floatExpr pkg of { (fs, floats, pkg') ->
+    (fs, floats, Unpack w p pkg' (deTagExpr body)) }
+
 floatExpr (App e a)
   = case (floatExpr  e) of { (fse, floats_e, e') ->
     case (floatExpr  a) of { (fsa, floats_a, a') ->

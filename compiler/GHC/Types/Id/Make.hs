@@ -15,13 +15,13 @@ have a standard form, namely:
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
 
 module GHC.Types.Id.Make (
-        mkDictFunId, mkDictSelId, mkDictSelRhs,
+        mkDictFunId, mkDictSelId, mkDictSelIdWithHeader, mkDictSelRhs,
 
         mkFCallId,
 
         wrapNewTypeBody, wrapFamInstBody,
         DataConBoxer(..), vanillaDataConBoxer,
-        mkDataConRep, mkDataConWorkId,
+        mkDataConRep, mkDataConWorkId, canUnpackRetainedIndexedProduct,
         DataConBangOpts (..), BangOpts (..),
 
     ) where
@@ -37,9 +37,10 @@ import GHC.Core.Type
 import GHC.Core.Multiplicity
 import GHC.Core.TyCo.Rep
 import GHC.Core.FamInstEnv
-import GHC.Core.Predicate( isUnaryClass )
+import GHC.Core.Predicate( isCoVarType, isEqClassPred, isUnaryClass )
 import GHC.Core.Coercion
 import GHC.Core.Reduction
+import GHC.Core.Subst (extendIdSubstWithClone)
 import GHC.Core.Make
 import GHC.Core.FVs     ( mkRuleInfo )
 import GHC.Core.Utils   ( mkCast, coreAltsType )
@@ -55,6 +56,7 @@ import GHC.Types.Name.Set
 import GHC.Types.Name
 import GHC.Types.ForeignCall
 import GHC.Types.Id
+import GHC.Types.Var ( VarBndr(..), isCoreTyLamForAllTyFlag )
 import GHC.Types.Id.Info
 import GHC.Types.InlinePragma
 import GHC.Types.Demand
@@ -364,25 +366,58 @@ Therefore there is no loss of generality if we make all selectors unrestricted.
 
 -}
 
+{- Note [Class method headers]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With -XClassMethodHeaders (Proposal #267), a class method signature can bind
+the class variables explicitly with a chosen order and visibility:
+
+  class C a b where
+    f @b a :: (a, b) -> Int
+
+The class dictionary data constructor and its fields do not change: they keep
+the class declaration order and invisible binders. Only the method selector Id
+changes:
+
+1. 'mkDictSelIdWithHeader' builds @sel_ty@ with the header's binder order and
+   'ForAllTyFlag' ('Required' for @a@, 'Specified' for @@b@), while keeping
+   the class predicate @C a b@ in class order.
+2. 'mkDictSelRhs' builds the selector RHS with 'mkCoreTyLams' using the
+   selector's own leading binders, so type lambdas follow header order and
+   receive the flag cast from Note [Flag cast in data con wrappers] in
+   GHC.Core.DataCon whenever any class binder is 'Required'.
+3. 'dictSelRule' drops @n_ty_args@ type arguments regardless of order or
+   visibility and selects from the unchanged dictionary constructor.
+4. Default method Ids (@$dmop@) keep invisible binders in class order so
+   'mkDefMethBind' can still apply them with invisible type arguments.
+-}
+
 mkDictSelId :: Name          -- Name of one of the *value* selectors
                              -- (dictionary superclass or method)
             -> Class -> Id
 -- See Note [Dictionary selectors]
-mkDictSelId name clas
+mkDictSelId name clas = mkDictSelIdWithHeader name clas Nothing
+
+mkDictSelIdWithHeader :: Name -> Class -> Maybe ClassOpHeader -> Id
+-- See Note [Dictionary selectors] and Note [Class method headers]
+mkDictSelIdWithHeader name clas mb_hdr
   = mkGlobalId (ClassOpId clas terminating) name sel_ty info
   where
     tycon          = classTyCon clas
     sel_names      = map idName (classAllSelIds clas)
     [data_con]     = tyConDataCons tycon
-    tyvars         = dataConUserTyVarBinders data_con
+    univ_tvs       = dataConUnivTyVars data_con
+    tyvars         = case mb_hdr of
+                       Nothing  -> dataConUserTyVarBinders data_con
+                       Just hdr -> [ Bndr (getNth univ_tvs idx) vis
+                                   | (idx, vis) <- hdr ]
     n_ty_args      = length tyvars
     arg_tys        = dataConRepArgTys data_con  -- Includes the dictionary superclasses
     val_index      = assoc "MkId.mkDictSelId" (sel_names `zip` [0..]) name
 
-    pred_ty = mkClassPred clas (mkTyVarTys (binderVars tyvars))
+    pred_ty = mkClassPred clas (mkTyVarTys univ_tvs)
     res_ty  = scaledThing (getNth arg_tys val_index)
-    sel_ty  = mkForAllTys tyvars $
-              mkFunctionType ManyTy pred_ty res_ty
+    sel_ty  = mkForAllTys [(unmatchableDataConTy, tv) | tv <- tyvars] $
+              mkFunctionType unmatchableDataConTy ManyTy pred_ty res_ty
              -- See Note [Type classes and linear types]
 
     terminating = isTerminatingType res_ty || definitelyUnliftedType res_ty
@@ -419,12 +454,15 @@ mkDictSelRhs :: Class
              -> Int         -- 0-indexed selector among (superclasses ++ methods)
              -> CoreExpr
 -- See Note [ClassOp/DFun selection] in GHC.Tc.TyCl.Instance
+-- and Note [Class method headers].
 mkDictSelRhs clas val_index
-  = mkLams tyvars (Lam dict_id rhs_body)
+  = mkCoreTyLams sel_tvbs (Lam dict_id rhs_body)
   where
     tycon      = classTyCon clas
     [data_con] = tyConDataCons tycon
     tyvars     = dataConUnivTyVars data_con
+    sel_id     = getNth (classAllSelIds clas) val_index
+    sel_tvbs   = [ b | (_, b) <- take (length tyvars) (fst (splitForAllForAllTyBinders (idType sel_id))) ]
     arg_tys    = dataConRepArgTys data_con  -- Includes the dictionary superclasses
 
     the_arg_id = getNth arg_ids val_index
@@ -437,7 +475,7 @@ mkDictSelRhs clas val_index
              , let sel_ids = classAllSelIds clas
              = assertPpr (val_index == 0)      (ppr clas) $
                assertPpr (length sel_ids == 1) (ppr clas) $
-               Var (head sel_ids) `mkTyApps` mkTyVarTys tyvars `App` Var dict_id
+               Var (head sel_ids) `mkTyApps` mkTyVarTys (binderVars sel_tvbs) `App` Var dict_id
              | otherwise
              = mkSingleAltCase (Var dict_id) dict_id (DataAlt data_con)
                                arg_ids (varToCoreExpr the_arg_id)
@@ -742,11 +780,48 @@ mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con
   = return (NoDataConRep, arg_ibangs, rep_strs)
 
   | otherwise
-  = do { wrap_args <- mapM (newLocal (fsLit "conrep")) wrap_arg_tys
-       ; wrap_body <- mk_rep_app (dropList stupid_theta wrap_args `zip` dropList eq_spec unboxers)
-                                 initial_wrap_app
-                        -- Drop the stupid theta arguments, as per
-                        -- Note [Instantiating stupid theta] in GHC.Core.DataCon.
+  = do { (wrap_args, wrap_body) <-
+           if late_evidence
+             then do { stupid_args <- mapM (newLocal (fsLit "conrep") . unrestricted) stupid_theta
+                     ; dict_args   <- mapM (newLocal (fsLit "conrep") . unrestricted) theta
+                     ; fields <- sequence
+                        [maybe (newLocal (fsLit "conrep") ty) pure mb
+                        | (mb, ty) <- zipEqual (dataConRepArgBinders data_con) orig_arg_tys]
+                     -- Reuse the retained Id in the result and in reflexivity.
+                     -- See Note [Retained constructor result equality] in GHC.Core.DataCon.
+                     -- The wrapper passes its prefix dictionaries and telescope
+                     -- evidence on to the worker.
+                     -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+                     ; let tele_fields = interleaveConTele tele ctb_var fields
+                           args        = stupid_args ++ dict_args ++ tele_fields
+                           tele_unboxers = interleaveConTele tele (const unitUnboxer)
+                                             (map (fst . snd) orig_arg_reps)
+                     ; body <- mk_rep_app_with (`mkCoApps` refls)
+                                               (zipEqual tele_fields tele_unboxers)
+                                               (mkVarApps initial_wrap_app dict_args)
+                     ; return (args, body) }
+             else if not (null (dataConRepArgBinders data_con))
+               then do { let mb_binders = replicate (length (stupid_theta ++ theta)) Nothing
+                                          ++ dataConRepArgBinders data_con
+                       ; args <- sequence
+                           [ maybe (newLocal (fsLit "conrep") ty) pure mb
+                           | (mb, ty) <- zipEqual mb_binders wrap_arg_tys ]
+                       ; let explicit_args = dropList stupid_theta args
+                       ; body <- mk_rep_app (explicit_args `zip` dropList eq_tys unboxers)
+                                            (mkCoApps initial_wrap_app refls)
+                       ; return (args, body) }
+             else do { args <- mapM (newLocal (fsLit "conrep")) wrap_arg_tys
+                     ; let explicit_args = dropList stupid_theta args
+                     ; body <- case explicit_args of
+                         [field] | new_tycon, not omit_newtype_arg
+                                 , not (isFixedRuntimeRepKind (tyConResKind tycon))
+                                 , null theta, null eq_spec, null source_exs
+                           -> return (wrapNewTypeBody tycon res_ty_args (Var field))
+                         _ -> mk_rep_app (explicit_args `zip` dropList eq_tys unboxers)
+                                         (mkCoApps initial_wrap_app refls)
+                     ; return (args, body) }
+           -- Drop the stupid theta arguments, as per
+           -- Note [Instantiating stupid theta] in GHC.Core.DataCon.
 
        ; let wrap_id = mkGlobalId (DataConWrapId data_con) wrap_name wrap_ty wrap_info
              wrap_info = noCafIdInfo
@@ -773,11 +848,18 @@ mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con
                | otherwise        = LFReEntrant TopLevel (countFunRepArgs wrap_arity wrap_ty) True ArgUnknown
                                                       -- LFInfo stores post-unarisation arity
 
-             wrap_arg_dmds =
-               replicate (length stupid_theta + length theta) topDmd
-                 ++ map mk_dmd arg_ibangs
-               -- Don't forget the dictionary arguments when building
-               -- the strictness signature (#14290, #26748).
+             wrap_arg_dmds
+               | OrderedConArgs groups <- dataConSourceOrder data_con
+               = replicate (length stupid_theta) topDmd ++
+                 foldConSourceGroups (const id) (++) (++) groups ([] :: [()]) dict_dmds field_dmds []
+               | Just n <- dataConContextFieldCount data_con
+               , (prefix, suffix) <- splitAt n field_dmds
+               = prefix ++ dict_dmds ++ suffix
+               | otherwise = dict_dmds ++ interleaveConTele ev_tele (const topDmd) field_dmds
+               where
+                 field_dmds = map mk_dmd arg_ibangs
+                 dict_dmds = replicate (length stupid_theta + length theta) topDmd
+               -- Keep dictionary demands in wrapper order (#14290, #26748).
 
              mk_dmd str | isBanged str = evalDmd
                         | otherwise    = topDmd
@@ -803,50 +885,90 @@ mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con
                         -- See Note [Compulsory newtype unfolding], which applies to
                         -- every constructor without a binding ('dataConHasNoBinding')
                       | otherwise  = mkDataConUnfolding wrap_rhs
-             wrap_rhs = mkCoreTyLams wrap_tvbs $
-                        mkCoreLams wrap_args $
-                        wrapFamInstBody tycon res_ty_args non_wrap_arg_ty $
-                        wrap_body
+             wrap_rhs = wrap_lams (wrapFamInstBody tycon res_ty_args non_wrap_arg_ty wrap_body)
+             wrap_lams body
+               | OrderedConArgs groups <- dataConSourceOrder data_con
+               , (dict_args, field_args) <- splitAt (length theta) wrap_args
+               = foldConSourceGroups mkCoreTyLams mkCoreLams mkCoreLams
+                   groups (early_tvbs ++ late_tvbs) dict_args field_args body
+               | Just n <- dataConContextFieldCount data_con
+               , (dict_args, field_args) <- splitAt (length theta) wrap_args
+               , (prefix, suffix) <- splitAt n field_args
+               = mkCoreTyLams early_tvbs $
+                 mkCoreLams prefix $
+                 mkCoreTyLams late_tvbs $
+                 mkCoreLams dict_args $
+                 mkCoreLams suffix body
+               | otherwise = mkCoreTyLams early_tvbs $
+                 foldr wrap_lam (mkCoreTyLams late_tvbs body) wrap_args
+             -- A required telescope type binder needs a flag cast.
+             -- See Note [Flag cast in data con wrappers] in GHC.Core.DataCon.
+             wrap_lam v body
+               | b : _ <- [b | b <- tele, ctb_var b == v, isVisibleForAllTyFlag (ctb_vis b)]
+               = mkCoreTyLams [Bndr v (ctb_vis b)] body
+               | otherwise = mkCoreLams [v] body
 
-       ; return (DCR { dcr_wrap_id = wrap_id
-                     , dcr_boxer   = mk_boxer boxers
-                     , dcr_arg_tys = rep_tys }
+       ; return (DCR { dcr_wrap_id      = wrap_id
+                     , dcr_boxer        = mk_boxer boxers
+                     , dcr_arg_tys      = rep_tys
+                     , dcr_field_counts = map (length . fst) orig_arg_reps }
                 , arg_ibangs, rep_strs) }
 
   where
-    (univ_tvs, ex_tvs, eq_spec, theta, orig_arg_tys, _orig_res_ty)
+    (univ_tvs, source_exs, eq_spec, theta, orig_arg_tys, _orig_res_ty)
                  = dataConFullSig data_con
+    ex_tvs = dataConExTyCoVars data_con
+    gadt_proof = dataConGadtProof_maybe data_con
     stupid_theta = dataConStupidTheta data_con
-    wrap_tvbs    = dataConUserTyVarBinders data_con
+    (early_tvbs, late_tvbs) = dataConUserTyVarGroups data_con
     res_ty_args  = dataConResRepTyArgs data_con
 
     tycon        = dataConTyCon data_con       -- The representation TyCon (not family)
     wrap_ty      = dataConWrapperType data_con
-    ev_tys       = eqSpecPreds eq_spec ++ theta
-    all_arg_tys  = map unrestricted ev_tys ++ orig_arg_tys
+    -- The named proofs remain binders in the worker type. Project their
+    -- types here only for representation slots and strictness information.
+    eq_tys
+      | proofs@(_ : _) <- dataConRetainedResultProofs data_con = map varType proofs
+      | Just (_, index_preds) <- gadt_proof = index_preds
+      | otherwise = eqSpecPreds eq_spec
+    ev_tys       = eq_tys ++ theta
+    -- The type binders of the telescope are type arguments, not fields.
+    -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+    tele         = dataConTeleBndrs data_con
+    ev_tele      = filter (not . isTyVar . ctb_var) tele
+    tele_ty      = unrestricted . varType . ctb_var
+    late_evidence = dataConHasLateEvidence data_con
     ev_ibangs    = map (const HsLazy) ev_tys
     orig_bangs   = dataConSrcBangs data_con
 
     wrap_arg_tys
-      | new_tycon
+      | omit_newtype_arg
       -- See Wrinkle [Unlifted newtypes with wrappers]
       -- in Note [Desugaring unlifted newtypes] in GHC.Core.SimpleOpt.
       = map unrestricted stupid_theta
       | otherwise
-      = (map unrestricted $ stupid_theta ++ theta) ++ orig_arg_tys
+      = (map unrestricted $ stupid_theta ++ theta) ++ interleaveConTele ev_tele tele_ty orig_arg_tys
     non_wrap_arg_ty
-      | new_tycon
+      | omit_newtype_arg
       , [arg_ty] <- map unrestricted theta ++ orig_arg_tys
       = Just arg_ty
       | otherwise
       = Nothing
 
-    wrap_arity   = count isCoVar ex_tvs + length wrap_arg_tys
+    wrap_arity   = count isCoVar source_exs + length wrap_arg_tys
              -- The wrap_args are the arguments *other than* the eq_spec
              -- Because we are going to apply the eq_spec args manually in the
              -- wrapper
 
     new_tycon = isNewTyCon tycon
+
+    -- Ordered newtypes bind the field before the late type arguments.
+    -- Cast that field directly. A nested worker call would be simplified
+    -- before the caller's cast fixes the field's runtime representation.
+    -- See Note [Desugaring unlifted newtypes] in GHC.Core.SimpleOpt.
+    omit_newtype_arg = new_tycon && case dataConSourceOrder data_con of
+      LegacyConOrder _ -> True
+      OrderedConArgs _ -> False
 
     no_binding = dataConHasNoBinding data_con
 
@@ -858,12 +980,53 @@ mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con
                                         -- detect this later (see test T2334A)
       | otherwise
       = case dc_bang_opts of
-          SrcBangOpts bang_opts -> zipWith (dataConSrcToImplBang platform bang_opts fam_envs)
-                                    orig_arg_tys orig_bangs
+          SrcBangOpts bang_opts
+            | null (dataConRepArgBinders data_con) ->
+                zipWith (dataConSrcToImplBang platform bang_opts fam_envs)
+                  orig_arg_tys orig_bangs
+            | otherwise ->
+                let no_unbox_opts = bang_opts { bang_opt_unbox_small  = False
+                                              , bang_opt_unbox_strict = False }
+                    strip_unpack (HsSrcBang st _ str) = HsSrcBang st NoSrcUnpack str
+                    boxed arg_ty src_bang =
+                      dataConSrcToImplBang platform no_unbox_opts fam_envs arg_ty (strip_unpack src_bang)
+                    field_bang mb arg_ty src_bang
+                      -- Keep dependent retained binders lazy under -XStrictData.
+                      -- See Note [Unpacked ordinary fields in retained constructors]
+                      -- in GHC.Core.DataCon.
+                      | Just b <- mb
+                      , HsSrcBang _ _ NoSrcStrict <- src_bang
+                      , not (canUnpackRetainedBinder data_con b)
+                      = HsLazy
+                      | canUnpackRetainedField data_con mb (scaledThing arg_ty)
+                      = case dataConSrcToImplBang platform bang_opts fam_envs arg_ty src_bang of
+                          ibang@HsUnpack{}
+                            | not (canUnpackRetainedIndexedProduct (tyConName tycon) arg_ty ibang)
+                              || any (\(Scaled _ ty, _) -> isPredTy ty && not (isCoVarType ty || isEqClassPred ty))
+                                  (fst (dataConArgRep platform arg_ty ibang))
+                            -> boxed arg_ty src_bang
+                          ibang@(HsStrict True)
+                            | not (canUnpackRetainedIndexedProduct (tyConName tycon) arg_ty ibang)
+                            -> boxed arg_ty src_bang
+                          ibang -> ibang
+                      | otherwise
+                      = boxed arg_ty src_bang
+                in zipWith3 field_bang (dataConRepArgBinders data_con) orig_arg_tys orig_bangs
           FixedBangOpts bangs   -> bangs
 
+    orig_arg_reps  = zipWith (dataConArgRep platform) orig_arg_tys arg_ibangs
+    ev_arg_reps    = zipWith (dataConArgRep platform) (map unrestricted ev_tys) ev_ibangs
+    theta_arg_reps = zipWith (dataConArgRep platform) (map unrestricted theta) (map (const HsLazy) theta)
+    eq_arg_reps    = zipWith (dataConArgRep platform) (map unrestricted eq_tys) (map (const HsLazy) eq_tys)
     (rep_tys_w_strs, wrappers)
-      = unzip (zipWith (dataConArgRep platform) all_arg_tys (ev_ibangs ++ arg_ibangs))
+      | late_evidence
+      = unzip (theta_arg_reps
+               ++ interleaveConTele ev_tele
+                    (\b -> ([(tele_ty b, NotMarkedStrict)], (unitUnboxer, unitBoxer)))
+                    orig_arg_reps
+               ++ eq_arg_reps)
+      | otherwise
+      = unzip (ev_arg_reps ++ orig_arg_reps)
 
     (unboxers, boxers) = unzip wrappers
     (rep_tys, rep_strs) = unzip (concat rep_tys_w_strs)
@@ -883,6 +1046,18 @@ mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con
       | isUnaryClassTyCon tycon   -- See (UCM8) in Note [Unary class magic]
       = False                     -- in GHC.Core.TyCon
 
+      | late_evidence = True
+      | not (null (dataConRepArgBinders data_con))
+      -- A retained constructor without late evidence uses a wrapper when
+      -- a field is unpacked, the user quantifier order differs
+      -- from the worker order, or a user forall requires a flag cast.
+      -- See Note [Retained constructor field telescopes],
+      -- Note [Unpacked ordinary fields in retained constructors], and
+      -- Note [Flag cast in data con wrappers] in GHC.Core.DataCon.
+      = any isUnpacked (ev_ibangs ++ arg_ibangs)
+        || binderVars (dataConUserTyVarBinders data_con) /= univ_tvs ++ ex_tvs
+        || any (not . isCoreTyLamForAllTyFlag) (binderFlags (dataConUserTyVarBinders data_con))
+        || isDataFamInstTyCon tycon  -- Cast the worker result to the family.
       | otherwise
       = (not new_tycon
                      -- (Most) newtypes have only a worker, with the exception
@@ -910,33 +1085,61 @@ mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con
 
     initial_wrap_app = Var (dataConWorkId data_con)
                        `mkTyApps`  res_ty_args
-                       `mkVarApps` ex_tvs
-                       `mkCoApps`  map (mkReflCo Nominal . eqSpecType) eq_spec
+                       `mkVarApps` source_exs
+    refls = map (mkReflCo Nominal . eqSpecType) eq_spec
 
     mk_boxer :: [Boxer] -> DataConBoxer
     mk_boxer boxers = DCB (\ ty_args src_vars ->
                       do { let (ex_vars, term_vars) = splitAtList ex_tvs src_vars
                                subst1 = zipTvSubst univ_tvs ty_args
-                               subst2 = foldl2 extendTvSubstWithClone subst1 ex_tvs ex_vars
-                         ; (rep_ids, binds) <- go subst2 boxers term_vars
+                               subst2 = foldl2 extendTCvSubstWithClone subst1 ex_tvs ex_vars
+                         ; (rep_ids, binds) <- go subst2 boxer_binders boxers term_vars
                          ; return (ex_vars ++ rep_ids, binds) } )
 
-    go _ [] src_vars = assertPpr (null src_vars) (ppr data_con) $ return ([], [])
-    go subst (UnitBox : boxers) (src_var : src_vars)
-      = do { (rep_ids2, binds) <- go subst boxers src_vars
+    -- Align with alt_bndrs in matchOneConLike (GHC.HsToCore.Match.Constructor).
+    -- Track each named binder so later boxers can use its alternative binder.
+    -- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+    boxer_binders
+      | late_evidence
+      = map (const Nothing) theta
+        ++ interleaveConTele tele (Just . ctb_var) field_binders
+        ++ map (const Nothing) eq_tys
+      | otherwise = map (const Nothing) ev_tys ++ field_binders
+    field_binders = case dataConRepArgBinders data_con of
+      [] -> map (const Nothing) orig_arg_tys
+      bs -> bs
+
+    -- A telescope type binder is among the field binders. It has no boxer.
+    -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+    go subst (Just old : bs) boxers (src_var : src_vars)
+      | isTyVar old
+      = do { let subst' = extendTCvSubstWithClone subst old src_var
+           ; (rep_ids, binds) <- go subst' bs boxers src_vars
+           ; return (src_var : rep_ids, binds) }
+    go _ [] [] [] = return ([], [])
+    go subst (mb : bs) (UnitBox : boxers) (src_var : src_vars)
+      = do { let subst' = case mb of
+                            Nothing -> subst
+                            Just old | isCoVar old -> extendTCvSubstWithClone subst old src_var
+                            Just old -> extendIdSubstWithClone subst old src_var
+           ; (rep_ids2, binds) <- go subst' bs boxers src_vars
            ; return (src_var : rep_ids2, binds) }
-    go subst (Boxer boxer : boxers) (src_var : src_vars)
+    go subst (mb : bs) (Boxer boxer : boxers) (src_var : src_vars)
+      | maybe True (canUnpackRetainedBinder data_con) mb
       = do { (rep_ids1, arg)  <- boxer subst
-           ; (rep_ids2, binds) <- go subst boxers src_vars
+           ; (rep_ids2, binds) <- go subst bs boxers src_vars
            ; return (rep_ids1 ++ rep_ids2, NonRec src_var arg : binds) }
-    go _ (_:_) [] = pprPanic "mk_boxer" (ppr data_con)
+    go _ bs _ src_vars = pprPanic "mk_boxer" (ppr data_con $$ ppr bs $$ ppr src_vars)
 
     mk_rep_app :: [(Id,Unboxer)] -> CoreExpr -> UniqSM CoreExpr
-    mk_rep_app [] con_app
-      = return con_app
-    mk_rep_app ((wrap_arg, unboxer) : prs) con_app
+    mk_rep_app = mk_rep_app_with id
+
+    mk_rep_app_with :: (CoreExpr -> CoreExpr) -> [(Var,Unboxer)] -> CoreExpr -> UniqSM CoreExpr
+    mk_rep_app_with finish [] con_app
+      = return (finish con_app)
+    mk_rep_app_with finish ((wrap_arg, unboxer) : prs) con_app
       = do { (rep_ids, unbox_fn) <- unboxer wrap_arg
-           ; expr <- mk_rep_app prs (mkVarApps con_app rep_ids)
+           ; expr <- mk_rep_app_with finish prs (mkVarApps con_app rep_ids)
            ; return (unbox_fn expr) }
 
 
@@ -1143,6 +1346,37 @@ dataConSrcToImplBang platform bang_opts fam_envs arg_ty
 
   | otherwise -- Record the strict-but-no-unpack decision
   = HsStrict False
+
+-- | Check the indexed case without forcing the product's worker layout.
+-- Keep the source and interface paths on the same product shape.
+-- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+canUnpackRetainedIndexedProduct :: Name -> Scaled Type -> HsImplBang -> Bool
+canUnpackRetainedIndexedProduct parent ty bang
+  | anyFreeVarsOfType isId field_ty
+  = case representation of
+      Just rep_ty
+        | Just (tc, args) <- splitTyConApp_maybe rep_ty
+        , tyConName tc /= parent
+        , not (isNewTyCon tc)
+        , Just [con] <- tyConDataCons_maybe tc
+        , isVanillaDataCon con
+        , null (dataConRepArgBinders con)
+        , not (anyFreeVarsOfType isId (scaledMult ty))
+        -> all (not . anyFreeVarsOfType isId . scaledMult) (dataConInstOrigArgTys con args)
+      _ -> False
+  | otherwise = True
+  where
+    field_ty = scaledThing ty
+    representation = case bang of
+      HsUnpack Nothing -> Just field_ty
+      HsUnpack (Just co)
+        | coercionRole co == Representational
+        , coercionLKind co `eqType` field_ty
+        , Just (_, rep_ty) <- topNormaliseNewType_maybe field_ty
+        , coercionRKind co `eqType` rep_ty -> Just rep_ty
+      -- At -O0 mark a supported newtype pragma as usable without unpacking.
+      HsStrict True -> Just (maybe field_ty snd (topNormaliseNewType_maybe field_ty))
+      _ -> Nothing
 
 -- | Wrappers/Workers and representation following Unpack/Strictness
 -- decisions
@@ -1594,6 +1828,7 @@ unpackable_type_datacons ty
       -- check for that case
   , Just cons <- tyConDataCons_maybe tc
   , unpackable_cons cons
+  , all (null . dataConRepArgBinders) cons
   = Just cons
   | otherwise
   = Nothing
@@ -1617,6 +1852,11 @@ Note [Unpacking GADTs and existentials]
 Can we unpack a value of an algebraic data type T? For example
    data D a = MkD {-# UNPACK #-} (T a)
 Can we unpack that (T a) field?
+
+The unpacked representation has independent fields. A retained field
+can bind a variable used in the type of a later field. Keep this
+telescope boxed so the later types retain that scope. This applies to
+both products and sums.
 
 Three cases to consider in `unpackable_cons`
 
@@ -1828,7 +2068,7 @@ wrapFamInstBody tycon args mb_fun_arg body
           let af = case typeTypeOrConstraint ty of
                      TypeLike -> FTF_T_T
                      ConstraintLike -> FTF_C_T
-          in mkFunCo Representational af (mkNomReflCo m) (mkRepReflCo ty)
+          in mkFunCo Representational af (mkNomReflCo unmatchableDataConTy) (mkNomReflCo m) (mkRepReflCo ty)
 
 {-
 ************************************************************************
@@ -1865,7 +2105,7 @@ mkFCallId uniq fcall ty
            `setDmdSigInfo` strict_sig
            `setCprSigInfo` topCprSig
 
-    (bndrs, _) = tcSplitPiTys ty
+    (_, bndrs, _) = tcSplitPiTys ty
     arity      = count isAnonPiTyBinder bndrs
     strict_sig = mkVanillaDmdSig arity topDiv
     -- the call does not claim to be strict in its arguments, since they

@@ -7,7 +7,7 @@
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
 
 module GHC.Tc.TyCl.Build (
-        buildDataCon,
+        buildDataCon, buildDataConWithRetainedArgs, buildDataConWithTelescope,
         buildPatSyn,
         TcMethInfo, MethInfo,
         buildClass, buildAbstractClass,
@@ -169,7 +169,64 @@ buildDataCon :: FamInstEnvs
 --   a) makes the worker Id
 --   b) makes the wrapper Id if necessary, including
 --      allocating its unique (hence monadic)
-buildDataCon fam_envs dc_bang_opts src_name declared_infix prom_info src_bangs
+buildDataCon = buildDataConWithRetainedArgs []
+
+-- | Build a constructor with its existing retained-field layout.
+buildDataConWithRetainedArgs :: [Maybe Id] -- ^ Retained field binders, or []
+                            -> FamInstEnvs
+            -> DataConBangOpts
+            -> Name
+            -> Bool                     -- Declared infix
+            -> TyConRepName
+            -> [HsSrcBang]
+           -> [FieldLabel]             -- Field labels
+           -> [TyVar]                  -- Universals
+           -> [TyCoVar]                -- Existentials
+           -> [TyVarBinder]            -- User-written 'TyVarBinder's
+           -> [EqSpec]                 -- Equality spec
+           -> KnotTied ThetaType       -- Does not include the "stupid theta"
+                                       -- or the GADT equalities
+           -> [KnotTied (Scaled Type)] -- Arguments
+           -> KnotTied Type            -- Result types
+           -> KnotTied TyCon           -- Rep tycon
+           -> NameEnv ConTag           -- Maps the Name of each DataCon to its
+                                       -- ConTag
+           -> TcRnIf m n DataCon
+-- A wrapper for DataCon.mkDataCon that
+--   a) makes the worker Id
+--   b) makes the wrapper Id if necessary, including
+--      allocating its unique (hence monadic)
+buildDataConWithRetainedArgs binders = buildDataConWithTelescope (LegacyConOrder 0) binders []
+
+-- | Build a constructor with an ordered source telescope.
+-- Retained fields keep their source strictness without unpacking.
+buildDataConWithTelescope :: ConSourceOrder -- ^ Constructor argument order
+                            -> [Maybe Id] -- ^ Retained field binders, or []
+                            -> [ConTeleBndr] -- ^ Worker binders after the fields, or []
+                            -> FamInstEnvs
+            -> DataConBangOpts
+            -> Name
+            -> Bool                     -- Declared infix
+            -> TyConRepName
+            -> [HsSrcBang]
+           -> [FieldLabel]             -- Field labels
+           -> [TyVar]                  -- Universals
+           -> [TyCoVar]                -- Existentials
+           -> [TyVarBinder]            -- User-written 'TyVarBinder's
+           -> [EqSpec]                 -- Equality spec
+           -> KnotTied ThetaType       -- Does not include the "stupid theta"
+                                       -- or the GADT equalities
+           -> [KnotTied (Scaled Type)] -- Arguments
+           -> KnotTied Type            -- Result types
+           -> KnotTied TyCon           -- Rep tycon
+           -> NameEnv ConTag           -- Maps the Name of each DataCon to its
+                                       -- ConTag
+           -> TcRnIf m n DataCon
+-- A wrapper for DataCon.mkDataCon that
+--   a) makes the worker Id
+--   b) makes the wrapper Id if necessary, including
+--      allocating its unique (hence monadic)
+buildDataConWithTelescope late_count retained_binders tele_bndrs fam_envs dc_bang_opts src_name declared_infix prom_info src_bangs
              field_lbls univ_tvs ex_tvs user_tvbs eq_spec ctxt arg_tys res_ty
              rep_tycon tag_map
   = do  { wrap_name <- newImplicitBinder src_name mkDataConWrapperOcc
@@ -184,16 +241,31 @@ buildDataCon fam_envs dc_bang_opts src_name declared_infix prom_info src_bangs
         ; let stupid_ctxt = mkDataConStupidTheta rep_tycon (map scaledThing arg_tys) univ_tvs
               tag = lookupNameEnv_NF tag_map src_name
               -- See Note [Constructor tag allocation], fixes #14657
-              data_con = mkDataCon src_name declared_infix prom_info
+              data_con = mkDataConWithTelescope late_count retained_binders tele_bndrs result_proofs src_name declared_infix prom_info
                                    src_bangs impl_bangs str_marks field_lbls
-                                   univ_tvs ex_tvs
+                                   univ_tvs worker_exs
                                    noConcreteTyVars
                                    user_tvbs eq_spec ctxt
                                    arg_tys res_ty NoPromInfo rep_tycon tag
                                    stupid_ctxt dc_wrk dc_rep
               dc_wrk = mkDataConWorkId work_name data_con
-              (dc_rep, impl_bangs, str_marks) =
-                 initUs_ us (mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con)
+              (worker_exs, worker_us)
+                | SrcBangOpts {} <- dc_bang_opts
+                , null retained_binders, all isTyVar ex_tvs
+                , Just (proofs, rest) <- buildGadtProofs_maybe us eq_spec
+                , not (isTypeDataTyCon rep_tycon || isNewTyCon rep_tycon)
+                = (ex_tvs ++ proofs, rest)
+                | otherwise
+                = (ex_tvs, us)
+              -- Source and interface constructors derive the same worker order.
+              -- See Note [Retained constructor result equality] in GHC.Core.DataCon.
+              (result_proofs, rep_us)
+                | not (null retained_binders)
+                = buildRetainedGadtProofs worker_us eq_spec
+                | otherwise
+                = ([], worker_us)
+              (dc_rep, impl_bangs, str_marks)
+                = initUs_ rep_us (mkDataConRep platform dc_bang_opts fam_envs wrap_name data_con)
 
         ; traceIf (text "buildDataCon 2" <+> ppr src_name)
         ; return data_con }
@@ -222,15 +294,16 @@ mkDataConStupidTheta tycon arg_tys univ_tvs
 
 ------------------------------------------------------
 buildPatSyn :: Name -> Bool
+            -> [PatSynLateStep]           -- ^ Source-order steps for interleaved late groups
             -> PatSynMatcher -> PatSynBuilder
-            -> ([InvisTVBinder], ThetaType) -- ^ Univ and req
-            -> ([InvisTVBinder], ThetaType) -- ^ Ex and prov
-            -> [FRRType]                    -- ^ Argument types
-            -> Type                         -- ^ Result type
-            -> [FieldLabel]                 -- ^ Field labels for
-                                            --   a record pattern synonym
+            -> ([TyVarBinder], ThetaType) -- ^ Univ and req
+            -> ([TyVarBinder], ThetaType) -- ^ Ex and prov
+            -> [FRRType]                  -- ^ Argument types
+            -> Type                       -- ^ Result type
+            -> [FieldLabel]               -- ^ Field labels for
+                                          --   a record pattern synonym
             -> PatSyn
-buildPatSyn src_name declared_infix matcher@(_, matcher_ty,_) builder
+buildPatSyn src_name declared_infix late_steps matcher@(_, matcher_ty,_) builder
             (univ_tvs, req_theta) (ex_tvs, prov_theta) arg_tys
             pat_ty field_labels
   = -- The assertion checks that the matcher is
@@ -248,17 +321,17 @@ buildPatSyn src_name declared_infix matcher@(_, matcher_ty,_) builder
                     , ppr prov_theta <+> twiddle <+> ppr prov_theta1
                     , ppr req_theta <+> twiddle <+> ppr req_theta1
                     , ppr arg_tys <+> twiddle <+> ppr arg_tys1]) $
-    mkPatSyn src_name declared_infix
+    mkPatSyn src_name declared_infix late_steps
              (univ_tvs, req_theta) (ex_tvs, prov_theta)
              arg_tys pat_ty
              matcher builder field_labels
   where
     ((_:_:univ_tvs1), req_theta1, tau) = tcSplitSigmaTy $ matcher_ty
-    ([pat_ty1, cont_sigma, _], _)      = tcSplitFunTys tau
+    (_, [pat_ty1, cont_sigma, _], _) = tcSplitFunTys tau
     (ex_tvs1, prov_theta1, cont_tau)   = tcSplitSigmaTy (scaledThing cont_sigma)
-    (arg_tys1, _) = (tcSplitFunTys cont_tau)
+    (_, arg_tys1, _) = tcSplitFunTys cont_tau
     twiddle = char '~'
-    subst = zipTvSubst (univ_tvs1 ++ ex_tvs1)
+    subst = zipTvSubst (map snd (univ_tvs1 ++ ex_tvs1))
                        (mkTyVarTys (binderVars (univ_tvs ++ ex_tvs)))
 
     -- For a nullary pattern synonym we add a single (# #) argument to the
@@ -275,7 +348,8 @@ type MethInfo       -- A temporary intermediate, to communicate
                     -- between tcClassSigs and buildClass.
   = ( Name   -- Name of the class op
     , Type   -- Type of the class op
-    , Maybe (DefMethSpec (SrcSpan, Type)))
+    , Maybe (DefMethSpec (SrcSpan, Type))
+    , Maybe ClassOpHeader)
          -- Nothing                    => no default method
          --
          -- Just VanillaDM             => There is an ordinary
@@ -325,8 +399,8 @@ buildClass tycon_name kind binders roles fds sc_theta at_items sig_stuff mindef 
               --  superclasses both called C!)
 
         ; let args       = sc_sel_names ++ op_names
-              op_tys     = [ty | (_,ty,_) <- sig_stuff]
-              op_names   = [op | (op,_,_) <- sig_stuff]
+              op_tys     = [ty | (_,ty,_,_) <- sig_stuff]
+              op_names   = [op | (op,_,_,_) <- sig_stuff]
               rec_tycon  = classTyCon rec_clas
               univ_bndrs = tyVarSpecToBinders $ tyConInvisTVBinders binders
               univ_tvs   = binderVars univ_bndrs
@@ -379,9 +453,9 @@ buildClass tycon_name kind binders roles fds sc_theta at_items sig_stuff mindef 
     no_bang = HsSrcBang NoSourceText NoSrcUnpack NoSrcStrict
 
     mk_op_item :: Class -> TcMethInfo -> TcRnIf n m ClassOpItem
-    mk_op_item rec_clas (op_name, _, dm_spec)
+    mk_op_item rec_clas (op_name, _, dm_spec, mb_hdr)
       = do { dm_info <- mk_dm_info op_name dm_spec
-           ; return (mkDictSelId op_name rec_clas, dm_info) }
+           ; return (mkDictSelIdWithHeader op_name rec_clas mb_hdr, dm_info) }
 
     mk_dm_info :: Name -> Maybe (DefMethSpec (SrcSpan, Type))
                -> TcRnIf n m (Maybe (Name, DefMethSpec Type))

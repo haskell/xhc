@@ -1,0 +1,2 @@
+GAcoDTsImportedWarmBoot.hs:9:1: [GHC-67213]
+A SOURCE import cannot authorize an imported copattern: ‘hd’

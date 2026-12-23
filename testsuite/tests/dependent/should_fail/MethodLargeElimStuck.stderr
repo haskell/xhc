@@ -1,0 +1,10 @@
+MethodLargeElimStuck.hs:8:9: error: [GHC-83865]
+    • Couldn't match type ‘MethodLargeElimLib.$fHasTypeN_$cresult n’
+                     with ‘Int’
+      Expected: MethodLargeElimLib.$fHasTypeN_$cresult n :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘stuck’: stuck = Refl
+    • Relevant bindings include
+        stuck :: MethodLargeElimLib.$fHasTypeN_$cresult n :~: Int
+          (bound at MethodLargeElimStuck.hs:8:1)

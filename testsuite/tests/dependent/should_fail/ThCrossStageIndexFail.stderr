@@ -1,0 +1,7 @@
+ThCrossStageIndexFail.hs:15:40: error: [GHC-28914]
+    • Level error: ‘n’ is used at level 1 but it is bound at level 0
+    • In the Template Haskell typed quotation:
+        [|| let
+              y :: Vec Int n -> Int
+              y _ = 0
+            in 0 ||]

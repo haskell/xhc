@@ -31,7 +31,7 @@ module GHC.Core.Rules (
 
         -- * Making rules
         mkRule, mkSpecRule, roughTopNames,
-        ruleIsOrphan
+        ruleIsOrphan, canShareRetainedSpecRule
 
     ) where
 
@@ -47,16 +47,20 @@ import GHC.Driver.Ppr( showSDoc )
 
 import GHC.Core         -- All of it
 import GHC.Core.Subst
+import GHC.Core.Dependent (hasNativeDependentExprRhs, mayHaveNativeDepFunType)
+import GHC.Core.Predicate (isDictId, tyCoVarsOfTypeWellScoped)
 import GHC.Core.SimpleOpt ( exprIsLambda_maybe )
 import GHC.Core.FVs       ( exprFreeVars, bindFreeVars
                           , rulesFreeVarsDSet, orphNamesOfExprs )
-import GHC.Core.Utils     ( exprType, stripTicksTopT, stripTicksTopE
+import GHC.Core.Utils     ( exprType, applyTypeToArgs_maybe
+                          , stripTicksTopT, stripTicksTopE
                           , isJoinBind, mkCastMCo )
 import GHC.Core.Ppr       ( pprRules )
 import GHC.Core.Unify as Unify ( ruleMatchTyKiX )
 import GHC.Core.Type as Type
    ( Type, extendTvSubst, extendCvSubst
-   , substTy, getTyVar_maybe )
+   , substTy, getTyVar_maybe, anyFreeVarsOfType, typeKind, isNativeIndexFunctionId )
+import GHC.Core.TyCo.Compare (eqType, eqTypeIgnoringMultiplicity)
 import GHC.Core.TyCo.Ppr( pprParendType )
 import GHC.Core.Coercion as Coercion
 import GHC.Core.Tidy     ( tidyRules )
@@ -76,7 +80,7 @@ import GHC.Types.InlinePragma
 import GHC.Types.Var
 import GHC.Types.Var.Env
 import GHC.Types.Var.Set
-import GHC.Types.Name    ( Name, NamedThing(..), nameIsLocalOrFrom )
+import GHC.Types.Name    ( Name, NamedThing(..), nameIsLocalOrFrom, nameModule_maybe )
 import GHC.Types.Name.Set
 import GHC.Types.Name.Occurrence( occNameFS )
 import GHC.Types.Unique
@@ -86,6 +90,7 @@ import GHC.Types.Basic
 
 import GHC.Data.FastString
 import GHC.Data.Maybe
+import GHC.Data.Pair ( Pair(..) )
 import GHC.Data.Bag
 import GHC.Data.OrdList
 import GHC.Data.List.SetOps( hasNoDups )
@@ -97,7 +102,7 @@ import GHC.Utils.Constants (debugIsOn)
 
 import Data.List (sortBy, mapAccumL, isPrefixOf)
 import Data.Function    ( on )
-import Control.Monad    ( guard )
+import Control.Monad    ( foldM, guard )
 
 {-
 Note [Overall plumbing for rules]
@@ -238,6 +243,52 @@ mkSpecRule dflags this_mod is_auto inl_act herald fn bndrs args rhs
 
     is_local = isLocalId fn
     rule_name = mkSpecRuleName dflags herald fn args
+
+{- Note [Exported retained specialisations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained automatic specialisation may cross a module boundary if its
+head's type selects the retained pipeline in the client. An ordinary
+head can call a retained worker in its body, but clients choose their
+pipeline before using imported rules. Such rules stay local.
+
+Keep the closed shape produced by Specialise for dictionary calls. The
+left hand side supplies types and bound dictionaries. The right hand
+side applies a worker from the same module to arguments in that scope.
+Use the auto flag and the defining module for provenance. The rule name
+is arbitrary user-visible text. The retained driver lints the rule
+before Tidy. The reader checks this shape again and lints both sides.
+See Note [Linting rules] in GHC.Core.Lint.
+-}
+
+-- | Check the producer and consumer boundary for a retained specialization.
+canShareRetainedSpecRule :: Id -> CoreRule -> Bool
+canShareRetainedSpecRule fun Rule{ru_auto = True, ru_origin = origin,
+                                  ru_orphan = NotOrphan{}, ru_fn = name,
+                                  ru_bndrs = bndrs, ru_args = args, ru_rhs = rhs}
+  | idName fun == name
+  , belongsToOrigin fun
+  , hasNativeDependentExprRhs (Type (idType fun))
+  , all (ordinaryArg . varToCoreExpr) bndrs
+  , let (types, dicts) = span isTypeArg args
+  , not (null dicts)
+  , all ordinaryArg types
+  , all boundDictionary dicts
+  , (Var worker, worker_args) <- collectArgs rhs
+  , worker /= fun, not (worker `elemVarSet` bound), belongsToOrigin worker
+  = all workerArg worker_args
+  where
+    belongsToOrigin id =
+      maybe (isLocalId id) (== origin) (nameModule_maybe (idName id))
+      && not (isImplicitId id || isJoinId id)
+    ordinaryArg = not . hasNativeDependentExprRhs
+    bound = mkVarSet bndrs
+    boundDictionary (Var dict) = dict `elemVarSet` bound && isDictId dict
+    boundDictionary _ = False
+    workerArg (Type ty) = case getTyVar_maybe ty of
+      Just tv -> tv `elemVarSet` bound
+      Nothing -> False
+    workerArg arg = boundDictionary arg
+canShareRetainedSpecRule _ _ = False
 
 mkSpecRuleName :: DynFlags -> SDoc -> Id -> [CoreExpr] -> FastString
 mkSpecRuleName dflags herald fn args
@@ -732,7 +783,7 @@ matchRule opts rule_env _is_active fn args _rough_args
   = do { guard (roBuiltinRules opts)
        ; match_fn opts rule_env fn args }
 
-matchRule _opts rule_env is_active _fn target_es rough_args
+matchRule _opts rule_env is_active fn target_es rough_args
           rule@(Rule { ru_act = act, ru_rough = tpl_tops
                      , ru_bndrs = tpl_vars, ru_args = tpl_args, ru_rhs = rhs })
   | not (is_active act)
@@ -741,10 +792,61 @@ matchRule _opts rule_env is_active _fn target_es rough_args
   = Nothing
   | otherwise
   = do { (matched_es, float_bs) <- matchExprs rule_env tpl_vars tpl_args target_es
-        ; return (RM { rm_rule  = rule
-                     , rm_rhs   = mkLams tpl_vars rhs
-                     , rm_args  = matched_es
-                     , rm_floats = float_bs }) }
+       ; let rhs_lam = mkLams tpl_vars rhs
+       -- See Note [Dependent type preservation in RULE matching].
+       ; guard (ruleMatchPreservesType fn tpl_args target_es rhs_lam matched_es)
+       ; return (RM { rm_rule  = rule
+                    , rm_rhs   = rhs_lam
+                    , rm_args  = matched_es
+                    , rm_floats = float_bs }) }
+
+{- Note [Dependent type preservation in RULE matching]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Under DependentTypes, the type of an application can depend on a retained
+value or dictionary argument. For example:
+
+    fieldTarget :: forall (sub :: Bool).
+                   foreach (es :: List Bool) -> Field es sub -> Is sub
+    RULE "SC:fieldTarget0" forall (sub :: Bool).
+      fieldTarget @sub [] = $sfieldTarget @sub
+
+The rule itself is well typed because both sides have type
+@Field '[] sub -> Is sub@. Now consider a call inside an unrefined case branch:
+
+    case es of
+      [] -> ... fieldTarget @sub es rest ...
+
+Here @es@ unfolds to @[]@ in the simplifier environment, so 'matchExprs'
+expands @es@ via Note [Expanding variables] and matches the template @[]@.
+However, the call prefix @fieldTarget @sub es@ has type
+@Field es sub -> Is sub@, whereas @$sfieldTarget @sub@ has type
+@Field '[] sub -> Is sub@. Without a nominal coercion between @es@ and @'[]@,
+rewriting the call prefix makes the application to @rest :: Field es sub@
+ill typed.
+
+Similarly, if the rule RHS binds a retained 'DepFunTy' or 'DepDictTy' binder,
+the matched argument in 'matched_es' must satisfy that binder's domain check.
+
+When either @idType fn@ or @exprType rhs_lam@ may contain a 'DepFunTy' or
+'DepDictTy' on its function spine, 'ruleMatchPreservesType' checks that both
+the matched LHS prefix and the instantiated RHS apply cleanly and produce the
+same type (ignoring multiplicities, matching 'lintCoreRule'). Ordinary
+non-dependent rules fail the fast spine check immediately.
+-}
+
+ruleMatchPreservesType :: Id -> [CoreExpr] -> [CoreExpr] -> CoreExpr -> [CoreExpr] -> Bool
+ruleMatchPreservesType fn tpl_args target_es rhs_lam matched_es
+  | not (mayHaveNativeDepFunType fn_ty)
+  , not (mayHaveNativeDepFunType rhs_ty)
+  = True
+  | Just lhs_res_ty <- applyTypeToArgs_maybe fn_ty (take (length tpl_args) target_es)
+  , Just rhs_res_ty <- applyTypeToArgs_maybe rhs_ty matched_es
+  = lhs_res_ty `eqTypeIgnoringMultiplicity` rhs_res_ty
+  | otherwise
+  = False
+  where
+    fn_ty  = idType fn
+    rhs_ty = exprType rhs_lam
 
 matchExprs :: HasDebugCallStack
            => InScopeEnv -> [Var] -> [CoreExpr] -> [CoreExpr]
@@ -1047,16 +1149,20 @@ See also
 
 Note [Coercion arguments]
 ~~~~~~~~~~~~~~~~~~~~~~~~~
-What if we have (f (Coercion co)) in the template, where the 'co' is a coercion
-argument to f?  Right now we have nothing in place to ensure that a
-coercion /argument/ in the template is a variable.  We really should,
-perhaps by abstracting over that variable.
+What if we have (f (Coercion co)) in the template, where 'co' is a coercion
+argument to f (for example, a GADT equality evidence argument in a SpecConstr
+rule)?
 
-C.f. the treatment of dictionaries in GHC.HsToCore.Binds.decompseRuleLhs.
-
-For now, though, we simply behave badly, by failing in match_co.
-We really should never rely on matching the structure of a coercion
-(which is just a proof).
+We must never rely on matching the internal proof structure of a coercion,
+because coercions are proof-irrelevant and 'optCoercion' rewrites them freely.
+If 'co' contains no template 'CoVar's, 'match_co' matches by coercion role and
+endpoint types ('coercionKind') alone. Because primitive equality types are
+homogeneous, matching both endpoints via 'match_ty' guarantees that the
+instantiated template coercion has the exact same role and type as the target
+coercion. When 'co' is a single template 'CoVar', 'match_co' binds it via
+'match_var' as before. If 'co' is a compound coercion mentioning a template
+'CoVar', 'match_co' fails safely.
+See Note [SpecConstr and GADT coercion arguments] in GHC.Core.Opt.SpecConstr.
 -}
 
 ----------------------
@@ -1382,6 +1488,20 @@ It's not especially easy to deal with eta reducing the template,
 and never happens, because no one write eta-expanded left-hand-sides.
 -}
 
+-- See Note [Matching erased packages].
+match renv subst (Pack schema1 w1 p1) (Pack schema2 w2 p2) MRefl
+  = do { subst1 <- match_ty renv subst schema1 schema2
+       ; subst2 <- match_ty renv subst1 w1 w2
+       ; match renv subst2 p1 p2 MRefl }
+
+match renv subst (Unpack w1 p1 pkg1 body1) (Unpack w2 p2 pkg2 body2) MRefl
+  = do { subst1 <- match renv subst pkg1 pkg2 MRefl
+       ; subst2 <- match_ty renv subst1 (varType w1) (varType w2)
+       ; let under_witness = rnMatchBndr2 renv w1 w2
+       ; subst3 <- match_ty under_witness subst2 (idMult p1) (idMult p2)
+       ; subst4 <- match_ty under_witness subst3 (varType p1) (varType p2)
+       ; match (rnMatchBndr2 under_witness p1 p2) subst4 body1 body2 MRefl }
+
 ------------------------ Case expression ---------------------
 {- Disabled: see Note [Matching cases] below
 match renv (tv_subst, id_subst, binds) e1
@@ -1408,6 +1528,19 @@ match renv subst (Case e1 x1 ty1 alts1) (Case e2 x2 ty2 alts2) mco
 -- Everything else fails
 match _ _ _e1 _e2 _mco = -- pprTrace "Failing at" ((text "e1:" <+> ppr _e1) $$ (text "e2:" <+> ppr _e2)) $
                          Nothing
+
+{- Note [Matching erased packages]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A Pack carries both the existential type and a witness chosen by the
+producer. Match both types before the payload. Different witnesses can
+give the same payload type when the existential binder is unused.
+
+Unpack opens the package for the body. Match the scrutinees in the
+outer scope. Rename the witnesses together before matching the payload
+binder types. Rename the payload binders together before matching the
+bodies. The usual escape check in match_tmpl_var then prevents a rule
+variable from capturing a locally opened witness or payload.
+-}
 
 -------------
 eta_reduce :: RuleMatchEnv -> CoreExpr -> Maybe (RuleMatchEnv, CoreExpr)
@@ -1540,28 +1673,37 @@ match_co :: RuleMatchEnv
          -> Coercion
          -> Coercion
          -> Maybe RuleSubst
--- We only match if the template is a coercion variable or Refl:
---   see Note [Casts in the template]
+-- See Note [Casts in the template] and Note [Coercion arguments].
 -- Like 'match' it is /not/ guaranteed that
 --     coercionKind template  =  coercionKind target
 -- But if match_co succeeds, it /is/ guaranteed that
 --     coercionKind (subst template) = coercionKind target
+--     and coercionRole template = coercionRole target
 
 match_co renv subst co1 co2
   | Just cv <- getCoVar_maybe co1
+  , is_tmpl_covar cv
   = match_var renv subst cv (Coercion co2)
 
   | Just (ty1, r1) <- isReflCo_maybe co1
-  = do { (ty2, r2) <- isReflCo_maybe co2
-       ; guard (r1 == r2)
+  , Just (ty2, r2) <- isReflCo_maybe co2
+  = do { guard (r1 == r2)
        ; match_ty renv subst ty1 ty2 }
+
+  | not (anyFreeVarsOfCo is_tmpl_covar co1)
+  = do { guard (coercionRole co1 == coercionRole co2)
+       ; let Pair l1 r1 = coercionKind co1
+             Pair l2 r2 = coercionKind co2
+       ; subst1 <- match_ty renv subst  l1 l2
+       ; match_ty renv subst1 r1 r2 }
 
   | debugIsOn
   = pprTrace "match_co: needs more cases" (ppr co1 $$ ppr co2) Nothing
-    -- Currently just deals with CoVarCo and Refl
 
   | otherwise
   = Nothing
+  where
+    is_tmpl_covar v = isCoVar v && rnOccL (rv_lcl renv) v `elemVarSet` rv_tmpls renv
 
 -------------
 rnMatchBndr2 :: RuleMatchEnv -> Var -> Var -> RuleMatchEnv
@@ -1580,6 +1722,7 @@ match_alts _ subst [] [] _
   = return subst
 match_alts renv subst (Alt c1 vs1 r1:alts1) (Alt c2 vs2 r2:alts2) mco
   | c1 == c2
+  , equalLength vs1 vs2
   = do  { subst1 <- match renv' subst r1 r2 mco
         ; match_alts renv subst1 alts1 alts2 mco }
   where
@@ -1681,12 +1824,56 @@ match_ty :: RuleMatchEnv
 -- We only want to replace (f T) with f', not (f Int).
 
 match_ty (RV { rv_tmpls = tmpls, rv_lcl = rn_env })
-         subst@(RS { rs_tv_subst = tv_subst })
+         subst@(RS { rs_tv_subst = tv_subst, rs_id_subst = id_subst })
          ty1 ty2
-  = do  { tv_subst' <- Unify.ruleMatchTyKiX tmpls rn_env tv_subst ty1 ty2
-               -- NB: ruleMatchTyKiX applis tv_subst to ty1 only
-               --     and of course only binds 'tmpls'
+  = do  { tv_subst' <- if isEmptyVarEnv id_subst || not (anyFreeVarsOfType matched_index ty1)
+                       then match_type rn_env ty1
+                       else do
+                         s <- foldM add_var (mkEmptySubst scope) (tyCoVarsOfTypeWellScoped ty1)
+                         match_type (nukeRnEnvL rn_env) (Type.substTy s ty1)
         ; return (subst { rs_tv_subst = tv_subst' }) }
+  where
+    match_type env ty = Unify.ruleMatchTyKiX tmpls env tv_subst ty ty2
+    scope = extendInScopeSetList (rnInScopeSet rn_env) (rs_bndrs subst)
+    matched_index v = isNonCoVarId v && rnOccL rn_env v `elemVarEnv` id_subst
+
+    -- See Note [Matching a runtime index in a RULE].
+    add_var s v
+      | isTyVar v, Just ty <- lookupVarEnv tv_subst renamed
+      = Just (Type.extendTvSubst s v ty)
+      | isCoVar v, Just (Coercion co) <- lookupVarEnv id_subst renamed
+      = Just (Type.extendCvSubst s v co)
+      | isNonCoVarId v
+      = do { let actual = lookupVarEnv id_subst renamed `orElse` Var renamed
+                 domain = Type.substTy s (varType v)
+           ; if isNativeIndexFunctionId v
+             then do { index <- nativeLocalFunctionArgIndex actual
+                     ; guard (typeKind index `eqType` domain) }
+             else do { index <- retainedArgIndex actual
+                     ; guard (typeKind index `eqType` domain) }
+           ; return (extendIdSubst s v actual) }
+      | otherwise = Just (extendSubstWithVar s v renamed)
+      where
+        renamed = rnOccL rn_env v
+
+{- Note [Matching a runtime index in a RULE]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In forall b (xs :: Choice b). keep b xs = xs, matching the first
+argument fixes b. When matching xs, check its type at that same index.
+Read term substitutions that the expression matcher has already checked
+for scope. Never solve for an unknown runtime value by matching types.
+
+The template binders can have fresh names in the matcher. Look up each
+substitution with the renamed binder. Apply the left renaming and the
+matched arguments together, in dependency order, so each index has its
+instantiated domain. The resulting type contains target occurrences.
+Clear the left renaming before matching it against the target type.
+
+A callback substitution can carry a nominal cast. Read its index with
+the same check as a retained application, and substitute the original
+expression so the later type keeps the lexical head and its proof.
+A private class selector still requires a bare variable as its receiver.
+-}
 
 {- Note [Matching variable types]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1958,6 +2145,9 @@ ruleCheck env (Tick _ e)      = ruleCheck env e
 ruleCheck env (Cast e _)      = ruleCheck env e
 ruleCheck env (Let bd e)      = let (env', ds) = ruleCheckBind env bd
                                 in  ds `unionBags` ruleCheck env' e
+ruleCheck env (Pack _ _ e)    = ruleCheck env e
+ruleCheck env (Unpack w p e body)
+  = ruleCheck env e `unionBags` ruleCheck (env `extendInScopeListRC` [w, p]) body
 ruleCheck env (Lam b e)       = ruleCheck (env `extendInScopeRC` b) e
 ruleCheck env (Case e b _ as) = ruleCheck env e `unionBags`
                                 unionManyBags [ruleCheck (env `extendInScopeListRC` (b:bs)) r

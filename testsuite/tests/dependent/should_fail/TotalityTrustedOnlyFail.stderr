@@ -1,0 +1,15 @@
+TotalityTrustedOnlyFail.hs:13:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Datatype ‘ClientWrap’ is positive assuming TRUSTED (‘Bad’).
+
+TotalityTrustedOnlyFail.hs:25:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useFfi’ is total assuming TRUSTED (‘c_abs’).
+
+TotalityTrustedOnlyFail.hs:28:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useHidden’ is total assuming TRUSTED (‘useHiddenTrusted’).
+
+TotalityTrustedOnlyFail.hs:31:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘usePos’ is total assuming TRUSTED (‘Bad’).
+
+TotalityTrustedOnlyFail.hs:34:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘useModPure’ is total assuming TRUSTED (‘modPure’).
+

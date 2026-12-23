@@ -1,0 +1,69 @@
+RetainedSortedConArgFail.hs:18:31: error: [GHC-83865]
+    • Couldn't match type ‘Ty’ with ‘Expr’
+      Expected: sortOf Add
+        Actual: Ty
+    • In the expression:
+        useTmEq
+          @Ty
+          (ConEq
+             Add (AConsEq (VarEq HasExpr Z) (AConsEq (VarEq HasExpr Z) ANilEq)))
+      In the expression:
+        case
+            useTmEq
+              @Ty
+              (ConEq
+                 Add (AConsEq (VarEq HasExpr Z) (AConsEq (VarEq HasExpr Z) ANilEq)))
+        of
+          Proxy -> True
+      In an equation for ‘badSortEq’:
+          badSortEq
+            = case
+                  useTmEq
+                    @Ty
+                    (ConEq
+                       Add (AConsEq (VarEq HasExpr Z) (AConsEq (VarEq ...) ANilEq)))
+              of
+                Proxy -> True
+
+RetainedSortedConArgFail.hs:29:39: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: useStrictEq @Expr (StrictEqCon Add Z)
+      In the expression:
+        case useStrictEq @Expr (StrictEqCon Add Z) of Proxy -> True
+      In an equation for ‘badStrictEq’:
+          badStrictEq
+            = case useStrictEq @Expr (StrictEqCon Add Z) of Proxy -> True
+
+RetainedSortedConArgFail.hs:45:39: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: useDictTele @Expr (DictTeleCon Add Z)
+      In the expression:
+        case useDictTele @Expr (DictTeleCon Add Z) of Proxy -> True
+      In an equation for ‘badDictTele’:
+          badDictTele
+            = case useDictTele @Expr (DictTeleCon Add Z) of Proxy -> True
+
+RetainedSortedConArgFail.hs:55:35: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: useExTele @Expr (ExTeleCon Add Z)
+      In the expression:
+        case useExTele @Expr (ExTeleCon Add Z) of Proxy -> True
+      In an equation for ‘badExTele’:
+          badExTele = case useExTele @Expr (ExTeleCon Add Z) of Proxy -> True
+
+RetainedSortedConArgFail.hs:66:38: error: [GHC-83605]
+    • GHC cannot use this expression as a retained index.
+      Build the index from local variables, supported constructors, and fully applied functions with checked equations.
+      An immediate application of a supported lambda is also allowed.
+    • In the expression: useAtHet @(S Z) @FZ (AtHet (S Z) FZ)
+      In the expression:
+        case useAtHet @(S Z) @FZ (AtHet (S Z) FZ) of Proxy -> True
+      In an equation for ‘badAtHet’:
+          badAtHet
+            = case useAtHet @(S Z) @FZ (AtHet (S Z) FZ) of Proxy -> True

@@ -11,13 +11,9 @@ higher-level language features and libraries. With any luck, the code
 you write will be optimised to the efficient unboxed version in any
 case. And if it isn't, we'd like to know about it.
 
-All these primitive data types and operations are exported by the
-module :base-ref:`GHC.Exts.`.
-
-If you want to mention any of the primitive data types or operations in
-your program, you must first import ``GHC.Exts`` to bring them into
-scope. Many of them have names ending in ``#``, and to mention such names
-you need the :extension:`MagicHash` extension.
+Import :base-ref:`GHC.Exts.` for most primitive types and operations.
+For experimental operations such as :ref:`avx512-primops`, import
+``GHC.Prim``. Enable :extension:`MagicHash` to use names that end in ``#``.
 
 To enable defining literals for other primitive data types, see the
 :extension:`ExtendedLiterals` extension.

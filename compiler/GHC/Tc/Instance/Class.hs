@@ -16,7 +16,7 @@ import GHC.Tc.Utils.Env
 import GHC.Tc.Utils.Monad
 import GHC.Tc.Utils.TcType
 import GHC.Tc.Utils.Instantiate(instDFunType, tcInstType)
-import GHC.Tc.Instance.Typeable
+import {-# SOURCE #-} GHC.Tc.Instance.Typeable ( tyConIsTypeable )
 import GHC.Tc.Utils.TcMType
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Types.CtLoc
@@ -27,6 +27,7 @@ import GHC.Rename.Env( addUsedGRE, addUsedDataCons, DeprecationWarnings (..) )
 import GHC.Builtin.WiredIn.Types
 import GHC.Builtin.WiredIn.Prim
 import GHC.Builtin.KnownKeys
+import GHC.Builtin.CoercionRules ( proveScopedSigmaClosure, proveScopedLambdaClosure )
 import GHC.Builtin.PrimOps ( PrimOp(..) )
 import GHC.Builtin.PrimOps.Ids ( primOpId )
 
@@ -55,7 +56,7 @@ import GHC.Platform.Tag ( isSmallFamily )
 
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
-import GHC.Utils.Misc( splitAtList, fstOf3 )
+import GHC.Utils.Misc( equalLength, splitAtList, fstOf3 )
 import GHC.Data.FastString
 
 import GHC.Unit.Module.Warnings
@@ -65,6 +66,8 @@ import GHC.Hs
 import GHC.Tc.Errors.Types
 
 import Data.Maybe
+import Control.Applicative ( (<|>) )
+import Control.Monad ( zipWithM )
 
 {- *******************************************************************
 *                                                                    *
@@ -201,7 +204,7 @@ matchInstEnv dflags short_cut_solver clas tys
                               text "witness" <+> ppr dfun_id
                                              <+> ppr (idType dfun_id) ]
                                 -- Record that this dfun is needed
-                      ; match_one (null unsafeOverlaps) canonical dfun_id inst_tys warn }
+                      ; match_one pred (null unsafeOverlaps) canonical dfun_id inst_tys warn }
 
             -- More than one matches (or Safe Haskell fail!). Defer any
             -- reactions of a multitude until we learn more about the reagent
@@ -212,18 +215,48 @@ matchInstEnv dflags short_cut_solver clas tys
    where
      pred = mkClassPred clas tys
 
-match_one :: SafeOverlapping -> CanonicalEvidence -> DFunId -> [DFunInstType]
+match_one :: PredType -> SafeOverlapping -> CanonicalEvidence -> DFunId -> [DFunInstType]
           -> Maybe (WarningTxt GhcRn) -> TcM ClsInstResult
-match_one so canonical dfun_id mb_inst_tys warn
+match_one target_pred so canonical dfun_id mb_inst_tys warn
   = do { traceTc "match_one" (ppr dfun_id $$ ppr mb_inst_tys)
        ; (tys, theta) <- instDFunType dfun_id mb_inst_tys
        ; traceTc "match_one 2" (ppr dfun_id $$ ppr tys $$ ppr theta)
+       ; let (_, _, actual_pred) = tcSplitSigmaTy (piResultTys (idType dfun_id) tys)
+             mk_ev = case if actual_pred `tcEqType` target_pred
+                          then Nothing
+                          else proveClassPredClosureCo actual_pred target_pred of
+               Just co_n | not (isReflCo co_n) ->
+                 \evs -> case evDFunApp dfun_id tys evs of
+                   EvExpr e -> evCast e (mkSubCo co_n)
+               _ -> evDFunApp dfun_id tys
        ; return $ OneInst { cir_new_theta   = theta
-                          , cir_mk_ev       = evDFunApp dfun_id tys
+                          , cir_mk_ev       = mk_ev
                           , cir_canonical   = canonical
                           , cir_what        = TopLevInstance { iw_dfun_id = dfun_id
                                                              , iw_safe_over = so
                                                              , iw_warn = warn } } }
+
+proveClassPredClosureCo :: Type -> Type -> Maybe CoercionN
+proveClassPredClosureCo t1 t2
+  | t1 `tcEqType` t2 = Just (mkNomReflCo t1)
+  | Just co <- proveScopedSigmaClosure t1 t2 <|> proveScopedLambdaClosure t1 t2
+  = Just co
+  | TyConApp tc1 as1 <- coreFullView t1
+  , TyConApp tc2 as2 <- coreFullView t2
+  , tc1 == tc2, equalLength as1 as2
+  = mkTyConAppCo Nominal tc1 <$> zipWithM proveClassPredClosureCo as1 as2
+  | AppTy f1 a1 <- t1
+  , AppTy f2 a2 <- t2
+  = mkAppCo <$> proveClassPredClosureCo f1 f2 <*> proveClassPredClosureCo a1 a2
+  | FunTy af1 ma1 m1 a1 r1 <- coreFullView t1
+  , FunTy af2 ma2 m2 a2 r2 <- coreFullView t2
+  , af1 == af2
+  = mkFunCo Nominal af1
+      <$> proveClassPredClosureCo ma1 ma2
+      <*> proveClassPredClosureCo m1 m2
+      <*> proveClassPredClosureCo a1 a2
+      <*> proveClassPredClosureCo r1 r2
+  | otherwise = Nothing
 
 {- Note [Shortcut solving: overlap]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -652,6 +685,7 @@ matchDataToTag dataToTagClass [levity, dty] = do
             methodRep = Var whichOp `App` Type levity `App` Type repTy
             methodCo = mkFunCo Representational
                                FTF_T_T
+                               (mkNomReflCo unmatchableDataConTy)
                                (mkNomReflCo ManyTy)
                                (mkSymCo repCo)
                                (mkReflCo Representational intPrimTy)
@@ -948,13 +982,20 @@ GHC.Stg.EnforceEpt.  See also #15696.
 -- and it was applied to the correct argument.
 matchTypeable :: Class -> [Type] -> TcM ClsInstResult
 matchTypeable clas [k,t]  -- clas = Typeable
-  -- Forall types: see Note [No Typeable for polytypes or qualified types]
-  | isForAllTy k = return NoInstance
+  -- Forall types: see Note [No Typeable for polytypes or qualified types].
+  -- Also require k :: Type (not Constraint or an unlifted kind such as Int#),
+  -- because Typeable :: forall (k :: Type). k -> Constraint.
+  -- Reject Size and Size-kinded indices to preserve size parametricity.
+  | isForAllTy k || not (tcIsLiftedTypeKind (typeKind k)) = return NoInstance
+  | Just (k_tc, _) <- splitTyConApp_maybe (coreFullView k)
+  , isSizePrimTyConKey (getUnique k_tc) = return NoInstance
+  | Just (t_tc, _) <- splitTyConApp_maybe (coreFullView t)
+  , isSizePrimTyConKey (getUnique t_tc) = return NoInstance
 
   -- Functions; but only with a visible argment
-  | Just (af,mult,arg,ret) <- splitFunTy_maybe t
-  = if isVisibleFunArg af
-    then doFunTy clas t mult arg ret
+  | Just (af,ma,mult,arg,ret) <- splitFunTy_maybe t
+  = if isVisibleFunArg af && funTyTermMode af == ProgrammaticMode
+    then doFunTy clas t ma mult arg ret
     else return NoInstance
       -- 'else' case: qualified types like (Num a => blah) are not typeable
       -- see Note [No Typeable for polytypes or qualified types]
@@ -970,17 +1011,18 @@ matchTypeable clas [k,t]  -- clas = Typeable
 
 matchTypeable _ _ = return NoInstance
 
--- | Representation for a type @ty@ of the form @arg -> ret@.
-doFunTy :: Class -> Type -> Mult -> Type -> Type -> TcM ClsInstResult
-doFunTy clas ty mult arg_ty ret_ty
+-- | Build 'Typeable' evidence for an arrow and its metadata.
+doFunTy :: Class -> Type -> Matchability -> Mult -> Type -> Type -> TcM ClsInstResult
+doFunTy clas ty ma mult arg_ty ret_ty
   = return $ OneInst { cir_new_theta   = preds
                      , cir_mk_ev       = mk_ev
                      , cir_canonical   = EvCanonical
                      , cir_what        = BuiltinInstance }
   where
-    preds = map (mk_typeable_pred clas) [mult, arg_ty, ret_ty]
-    mk_ev [mult_ev, arg_ev, ret_ev]
-       = evTypeable ty $ EvTypeableTrFun (EvExpr mult_ev) (EvExpr arg_ev) (EvExpr ret_ev)
+    preds = map (mk_typeable_pred clas) [ma, mult, arg_ty, ret_ty]
+    mk_ev [ma_ev, mult_ev, arg_ev, ret_ev]
+       = evTypeable ty $ EvTypeableTrFun (EvExpr ma_ev) (EvExpr mult_ev)
+                                         (EvExpr arg_ev) (EvExpr ret_ev)
     mk_ev _ = panic "GHC.Tc.Instance.Class.doFunTy"
 
 
@@ -989,13 +1031,16 @@ doFunTy clas ty mult arg_ty ret_ty
 -- of monomorphic kind (e.g. all kind variables have been instantiated).
 doTyConApp :: Class -> Type -> TyCon -> [Kind] -> TcM ClsInstResult
 doTyConApp clas ty tc kind_args
-  | tyConIsTypeable tc
-  = return $ OneInst { cir_new_theta   = map (mk_typeable_pred clas) kind_args
-                     , cir_mk_ev       = mk_ev
-                     , cir_canonical   = EvCanonical
-                     , cir_what        = BuiltinTypeableInstance tc }
-  | otherwise
+  | any (not . tcIsLiftedTypeKind . typeKind . typeKind) kind_args
   = return NoInstance
+  | otherwise
+  = do { typeable <- tyConIsTypeable tc
+       ; return $ if typeable
+         then OneInst { cir_new_theta   = map (mk_typeable_pred clas) kind_args
+                      , cir_mk_ev       = mk_ev
+                      , cir_canonical   = EvCanonical
+                      , cir_what        = BuiltinTypeableInstance tc }
+         else NoInstance }
   where
     mk_ev kinds = evTypeable ty $ EvTypeableTyCon tc (map EvExpr kinds)
 
@@ -1020,7 +1065,8 @@ doTyApp :: Class -> Type -> Type -> KindOrType -> TcM ClsInstResult
 --    Typeable f
 doTyApp clas ty f tk
   | isForAllTy (typeKind f)
-  = return NoInstance -- We can't solve until we know the ctr.
+    || not (tcIsLiftedTypeKind (typeKind (typeKind tk)))
+  = return NoInstance -- We can't solve until we know the ctr, or if tk has a non-Type kind.
   | otherwise
   = return $ OneInst { cir_new_theta   = map (mk_typeable_pred clas) [f, tk]
                      , cir_mk_ev       = mk_ev
@@ -1228,7 +1274,7 @@ matchHasField dflags short_cut clas tys mb_ct_loc
                          -- typically be empty, but if the datatype has a
                          -- "stupid theta" then we have to include it here.
                    ; let tvs   = mkTyVarTys (map snd tv_prs)
-                         theta = mkNomEqPred sel_ty (mkVisFunTyMany r_ty a_ty) : preds
+                         theta = mkNomEqPred sel_ty (mkVisFunTyManyU r_ty a_ty) : preds
 
                          -- Use the equality proof to cast the selector Id to
                          -- type (r -> a), then use evUnaryDictAppE to turn it
@@ -1247,7 +1293,11 @@ matchHasField dflags short_cut clas tys mb_ct_loc
                      -- responsible for the error messages in cases of unsolved
                      -- HasField constraints when the field type runs afoul
                      -- of these conditions.
-                   ; if (isNaughtyRecordSelector sel_id) || not (isTauTy sel_ty)
+                   ; let (_, _, sel_res_ty) = tcSplitFunTys sel_ty
+                         is_exists_ty t | Just t' <- coreView t = is_exists_ty t'
+                         is_exists_ty ExistsTy{} = True
+                         is_exists_ty _          = False
+                   ; if isNaughtyRecordSelector sel_id || not (isTauTy sel_ty) || is_exists_ty sel_res_ty
                      then try_user_instances
                      else
                 do { case mb_ct_loc of

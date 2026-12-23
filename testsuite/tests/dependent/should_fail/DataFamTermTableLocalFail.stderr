@@ -1,0 +1,41 @@
+DataFamTermTableLocalFail.hs:20:9: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘count x n’
+      Expected: count x n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          rigid :: forall (x :: DF Bool) (n :: Nat). count x n :~: n
+        at DataFamTermTableLocalFail.hs:19:1-58
+    • In the expression: Refl
+      In an equation for ‘rigid’: rigid = Refl
+    • Relevant bindings include
+        rigid :: count x n :~: n
+          (bound at DataFamTermTableLocalFail.hs:20:1)
+
+DataFamTermTableLocalFail.hs:23:14: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘count (DU b) n’
+      Expected: count (DU b) n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          rigidField :: forall (b :: Bool) (n :: Nat). count (DU b) n :~: n
+        at DataFamTermTableLocalFail.hs:22:1-65
+    • In the expression: Refl
+      In an equation for ‘rigidField’: rigidField = Refl
+    • Relevant bindings include
+        rigidField :: count (DU b) n :~: n
+          (bound at DataFamTermTableLocalFail.hs:23:1)
+
+DataFamTermTableLocalFail.hs:29:11: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘partialCount DT n’
+      Expected: partialCount DT n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          partial :: forall (n :: Nat). partialCount DT n :~: n
+        at DataFamTermTableLocalFail.hs:28:1-53
+    • In the expression: Refl
+      In an equation for ‘partial’: partial = Refl
+    • Relevant bindings include
+        partial :: partialCount DT n :~: n
+          (bound at DataFamTermTableLocalFail.hs:29:1)

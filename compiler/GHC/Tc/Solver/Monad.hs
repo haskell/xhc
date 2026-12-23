@@ -16,8 +16,11 @@ module GHC.Tc.Solver.Monad (
     runTcSEqualities,
     nestTcS, nestImplicTcS, tryShortCutTcS, nestFunDepsTcS,
     setEvBindsTcS, setTcLevelTcS,
+    getNativeBinderScope, withNativeBinderScope, getSourceLetScope, withSourceLetProof,
+    getTcSTermDepth, getTcSIdDepths, getSolverIdDepthsFor, withImplicTermScope,
+    withPendingImplics, hasPendingImplics,
 
-    selectNextWorkItem,
+    selectNextWorkItem, deferOpenAppEq,
     getWorkList,
     updWorkListTcS,
     pushLevelNoWorkList, pushTcLevelM_,
@@ -45,19 +48,24 @@ module GHC.Tc.Solver.Monad (
     CanonicalEvidence(..),
 
     newTcEvBinds, newNoTcEvBinds,
-    newWantedEq,
+    newWantedEq, newWantedEqEvidence,
     newWanted,
     newWantedNC, newWantedEvVarNC,
-    newBoundEvVarId,
+    newBoundEvVarId, newHEqEvVars,
     unifyTyVar, reportFineGrainUnifications, reportCoarseGrainUnifications,
     setEvBind, setWantedEq, setWantedDict, setEqIfWanted, setDictIfWanted,
     fillCoercionHole,
     newEvVar, newGivenEv, emitNewGivens,
-    emitChildEqs, bumpReductionDepth,
+    splitGivenKindCo, newHomogeneousGivenEq,
+    emitChildEqs, bumpReductionDepth, bumpReductionDepthTcM,
+    emitDelayedErrorTcS, takeDelayedErrorsTcS,
+    sourceSuperEvidenceMatches,
+    getFamStepCountTcS, bumpFamStepCountTcS,
+    lookupSourceClassMethodCached,
 
     getInstEnvs, getFamInstEnvs,                -- Getting the environments
     getTopEnv, getGblEnv, getLclEnv, setSrcSpan,
-    getTcEvBindsVar, getTcLevel,
+    getTcEvBindsVar, getInScopeEvBindsVars, getTcLevel,
     getTcEvBindsMap, setTcEvBindsMap, getTcEvBindsState, combineTcEvBinds,
     tcLookupKnownKeyId,
 
@@ -65,7 +73,7 @@ module GHC.Tc.Solver.Monad (
     updInertSet, updInertCans,
     getHasGivenEqs, setInertCans,
     getInertEqs, getInertCans, getInertGivens,
-    getInertInsols, getInnermostGivenEqLevel,
+    getInertInsols, getInnermostGivenEqLevel, withCoVarTouchabilityBoundary,
     getInertSet, setInertSet,
     getUnsolvedInerts,
     removeInertCts, getPendingGivenScs,
@@ -76,6 +84,7 @@ module GHC.Tc.Solver.Monad (
 
     -- The Model
     recordUnification, kickOutRewritable, kickOutAfterUnification,
+    kickOutPromotedMetaTyVars,
 
     -- Inert Safe Haskell safe-overlap failures
     insertSafeOverlapFailureTcS,
@@ -127,14 +136,17 @@ import GHC.Driver.Env
 import qualified GHC.Tc.Utils.Instantiate as TcM
 import GHC.Core.InstEnv
 import GHC.Tc.Instance.Family as FamInst
+import GHC.Tc.Gen.SourceTable (SourceMethodPlan, lookupSourceClassMethod, recordSourceLiteralUse, sourceTableFamilyAppUse)
 import GHC.Core.FamInstEnv
 
 import qualified GHC.Tc.Utils.Monad    as TcM
 import qualified GHC.Tc.Utils.TcMType  as TcM
 import qualified GHC.Tc.Instance.Class as TcM( matchGlobalInst, ClsInstResult(..) )
 import qualified GHC.Tc.Utils.Env      as TcM
-       ( tcGetDefaultTys, tcLookupKnownKeyId, tcLookupKnownKeyTyCon )
+       ( tcGetDefaultTys, tcLookupIdMaybe, tcLookupKnownKeyId, tcLookupKnownKeyTyCon )
+import GHC.Iface.Env ( lookupOrig )
 import GHC.Tc.Zonk.Monad ( ZonkM )
+import GHC.Tc.Zonk.Type ( withReadOnlyFinalZonk )
 import qualified GHC.Tc.Zonk.TcType  as TcM
 
 import GHC.Driver.DynFlags
@@ -156,8 +168,16 @@ import GHC.Tc.Types.Origin
 import GHC.Tc.Types.CtLoc
 import GHC.Tc.Types.Constraint
 
+import GHC.Builtin.CoercionRules ( knownNumeralArgument, mkBuiltinNumeral, proveFromNaturalNum )
 import GHC.Builtin.KnownKeys ( callStackTyConKey, exceptionContextTyConKey )
+import GHC.Builtin.KnownOccs ( fromIntegerClassOpOcc )
+import GHC.Builtin.Modules ( mkGhcInternalModule )
+import GHC.Builtin.WiredIn.Prim ( eqPrimTyCon )
+import GHC.Builtin.WiredIn.Types ( heqDataCon )
 
+import GHC.Core ( Expr(Var,Coercion), Alt(..), AltCon(DataAlt), collectArgs, isTypeArg )
+import GHC.Core.DataCon ( promoteDataCon )
+import GHC.Core.Make ( mkWildCase )
 import GHC.Core.Type
 import GHC.Core.TyCo.Rep as Rep
 import GHC.Core.TyCo.Tidy
@@ -167,6 +187,8 @@ import GHC.Core.Predicate
 import GHC.Core.Reduction
 import GHC.Core.Class
 import GHC.Core.TyCon
+import GHC.Data.FastString ( fsLit )
+import Data.Maybe ( fromMaybe )
 import GHC.Core.Unify (typesAreApart)
 
 import GHC.LanguageExtensions as LangExt
@@ -177,6 +199,7 @@ import GHC.Types.Name
 import GHC.Types.Name.Reader
 import GHC.Types.DefaultEnv ( DefaultEnv )
 import GHC.Types.Var
+import GHC.Types.Var.Env (VarEnv, elemVarEnv, emptyVarEnv, extendVarEnv, extendVarEnvList, lookupVarEnv, plusVarEnv)
 import GHC.Types.Var.Set
 import GHC.Types.Unique.Supply
 import GHC.Types.Id
@@ -198,15 +221,17 @@ import GHC.Utils.Monad
 
 import GHC.Exts (oneShot)
 
+import qualified Data.Sequence as Seq
+
 import Control.Monad
 import Data.Foldable hiding ( foldr1 )
 import Data.IORef
 import qualified Data.Set as Set
 import Data.Maybe( catMaybes )
-import Data.List ( mapAccumL )
+import Data.List ( find, mapAccumL )
 
-#if defined(DEBUG)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
+#if defined(DEBUG)
 import GHC.Data.Graph.Directed
 #endif
 
@@ -330,8 +355,7 @@ addInertQCI new_qci
                   -- A qci_body like (f a) might be an equality
 
              ics2 | not_equality = ics1
-                  | otherwise    = ics1 { inert_given_eq_lvl = tclvl
-                                        , inert_given_eqs    = True }
+                  | otherwise    = updGivenEqLevel tclvl ics1
 
        ; setInertCans ics2 }
   where
@@ -523,6 +547,49 @@ kickOutAfterUnification tv_set
        ; traceTcS "kickOutAfterUnification" (ppr tv_set $$ text "n_kicked =" <+> ppr n_kicked)
        ; return n_kicked }
 
+{- Note [Kick out after meta-tyvar promotion]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+'GHC.Tc.Utils.Unify.promote_meta_tyvar' runs in 'TcM' and fills an unfilled
+meta-tyvar @p_old := p_new@ directly via 'writeMetaTyVar' without notifying
+'TcS'. Promotion happens across distinct 'TcLevel's, for concreteness, and at
+the same 'TcLevel' when @mtv_term_depth@ narrows (for example when a meta-tyvar
+created inside a @let@ or @do@ binding unifies with an outer meta-tyvar).
+
+At the same 'TcLevel', an inert constraint can already mention @p_old@ (for
+example @[W] XIEType p_old ~ EpToken tok@). If 'TcS' does not kick out @p_old@
+after promotion, a later unification @p_new := GhcPs@ kicks out only @p_new@
+and leaves the constraint on @p_old@ stuck in the inert set.
+
+Both 'checkTyEqRhs' and 'checkPromoteFreeVarsWithDepths' promote variables in
+place as they traverse a type, so promotions can occur even when the call
+returns 'PuFail' or a non-empty 'CheckTyEqResult'. Every 'TcS' caller must
+therefore run 'kickOutPromotedMetaTyVars' unconditionally after the call. On
+'PuFail' in 'canEqCanLHSFinish_try_unification', if any variable in @rhs@ was
+promoted, we also zonk @rhs@ before handing it to
+'canEqCanLHSFinish_no_unification' so the inert equality does not retain a
+filled @p_old@.
+
+We intentionally do not call 'recordUnification' for promotions: promotion only
+clones a meta-tyvar to an equal or shallower level and depth, and any later
+unification of @p_new@ records @dest_lvl <= lvl_occ@.
+-}
+
+-- | Kick out inert constraints mentioning any meta-tyvar in @tvs@ that was
+-- filled during 'checkTyEqRhs' or 'checkPromoteFreeVarsWithDepths'. Returns
+-- 'True' when at least one meta-tyvar in @tvs@ is now filled.
+-- See Note [Kick out after meta-tyvar promotion].
+kickOutPromotedMetaTyVars :: TyCoVarSet -> TcS Bool
+kickOutPromotedMetaTyVars tvs = do
+  -- Order does not matter: we only read IORefs and rebuild a VarSet.
+  filled <- filterM (\tv -> if isMetaTyVar tv
+                              then isFilledMetaTyVar tv
+                              else return False)
+                    (nonDetEltsUniqSet tvs)
+  if null filled
+    then return False
+    else do { kickOutAfterUnification (mkVarSet filled)
+            ; return True }
+
 kickOutAfterFillingCoercionHole :: CoercionHole -> CoercionPlusHoles -> TcS ()
 -- See Note [Kick out after filling a coercion hole]
 kickOutAfterFillingCoercionHole hole (CPH { cph_holes = new_holes })
@@ -552,12 +619,12 @@ kickOutAfterFillingCoercionHole hole (CPH { cph_holes = new_holes })
 
     kick_out_eq :: EqCt -> Either EqCt EqCt
     kick_out_eq eq_ct@(EqCt { eq_ev = ev })
-      | CtWanted (wev@(WantedCt { ctev_rewriters = rewriters })) <- ev
+      | CtWanted (WantedCt { ctev_rewriters = rewriters }) <- ev
       , hole `elemCoHoleSet` rewriters
       , is_meta_tv_equality eq_ct
       , let rewriters' = (rewriters `delCoHoleSet` hole) `mappend` new_holes
                          -- Adding new_holes and deleting hole: see (KOC2)
-            eq_ct' = eq_ct { eq_ev = CtWanted (wev { ctev_rewriters = rewriters' }) }
+            eq_ct' = eq_ct { eq_ev = setCtEvRewriters ev rewriters' }
       = if isEmptyCoHoleSet rewriters'
         then Left eq_ct'    -- Kick out, if new rewriter set is empty (KOC1)
         else Right eq_ct'   -- Keep, but with trimmed holes see (KOC2)
@@ -718,7 +785,51 @@ getInertEqs = do { inert <- getInertCans; return (inert_eqs inert) }
 
 getInnermostGivenEqLevel :: TcS TcLevel
 getInnermostGivenEqLevel = do { inert <- getInertCans
-                              ; return (inert_given_eq_lvl inert) }
+                              ; touchabilityLevel (inert_given_eq_lvl inert) }
+
+-- | Include the lexical CoVar boundary in the unification level.
+touchabilityLevel :: TcLevel -> TcS TcLevel
+touchabilityLevel given_level = mkTcS $ \env ->
+  return (maybe given_level (maxTcLevel given_level) (tcs_covar_level env))
+
+-- | Keep outer metavariables untouchable while comparing a CoVar body.
+-- See Note [CoVar forall touchability].
+withCoVarTouchabilityBoundary :: TcS a -> TcS a
+withCoVarTouchabilityBoundary (TcS thing_inside)
+  = TcS $ \env@(TcSEnv { tcs_inerts = old_inert_var }) ->
+    do { level <- TcM.getTcLevel
+       ; old_inerts <- TcM.readTcRef old_inert_var
+       ; new_inert_var <- TcM.newTcRef $
+           pushCycleBreakerVarStack (resetInertCans old_inerts)
+       ; new_wl_var <- TcM.newTcRef emptyWorkList
+       ; let boundary = maybe level (maxTcLevel level) (tcs_covar_level env)
+       ; result <- thing_inside (env { tcs_covar_level = Just boundary
+                                     , tcs_inerts = new_inert_var
+                                     , tcs_worklist = new_wl_var })
+       ; final_inerts <- TcM.readTcRef new_inert_var
+       ; restoreTyVarCycles final_inerts
+       ; return result }
+
+{- Note [CoVar forall touchability]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A ForAllCo body can use its CoVar only in Refl and GRefl (FC6). Do not add
+that CoVar as a usable Given equality when comparing the bodies. However,
+unification normally relies on a Given-equality boundary to prevent a
+CoVar from escaping into an outer metavariable. CoVars have no TcLevel.
+See checkPromoteFreeVars in GHC.Tc.Utils.Unify.
+
+Keep a lexical touchability level for this body instead. Nested solver
+scopes inherit it. The level restricts unification and floating, but it
+does not add Given evidence or enable rewriting. The eager unifier uses
+the same level after crossing the CoVar binder. Before scoped solving,
+can_eq_nc_forall solves constraints with no free local CoVar outside this
+boundary. This permits safe updates such as alpha := Int.
+
+Keep body inerts and caches local as well. A solved dictionary can refer
+to the bound proof even when proof irrelevance makes its predicate equal
+to a predicate outside this scope. Restore local cycle breakers before
+discarding the local inert set. Keep the shared evidence bindings.
+-}
 
 -- | Retrieves all insoluble constraints from the inert set,
 -- specifically including Given constraints.
@@ -859,8 +970,9 @@ getHasGivenEqs :: TcLevel             -- TcLevel of this implication
 getHasGivenEqs tclvl
   = do { inerts@(IC { inert_irreds       = irreds
                     , inert_given_eqs    = given_eqs
-                    , inert_given_eq_lvl = ge_lvl })
+                    , inert_given_eq_lvl = given_level })
               <- getInertCans
+       ; ge_lvl <- touchabilityLevel given_level
        ; let given_insols = filterBag insoluble_given_equality irreds
                       -- Specifically includes ones that originated in some
                       -- outer context but were refined to an insoluble by
@@ -974,6 +1086,8 @@ data TcSMode
                    -- ^ Abort early on insoluble constraints
             , tcsmSkipOverlappable :: Bool
                    -- ^ Do not select an OVERLAPPABLE instance
+            , tcsmGivenOnly        :: Bool
+                   -- ^ Restrict evidence to the local implication.
             , tcsmFullySolveQCIs   :: Bool
                    -- ^ Fully solve quantified constraints
             }
@@ -982,14 +1096,15 @@ vanillaTcSMode :: TcSMode
 vanillaTcSMode = TcSMode { tcsmResumable        = False
                          , tcsmEarlyAbort       = False
                          , tcsmSkipOverlappable = False
+                         , tcsmGivenOnly        = False
                          , tcsmFullySolveQCIs   = False }
 
 instance Outputable TcSMode where
   ppr (TcSMode { tcsmResumable = pm, tcsmEarlyAbort = ea
-               , tcsmSkipOverlappable = so, tcsmFullySolveQCIs = fs })
+               , tcsmSkipOverlappable = so, tcsmGivenOnly = go, tcsmFullySolveQCIs = fs })
     = text "TcSMode" <> (braces $ cat $ punctuate comma $ catMaybes $
                          [ pp_one pm "Resumable", pp_one ea "EarlyAbort"
-                         , pp_one so "SkipOverlappable", pp_one fs "FullySolveQCIs" ])
+                         , pp_one so "SkipOverlappable", pp_one go "GivenOnly", pp_one fs "FullySolveQCIs" ])
       -- We get something like TcSMode{EarlyAbort,FullySolveQCIs},
       -- mentioning just the flags that are on
     where
@@ -1011,6 +1126,10 @@ The constraint solver can operate in different modes:
 * `tcsmSkipOverlappable`: don't use OVERLAPPABLE instances.  Used by the
   short-cut solver.  See Note [Shortcut solving] in GHC.Tc.Solver.Dict
 
+* `tcsmGivenOnly`: check a class implication without selecting or improving
+  from global class instances or running external evidence providers.
+  See Note [Class evidence in associated family equations] in GHC.Tc.Validity.
+
 * `tcsmFullSolveQCIs`: fully solve quantified constraints, or leave them alone.
   Used (only) for SPECIALISE pragmas;
   see (NFS1) in Note [Handling new-form SPECIALISE pragmas] in GHC.Tc.Gen.Sig
@@ -1019,6 +1138,8 @@ The constraint solver can operate in different modes:
 data TcSEnv
   = TcSEnv {
       tcs_ev_binds  :: EvBindsVar,
+      -- See Note [Checked source method evidence] in GHC.Tc.Solver.Solve.
+      tcs_outer_ev_binds :: [EvBindsVar],
 
       tcs_what  :: WhatUnifications,
          -- Level of the outermost meta-tyvar that we have unified
@@ -1031,6 +1152,30 @@ data TcSEnv
       -- | The mode of operation for the constraint solver.
       -- See Note [TcSMode]
       tcs_mode :: TcSMode,
+
+      -- See Note [Native runtime binder scopes].
+      tcs_native_binders  :: VarSet,
+      tcs_term_depth      :: !TermScopeDepth,
+      tcs_id_depths       :: !(VarEnv TermScopeDepth),
+      tcs_pending_implics :: !Bool,
+
+      -- See Note [Rewriting checked local indices] in GHC.Tc.Solver.Rewrite.
+      tcs_source_lets :: VarEnv CoVar,
+
+      -- See Note [CoVar forall touchability].
+      tcs_covar_level :: Maybe TcLevel,
+
+      -- | Delayed source-method evidence checks emitted while rewriting Wanteds
+      -- in the current implication.
+      tcs_delayed_errors :: TcRef (Bag DelayedError),
+
+      -- | Monotonic counter of type-family reductions in this solver session.
+      -- Used by 'rewrite_exact_fam_app' to detect inner recursive reductions
+      -- under data constructors without inspecting lazy coercions.
+      tcs_fam_steps :: TcRef Int,
+
+      -- | Memo table for ground class method lookups during this solver session.
+      tcs_source_methods :: TcRef (VarEnv [([Type], Maybe SourceMethodPlan)]),
 
       tcs_worklist :: TcRef WorkList
     }
@@ -1046,6 +1191,188 @@ instance MonadFix TcS where
 -- monad trick] in "GHC.Utils.Monad".
 mkTcS :: (TcSEnv -> TcM a) -> TcS a
 mkTcS f = TcS (oneShot f)
+
+-- | Read the selected definitions in the lexical scope of this solve.
+getSourceLetScope :: TcS (VarEnv CoVar)
+getSourceLetScope = mkTcS $ \env -> return (tcs_source_lets env)
+
+-- | Read the monotonic type-family reduction counter for this solver session.
+getFamStepCountTcS :: TcS Int
+getFamStepCountTcS = mkTcS $ \env -> TcM.readTcRef (tcs_fam_steps env)
+
+-- | Increment the type-family reduction counter for this solver session.
+bumpFamStepCountTcS :: TcS ()
+bumpFamStepCountTcS = mkTcS $ \env -> do
+  let ref = tcs_fam_steps env
+  n <- TcM.readTcRef ref
+  TcM.writeTcRef ref $! n + 1
+
+-- | Look up a ground source class method plan, memoizing results across the
+-- current solver session. The instance arguments must be ground and family-free.
+lookupSourceClassMethodCached :: Id -> [Type] -> TcS (Maybe SourceMethodPlan)
+lookupSourceClassMethodCached sel insts = mkTcS $ \env -> do
+  cache <- TcM.readTcRef (tcs_source_methods env)
+  case lookupVarEnv cache sel >>= find (eqTypes insts . fst) of
+    Just (_, res) -> return res
+    Nothing -> do
+      res <- lookupSourceClassMethod sel insts
+      let entries = (insts, res) : fromMaybe [] (lookupVarEnv cache sel)
+      TcM.writeTcRef (tcs_source_methods env) (extendVarEnv cache sel entries)
+      return res
+
+-- | Record a delayed check for the current implication's 'solveWanteds' pass.
+emitDelayedErrorTcS :: DelayedError -> TcS ()
+emitDelayedErrorTcS err = mkTcS $ \env ->
+  TcM.updTcRef (tcs_delayed_errors env) (add_err err)
+  where
+    add_err e@(DE_SourceMethod ev dfun _ _) bag
+      | anyBag (same_source_method ev dfun) bag = bag
+      | otherwise = bag `snocBag` e
+    add_err e@(DE_SourceSuper ev super_given _ _) bag
+      | anyBag (same_source_super ev super_given) bag = bag
+      | otherwise = bag `snocBag` e
+    add_err e bag = bag `snocBag` e
+
+    same_source_method ev dfun (DE_SourceMethod ev' dfun' _ _) = ev == ev' && eqExpectedSourceDFun dfun dfun'
+    same_source_method _ _ _ = False
+
+    same_source_super ev super_given (DE_SourceSuper ev' super_given' _ _)
+      = ev == ev' && super_given == super_given'
+    same_source_super _ _ _ = False
+
+-- | Check that a Wanted dictionary solved to a superclass projection chain
+-- from the expected lexical Given dictionary.
+-- See Note [Checked source method evidence] in GHC.Tc.Solver.Solve.
+sourceSuperEvidenceMatches :: [EvBindsMap] -> EvVar -> Id -> TcS Bool
+sourceSuperEvidenceMatches bindings dictionary expected_sub
+  = do { dictionary <- zonk_id dictionary
+       ; expected_sub <- zonk_id expected_sub
+       ; if isClassPred (idType dictionary) && isClassPred (idType expected_sub)
+         then go emptyVarSet False dictionary expected_sub
+         else return False }
+  where
+    zonk_id var = wrapTcS (TcM.liftZonkM (TcM.zonkId var))
+
+    go seen stepped current target
+      | current == target = return stepped
+      | current `elemVarSet` seen = return False
+      | Just EvBind { eb_rhs = EvExpr rhs }
+          <- asum [lookupEvBind scope current | scope <- bindings]
+      = case peel_super rhs of
+          Just (next, is_sc_step) -> do
+            next' <- zonk_id next
+            go (extendVarSet seen current) (stepped || is_sc_step) next' target
+          Nothing -> return False
+      | otherwise = return False
+
+    peel_super expr = case collectArgs expr of
+      (Var f, []) -> Just (f, False)
+      (Var f, args)
+        | Just cls <- isClassOpId_maybe f
+        , f `elem` classSCSelIds cls
+        , Just (ty_args, Var next) <- snocView args
+        , all isTypeArg ty_args
+        -> Just (next, True)
+      _ -> Nothing
+
+-- | Drain the delayed checks emitted while solving the current implication.
+takeDelayedErrorsTcS :: TcS (Bag DelayedError)
+takeDelayedErrorsTcS = mkTcS $ \env ->
+  do { errs <- TcM.readTcRef (tcs_delayed_errors env)
+     ; TcM.writeTcRef (tcs_delayed_errors env) emptyBag
+     ; return errs }
+
+-- | Scope the equality of a checked source definition over its suffix.
+-- The inert set must contain Givens only.
+-- See Note [Demand-driven source-let Givens] in GHC.Tc.Solver.Solve.
+withSourceLetProof :: CoVar -> TcS a -> TcS a
+withSourceLetProof proof inside
+  | coVarRole proof == Nominal, TermVarTy value <- coVarLType proof
+  = mkTcS $ \env -> unTcS
+      (do { level <- getTcLevel
+          ; updInertSet $ \inerts ->
+              let givens = updGivenEqLevel level (inert_cans inerts)
+              in inerts { inert_cans = givens, inert_givens = givens }
+          ; inside })
+        (env { tcs_source_lets = extendVarEnv (tcs_source_lets env) value proof })
+  | otherwise = pprPanic "withSourceLetProof" (ppr proof)
+
+-- | Return the runtime binders of the current retained equality comparison.
+getNativeBinderScope :: TcS VarSet
+getNativeBinderScope = mkTcS $ \env -> return (tcs_native_binders env)
+
+-- | Scope one runtime binder over a retained equality comparison, bumping
+-- 'TermScopeDepth' in both 'TcSEnv' and 'TcLclCtxt'.
+-- See Note [Native runtime binder scopes].
+withNativeBinderScope :: CtLoc -> [Type] -> Id -> (CtLoc -> TcS a) -> TcS a
+withNativeBinderScope loc tys binder thing_inside
+  = mkTcS $ \env ->
+      let mtv_max = foldl' max topTermScopeDepth
+                      [ d | v <- tyCoVarsOfTypesList tys
+                          , isTcTyVar v
+                          , Just d <- [metaTyVarTermDepth_maybe v] ]
+          base_d  = max (tcs_term_depth env) (max (getCtLocEnvTermDepth (ctLocEnv loc)) mtv_max)
+          !d'     = bumpTermScopeDepth base_d
+          loc'    = extendCtLocTermScope binder d' loc
+          env'    = env { tcs_native_binders = extendVarSet (tcs_native_binders env) binder
+                        , tcs_term_depth     = d'
+                        , tcs_id_depths      = extendVarEnv (tcs_id_depths env) binder d' }
+      in TcM.updLclCtxt (\ctxt -> ctxt { tcl_term_depth = d'
+                                       , tcl_id_depths  = extendVarEnv (tcl_id_depths ctxt) binder d' }) $
+           unTcS (thing_inside loc') env'
+
+getTcSTermDepth :: TcS TermScopeDepth
+getTcSTermDepth = mkTcS $ \env -> return (tcs_term_depth env)
+
+getTcSIdDepths :: TcS (VarEnv TermScopeDepth)
+getTcSIdDepths = mkTcS $ \env -> return (tcs_id_depths env)
+
+-- | Combine the constraint's lexical 'ctl_id_depths' with any active solver
+-- runtime binders from 'withNativeBinderScope'.
+getSolverIdDepthsFor :: CtLoc -> TcS (VarEnv TermScopeDepth)
+getSolverIdDepthsFor loc = mkTcS $ \env ->
+  return (plusVarEnv (ctl_id_depths (ctLocEnv loc)) (tcs_id_depths env))
+
+-- | Enter an 'Implication' scope, restoring its lexical 'TermScopeDepth' and
+-- recording any local runtime index prototypes introduced by its Given evidence.
+withImplicTermScope :: CtLocEnv -> [EvVar] -> TcS a -> TcS a
+withImplicTermScope ct_loc_env givens thing_inside
+  = mkTcS $ \env ->
+      let base_d  = max (tcs_term_depth env) (ctl_term_depth ct_loc_env)
+          base_ds = plusVarEnv (ctl_id_depths ct_loc_env) (tcs_id_depths env)
+          ev_ids  = [ v | ev <- givens
+                        , v <- tyCoVarsOfTypeList (varType ev)
+                        , isNonCoVarId v, isLocalId v
+                        , not (v `elemVarEnv` base_ds) ]
+          (!next_d, next_ds)
+            | null ev_ids = (base_d, base_ds)
+            | otherwise   = let !d' = bumpTermScopeDepth base_d
+                            in (d', extendVarEnvList base_ds [(v, d') | v <- ev_ids])
+          env' = env { tcs_term_depth = next_d, tcs_id_depths = next_ds }
+      in TcM.updLclCtxt (\ctxt -> ctxt { tcl_term_depth = next_d, tcl_id_depths = next_ds }) $
+           unTcS thing_inside env'
+
+withPendingImplics :: Bool -> TcS a -> TcS a
+withPendingImplics flag (TcS thing_inside)
+  = TcS $ \env -> thing_inside (env { tcs_pending_implics = flag })
+
+hasPendingImplics :: TcS Bool
+hasPendingImplics = mkTcS $ \env -> return (tcs_pending_implics env)
+
+{- Note [Native runtime binder scopes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Comparing retained function bodies can generate Wanteds that mention a fresh
+runtime Id. See Note [Solving retained function equalities] in
+GHC.Tc.Solver.Equality. Keep these Ids in a lexical, immutable TcSEnv field.
+Nested solver scopes inherit the field. A root solver starts with no such Ids.
+Leaving withNativeBinderScope restores the enclosing scope.
+
+Each rewriter starts with this set, so the existing retained-body restrictions
+also cover separate body Wanteds. Solver plugins must not see these Wanteds or
+the local Givens. The caller uses nestImplicTcS to isolate the inerts and work
+list. This field does not bind an Id in an Implication or permit residual body
+Wanteds to escape. Only a fully solved body proof can enter the DepFunCo.
+-}
 
 instance Applicative TcS where
   pure x = mkTcS $ \_ -> return x
@@ -1112,8 +1439,9 @@ traceTcS :: String -> SDoc -> TcS ()
 traceTcS herald doc = wrapTcS (TcM.traceTc herald doc)
 {-# INLINE traceTcS #-}  -- see Note [INLINE conditional tracing utilities]
 
+-- See Note [Read-only final zonking during constraint solving] in GHC.Tc.Zonk.Type.
 runTcPluginTcS :: TcPluginM a -> TcS a
-runTcPluginTcS = wrapTcS . runTcPluginM
+runTcPluginTcS = wrapTcS . withReadOnlyFinalZonk . runTcPluginM
 
 instance HasDynFlags TcS where
     getDynFlags = wrapTcS getDynFlags
@@ -1210,12 +1538,27 @@ runTcSWithEvBinds' mode ev_binds_var thing_inside
        ; inert_var   <- TcM.newTcRef (emptyInertSet tc_lvl)
 
        ; wl_var      <- TcM.newTcRef emptyWorkList
+       ; errs_var    <- TcM.newTcRef emptyBag
+       ; fam_steps_var <- TcM.newTcRef 0
+       ; methods_var <- TcM.newTcRef emptyVarEnv
        ; unif_lvl_var <- TcM.newTcRef infiniteTcLevel
+       ; term_depth  <- TcM.getTermScopeDepth
+       ; id_depths   <- TcM.getIdTermDepths
        ; let env = TcSEnv { tcs_ev_binds = ev_binds_var
+                          , tcs_outer_ev_binds = []
                           , tcs_what     = WU_Coarse unif_lvl_var
                           , tcs_count    = step_count
                           , tcs_inerts   = inert_var
                           , tcs_mode     = mode
+                          , tcs_source_lets = emptyVarEnv
+                          , tcs_native_binders = emptyVarSet
+                          , tcs_term_depth = term_depth
+                          , tcs_id_depths  = id_depths
+                          , tcs_pending_implics = False
+                          , tcs_covar_level = Nothing
+                          , tcs_delayed_errors = errs_var
+                          , tcs_fam_steps = fam_steps_var
+                          , tcs_source_methods = methods_var
                           , tcs_worklist = wl_var }
 
              -- Run the computation
@@ -1300,8 +1643,15 @@ nestImplicTcS skol_info ev_binds_var inner_tclvl (TcS thing_inside)
        ; let nest_inert = mk_nested_inerts old_inerts
        ; new_inert_var <- TcM.newTcRef nest_inert
        ; new_wl_var    <- TcM.newTcRef emptyWorkList
+       ; new_errs_var  <- TcM.newTcRef emptyBag
        ; let nest_env = env { tcs_ev_binds = ev_binds_var
+                            , tcs_outer_ev_binds = if isStaticSkolInfo skol_info then []
+                                                  else tcs_ev_binds env : tcs_outer_ev_binds env
+                            , tcs_source_lets = if isStaticSkolInfo skol_info then emptyVarEnv
+                                                else tcs_source_lets env
+                            , tcs_pending_implics = False
                             , tcs_inerts   = new_inert_var
+                            , tcs_delayed_errors = new_errs_var
                             , tcs_worklist = new_wl_var }
        ; res <- TcM.setTcLevel inner_tclvl $
                 thing_inside nest_env
@@ -1337,7 +1687,9 @@ nestFunDepsTcS (TcS thing_inside)
                  -- resetInertCans: like nestImplicTcS
        ; new_inert_var <- TcM.newTcRef nest_inerts
        ; new_wl_var    <- TcM.newTcRef emptyWorkList
+       ; new_errs_var  <- TcM.newTcRef emptyBag
        ; let nest_env = env { tcs_inerts   = new_inert_var
+                            , tcs_delayed_errors = new_errs_var
                             , tcs_worklist = new_wl_var }
 
        ; TcM.traceTc "nestFunDepsTcS {" empty
@@ -1393,10 +1745,13 @@ tryShortCutTcS (TcS thing_inside)
        ; new_inert_var <- TcM.newTcRef new_inerts
 
        ; new_wl_var       <- TcM.newTcRef emptyWorkList
+       ; new_errs_var     <- TcM.newTcRef emptyBag
        ; new_ev_binds_var <- TcM.cloneEvBindsVar old_ev_binds_var
        ; let nest_env = env { tcs_mode     = mode { tcsmSkipOverlappable = True }
                             , tcs_ev_binds = new_ev_binds_var
+                            , tcs_source_lets = emptyVarEnv
                             , tcs_inerts   = new_inert_var
+                            , tcs_delayed_errors = new_errs_var
                             , tcs_worklist = new_wl_var }
 
        ; TcM.traceTc "tryShortCutTcS {" $
@@ -1414,6 +1769,10 @@ tryShortCutTcS (TcS thing_inside)
        ; when solved $    -- Successfully solved
          do {  -- Add the new bindings to the existing ones
             ; TcM.combineTcEvBinds old_ev_binds_var new_ev_binds_var
+
+            -- Propagate any delayed checks emitted during the shortcut solve
+            ; new_errs <- TcM.readTcRef new_errs_var
+            ; TcM.updTcRef (tcs_delayed_errors env) (`unionBags` new_errs)
 
             -- We are discarding some implications; we must add their
             -- NeededEvIds to the current bindings, lest we fail to record
@@ -1497,6 +1856,10 @@ updTcRef ref upd_fn = wrapTcS (TcM.updTcRef ref upd_fn)
 
 getTcEvBindsVar :: TcS EvBindsVar
 getTcEvBindsVar = TcS (return . tcs_ev_binds)
+
+-- | The current evidence bindings followed by lexically enclosing implications.
+getInScopeEvBindsVars :: TcS [EvBindsVar]
+getInScopeEvBindsVars = TcS (\env -> return (tcs_ev_binds env : tcs_outer_ev_binds env))
 
 getTcLevel :: TcS TcLevel
 getTcLevel = wrapTcS TcM.getTcLevel
@@ -1820,7 +2183,7 @@ selectNextWorkItem
        ; wl     <- readTcRef wl_var
 
        ; case wl of { WL { wl_eqs_N = eqs_N, wl_eqs_X = eqs_X
-                         , wl_rw_eqs = rw_eqs, wl_rest = rest }
+                         , wl_rw_eqs = rw_eqs, wl_rest = rest, wl_open_apps = apps }
            | ct:cts <- eqs_N  -> pick_me ct (wl { wl_eqs_N  = cts })
            | ct:cts <- eqs_X  -> pick_me ct (wl { wl_eqs_X  = cts })
            | otherwise        -> try_rws [] rw_eqs
@@ -1842,9 +2205,23 @@ selectNextWorkItem
              try_rest zonked_rws
                | ct:cts <- rest       = pick_me ct (wl { wl_rw_eqs = zonked_rws, wl_rest = cts })
                | ct:cts <- zonked_rws = pick_me ct (wl { wl_rw_eqs = cts })
+               | ct Seq.:< more <- Seq.viewl apps
+               = do { ct' <- liftZonkTcS (TcM.zonkCtCoHoleSet ct)
+                    ; pick_me ct' (wl { wl_rw_eqs = [], wl_open_apps = more }) }
                | otherwise            = return Nothing
      } }
 
+
+-- | Postpone a choice of open head while ordinary work is pending.
+-- See Note [Decomposing AppTy equalities] in GHC.Tc.Solver.Equality.
+deferOpenAppEq :: CtEvidence -> TcS Bool
+deferOpenAppEq ev =
+  do { ref <- getTcSWorkListRef
+     ; wl <- readTcRef ref
+     ; if isEmptyWorkList (wl { wl_open_apps = Seq.empty })
+       then return False
+       else do { writeTcRef ref (wl { wl_open_apps = wl_open_apps wl Seq.|> mkNonCanonical ev })
+               ; return True } }
 
 pushTcLevelM_ :: TcS a -> TcS a
 pushTcLevelM_ (TcS thing_inside)
@@ -2004,7 +2381,8 @@ matchGlobalInst :: DynFlags -> Class -> [Type] -> CtLoc -> TcS TcM.ClsInstResult
 matchGlobalInst dflags cls tys loc
   = do { mode <- getTcSMode
        ; let skip_overlappable = tcsmSkipOverlappable mode
-       ; wrapTcS $ TcM.matchGlobalInst dflags skip_overlappable cls tys (Just loc) }
+       ; if tcsmGivenOnly mode then return TcM.NoInstance else
+         wrapTcS $ TcM.matchGlobalInst dflags skip_overlappable cls tys (Just loc) }
 
 tcInstSkolTyVarsX :: SkolemInfo -> Subst -> [TyVar] -> TcS (Subst, [TcTyVar])
 tcInstSkolTyVarsX skol_info subst tvs = wrapTcS $ TcM.tcInstSkolTyVarsX skol_info subst tvs
@@ -2082,7 +2460,7 @@ newGivenEv :: CtLoc -> (TcPredType, EvTerm) -> TcS GivenCtEvidence
 --   see (EQC1) in Note [Solving equality classes] in GHC.Tc.Solver.Dict
 newGivenEv loc (pred, rhs)
   = do { new_ev <- newBoundEvVarId pred rhs
-       ; return $ GivenCt { ctev_pred = pred, ctev_evar = new_ev, ctev_loc = loc } }
+       ; return $ mkGivenCt loc pred new_ev }
 
 -- | Make a new 'Id' of the given type, bound (in the monad's EvBinds) to the
 -- given term
@@ -2092,15 +2470,108 @@ newBoundEvVarId pred rhs
        ; setEvBind (mkGivenEvBind new_ev rhs)
        ; return new_ev }
 
+-- | Bind the two homogeneous coercions from a boxed heterogeneous equality.
+-- See Note [Projecting HEq# evidence].
+newHEqEvVars :: (EvVar -> EvTerm -> EvBind) -> [Type] -> EvVar -> TcS (CoVar, CoVar)
+newHEqEvVars mk_bind [k,l,a,b] dict
+  = do { kind_var <- newEvVar kind_pred
+       ; kind_rhs <- project kind_pred (\ik _ -> mkCoVarCo ik)
+       ; setEvBind (mk_bind kind_var kind_rhs)
+       ; index_var <- newEvVar (index_pred kind_var)
+       ; index_rhs <- project (index_pred kind_var) $ \ik ii ->
+           -- Transport the LHS cast from the existential @ik@ to the outer
+           -- @kind_var@ so the alternative RHS type does not mention @ik@
+           -- (preventing @coreAltType@ panics when reading -O0 unfoldings).
+           mkGReflLeftCo Nominal a (mkCoVarCo kind_var)
+             `mkTransCo` mkGReflRightCo Nominal a (mkCoVarCo ik)
+             `mkTransCo` mkCoVarCo ii
+       ; setEvBind (mk_bind index_var index_rhs)
+       ; return (kind_var, index_var) }
+  where
+    -- Match the HEq# worker field type @(k :: Type) ~# (l :: Type)@ directly.
+    kind_pred = mkTyConApp eqPrimTyCon [liftedTypeKind, k, l]
+    index_pred co = mkNomEqPred (mkCastTy a (mkCoVarCo co)) b
+
+    project result_pred mk_co
+      = do { inner_kind <- newEvVar kind_pred
+           ; inner_index <- newEvVar (index_pred inner_kind)
+           ; return $ EvExpr $
+               mkWildCase (Var dict) (unrestricted (varType dict)) result_pred
+                 [Alt (DataAlt heqDataCon) [inner_kind, inner_index]
+                      (Coercion (mk_co inner_kind inner_index))] }
+newHEqEvVars _ tys _ = pprPanic "newHEqEvVars" (ppr tys)
+
+{- Note [Projecting HEq# evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+See Note [The HEq# evidence telescope] in GHC.Builtin.WiredIn.Types.
+The solver stores each component in an ordinary evidence binding. Each
+projection matches both fields of the same dictionary.
+
+  ck = case d of HEq# kc vc -> kc
+  cv = case d of HEq# kc vc -> (sym (GRefl a ck) ; GRefl a kc ; vc) :: (a |> ck) ~# b
+
+In the second case, the field vc has type (a |> kc) ~# b, which mentions the
+existential binder kc. Transporting the left cast from kc to the outer ck
+gives the RHS the exact syntactic type (a |> ck) ~# b without mentioning kc,
+so IfaceToCore's coreAltType can reconstruct the case result type when reading
+exposed -O0 unfoldings from interfaces. The type of cv depends on ck, so
+evidence desugaring places ck in scope first. This keeps the two coercions in
+scope without binding a heterogeneous CoVar.
+-}
+
+-- | Split a possibly heterogeneous nominal Given kind coercion into homogeneous
+-- Given evidence bindings, returning both the bound Givens and a reconstructed
+-- coercion with the original endpoints @(a ~# b)@.
+splitGivenKindCo :: CtLoc -> TcCoercion -> TcType -> TcType
+                 -> TcS ([GivenCtEvidence], TcCoercion)
+splitGivenKindCo kloc kco a b
+  | ka `tcEqType` kb
+  = do { ev <- newGivenEv kloc (mkNomEqPred a b, evCoercion kco)
+       ; return ([ev], givenCtEvCoercion ev) }
+  | otherwise
+  = do { (outer_evs, outer_co) <-
+           splitGivenKindCo (mkKindEqLoc a b kloc) (mkSymCo (mkKindCo kco)) kb ka
+       ; let b_cast = mkCastTy b outer_co
+             kco'   = kco `mkTransCo` mkGReflRightCo Nominal b outer_co
+       ; ev <- newGivenEv kloc (mkNomEqPred a b_cast, evCoercion kco')
+       ; let full_co = givenCtEvCoercion ev `mkTransCo` mkGReflLeftCo Nominal b outer_co
+       ; return (outer_evs ++ [ev], full_co) }
+  where
+    ka = typeKind a
+    kb = typeKind b
+
+-- | Split a possibly heterogeneous Given coercion into homogeneous Givens.
+-- Returns any bound kind Givens together with the final homogeneous Given.
+newHomogeneousGivenEq :: CtLoc -> Role -> TcCoercion -> TcType -> TcType
+                      -> TcS ([GivenCtEvidence], GivenCtEvidence)
+newHomogeneousGivenEq loc role co ty1 ty2
+  | k1 `tcEqType` k2
+  = do { ev <- newGivenEv loc (mkEqPredRole role ty1 ty2, evCoercion co)
+       ; return ([], ev) }
+  | otherwise
+  = do { (kind_evs, kind_co) <-
+           splitGivenKindCo (mkKindEqLoc ty1 ty2 loc) (mkSymCo (mkKindCo co)) k2 k1
+       ; val_ev <- newGivenEv loc
+                     ( mkEqPredRole role ty1 (mkCastTy ty2 kind_co)
+                     , evCoercion (co `mkTransCo` mkGReflRightCo role ty2 kind_co) )
+       ; return (kind_evs, val_ev) }
+  where
+    k1 = typeKind ty1
+    k2 = typeKind ty2
+
 emitNewGivens :: CtLoc -> [(Role,TcCoercion)] -> TcS ()
 emitNewGivens loc pts
   = do { traceTcS "emitNewGivens" (ppr pts)
-       ; gs <- mapM (newGivenEv loc) $
-                [ (mkEqPredRole role ty1 ty2, evCoercion co)
+       ; gs <- concat <$> mapM mk_one
+                [ (role, co, ty1, ty2)
                 | (role, co) <- pts
                 , let Pair ty1 ty2 = coercionKind co
                 , not (ty1 `tcEqType` ty2) ] -- Kill reflexive Givens at birth
        ; emitWorkNC (map CtGiven gs) }
+  where
+    mk_one (role, co, ty1, ty2) = do
+      (kind_evs, val_ev) <- newHomogeneousGivenEq loc role co ty1 ty2
+      return (kind_evs ++ [val_ev])
 
 emitChildEqs :: CtEvidence -> Cts -> TcS ()
 -- Emit a bunch of equalities into the work list
@@ -2119,15 +2590,15 @@ emitChildEqs ev eqs
 -- for an equality between the two types at the given 'Role'.
 newWantedEq :: CtLoc -> CoHoleSet -> Role -> TcType -> TcType
             -> TcS (WantedCtEvidence, CoercionHole)
-newWantedEq loc rewriters role ty1 ty2
-  = do { hole <- wrapTcS $ TcM.newCoercionHole pty
-       ; let wtd = WantedCt { ctev_pred      = pty
-                            , ctev_dest      = HoleDest hole
-                            , ctev_loc       = loc
-                            , ctev_rewriters = rewriters }
-       ; return (wtd, hole) }
-  where
-    pty = mkEqPredRole role ty1 ty2
+newWantedEq loc rewriters role lhs rhs =
+  do { hole <- wrapTcS $ TcM.newCoercionHole role lhs rhs
+     ; return (mkWantedCt loc rewriters (mkWantedEqPredRole role lhs rhs) (HoleDest hole), hole) }
+
+-- | Create structured evidence for a Wanted equality from its endpoints.
+newWantedEqEvidence :: CtLoc -> CoHoleSet -> Role -> TcType -> TcType
+                    -> TcS (CtEvidence, CoercionHole)
+newWantedEqEvidence loc rewriters role lhs rhs =
+  wrapTcS $ TcM.newWantedEqWithLoc loc rewriters role lhs rhs
 
 -- | Create a new Wanted constraint holding an evidence variable.
 --
@@ -2140,11 +2611,7 @@ newWantedEvVarNC loc rewriters pty
     do { new_ev <- newEvVar pty
        ; traceTcS "Emitting new wanted" (ppr new_ev <+> dcolon <+> ppr pty $$
                                          pprCtLoc loc)
-       ; return $ WantedCt { ctev_pred      = pty
-                           , ctev_dest      = EvVarDest new_ev
-                           , ctev_loc       = loc
-                           , ctev_rewriters = rewriters }
-       }
+       ; return $ mkWantedCt loc rewriters pty (EvVarDest new_ev) }
 
 -- | `newWantedEvVar` makes up a fresh evidence variable for the given predicate.
 -- For ClassPred, check if this exact predicate type is in the solved dicts
@@ -2201,10 +2668,14 @@ newWantedNC loc rewriters pty
 bumpReductionDepth :: CtLoc
                    -> TcType   -- ^ type or constraint being reduced
                    -> TcS CtLoc
-bumpReductionDepth loc ty
+bumpReductionDepth loc ty = wrapTcS (bumpReductionDepthTcM loc ty)
+
+-- | Check and advance the solver's reduction depth in the type checker.
+bumpReductionDepthTcM :: CtLoc -> TcType -> TcM CtLoc
+bumpReductionDepthTcM loc ty
   = do { dflags <- getDynFlags
        ; when (subGoalDepthExceeded (reductionDepth dflags) (ctLocDepth loc)) $
-         wrapErrTcS $ solverDepthError loc ty
+         solverDepthError loc ty
        ; return (bumpCtLocDepth loc) }
 
 matchFam :: TyCon -> [Type] -> TcS (Maybe ReductionN)
@@ -2214,8 +2685,10 @@ matchFamTcM :: TyCon -> [Type] -> TcM (Maybe ReductionN)
 -- Given (F tys) return (ty, co), where co :: F tys ~N ty
 matchFamTcM tycon args
   = do { fam_envs <- FamInst.tcGetFamInstEnvs
-       ; let match_fam_result
-              = reduceTyFamApp_maybe fam_envs Nominal tycon args
+       ; match_fam_result <- case reduceTyFamApp_maybe fam_envs Nominal tycon args of
+           Just redn -> do { sourceTableFamilyAppUse tycon args
+                           ; return (Just redn) }
+           Nothing   -> matchBuiltinNumeral tycon args
        ; TcM.traceTc "matchFamTcM" $
          vcat [ text "Matching:" <+> ppr (mkTyConApp tycon args)
               , ppr_res match_fam_result ]
@@ -2226,6 +2699,46 @@ matchFamTcM tycon args
       = hang (text "Match succeeded:")
           2 (vcat [ text "Rewrites to:" <+> ppr ty
                   , text "Coercion:" <+> ppr co ])
+
+-- | Reduce a numeral at a built-in numeric target. For FromNatural, also
+-- try a certified ground Num dictionary when no family instance matches.
+matchBuiltinNumeral :: TyCon -> [Type] -> TcM (Maybe ReductionN)
+matchBuiltinNumeral tycon args@[target, lit_ty]
+  | Just k <- knownNumeralArgument tycon lit_ty
+  , noFreeVarsOfType target
+  = do { enabled <- TcM.xoptM LangExt.DependentTypes
+       ; if not enabled && k >= 0 then return Nothing else
+         do { platform <- targetPlatform <$> getDynFlags
+            ; let lhs_ty = mkTyConApp tycon args
+            ; case mkBuiltinNumeral platform target k of
+                Just rhs_ty ->
+                  return (flip mkReduction rhs_ty <$> proveFromNaturalNum platform lhs_ty rhs_ty)
+                Nothing | k < 0 -> return Nothing
+                Nothing ->
+                  do { let num_mod = mkGhcInternalModule (fsLit "GHC.Internal.Num")
+                     ; from_int <- lookupOrig num_mod fromIntegerClassOpOcc
+                     ; mb_sel <- TcM.tcLookupIdMaybe from_int
+                     ; case mb_sel >>= (\sel -> (sel,) <$> isClassOpId_maybe sel) of
+                         Nothing -> return Nothing
+                         Just (sel, num_cls) ->
+                           do { inst_envs <- TcM.tcGetInstEnvs
+                              ; case lookupUniqueInstEnv inst_envs num_cls [target] of
+                                  Right (inst, []) ->
+                                    do { let raw_dfun = instanceDFunId inst
+                                       ; dfun <- fromMaybe raw_dfun <$> TcM.tcLookupIdMaybe (getName raw_dfun)
+                                       ; case sourceLiteralCons_maybe dfun sel of
+                                           Just (zero_con, succ_con) ->
+                                             do { recordSourceLiteralUse dfun sel
+                                                ; let rhs_ty
+                                                        | k == 0
+                                                        = mkTyConApp (promoteDataCon zero_con) []
+                                                        | otherwise
+                                                        = mkTyConApp (promoteDataCon succ_con)
+                                                            [mkTyConApp tycon [target, mkNumLitTy (k - 1)]]
+                                                ; return (flip mkReduction rhs_ty <$> proveFromNaturalNum platform lhs_ty rhs_ty) }
+                                           Nothing -> return Nothing }
+                                  _ -> return Nothing } } } }
+matchBuiltinNumeral _ _ = return Nothing
 
 solverDepthError :: CtLoc -> TcType -> TcM a
 solverDepthError loc ty

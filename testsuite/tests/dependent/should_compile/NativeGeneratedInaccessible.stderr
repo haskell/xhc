@@ -1,0 +1,25 @@
+NativeGeneratedInaccessible.hs:33:1: warning: [GHC-94210] [-Woverlapping-patterns (in -Wdefault)]
+    Pattern match has inaccessible right hand side
+    In an equation for ‘k’: k (App (Lam _) _) (TApp TVar) = ...
+
+NativeGeneratedInaccessible.hs:33:25: warning: [GHC-40564] [-Winaccessible-code (in -Wdefault)]
+    • Inaccessible code in
+        a pattern with constructor: TVar :: Ty Var, in an equation for ‘k’
+      Couldn't match type ‘Lam _1’ with ‘Var’
+    • In the pattern: TVar
+      In the pattern: TApp TVar
+      In an equation for ‘k’: k (App (Lam _) _) (TApp TVar) = 1
+
+NativeGeneratedInaccessible.hs:39:1: warning: [GHC-53633] [-Woverlapping-patterns (in -Wdefault)]
+    Pattern match is redundant
+    In an equation for ‘m’:
+        m (App (Lam _) _) (TApp _) (TApp TVar) = ...
+
+NativeGeneratedInaccessible.hs:39:34: warning: [GHC-40564] [-Winaccessible-code (in -Wdefault)]
+    • Inaccessible code in
+        a pattern with constructor: TVar :: Ty Var, in an equation for ‘m’
+      Couldn't match type ‘Lam _’ with ‘Var’
+    • In the pattern: TVar
+      In the pattern: TApp TVar
+      In an equation for ‘m’: m (App (Lam _) _) (TApp _) (TApp TVar) = 1
+

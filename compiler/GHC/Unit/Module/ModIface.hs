@@ -42,6 +42,7 @@ module GHC.Unit.Module.ModIface
    , set_mi_module
    , set_mi_sig_of
    , set_mi_hsc_src
+   , set_mi_dep_flags
    , set_mi_self_recomp
    , set_mi_hi_bytes
    , set_mi_deps
@@ -61,6 +62,7 @@ module GHC.Unit.Module.ModIface
    , set_mi_complete_matches
    , set_mi_docs
    , set_mi_abi_hashes
+   , set_mi_ordinary_hashes
    , set_mi_ext_fields
    , set_mi_caches
    , set_mi_decl_warn_fn
@@ -104,11 +106,21 @@ module GHC.Unit.Module.ModIface
    , mi_export_avails_hash
    , mi_orphan_like_hash
    , mi_orphan_hash
+   , ifaceHasDepConstructsBit
+   , ifaceHasExistentialBit
+   , ifaceHasDepFunUnfoldingBit
+   , ifaceHasLogicalConstructsBit
+   , mi_has_dep_constructs
+   , mi_has_existential
+   , mi_has_depfun_unfolding
+   , mi_has_logical_constructs
    , renameFreeHoles
    , emptyPartialModIface
    , emptyFullModIface
    , mkIfaceHashCache
    , emptyIfaceHashCache
+   , lookupUsageFingerprint
+   , ordinaryFingerprint
    , forceModIface
    )
 where
@@ -134,6 +146,7 @@ import GHC.Types.Avail
 import GHC.Types.Fixity
 import GHC.Types.Fixity.Env
 import GHC.Types.Name
+import Data.List (stripPrefix)
 import GHC.Types.SafeHaskell
 import GHC.Types.SourceFile
 import GHC.Types.Unique.DSet
@@ -145,8 +158,10 @@ import qualified GHC.Data.Strict as Strict
 import GHC.Utils.Fingerprint
 import GHC.Utils.Binary
 
+import Control.Applicative ((<|>))
 import Control.DeepSeq
 import Control.Exception
+import Data.Word (Word8)
 
 
 {- Note [Interface file stages]
@@ -194,6 +209,10 @@ data IfaceAbiHashes = IfaceAbiHashes
   , mi_abi_orphan_hash :: !Fingerprint
     -- ^ Hash for orphan rules, class and family instances combined
     -- NOT transitive
+  , mi_abi_ordinary_hashes :: [(Int, Fingerprint)]
+    -- ^ The ordinary fingerprints that are not the fingerprint in 'mi_decls',
+    -- with the position of the declaration, in ascending order.
+    -- See Note [Ordinary fingerprints] in GHC.Iface.Recomp.Tables.
   }
 
 data IfaceCache = IfaceCache
@@ -208,6 +227,8 @@ data IfaceCache = IfaceCache
     -- the thing isn't in decls. It's useful to know that when seeing if we are
     -- up to date wrt. the old interface. The 'OccName' is the parent of the
     -- name, if it has one.
+  , mi_cache_ordinary_hash_fn :: OccName -> Maybe Fingerprint
+    -- ^ Cached lookup for 'mi_abi_ordinary_hashes'. See 'ordinaryFingerprint'.
   }
 
 data ModIfacePhase
@@ -314,8 +335,45 @@ data ModIface_ (phase :: ModIfacePhase)
 data IfaceModInfo = IfaceModInfo {
   mi_mod_info_module :: Module, -- ^ Name of the module we are for
   mi_mod_info_sig_of :: Maybe Module, -- ^ Are we a sig of another mod?
-  mi_mod_info_hsc_src :: HscSource -- ^ Boot? Signature?
+  mi_mod_info_hsc_src :: HscSource, -- ^ Boot? Signature?
+  mi_mod_info_dep_flags :: !Word8 -- ^ Bitmask of dependent interface properties
 }
+
+-- | Bit 0: module exposes or transitively imports dependent type constructs.
+ifaceHasDepConstructsBit :: Int
+ifaceHasDepConstructsBit = 0
+
+-- | Bit 1: module declarations contain erased existential types or expressions.
+ifaceHasExistentialBit :: Int
+ifaceHasExistentialBit = 1
+
+-- | Bit 2: module declarations expose checked native 'DepFunTy' user unfoldings.
+ifaceHasDepFunUnfoldingBit :: Int
+ifaceHasDepFunUnfoldingBit = 2
+
+-- | Bit 3: module declarations, rules, or direct imports carry logical-mode constructs.
+ifaceHasLogicalConstructsBit :: Int
+ifaceHasLogicalConstructsBit = 3
+
+-- | Test whether an interface exposes or transitively imports dependent constructs.
+mi_has_dep_constructs :: ModIface_ phase -> Bool
+mi_has_dep_constructs iface =
+  testBit (mi_mod_info_dep_flags (mi_mod_info iface)) ifaceHasDepConstructsBit
+
+-- | Test whether an interface contains erased existential types or expressions.
+mi_has_existential :: ModIface_ phase -> Bool
+mi_has_existential iface =
+  testBit (mi_mod_info_dep_flags (mi_mod_info iface)) ifaceHasExistentialBit
+
+-- | Test whether an interface exposes checked native 'DepFunTy' user unfoldings.
+mi_has_depfun_unfolding :: ModIface_ phase -> Bool
+mi_has_depfun_unfolding iface =
+  testBit (mi_mod_info_dep_flags (mi_mod_info iface)) ifaceHasDepFunUnfoldingBit
+
+-- | Test whether an interface exposes or transitively imports logical-mode constructs.
+mi_has_logical_constructs :: ModIface_ phase -> Bool
+mi_has_logical_constructs iface =
+  testBit (mi_mod_info_dep_flags (mi_mod_info iface)) ifaceHasLogicalConstructsBit
 
 -- | The public interface of a module which are used by other modules when importing this module.
 -- The ABI of a module.
@@ -410,7 +468,8 @@ mkIfacePublic exports decls fixities warns anns defaults insts fam_insts rules t
     mi_cache_decl_warn_fn = mkIfaceDeclWarnCache $ fromIfaceWarnings warns,
     mi_cache_export_warn_fn = mkIfaceExportWarnCache $ fromIfaceWarnings warns,
     mi_cache_fix_fn = mkIfaceFixCache fixities,
-    mi_cache_hash_fn = mkIfaceHashCache decls
+    mi_cache_hash_fn = mkIfaceHashCache decls,
+    mi_cache_ordinary_hash_fn = mkIfaceOrdinaryCache decls (mi_abi_ordinary_hashes abi_hashes)
   },
   mi_abi_hashes_ = abi_hashes
 }
@@ -657,22 +716,36 @@ instance Binary ModIface where
                  mi_hi_bytes_    = FullIfaceBinHandle Strict.Nothing
                  })
 
+-- | On disk this bit distinguishes an empty proof dependency list from
+-- an interface that predates the check. It is not a property of the module.
+-- See Note [Installed proof dependencies] in GHC.Iface.Make.
+ifaceCheckedProofDepsBit :: Int
+ifaceCheckedProofDepsBit = 4
+
 instance Binary IfaceModInfo where
   put_ bh (IfaceModInfo { mi_mod_info_module = mod
                         , mi_mod_info_sig_of = sig_of
                         , mi_mod_info_hsc_src = hsc_src
+                        , mi_mod_info_dep_flags = dep_flags
                         }) = do
     put_ bh mod
     put_ bh sig_of
     put_ bh hsc_src
+    putByte bh (setBit dep_flags ifaceCheckedProofDepsBit)
 
   get bh = do
     mod <- get bh
     sig_of <- get bh
     hsc_src <- get bh
+    flags <- getByte bh
+    let dep_flags = clearBit flags ifaceCheckedProofDepsBit
+    if testBit flags ifaceCheckedProofDepsBit
+      then pure ()
+      else fail "Interface predates installed proof dependency checks. Rebuild the module."
     return (IfaceModInfo { mi_mod_info_module = mod
                          , mi_mod_info_sig_of = sig_of
                          , mi_mod_info_hsc_src = hsc_src
+                         , mi_mod_info_dep_flags = dep_flags
                          })
 
 
@@ -729,6 +802,7 @@ instance Binary IfaceAbiHashes where
                               , mi_abi_export_avails_hash = vis_hash
                               , mi_abi_orphan_like_hash = invis_hash
                               , mi_abi_orphan_hash = orphan_hash
+                              , mi_abi_ordinary_hashes = ordinary_hashes
                               }) = do
     put_ bh mod_hash
     put_ bh orphan
@@ -736,6 +810,7 @@ instance Binary IfaceAbiHashes where
     put_ bh vis_hash
     put_ bh invis_hash
     put_ bh orphan_hash
+    put_ bh ordinary_hashes
   get bh =  do
     mod_hash <- get bh
     orphan <- get bh
@@ -743,13 +818,15 @@ instance Binary IfaceAbiHashes where
     vis_hash <- get bh
     invis_hash <- get bh
     orphan_hash <- get bh
+    ordinary_hashes <- get bh
     return $ IfaceAbiHashes  {
                    mi_abi_mod_hash = mod_hash,
                    mi_abi_orphan = orphan,
                    mi_abi_finsts = hasFamInsts,
                    mi_abi_export_avails_hash = vis_hash,
                    mi_abi_orphan_like_hash = invis_hash,
-                   mi_abi_orphan_hash = orphan_hash
+                   mi_abi_orphan_hash = orphan_hash,
+                   mi_abi_ordinary_hashes = ordinary_hashes
                    }
 
 instance Binary IfaceSimplifiedCore where
@@ -785,6 +862,7 @@ emptyIfaceModInfo mod = IfaceModInfo
   { mi_mod_info_module = mod
   , mi_mod_info_sig_of = Nothing
   , mi_mod_info_hsc_src = HsSrcFile
+  , mi_mod_info_dep_flags = 0
   }
 
 
@@ -811,7 +889,8 @@ emptyModIfaceCache = IfaceCache {
   mi_cache_decl_warn_fn = emptyIfaceWarnCache,
   mi_cache_export_warn_fn = emptyIfaceWarnCache,
   mi_cache_fix_fn = emptyIfaceFixCache,
-  mi_cache_hash_fn = emptyIfaceHashCache
+  mi_cache_hash_fn = emptyIfaceHashCache,
+  mi_cache_ordinary_hash_fn = const Nothing
 }
 
 emptyIfaceBackend :: IfaceAbiHashes
@@ -821,7 +900,8 @@ emptyIfaceBackend = IfaceAbiHashes
           mi_abi_finsts = False,
           mi_abi_export_avails_hash = fingerprint0,
           mi_abi_orphan_like_hash = fingerprint0,
-          mi_abi_orphan_hash = fingerprint0
+          mi_abi_orphan_hash = fingerprint0,
+          mi_abi_ordinary_hashes = []
         }
 
 emptyFullModIface :: Module -> ModIface
@@ -831,6 +911,45 @@ emptyFullModIface mod =
       , mi_hi_bytes_ = FullIfaceBinHandle Strict.Nothing
       }
 
+
+-- | Look up the fingerprint to record or compare for a used name.
+-- | The fingerprint of a used definition, for 'usg_entities'. The first argument
+-- asks for the ordinary fingerprint.
+lookupUsageFingerprint :: Bool -> ModIface -> OccName -> Maybe (OccName, Fingerprint)
+lookupUsageFingerprint ordinary iface occ =
+  case if ordinary then (occ,) <$> ordinaryFingerprint iface occ else mi_hash_fn iface occ of
+    Nothing | Just term <- sourceTableTermOcc occ <|> uninterpretedTermOcc occ ->
+      Just (occ, maybe fingerprint0 snd (mi_hash_fn iface (owner term)))
+    entry -> entry
+  where
+    owner term = maybe term mkVarOcc (stripPrefix "#guard:" (occNameString term))
+
+{- Note [Source table usage fingerprints]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In a dependent module, suppose an imported term f has no source table.
+A signature such as idF :: f a -> f a can implicitly quantify over f.
+If the producer later defines a table for f, the same signature refers to
+the table. The term's ordinary interface type can stay the same.
+
+Record the reserved family OccName with the fingerprint of the term for an
+unsuccessful lookup, or fingerprint0 if the term is absent too. A table that
+an importer builds from the unfolding of the term depends on that
+fingerprint. See Note [Source tables of imported functions] in
+GHC.Tc.Gen.ImportedTable. A successful lookup records the family's
+declaration fingerprint.
+Use the same lookup when checking the client's entity usages. A change to
+the equations, addition of a table or removal of a table then invalidates
+the client. Unrelated edits to the producer preserve the recorded hash.
+Do the same for the family U:f. An importer makes it without equations if no
+interface declares it. If the producer later declares U:f, the hash changes.
+Use the module where the term was defined, including for a re-export.
+
+A retained class method can use a concrete dictionary field that aliases
+a checked source function. Record the dictionary, selector and target.
+Changing just the field can invalidate the proof even when the target
+function and all public types stay the same.
+See Note [Dictionary selection in retained arguments] in GHC.Tc.Gen.App.
+-}
 
 -- | Constructs cache for the 'mi_hash_fn' field of a 'ModIface'
 mkIfaceHashCache :: [(Fingerprint,IfaceDecl)]
@@ -842,6 +961,21 @@ mkIfaceHashCache pairs
     add_decl env0 (v,d) = foldl' add env0 (ifaceDeclFingerprints v d)
       where
         add env0 (occ,hash) = extendOccEnv env0 occ (occ,hash)
+
+-- | Constructs the cache for 'mi_abi_ordinary_hashes'.
+mkIfaceOrdinaryCache :: [(Fingerprint, IfaceDecl)] -> [(Int, Fingerprint)] -> OccName -> Maybe Fingerprint
+mkIfaceOrdinaryCache pairs ordinary = lookupOccEnv (mkOccEnv (go (zip [0 ..] pairs) ordinary))
+  where
+    go ((i, (_, decl)) : decls) hashes@((j, hash) : rest)
+      | i == j    = ifaceDeclFingerprints hash decl ++ go decls rest
+      | otherwise = go decls hashes
+    go _ _ = []
+
+-- | The ordinary fingerprint of a declaration.
+-- See Note [Ordinary fingerprints] in GHC.Iface.Recomp.Tables.
+ordinaryFingerprint :: ModIface -> OccName -> Maybe Fingerprint
+ordinaryFingerprint iface occ =
+  mi_cache_ordinary_hash_fn (mi_caches_ (mi_public iface)) occ <|> (snd <$> mi_hash_fn iface occ)
 
 emptyIfaceHashCache :: OccName -> Maybe (OccName, Fingerprint)
 emptyIfaceHashCache _occ = Nothing
@@ -864,23 +998,25 @@ instance ( NFData (IfaceAbiHashesExts (phase :: ModIfacePhase))
     `seq` rnf a10
 
 instance NFData IfaceModInfo where
-  rnf (IfaceModInfo a1 a2 a3)
+  rnf (IfaceModInfo a1 a2 a3 a4)
     =  rnf a1
     `seq` rnf a2
     `seq` rnf a3
+    `seq` rnf a4
 
 
 instance NFData IfaceSimplifiedCore where
   rnf (IfaceSimplifiedCore eds mbs fs) = rnf eds `seq` rnf mbs `seq` rnf fs
 
 instance NFData IfaceAbiHashes where
-  rnf (IfaceAbiHashes a1 a2 a3 a4 a5 a6)
+  rnf (IfaceAbiHashes a1 a2 a3 a4 a5 a6 a7)
     =  rnf a1
     `seq` rnf a2
     `seq` rnf a3
     `seq` rnf a4
     `seq` rnf a5
     `seq` rnf a6
+    `seq` rnf a7
 
 instance (NFData (IfaceAbiHashesExts phase), NFData (IfaceDeclExts phase)) => NFData (IfacePublic_ phase) where
   rnf (IfacePublic a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14)
@@ -1041,6 +1177,14 @@ set_mi_complete_matches val = set_mi_public (\iface -> iface { mi_complete_match
 set_mi_abi_hashes :: IfaceAbiHashesExts phase -> ModIface_ phase -> ModIface_ phase
 set_mi_abi_hashes val = set_mi_public (\iface -> iface { mi_abi_hashes_ = val })
 
+-- | Restore the ordinary fingerprints and their lookup cache together.
+-- See Note [Declaration evidence in interfaces] in GHC.Iface.Binary.
+set_mi_ordinary_hashes :: [(Int, Fingerprint)] -> ModIface -> ModIface
+set_mi_ordinary_hashes hashes = set_mi_public $ \public ->
+  public { mi_abi_hashes_ = (mi_abi_hashes_ public) { mi_abi_ordinary_hashes = hashes }
+         , mi_caches_ = (mi_caches_ public)
+             { mi_cache_ordinary_hash_fn = mkIfaceOrdinaryCache (mi_decls_ public) hashes } }
+
 {- Setters for mi_caches interface fields -}
 
 set_mi_decl_warn_fn :: (OccName -> Maybe (WarningTxt GhcRn)) -> ModIface_ phase -> ModIface_ phase
@@ -1072,6 +1216,9 @@ set_mi_sig_of val = set_mi_mod_info_field (\info -> info { mi_mod_info_sig_of = 
 
 set_mi_hsc_src :: HscSource -> ModIface_ phase -> ModIface_ phase
 set_mi_hsc_src val = set_mi_mod_info_field (\info -> info { mi_mod_info_hsc_src = val })
+
+set_mi_dep_flags :: Word8 -> ModIface_ phase -> ModIface_ phase
+set_mi_dep_flags val = set_mi_mod_info_field (\info -> info { mi_mod_info_dep_flags = val })
 
 -- | Helper function for setting fields in mi_mod_info_
 set_mi_mod_info_field :: (IfaceModInfo -> IfaceModInfo) -> ModIface_ phase -> ModIface_ phase

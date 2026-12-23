@@ -1,0 +1,17 @@
+TotalityLargeProjectionOpenFail.hs:33:1: error: [GHC-92844]
+    Binding ‘bad1’ has a TOTAL pragma, but could not be verified as total: calls ‘not1’, which is not total (calls ‘down1’, which is not total) at 33:8.
+
+TotalityLargeProjectionOpenFail.hs:54:1: error: [GHC-92844]
+    Binding ‘bad2’ has a TOTAL pragma, but could not be verified as total: calls ‘not2’, which is not total (calls ‘down2’, which is not total) at 54:8.
+
+TotalityLargeProjectionOpenFail.hs:75:1: error: [GHC-92844]
+    Binding ‘bad3’ has a TOTAL pragma, but could not be verified as total: calls ‘not3’, which is not total (calls ‘down3’, which is not total) at 75:8.
+
+TotalityLargeProjectionOpenFail.hs:84:1: error: [GHC-92844]
+    Binding ‘fromHom’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Hom’.
+
+TotalityLargeProjectionOpenFail.hs:106:1: error: [GHC-92844]
+    Binding ‘bad5’ has a TOTAL pragma, but could not be verified as total: calls ‘not5’, which is not total (calls ‘down5’, which is not total) at 106:8.
+
+TotalityLargeProjectionOpenFail.hs:111:1: error: [GHC-92844]
+    Binding ‘poly6’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Split’.

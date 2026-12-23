@@ -1,0 +1,11 @@
+(True,True,False,True,True)
+(False,True,False)
+(False,True)
+(True,False,True,True,False,True)
+(True,False,True,True)
+(True,True,False,True,True)
+(False,True,False)
+(False,True)
+(True,False,True,True,False,True)
+(True,False,True,True)
+SystemDELogicalStructuralCase.hs:30:16: error: [GHC-89317]

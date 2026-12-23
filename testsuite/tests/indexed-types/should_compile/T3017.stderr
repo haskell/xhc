@@ -3,9 +3,9 @@ TYPE SIGNATURES
   emptyL :: forall a. ListColl a
   insert :: forall c. Coll c => Elem c -> c -> c
   test2 ::
-    forall {c} {a} {b}.
-    (Elem c ~ (a, b), Coll c, Num a, Num b) =>
-    c -> c
+    forall {p} {a} {b}.
+    (Elem p ~ (a, b), Coll p, Num a, Num b) =>
+    p -> p
 TYPE CONSTRUCTORS
   class Coll{1} :: * -> Constraint
   associated type family Elem{1} :: * -> *
@@ -20,4 +20,4 @@ CLASS INSTANCES
 FAMILY INSTANCES
   type instance Elem (ListColl a) = a -- Defined at T3017.hs:13:9
 Dependent modules: []
-Dependent packages: [(normal, base-4.21.0.0)]
+Dependent packages: [(normal, base-4.23.0.0)]

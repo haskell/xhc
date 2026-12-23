@@ -5,7 +5,8 @@ module GHC.HsToCore.Pmc.Utils (
         allPmCheckWarnings, overlapping, exhaustive, redundantBang,
         exhaustiveWarningFlag,
         isMatchContextPmChecked, isMatchContextPmChecked_SinglePat,
-        needToRunPmCheck
+        needToRunPmCheck,
+        retainedAbsurdForcedVars
 
     ) where
 
@@ -25,8 +26,11 @@ import GHC.Types.SrcLoc
 import GHC.Utils.Outputable
 import GHC.Utils.Logger
 import GHC.HsToCore.Monad
+import GHC.Core.Predicate (getEqPredTys_maybe, isPredTy)
+import GHC.Core.TyCo.Rep (Type (TermVarTy))
 
 import Control.Monad
+import Data.List (transpose)
 
 tracePm :: String -> SDoc -> DsM ()
 tracePm herald doc = do
@@ -167,3 +171,90 @@ Here, the long distance info from the FunRhs match (@r ~ A x@) will make the
 clause matching on @B@ of the desugaring to @case@ redundant. It's generated
 code that we don't want to warn about.
 -}
+
+{- Note [Implicit absurd clauses of retained matches]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A match group with a retained column can omit an impossible row:
+
+  zip :: foreach (m n :: Nat) -> Vec a m -> Vec b n -> m :~: n -> Vec (a, b) m
+  zip Zero     Zero     VNil         VNil         Refl = VNil
+  zip (Succ m) (Succ n) (VCons x xs) (VCons y ys) Refl = ...
+
+The row zip Zero (Succ _) _ _ w can occur only when w is bottom. Agda accepts
+such a definition, because its coverage checker splits w and finds no
+constructor. Haskell values can be bottom, so the desugarer evaluates the
+proof instead. When no equation matches, it forces each inspected value
+argument, from left to right, and then calls the ordinary pattern-match
+failure. The omission relies on the proof w, so the program runs the proof
+first, as an empty case on w does (Eisenberg's thesis, §3: equality proofs
+must be run).
+
+  * An argument is inspected when an equation matches it with a constructor
+    pattern or a bang pattern. A variable, a wildcard or a lazy pattern does
+    not inspect it. The compiler never forces an argument that no equation
+    forces. When the type checker groups linear arguments into an inner
+    dispatch, it puts a bang on the operand that the inner dispatch forces at
+    once.
+  * A retained column is a column with match variable x in which an
+    equation has a constructor pattern with a proof TermVarTy x ~# 'K ys in
+    its evidence. The type checker adds this proof only for a retained
+    constructor pattern on a foreach binder, so a stock match group never
+    has a retained column. The retained columns and the evidence arguments
+    are not forced.
+  * The rule uses only the program text. The result does not depend on the
+    warning flags, which control whether the pattern-match checker runs.
+
+The pattern-match checker models the forcing with the fact x ≁ ⊥ for each
+forced x on the uncovered set, before it reports the missing equations.
+matchWrapper also gives it the type of each evidence argument as a Given,
+because the evidence holds in every row (for example co :: n' ~# 'Succ m in
+the lambda of a dependent case). It
+does not report a row that the forcing refutes. For other rows, the forcing
+changes only which bottom value the failure gives.
+See Note [Refuting absurd foreach branches via GADT indices] in
+GHC.Tc.Gen.Match.
+-}
+
+-- | The match variables that the failure of a match group forces, from left
+-- to right. See Note [Implicit absurd clauses of retained matches].
+retainedAbsurdForcedVars :: [Id] -> [LMatch GhcTc (LHsExpr GhcTc)] -> [Id]
+retainedAbsurdForcedVars vars matches
+  -- The first test is cheap and fails for every stock match group.
+  | any (any (retained_con (const True) . unLoc) . hsLMatchPats) matches
+  , let columns = zip vars (transpose [ map unLoc (hsLMatchPats m) | m <- matches ])
+        retained (v, col) = any (retained_con (== v)) col
+  , any retained columns
+  = [ v | c@(v, col) <- columns
+        , not (isPredTy (varType v))
+        , not (retained c)
+        , any inspects col ]
+  | otherwise = []
+  where
+    -- A constructor pattern on the column variable x with the proof
+    -- TermVarTy x ~# 'K ys.
+    retained_con this pat = case strip pat of
+      ConPat { pat_con_ext = ConPatTc { cpt_dicts = dicts } } -> any (retained_proof this) dicts
+      _                                                     -> False
+    retained_proof this d
+      | Just (_, TermVarTy x, _) <- getEqPredTys_maybe (varType d) = this x
+      | otherwise                                                = False
+
+    -- A constructor pattern or a bang pattern under transparent wrappers.
+    inspects :: Pat GhcTc -> Bool
+    inspects (ParPat _ (L _ p))        = inspects p
+    inspects (SigPat _ (L _ p) _)      = inspects p
+    inspects (AsPat _ _ (L _ p))       = inspects p
+    inspects (XPat (CoPat _ p _))      = inspects p
+    inspects (XPat (ExpansionPat _ p)) = inspects p
+    inspects BangPat {}                = True
+    inspects ConPat {}                 = True
+    inspects _                         = False
+
+    strip :: Pat GhcTc -> Pat GhcTc
+    strip (ParPat _ (L _ p))        = strip p
+    strip (BangPat _ (L _ p))       = strip p
+    strip (AsPat _ _ (L _ p))       = strip p
+    strip (SigPat _ (L _ p) _)      = strip p
+    strip (XPat (CoPat _ p _))      = strip p
+    strip (XPat (ExpansionPat _ p)) = strip p
+    strip p                         = p

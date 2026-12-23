@@ -1,0 +1,10 @@
+test('DepGeneralPlugins',
+     [req_plugins, req_rts_linker, only_ways(['normal']),
+      extra_files(['mini_dep_base', 'NativePluginsGeneral.hs',
+                   'DepProg.hs', 'ProofWithHoles.hs',
+                   'BadLookup.hs', 'MutatedProvider.hs', 'MutatedClient.hs',
+                   'NativeLate.hs',
+                   'TestTcPlugin.hs', 'TestSourcePlugin.hs',
+                   'TestHoleFitPlugin.hs', 'TestCoreInspectPlugin.hs',
+                   'TestCoreMutatePlugin.hs', 'TestLatePlugin.hs'])],
+     makefile_test, ['DepGeneralPlugins'])

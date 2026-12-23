@@ -883,8 +883,6 @@ reverseBlocksInTops top
 --  The SCCs returned are in the *opposite* order, which is exactly what we
 --  want for the next pass.
 --
---  See Note [Iterating liveness to a fixpoint].
---
 computeLiveness
         :: Instruction instr
         => Platform
@@ -904,7 +902,7 @@ computeLiveness platform sccs
                                         , ppr sccs'])
 
 livenessSCCs
-       :: forall instr. Instruction instr
+       :: Instruction instr
        => Platform
        -> BlockMap Regs
        -> [SCC (LiveBasicBlock instr)]          -- accum
@@ -922,78 +920,37 @@ livenessSCCs platform blockmap done (AcyclicSCC block : sccs)
 livenessSCCs platform blockmap done
         (CyclicSCC blocks : sccs) =
         livenessSCCs platform blockmap' (CyclicSCC blocks':done) sccs
- where      (blockmap', blocks') = fixpoint blockmap
+ where      (blockmap', blocks')
+                = iterateUntilUnchanged linearLiveness equalBlockMaps
+                                      blockmap blocks
 
-            -- See Note [Iterating liveness to a fixpoint]
-            fixpoint :: BlockMap Regs -> (BlockMap Regs, [LiveBasicBlock instr])
-            fixpoint bm
-                | all unchanged blocks = (bm', blocks'')
-                | otherwise            = fixpoint bm'
+            iterateUntilUnchanged
+                :: (a -> b -> (a,c)) -> (a -> a -> Bool)
+                -> a -> b
+                -> (a,c)
+
+            iterateUntilUnchanged f eq aa b = go aa
               where
-                (bm', blocks'') = mapAccumL (livenessBlock platform) bm blocks
+                go a = if eq a a' then ac else go a'
+                  where
+                    ac@(a', _) = f a b
 
-                unchanged :: LiveBasicBlock instr -> Bool
-                unchanged block =
-                    -- Optimisation: 'livenessBlock' only inserts the block it
-                    -- processes, so we need only compare this SCC's entries.
-                    case (mapLookup bid bm, mapLookup bid bm') of
-                        (Just old, Just new) -> old `equalRegs` new
-                        (Nothing,  Just _  ) -> False  -- first iteration
-                        (_,        Nothing ) ->
-                            pprPanic "livenessSCCs: block not in map" (ppr bid)
-                  where bid = blockId block
+            linearLiveness
+                :: Instruction instr
+                => BlockMap Regs -> [LiveBasicBlock instr]
+                -> (BlockMap Regs, [LiveBasicBlock instr])
 
-{- Note [Iterating liveness to a fixpoint]
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-We compute liveness one SCC of the CFG at a time, successors first.
+            linearLiveness = mapAccumL (livenessBlock platform)
 
-Within a block B, we do one backward pass ('livenessBack') which propagates
-the registers live on entry to B's successors backwards through B's
-instructions, and then one forward pass ('livenessForward') which looks only
-at B's instructions. See Note [Register formats in liveness analysis].
+                -- probably the least efficient way to compare two
+                -- BlockMaps for equality.
+            equalBlockMaps :: BlockMap Regs -> BlockMap Regs -> Bool
+            equalBlockMaps a b
+                = a' == b'
+              where a' = mapToList a
+                    b' = mapToList b
+                    -- See Note [Unique Determinism and code generation]
 
-If B is not part of a cycle, this immediately computes accurate liveness for
-B, as all of B's successors already have their final liveness.
-However, if B is contained in a cycle, this means some successor of B is in
-that same cycle. The registers live on entry to that successor are not yet
-known accurately, because they depend in turn on B. The result for B may then
-under-approximate liveness: too few registers, or registers at too small a
-format. For example:
-
-A:
-  read u at I64
-  read v at F64
-  jump to B or Exit
-B:
-  read v at F64x2
-  jump to A
-Exit:
-  (uses neither u nor v)
-
-Here, by reasoning globally we see that `u` is live at format I64 and
-`v` is live at format F64x2 on entry to both A and B. However, we
-need to look at both A and B to see this:
-
-  - If we start by looking at A alone, we will think `v` is only live
-    at format F64.
-  - If we start by looking at B alone, we will miss `u` entirely.
-
-We address this by iterating the liveness computation to a fixpoint:
-  - One iteration runs 'livenessBlock' on every block of the SCC in turn,
-    using the latest results for the block's successors.
-  - A block of the SCC that has not been processed yet counts as having
-    no registers live on entry.
-We iterate until both the registers and their formats stabilise.
-This only takes a finite number of iterations, because:
-  - there are finitely many registers (and formats) involved,
-  - each iteration can only add registers or strictly enlarge their formats
-    (see 'maxRegWithFormat').
-In general, the number of iterations needed may depend on the order in
-which we process the blocks in the SCC. It is bounded above
-by "1 + #{blocks in the SCC}" because any individual fact (a register
-being live at a particular format) never needs to travel through any
-given block twice.
--}
 
 
 -- | Annotate a basic block with register liveness information.

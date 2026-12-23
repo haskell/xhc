@@ -1,0 +1,11 @@
+NativeNewtypeRetainedFieldMatch.hs:24:33: error: [GHC-83865]
+    • Couldn't match type ‘retained_field’ with ‘MkWrap n’
+      Expected: Proxy (MkWrap n)
+        Actual: Proxy retained_field
+    • In the second argument of ‘useP’, namely ‘p’
+      In the expression: useP n p
+      In an equation for ‘f’: f (MkBox (MkWrap n) p) = useP n p
+    • Relevant bindings include
+        p :: Proxy retained_field
+          (bound at NativeNewtypeRetainedFieldMatch.hs:24:21)
+

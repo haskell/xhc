@@ -1,0 +1,14 @@
+NativeClosedSomeVecAmbiguous.hs:7:8: error: [GHC-83865]
+    • Couldn't match type: P.readHidden (P.Pack @n0 3)
+                     with: P.readHidden (P.Pack @n 3)
+      Expected: Proxy
+                  @{GHC.Internal.Bignum.Natural.Natural} (P.readHidden (P.Pack @n 3))
+        Actual: Proxy
+                  @{GHC.Internal.Bignum.Natural.Natural}
+                  (P.readHidden (P.Pack @n0 3))
+      Note: ‘P.readHidden’ is a non-injective type family.
+      The type variable ‘n0’ is ambiguous
+    • In the ambiguity check for ‘bad’
+      To defer the ambiguity check to use sites, enable AllowAmbiguousTypes
+      In the type signature: bad :: Proxy (P.readHidden ('P.Pack 3))
+

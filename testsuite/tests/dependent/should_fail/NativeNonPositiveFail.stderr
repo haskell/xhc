@@ -1,0 +1,3 @@
+NativeNonPositiveFail.hs:8:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Bad’ is not strictly positive.
+

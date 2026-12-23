@@ -1,0 +1,32 @@
+NativeRetainedGivenCongruenceFail.hs:21:23: error: [GHC-05617]
+    • Could not deduce ‘isZ x1 ~ False’
+      from the context: c ~ x1
+        bound by a pattern with constructor:
+                   SameP :: forall (c :: Nat). Same c c,
+                 in an equation for ‘badResult’
+        at NativeRetainedGivenCongruenceFail.hs:21:15-19
+      Expected: isZ x1 :~: isZ (S c)
+        Actual: isZ x1 :~: isZ x1
+    • In the expression: Refl
+      In an equation for ‘badResult’: badResult _ _ SameP = Refl
+
+NativeRetainedGivenCongruenceFail.hs:24:26: error: [GHC-05617]
+    • Could not deduce ‘twoArg x y ~ twoArg y x’
+      from the context: c ~ x
+        bound by a pattern with constructor:
+                   SameP :: forall (c :: Nat). Same c c,
+                 in an equation for ‘badSwapped’
+        at NativeRetainedGivenCongruenceFail.hs:24:18-22
+      Expected: twoArg x y :~: twoArg y c
+        Actual: twoArg x y :~: twoArg x y
+      Note: GHC cannot determine the arguments of the function ‘twoArg’ from its result.
+    • In the expression: Refl
+      In an equation for ‘badSwapped’: badSwapped _ _ _ SameP = Refl
+
+NativeRetainedGivenCongruenceFail.hs:30:22: error: [GHC-83865]
+    • Couldn't match type ‘False’ with ‘True’
+      Expected: isZ n :~: True
+        Actual: isZ n :~: isZ n
+    • In the expression: Refl
+      In an equation for ‘badGadt’: badGadt _ MkIsSucc = Refl
+

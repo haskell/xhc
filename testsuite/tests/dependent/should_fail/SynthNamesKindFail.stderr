@@ -1,0 +1,36 @@
+SynthNamesKindFail.hs:13:26: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Matchable’
+                     with ‘GHC.Internal.Types.Unmatchable’
+      Expected kind ‘* %GHC.Internal.Types.Unmatchable -> *’,
+        but ‘T’ has kind ‘* %GHC.Internal.Types.Matchable -> *’
+    • In the first argument of ‘f’, namely ‘T’
+      In the first argument of ‘Proxy’, namely ‘(f T True)’
+      In the type ‘(Proxy (f T True))’
+
+SynthNamesKindFail.hs:13:46: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Matchable’
+                     with ‘GHC.Internal.Types.Unmatchable’
+      Expected kind ‘* %GHC.Internal.Types.Unmatchable -> *’,
+        but ‘S a’ has kind ‘* %GHC.Internal.Types.Matchable -> *’
+    • In the first argument of ‘f’, namely ‘(S a)’
+      In the first argument of ‘Proxy’, namely ‘(f (S a) True)’
+      In the type ‘(Proxy (f (S a) True))’
+
+SynthNamesKindFail.hs:14:28: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Matchable’
+                     with ‘GHC.Internal.Types.Unmatchable’
+      Expected kind ‘* %GHC.Internal.Types.Unmatchable -> *’,
+        but ‘T’ has kind ‘* %GHC.Internal.Types.Matchable -> *’
+    • In the first argument of ‘f’, namely ‘T’
+      In the first argument of ‘Proxy’, namely ‘(f T False)’
+      In the type ‘(Proxy (f T False))’
+
+SynthNamesKindFail.hs:14:65: error: [GHC-83865]
+    • Couldn't match kind ‘GHC.Internal.Types.Matchable’
+                     with ‘GHC.Internal.Types.Unmatchable’
+      Expected kind ‘* %GHC.Internal.Types.Unmatchable -> *’,
+        but ‘S b’ has kind ‘* %GHC.Internal.Types.Matchable -> *’
+    • In the first argument of ‘f’, namely ‘(S b)’
+      In the first argument of ‘Proxy’, namely ‘(f (S b) True)’
+      In the type ‘(Proxy (f (S b) True))’
+

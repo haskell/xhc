@@ -1,0 +1,51 @@
+NativeLiftedCallbackSwapped.hs:12:11: error: [GHC-83865]
+    • Couldn't match type ‘LT’ with ‘cmp x y’
+      Expected: Witness (cmp x y)
+        Actual: Witness LT
+    • In the expression: Less
+      In the expression:
+        case cmp y x of
+          LT -> Less
+          EQ -> Equal
+          GT -> Greater
+      In an equation for ‘swappedVia’:
+          swappedVia cmp x y
+            = case cmp y x of
+                LT -> Less
+                EQ -> Equal
+                GT -> Greater
+
+NativeLiftedCallbackSwapped.hs:13:11: error: [GHC-83865]
+    • Couldn't match type ‘EQ’ with ‘cmp x y’
+      Expected: Witness (cmp x y)
+        Actual: Witness EQ
+    • In the expression: Equal
+      In the expression:
+        case cmp y x of
+          LT -> Less
+          EQ -> Equal
+          GT -> Greater
+      In an equation for ‘swappedVia’:
+          swappedVia cmp x y
+            = case cmp y x of
+                LT -> Less
+                EQ -> Equal
+                GT -> Greater
+
+NativeLiftedCallbackSwapped.hs:14:11: error: [GHC-83865]
+    • Couldn't match type ‘GT’ with ‘cmp x y’
+      Expected: Witness (cmp x y)
+        Actual: Witness GT
+    • In the expression: Greater
+      In the expression:
+        case cmp y x of
+          LT -> Less
+          EQ -> Equal
+          GT -> Greater
+      In an equation for ‘swappedVia’:
+          swappedVia cmp x y
+            = case cmp y x of
+                LT -> Less
+                EQ -> Equal
+                GT -> Greater
+

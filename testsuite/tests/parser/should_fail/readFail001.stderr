@@ -4,13 +4,13 @@ readFail001.hs:26:11: error: [GHC-44432]
 readFail001.hs:39:32: error: [GHC-76037]
     Not in scope: type constructor or class ‘Leaf’
     Suggested fix:
-      Perhaps you intended to use the ‘DataKinds’ extension (implied by ‘UnliftedDatatypes’)
+      Perhaps you intended to use the ‘DataKinds’ extension (implied by ‘UnliftedDatatypes’ and ‘DependentTypes’)
       to refer to the data constructor of that name?
 
 readFail001.hs:39:41: error: [GHC-76037]
     Not in scope: type constructor or class ‘Leaf’
     Suggested fix:
-      Perhaps you intended to use the ‘DataKinds’ extension (implied by ‘UnliftedDatatypes’)
+      Perhaps you intended to use the ‘DataKinds’ extension (implied by ‘UnliftedDatatypes’ and ‘DependentTypes’)
       to refer to the data constructor of that name?
 
 readFail001.hs:108:30: error: [GHC-76037]
@@ -21,3 +21,4 @@ readFail001.hs:108:42: error: [GHC-76037]
 
 readFail001.hs:113:23: error: [GHC-76037]
     Not in scope: type constructor or class ‘Foo’
+

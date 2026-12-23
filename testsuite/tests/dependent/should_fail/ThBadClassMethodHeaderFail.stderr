@@ -1,0 +1,5 @@
+
+ThBadClassMethodHeaderFail.hs:7:2: error: [GHC-50908]
+    ClassMethodHeaderD requires a nonempty binder list and an immediate SigD or DefaultSigD
+    When splicing a TH declaration:
+      ClassMethodHeaderD [] (SigD f (ConT GHC.Internal.Types.Int))

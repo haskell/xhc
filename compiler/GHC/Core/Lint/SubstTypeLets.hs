@@ -4,16 +4,18 @@
 -}
 
 module GHC.Core.Lint.SubstTypeLets(
-         substTypeLets
+         substTypeLets, substTypeLetsExpr
      ) where
 
 import GHC.Prelude
 
 import GHC.Core
+import GHC.Core.FVs( exprFreeVars )
 import GHC.Core.Subst
 import GHC.Core.Utils( mkInScopeSetBndrs )
 
 import GHC.Types.Var
+import GHC.Types.Var.Env( mkInScopeSet )
 
 import GHC.Utils.Misc( mapSnd )
 import GHC.Utils.Outputable
@@ -84,6 +86,10 @@ substTypeLets binds = map stl_top binds
      empty_subst = mkEmptySubst $
                    mkInScopeSetBndrs binds
 
+-- | 'substTypeLets' for one expression, which can have free variables.
+substTypeLetsExpr :: CoreExpr -> CoreExpr
+substTypeLetsExpr expr = stlExpr (mkEmptySubst (mkInScopeSet (exprFreeVars expr))) expr
+
 ----------------------
 stlBind :: Subst -> CoreBind -> (Subst, CoreBind)
 stlBind subst (Rec prs)
@@ -129,6 +135,15 @@ stlExpr subst (Case scrut bndr ty alts)
        = Alt con bndrs' (stlExpr subst'' rhs)
        where
          (subst'', bndrs') = substBndrs subst' bndrs
+
+stlExpr subst (Pack schema witness payload)
+  = Pack (substTy subst schema) (substTy subst witness) (stlExpr subst payload)
+
+stlExpr subst (Unpack witness payload package body)
+  = Unpack witness' payload' (stlExpr subst package) (stlExpr subst_body body)
+  where
+    (subst_witness, witness') = substBndr subst witness
+    (subst_body, payload') = substBndr subst_witness payload
 
 -- Simple cases
 stlExpr _     (Lit l)       = Lit l

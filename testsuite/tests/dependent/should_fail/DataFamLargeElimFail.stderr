@@ -1,0 +1,43 @@
+DataFamLargeElimFail.hs:11:6: error: [GHC-83865]
+    • Couldn't match type ‘g x’ with ‘Int’
+      Expected: g x :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rX’: rX = Refl
+    • Relevant bindings include
+        rX :: g x :~: Int (bound at DataFamLargeElimFail.hs:11:1)
+
+DataFamLargeElimFail.hs:15:6: error: [GHC-83865]
+    • Couldn't match type ‘g (DU b)’ with ‘Bool’
+      Expected: g (DU b) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rU’: rU = Refl
+    • Relevant bindings include
+        rU :: g (DU b) :~: Bool (bound at DataFamLargeElimFail.hs:15:1)
+
+DataFamLargeElimFail.hs:18:6: error: [GHC-83865]
+    • Couldn't match type ‘gm (DU True)’ with ‘Int’
+      Expected: gm (DU True) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rM’: rM = Refl
+
+DataFamLargeElimFail.hs:22:6: error: [GHC-83865]
+    • Couldn't match type ‘gs (DSJ b)’ with ‘Bool’
+      Expected: gs (DSJ b) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rS’: rS = Refl
+    • Relevant bindings include
+        rS :: gs (DSJ b) :~: Bool (bound at DataFamLargeElimFail.hs:22:1)
+
+DataFamLargeElimFail.hs:26:6: error: [GHC-83865]
+    • Couldn't match type ‘k DT b’ with ‘Int’
+      Expected: k DT b :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rK’: rK = Refl
+    • Relevant bindings include
+        rK :: k DT b :~: Int (bound at DataFamLargeElimFail.hs:26:1)
+

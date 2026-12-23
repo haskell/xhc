@@ -468,7 +468,7 @@ resumeExec step mbCnt r = do
                    | otherwise -> pure prevHistoryLst
           handleRunStatus step eval_opts expr bindings final_ids status =<< hist'
 
-setupBreakpoint :: GhcMonad m => SafeInterp -> InternalBreakpointId -> Int -> m ()   -- #19157
+setupBreakpoint :: GhcMonad m => Interp -> InternalBreakpointId -> Int -> m ()   -- #19157
 setupBreakpoint interp ibi cnt = do
   hug <- hsc_HUG <$> getSession
   liftIO $ do
@@ -476,18 +476,18 @@ setupBreakpoint interp ibi cnt = do
     breakArray <- getBreakArray interp ibi modBreaks
     GHCi.storeBreakpoint interp breakArray (ibi_info_index ibi) cnt
 
-getBreakArray :: SafeInterp -> InternalBreakpointId -> InternalModBreaks -> IO (ForeignRef BreakArray)
+getBreakArray :: Interp -> InternalBreakpointId -> InternalModBreaks -> IO (ForeignRef BreakArray)
 getBreakArray interp InternalBreakpointId{ibi_info_mod} imbs = do
   breaks0 <- bco_linked_breaks . homePackage_loaded . bco_loader_state . fromMaybe (panic "Loader not initialised") <$> getLoaderState interp
   case lookupModuleEnv (breakarray_env breaks0) ibi_info_mod of
     Just ba -> return ba
     Nothing -> do
-      modifyLoaderState interp $ \interp' ld_st -> do
+      modifyLoaderState interp $ \ld_st -> do
         let lb = bco_linked_breaks . homePackage_loaded . bco_loader_state $ ld_st
 
         -- Recall that BreakArrays are allocated only at BCO link time, so if we
         -- haven't linked the BCOs we intend to break at yet, we allocate the arrays here.
-        ba_env <- allocateBreakArrays interp' (breakarray_env lb) [imbs]
+        ba_env <- allocateBreakArrays interp (breakarray_env lb) [imbs]
 
         let ld_st' = modifyBytecodeLoaderState modifyHomePackageBytecodeState ld_st $ \bco_state -> bco_state { bco_linked_breaks = (bco_linked_breaks bco_state) { breakarray_env = ba_env } }
         let ba = expectJust {- just computed -} $ lookupModuleEnv ba_env ibi_info_mod
@@ -1119,12 +1119,7 @@ getDictionaryBindings theta = do
   let dict_var = mkVanillaGlobal dictName theta
   loc <- getCtLocM (GivenOrigin (getSkolemInfo unkSkol)) Nothing
 
-  return $ CtWanted $ WantedCt {
-    ctev_pred = varType dict_var,
-    ctev_dest = EvVarDest dict_var,
-    ctev_loc = loc,
-    ctev_rewriters = emptyCoHoleSet
-  }
+  return $ CtWanted $ mkWantedCt loc emptyCoHoleSet (varType dict_var) (EvVarDest dict_var)
 
 -- Find instances where the head unifies with the provided type
 findMatchingInstances :: Type -> TcM [(ClsInst, [DFunInstType])]
@@ -1138,7 +1133,7 @@ findMatchingInstances ty = do
     k -> Constraint where k is the type of the queried type.
   -}
   try_cls ies cls
-    | Just (_, _, arg_kind, res_kind) <- splitFunTy_maybe (tyConKind $ classTyCon cls)
+    | Just (_, _, _, arg_kind, res_kind) <- splitFunTy_maybe (tyConKind $ classTyCon cls)
     , isConstraintKind res_kind
     , Type.typeKind ty `eqType` arg_kind
     , (matches, _, _) <- lookupInstEnv True ies cls [ty]
@@ -1225,11 +1220,12 @@ checkForExistence clsInst mb_inst_tys = do
       tau   = mkClassPred cls (substTheta subst args)
       -- Constrain the instance with any residual constraints
       phi   = mkPhiTy thetas tau
-      sigma = mkForAllTys (map (\v -> Bndr v Inferred) dfun_tvs) phi
+      sigma = mkForAllTys [(substTy subst ma, Bndr v Inferred) | (ma,v) <- ma_dfun_tvs] phi
 
     in inst { is_dfun = (is_dfun inst) { varType = sigma }}
     where
-    (dfun_tvs, _, cls, args) = instanceSig inst
+    (ma_dfun_tvs, _, cls, args) = instanceSig inst
+    dfun_tvs = map snd ma_dfun_tvs
 
 -----------------------------------------------------------------------------
 -- Compile an expression, run it, and deliver the result
@@ -1267,7 +1263,7 @@ compileParsedExprRemote expr@(L loc _) = withSession $ \hsc_env -> do
       loc' = locA loc
       expr_name = mkInternalName (getUnique expr_fs) (mkTyVarOccFS expr_fs) loc'
       let_stmt = L loc . LetStmt noAnn . noLocA $ (HsValBinds noAnn) $
-        noLocA $ ValBinds noAnn
+        ValBinds noExtField
                      [VbBind $ mkHsVarBind loc' (getRdrName expr_name) expr]
 
   pstmt <- liftIO $ hscParsedStmt hsc_env let_stmt

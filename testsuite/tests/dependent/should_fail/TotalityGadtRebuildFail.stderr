@@ -1,0 +1,4 @@
+Binding ‘badRebuildSame’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badRebuildGrow’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badRebuildVecSame’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badRebuildErrField’ has a TOTAL pragma, but could not be verified as total

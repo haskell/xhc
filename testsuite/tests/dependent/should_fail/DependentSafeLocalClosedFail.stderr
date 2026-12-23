@@ -1,0 +1,6 @@
+DependentSafeLocalClosedFail.hs:9:21: error: [GHC-70565]
+    • Cannot evaluate ‘inc’ in a type.
+        Safe Haskell disallows executing functions in types.
+    • In the first argument of ‘Proxy’, namely ‘(inc 1)’
+      In the type signature: closedBad :: Proxy (inc 1)
+

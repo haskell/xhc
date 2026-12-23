@@ -9,7 +9,7 @@
 -- compiler/GHC/Runtime/Interpreter.hs.
 --
 module GHCi.Run
-  ( run, redirectInterrupts
+  ( run, redirectInterrupts, evalStringWith
   ) where
 
 import Prelude -- See note [Why do we import Prelude here?]
@@ -75,6 +75,7 @@ run m = case m of
   FindSystemLibrary {}        -> notSupportedJS m
   CreateBCOs {}               -> notSupportedJS m
   LookupClosure str           -> lookupJSClosure str
+  HasSymbol {}                -> pure False
 #else
   InitLinker -> initObjLinker RetainCAFs
   LoadDLLs strs -> fmap (map toRemotePtr) <$> loadDLLs strs
@@ -90,6 +91,7 @@ run m = case m of
   FindSystemLibrary str -> findSystemLibrary str
   CreateBCOs bcos -> createBCOs bcos
   LookupClosure str -> lookupClosure str
+  HasSymbol str -> hasSymbol str
 #endif
   RtsRevertCAFs -> rts_revertCAFs
   LookupSymbol str -> fmap toRemotePtr <$> lookupSymbol str
@@ -122,7 +124,6 @@ run m = case m of
     mapM mkRemoteRef =<< getIdValFromApStack aps ix
   MallocData bs -> mkString bs
   MallocStrings bss -> mapM mkString0 bss
-  FreeRemoteResources rs -> mapM_ freeRes rs
   PrepFFI args res -> toRemotePtr <$> prepForeignCall args res
   FreeFFI p -> freeForeignCallInfo (fromRemotePtr p)
   StartTH -> startTH
@@ -138,11 +139,6 @@ run m = case m of
   RunTH {}            -> unexpectedMessage m
   RunModFinalizers {} -> unexpectedMessage m
   CustomMessage {}    -> unexpectedMessage m
-  where
-    freeRes (RemoteHValueRef href) = freeRemoteRef href
-    freeRes (RemoteRemotePtr rptr) = free $ fromRemotePtr rptr
-    freeRes (RemoteFFI p) = freeForeignCallInfo (fromRemotePtr p)
-    freeRes (RemoteLibrarySearchPath p) = void $ removeLibrarySearchPath $ fromRemotePtr p
 
 unexpectedMessage :: Message a -> b
 unexpectedMessage m = error ("GHCi.Run.Run: unexpected message: " ++ show m)
@@ -212,7 +208,7 @@ tryEval :: IO a -> IO (EvalResult a)
 tryEval io = do
   e <- try io
   case e of
-    Left ex -> EvalException <$> toSerializableException ex
+    Left ex -> return (EvalException (toSerializableException ex))
     Right a -> return (EvalSuccess a)
 
 --------------------------------------------------------------------------------
@@ -236,9 +232,13 @@ evalIO r = do
   tryEval (unsafeCoerce io :: IO ())
 
 evalString :: HValueRef -> IO (EvalResult String)
-evalString r = do
+evalString = evalStringWith id
+
+-- | Run a string action with the supplied masking state.
+evalStringWith :: (IO String -> IO String) -> HValueRef -> IO (EvalResult String)
+evalStringWith restore r = do
   io <- localRef r
-  tryEval $ do
+  tryEval $ restore $ do
     r <- unsafeCoerce io :: IO String
     evaluate (force r)
 

@@ -1,0 +1,23 @@
+RetainedSortedRefineUnsupported.hs:26:13: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘StrictEq’ has the constructor ‘StrictEqCon’, which cannot carry the equality of a branch.
+
+RetainedSortedRefineUnsupported.hs:34:13: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘UnpackEq’ has the constructor ‘UnpackEqCon’, which cannot carry the equality of a branch.
+
+RetainedSortedRefineUnsupported.hs:43:13: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘PrefixEx’ has the constructor ‘PrefixExCon’, which cannot carry the equality of a branch.
+
+RetainedSortedRefineUnsupported.hs:51:11: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘ExTele’ has the constructor ‘ExTeleCon’, which cannot carry the equality of a branch.
+
+RetainedSortedRefineUnsupported.hs:63:13: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘DictTele’ has the constructor ‘DictTeleCon’, which cannot carry the equality of a branch.
+
+RetainedSortedRefineUnsupported.hs:72:10: error: [GHC-83605]
+    GHC cannot refine this retained argument by a constructor pattern.
+    The type ‘AtHet’ has the constructor ‘AtHet’, which cannot carry the equality of a branch.

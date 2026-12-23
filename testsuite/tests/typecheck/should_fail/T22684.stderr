@@ -9,7 +9,10 @@ T22684.hs:8:7: error: [GHC-88464]
       In an equation for ‘q’: q = p _
     • Relevant bindings include q :: r (bound at T22684.hs:8:1)
       Constraints include Int ~ Bool (from T22684.hs:8:7)
-      Valid hole fits include q :: r (bound at T22684.hs:8:1)
+      Valid hole fits include
+        q :: forall r. r
+          with q @r
+          (bound at T22684.hs:8:1)
 
 T22684.hs:19:16: error: [GHC-88464]
     • Found hole: _ :: Free p a c

@@ -1,0 +1,3 @@
+DependentPartialSigForeachFail.hs:15:23: error: [GHC-83605]
+    Retained quantification requires a complete type signature.
+

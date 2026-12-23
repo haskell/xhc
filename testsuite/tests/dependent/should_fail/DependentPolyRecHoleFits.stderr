@@ -1,0 +1,152 @@
+DependentPolyRecHoleFits.hs:12:27: error: [GHC-88464]
+    • Found hole: _dep :: Vec n1 a -> Int
+      Where: ‘n1’ is a rigid type variable bound by
+               a pattern with constructor:
+                 VCons :: forall a (n :: Nat). a -> Vec n a -> Vec (S n) a,
+               in an equation for ‘lenVec’
+               at DependentPolyRecHoleFits.hs:12:9-18
+             ‘a’ is a rigid type variable bound by
+               the type signature for:
+                 lenVec :: forall (n :: Nat) a. Vec n a -> Int
+               at DependentPolyRecHoleFits.hs:10:1-24
+      Or perhaps ‘_dep’ is mis-spelled, or not in scope
+    • In the second argument of ‘(+)’, namely ‘_dep xs’
+      In the expression: 1 + _dep xs
+      In an equation for ‘lenVec’: lenVec (VCons _ xs) = 1 + _dep xs
+    • Relevant bindings include
+        xs :: Vec n1 a (bound at DependentPolyRecHoleFits.hs:12:17)
+        lenVec :: Vec n a -> Int
+          (bound at DependentPolyRecHoleFits.hs:11:1)
+      Constraints include
+        n ~ S n1 (from DependentPolyRecHoleFits.hs:12:9-18)
+      Valid hole fits include
+        lenVec :: forall (n :: Nat) a. Vec n a -> Int
+          with lenVec @n1 @a
+        outerVec :: forall (n :: Nat) a. Vec n a -> Int
+          with outerVec @n1 @a
+      Valid refinement hole fits include
+        lenDep (_ :: Nat)
+          where lenDep :: forall a. foreach (n :: Nat) -> Vec n a -> Int
+          with lenDep @a
+        const (_ :: Int)
+          where const :: forall a b. a -> b -> a
+          with const @Int @(Vec n1 a)
+        ($) (_ :: Vec n1 a -> Int)
+          where ($) :: forall a b. (a -> b) -> a -> b
+          with ($) @GHC.Internal.Types.LiftedRep
+                   @GHC.Internal.Types.LiftedRep
+                   @(Vec n1 a)
+                   @Int
+        ($!) (_ :: Vec n1 a -> Int)
+          where ($!) :: forall a b. (a -> b) -> a -> b
+          with ($!) @GHC.Internal.Types.LiftedRep @(Vec n1 a) @Int
+        pure (_ :: Int)
+          where pure :: forall (f :: * -> *) a. Applicative f => a -> f a
+          with pure @((->) (Vec n1 a))
+        return (_ :: Int)
+          where return :: forall (m :: * -> *) a. Monad m => a -> m a
+          with return @((->) (Vec n1 a))
+        (Some refinement hole fits suppressed; use -fmax-refinement-hole-fits=N or -fno-max-refinement-hole-fits)
+
+DependentPolyRecHoleFits.hs:19:27: error: [GHC-88464]
+    • Found hole: _dep_loc :: Vec n1 b -> Int
+      Where: ‘n1’ is a rigid type variable bound by
+               a pattern with constructor:
+                 VCons :: forall a (n :: Nat). a -> Vec n a -> Vec (S n) a,
+               in an equation for ‘go’
+               at DependentPolyRecHoleFits.hs:19:9-18
+             ‘b’ is a rigid type variable bound by
+               the type signature for:
+                 go :: forall (m :: Nat) b. Vec m b -> Int
+               at DependentPolyRecHoleFits.hs:17:5-24
+      Or perhaps ‘_dep_loc’ is mis-spelled, or not in scope
+    • In the second argument of ‘(+)’, namely ‘_dep_loc ys’
+      In the expression: 1 + _dep_loc ys
+      In an equation for ‘go’: go (VCons _ ys) = 1 + _dep_loc ys
+    • Relevant bindings include
+        ys :: Vec n1 b (bound at DependentPolyRecHoleFits.hs:19:17)
+        go :: Vec m b -> Int (bound at DependentPolyRecHoleFits.hs:18:5)
+        xs :: Vec n a (bound at DependentPolyRecHoleFits.hs:15:10)
+        outerVec :: Vec n a -> Int
+          (bound at DependentPolyRecHoleFits.hs:15:1)
+      Constraints include
+        m ~ S n1 (from DependentPolyRecHoleFits.hs:19:9-18)
+      Valid hole fits include
+        lenVec :: forall (n :: Nat) a. Vec n a -> Int
+          with lenVec @n1 @b
+        outerVec :: forall (n :: Nat) a. Vec n a -> Int
+          with outerVec @n1 @b
+        go :: forall (m :: Nat) b. Vec m b -> Int
+          with go @n1 @b
+      Valid refinement hole fits include
+        lenDep (_ :: Nat)
+          where lenDep :: forall a. foreach (n :: Nat) -> Vec n a -> Int
+          with lenDep @b
+        const (_ :: Int)
+          where const :: forall a b. a -> b -> a
+          with const @Int @(Vec n1 b)
+        ($) (_ :: Vec n1 b -> Int)
+          where ($) :: forall a b. (a -> b) -> a -> b
+          with ($) @GHC.Internal.Types.LiftedRep
+                   @GHC.Internal.Types.LiftedRep
+                   @(Vec n1 b)
+                   @Int
+        ($!) (_ :: Vec n1 b -> Int)
+          where ($!) :: forall a b. (a -> b) -> a -> b
+          with ($!) @GHC.Internal.Types.LiftedRep @(Vec n1 b) @Int
+        pure (_ :: Int)
+          where pure :: forall (f :: * -> *) a. Applicative f => a -> f a
+          with pure @((->) (Vec n1 b))
+        return (_ :: Int)
+          where return :: forall (m :: * -> *) a. Monad m => a -> m a
+          with return @((->) (Vec n1 b))
+        (Some refinement hole fits suppressed; use -fmax-refinement-hole-fits=N or -fno-max-refinement-hole-fits)
+
+DependentPolyRecHoleFits.hs:23:33: error: [GHC-88464]
+    • Found hole: _dep_ref :: Vec k a -> Int
+      Where: ‘a’ is a rigid type variable bound by
+               the type signature for:
+                 lenDep :: forall a. foreach (n :: Nat) -> Vec n a -> Int
+               at DependentPolyRecHoleFits.hs:21:1-46
+      Or perhaps ‘_dep_ref’ is mis-spelled, or not in scope
+    • In the second argument of ‘(+)’, namely ‘_dep_ref xs’
+      In the expression: 1 + _dep_ref xs
+      In an equation for ‘lenDep’:
+          lenDep (S k) (VCons _ xs) = 1 + _dep_ref xs
+    • Relevant bindings include
+        xs :: Vec n a (bound at DependentPolyRecHoleFits.hs:23:23)
+        k :: Nat (bound at DependentPolyRecHoleFits.hs:23:11)
+        lenDep :: foreach (n :: Nat) -> Vec n a -> Int
+          (bound at DependentPolyRecHoleFits.hs:22:1)
+      Constraints include
+        n ~ S k (from DependentPolyRecHoleFits.hs:23:1-43)
+        S k ~ S n (from DependentPolyRecHoleFits.hs:23:15-24)
+      Valid hole fits include
+        lenVec :: forall (n :: Nat) a. Vec n a -> Int
+          with lenVec @k @a
+        outerVec :: forall (n :: Nat) a. Vec n a -> Int
+          with outerVec @k @a
+      Valid refinement hole fits include
+        lenDep (_ :: Nat)
+          where lenDep :: forall a. foreach (n :: Nat) -> Vec n a -> Int
+          with lenDep @a
+        const (_ :: Int)
+          where const :: forall a b. a -> b -> a
+          with const @Int @(Vec k a)
+        ($) (_ :: Vec k a -> Int)
+          where ($) :: forall a b. (a -> b) -> a -> b
+          with ($) @GHC.Internal.Types.LiftedRep
+                   @GHC.Internal.Types.LiftedRep
+                   @(Vec k a)
+                   @Int
+        ($!) (_ :: Vec k a -> Int)
+          where ($!) :: forall a b. (a -> b) -> a -> b
+          with ($!) @GHC.Internal.Types.LiftedRep @(Vec k a) @Int
+        pure (_ :: Int)
+          where pure :: forall (f :: * -> *) a. Applicative f => a -> f a
+          with pure @((->) (Vec k a))
+        return (_ :: Int)
+          where return :: forall (m :: * -> *) a. Monad m => a -> m a
+          with return @((->) (Vec k a))
+        (Some refinement hole fits suppressed; use -fmax-refinement-hole-fits=N or -fno-max-refinement-hole-fits)
+

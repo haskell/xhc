@@ -1,0 +1,22 @@
+CaseBranchTypeAnnFail.hs:14:16: error: [GHC-83865]
+    • Couldn't match type ‘True’ with ‘False’
+      Expected: isZ t :~: False
+        Actual: isZ t :~: isZ t
+    • In the expression: Refl :: isZ t :~: False
+      In the expression: case (Refl :: isZ t :~: False) of Refl -> True
+      In the expression:
+        case t of
+          Z -> case (Refl :: isZ t :~: False) of Refl -> True
+          S _ -> True
+
+CaseBranchTypeAnnFail.hs:20:20: error: [GHC-83865]
+    • Couldn't match type ‘S (sizeArgs _1)’ with ‘Z’
+      Expected: sizeTm t :~: Z
+        Actual: sizeTm t :~: sizeTm t
+    • In the expression: Refl :: sizeTm t :~: Z
+      In the expression: case (Refl :: sizeTm t :~: Z) of Refl -> True
+      In a case alternative:
+          Con _ _ -> case (Refl :: sizeTm t :~: Z) of Refl -> True
+    • Relevant bindings include
+        t :: Tm n (bound at CaseBranchTypeAnnFail.hs:18:7)
+        badTm :: Tm n -> Bool (bound at CaseBranchTypeAnnFail.hs:18:1)

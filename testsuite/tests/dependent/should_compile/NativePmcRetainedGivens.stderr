@@ -1,0 +1,8 @@
+NativePmcRetainedGivens.hs:19:1: warning: [GHC-94210] [-Woverlapping-patterns (in -Wdefault)]
+    Pattern match has inaccessible right hand side
+    In an equation for ‘sameRows’: sameRows _ _ !_ = ...
+
+NativePmcRetainedGivens.hs:24:1: warning: [GHC-94210] [-Woverlapping-patterns (in -Wdefault)]
+    Pattern match has inaccessible right hand side
+    In an equation for ‘addRows’: addRows _ !_ = ...
+

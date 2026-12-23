@@ -1,0 +1,15 @@
+
+==================== Reuse of definitions ====================
+alone: can be stored, reaches two other functions
+step: can be stored, reaches two other functions
+viaMethod: not stored: its Core mentions evidence at the top level
+two: can be stored, reaches two other functions
+viaSynonym: can be stored, reaches three other functions
+even': can be stored, reaches four other functions
+odd': can be stored, reaches four other functions
+caller: can be stored, reaches three other functions
+inType: can be stored, reaches three other functions
+self: can be stored, reaches three other functions
+proofOfMethod: not stored: its check evaluated an instance of this module
+usesSpecial: not stored: its Core mentions evidence at the top level
+9 of 12 functions can be stored. Reused after an edit of one function: 73 of 144

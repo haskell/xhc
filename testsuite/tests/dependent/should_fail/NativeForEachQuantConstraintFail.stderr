@@ -1,0 +1,21 @@
+NativeForEachQuantConstraintFail.hs:24:19: error: [GHC-39999]
+    • No instance for ‘NoInst a (Vec Z a)’
+        arising (via a quantified constraint) from a use of ‘useNoInst’
+      When trying to solve the quantified constraint
+        forall a. NoInst a (Vec Z a)
+        arising from a use of ‘useNoInst’
+    • In the expression: useNoInst Z VNil
+      In an equation for ‘missingInstCall’:
+          missingInstCall = useNoInst Z VNil
+
+NativeForEachQuantConstraintFail.hs:28:20: error: [GHC-39999]
+    • Could not deduce ‘NoInst Int (Vec n Int)’
+        arising from a use of ‘noInst’
+      from the context: forall a. NoInst a (Vec m a)
+        bound by a type expected by the context:
+                   (forall a. NoInst a (Vec m a)) => Vec n Int -> Int
+        at NativeForEachQuantConstraintFail.hs:28:1-38
+    • In the expression: noInst (1 :: Int) v
+      In the expression: \ v -> noInst (1 :: Int) v
+      In an equation for ‘wrongIndex’:
+          wrongIndex _ _ v = noInst (1 :: Int) v

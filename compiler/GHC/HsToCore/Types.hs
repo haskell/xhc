@@ -17,7 +17,7 @@ import Data.IORef
 
 import GHC.Types.CostCentre.State
 import GHC.Types.Error
-import GHC.Types.Name( KnownKeyNameMaps )
+import GHC.Types.Name( Name, KnownKeyNameMaps )
 import GHC.Types.Name.Env
 import GHC.Types.TypeEnv( TypeEnv )
 import GHC.Types.SrcLoc
@@ -27,13 +27,14 @@ import GHC.Types.Name.Reader (GlobalRdrEnv)
 
 import GHC.Hs (LForeignDecl, HsExpr, GhcTc)
 
-import GHC.Tc.Types (TcRnIf, IfGblEnv, IfLclEnv, TcMPluginsRun)
+import GHC.Tc.Types (TcGblEnv, TcRnIf, IfGblEnv, IfLclEnv, TcMPluginsRun)
 
 import GHC.HsToCore.Pmc.Types (Nablas)
 import GHC.HsToCore.Errors.Types
 
 import GHC.Core (CoreExpr)
 import GHC.Core.FamInstEnv
+import GHC.Tc.Reuse.State (ReuseState)
 import GHC.Utils.Outputable as Outputable
 import GHC.Unit.Module
 import GHC.Driver.Hooks (DsForeignsHook)
@@ -68,6 +69,7 @@ data DsGblEnv
         --    - when looking up know-key names
   , ds_type_env     :: TypeEnv            -- Like tcg_type_enb
   , ds_fam_inst_env :: FamInstEnv         -- Like tcg_fam_inst_env
+  , ds_reuse        :: !(Maybe ReuseState) -- Like tcg_reuse
   , ds_tcm_plugins :: TcMPluginsRun
       -- ^ 'TcM' plugins, stored here so that we can invoke the typechecker
       -- without having to repeatedly re-initialise them.
@@ -96,6 +98,28 @@ data DsGblEnv
     -- ^ Cache of the looked-up 'KnownKeyNameMaps'.
     --
     -- See also 'GHC.Tc.Types.tcg_known_key_maps'.
+
+  , ds_has_dep_constructs :: !Bool
+    -- ^ True when @-XDependentTypes@ is enabled or an imported interface
+    -- carries dependent constructs, so PMC checks for native dependent Core.
+
+  , ds_solver_gbl_env :: IORef (Maybe TcGblEnv)
+    -- ^ Cached read-only 'TcGblEnv' reused across 'initTcDsForSolver' calls.
+
+  , ds_assume_total_args :: !Bool
+    -- ^ True only during private totality desugaring: every function and lambda
+    -- argument of a concrete algebraic datatype is assumed non-bottom when
+    -- checking coverage. See Note [Coverage checking under total arguments]
+    -- in GHC.HsToCore.Pmc.
+
+  , ds_totality_incomplete :: !(Maybe (IORef Bool))
+    -- ^ When 'Just', the shared desugar pass checks exhaustiveness of
+    -- @SkipPmc@ generated matches for totality checking without emitting user
+    -- diagnostics. Set this flag if coverage is incomplete or relies on
+    -- a pragma. See Note [COMPLETE dependencies in shared coverage] in
+    -- GHC.HsToCore.Pmc.Solver.
+    -- See Note [Sharing desugaring with totality checking] in
+    -- GHC.Tc.Gen.Totality.
   }
 
 instance ContainsModule DsGblEnv where
@@ -121,11 +145,19 @@ data DsLclEnv
   -- The set of reaching values Nablas is augmented as we walk inwards, refined
   -- through each pattern match in turn
 
+  , dsl_runtime_indices :: VarSet
+  -- ^ Free runtime Ids in types in the surrounding scopes.
+  -- See Note [Forcing a runtime index] in GHC.HsToCore.Utils.
+
   , dsl_unspecables :: Maybe VarSet
   -- ^ See Note [Desugaring non-canonical evidence]
   -- This field collects all un-specialisable evidence variables in scope.
   -- Nothing <=> don't collect this info (used for the LHS of Rules)
   , dsl_in_generated_code :: Bool -- ^ Are we desugaring compiler-generated code?
+
+  , dsl_total_vars :: ![Id]
+    -- ^ Function and lambda parameters currently in scope that are assumed
+    -- non-bottom when 'ds_assume_total_args' is True.
   }
 
 -- Inside [| |] brackets, the desugarer looks
@@ -133,9 +165,15 @@ data DsLclEnv
 type DsMetaEnv = NameEnv DsMetaVal
 
 data DsMetaVal
-  = DsBound Id         -- Bound by a pattern inside the [| |].
-                       -- Will be dynamically alpha renamed.
-                       -- The Id has type THSyntax.Var
+  = DsBound Id (Maybe Name)
+    -- Bound inside a quotation and renamed when the quotation runs.
+    -- The Id has type THSyntax.Var. A type binder can have a written
+    -- kind name, which classifies an arrow modifier in a raw quotation.
+
+  | DsRetained Id
+    -- A retained (foreach) binder bound inside a quotation. The Id has
+    -- type THSyntax.Var. See Note [Quoting term variables in types] in
+    -- GHC.HsToCore.Quote.
 
   | DsSplice (HsExpr GhcTc) -- These bindings are introduced by
                             -- the PendingSplices on a Hs*Bracket

@@ -1,0 +1,15 @@
+SizedAgda3026Fail.hs:14:13: error: [GHC-05617]
+    • Could not solve: i <# i arising from a use of ‘needLt’
+    • In the expression: needLt @i @i
+      In an equation for ‘badReflLt’: badReflLt = needLt @i @i
+
+SizedAgda3026Fail.hs:17:11: error: [GHC-05617]
+    • Could not solve: SizeUp i <=# i arising from a use of ‘needLe’
+    • In the expression: needLe @(SizeUp i) @i
+      In an equation for ‘badUpLe’: badUpLe = needLe @(SizeUp i) @i
+
+SizedAgda3026Fail.hs:20:13: error: [GHC-05617]
+    • Could not solve: j <# Size0 arising from a use of ‘needLt’
+    • In the expression: needLt @j @Size0
+      In an equation for ‘badLtZero’: badLtZero = needLt @j @Size0
+

@@ -1,0 +1,45 @@
+TotalityTrustedTotalFail.hs:21:1: error: [GHC-92844]
+    Binding ‘localTrust’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘localTrust’).
+
+TotalityTrustedTotalFail.hs:25:1: error: [GHC-92844]
+    Binding ‘callFfi’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘c_abs’).
+
+TotalityTrustedTotalFail.hs:29:1: error: [GHC-92844]
+    Binding ‘callImportedTrusted’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘trustedUnsafe’).
+
+TotalityTrustedTotalFail.hs:33:1: error: [GHC-92844]
+    Binding ‘callHiddenTrusted’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘useHiddenTrusted’).
+
+TotalityTrustedTotalFail.hs:37:1: error: [GHC-92844]
+    Binding ‘callImportedPosFun’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘Bad’).
+
+TotalityTrustedTotalFail.hs:41:1: error: [GHC-92844]
+    Binding ‘matchImportedBad’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘Bad’).
+
+TotalityTrustedTotalFail.hs:45:1: error: [GHC-92844]
+    Binding ‘matchImportedWrap’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘Bad’).
+
+TotalityTrustedTotalFail.hs:49:1: error: [GHC-92844]
+    Binding ‘matchLocalBad’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘LocalBad’).
+
+TotalityTrustedTotalFail.hs:53:1: error: [GHC-92844]
+    Binding ‘castPosMu’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘PosMu’).
+
+TotalityTrustedTotalFail.hs:57:1: error: [GHC-92844]
+    Binding ‘callModPure’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘modPure’).
+
+TotalityTrustedTotalFail.hs:61:1: error: [GHC-92844]
+    Binding ‘callModFfi’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘modFfi’).
+
+TotalityTrustedTotalFail.hs:65:1: error: [GHC-92844]
+    Binding ‘callModOp’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘TotalityTrustedModProv.$fModClassPlain’).
+
+TotalityTrustedTotalFail.hs:69:1: error: [GHC-92844]
+    Binding ‘matchModBad’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘ModBad’).
+
+TotalityTrustedTotalFail.hs:73:1: error: [GHC-92844]
+    Binding ‘matchModWrap’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘ModBad’).
+
+TotalityTrustedTotalFail.hs:77:1: error: [GHC-92844]
+    Binding ‘callModPartial’ has a TOTAL pragma, but could not be verified as total: calls ‘modPartial’, which is not total (the binding could not be checked) at 77:18.
+

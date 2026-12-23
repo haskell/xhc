@@ -14,15 +14,15 @@ T27390a.hs:4:12: warning: [GHC-39999] [-Wdeferred-type-errors (in -Wdefault)]
       In an equation for ‘someFunc’: someFunc = return ()
 
 T27390.hs:6:1: warning: [GHC-83865] [-Wdeferred-type-errors (in -Wdefault)]
-    • Couldn't match type ‘m0_0’ with ‘IO’
+    • Couldn't match type ‘m_0’ with ‘IO’
       Expected: IO ()
-        Actual: m0_0 ()
+        Actual: m_0 ()
     • When checking the type of the IO action ‘main’
 
 T27390.hs:6:1: warning: [GHC-83865] [-Wdeferred-type-errors (in -Wdefault)]
-    • Couldn't match type ‘m0_0’ with ‘IO’
+    • Couldn't match type ‘m_0’ with ‘IO’
       Expected: IO ()
-        Actual: m0_0 ()
+        Actual: m_0 ()
     • In the expression: main
       When checking the type of the IO action ‘main’
 

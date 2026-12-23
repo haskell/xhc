@@ -1,0 +1,4 @@
+Binding ‘badEqSelf’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badEqLoop’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badEqGrow’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badEqEvidence’ has a TOTAL pragma, but could not be verified as total

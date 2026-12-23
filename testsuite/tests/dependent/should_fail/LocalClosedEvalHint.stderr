@@ -1,0 +1,11 @@
+LocalClosedEvalHint.hs:15:8: error: [GHC-83865]
+    • Couldn't match type: addTwo (S Z)
+                     with: S (S (S Z))
+      Expected: addTwo (S Z) :~: S (S (S Z))
+        Actual: S (S (S Z)) :~: S (S (S Z))
+    • In the expression: Refl
+      In an equation for ‘same’: same = Refl
+    Suggested fix:
+      No checked equations are available for this call to ‘addTwo’.
+      If the arguments are already closed where the call is written,
+      try importing its definition from another module.

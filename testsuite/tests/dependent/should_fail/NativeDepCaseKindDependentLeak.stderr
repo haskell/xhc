@@ -1,0 +1,9 @@
+NativeDepCaseKindDependentLeak.hs:28:31: error: [GHC-83605]
+    • The runtime index ‘e’ is out of scope here.
+    • In the expression: let e = S Z in remember e
+      In the expression: case (let e = S Z in remember e) of Proxy -> 1
+      In the expression:
+        case n of
+          Z -> case (q :: Q Z t) of MkQ -> case v of VNil -> 0
+          S _ -> case (let e = ... in remember e) of Proxy -> 1
+

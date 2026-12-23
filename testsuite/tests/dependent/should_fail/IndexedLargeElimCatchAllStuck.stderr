@@ -1,0 +1,30 @@
+IndexedLargeElimCatchAllStuck.hs:21:10: error: [GHC-83865]
+    • Couldn't match type ‘g k’ with ‘Bool’
+      Expected: g k :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rigidG’: rigidG = Refl
+    • Relevant bindings include
+        rigidG :: g k :~: Bool
+          (bound at IndexedLargeElimCatchAllStuck.hs:21:1)
+
+IndexedLargeElimCatchAllStuck.hs:33:11: error: [GHC-83865]
+    • Couldn't match type ‘f2 (VC True w)’ with ‘Bool’
+      Expected: f2 (VC True w) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rigidF2’: rigidF2 = Refl
+    • Relevant bindings include
+        rigidF2 :: f2 (VC True w) :~: Bool
+          (bound at IndexedLargeElimCatchAllStuck.hs:33:1)
+
+IndexedLargeElimCatchAllStuck.hs:42:11: error: [GHC-83865]
+    • Couldn't match type ‘fy b’ with ‘Bool’
+      Expected: fy b :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rigidFy’: rigidFy = Refl
+    • Relevant bindings include
+        rigidFy :: fy b :~: Bool
+          (bound at IndexedLargeElimCatchAllStuck.hs:42:1)
+

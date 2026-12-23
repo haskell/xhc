@@ -1,0 +1,13 @@
+ordinary A returned
+ordinary B returned
+outer Strict flag-bottom
+outer lazy returned
+plain A returned
+plain B returned
+plain last column returned
+plain outer bottom shell-bottom
+banged A flag-bottom
+banged B flag-bottom
+banged last column flag-bottom
+written RHS case rhs-bottom
+unaffected End returned

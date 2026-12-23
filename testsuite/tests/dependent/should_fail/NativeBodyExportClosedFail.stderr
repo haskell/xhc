@@ -1,0 +1,8 @@
+NativeBodyExportClosedFail.hs:9:7: error: [GHC-83865]
+    • Couldn't match type: halfP (Succ (Succ Zero))
+                     with: Succ Zero
+      Expected: Vec Bool (halfP (Succ (Succ Zero)))
+        Actual: Vec Bool (Succ Zero)
+    • In the expression: True :> Nil
+      In an equation for ‘one’: one = True :> Nil
+

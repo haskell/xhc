@@ -82,6 +82,8 @@ missingInterfaceErrorHints = \case
     noHints
   BadIfaceFile {} ->
     noHints
+  StaleProofDependency {} ->
+    noHints
   FailedToLoadDynamicInterface {} ->
     noHints
 
@@ -108,6 +110,8 @@ missingInterfaceErrorReason = \ case
   CantFindErr {} ->
     ErrorWithoutFlag
   BadIfaceFile {} ->
+    ErrorWithoutFlag
+  StaleProofDependency {} ->
     ErrorWithoutFlag
   FailedToLoadDynamicInterface {} ->
     ErrorWithoutFlag
@@ -377,6 +381,10 @@ missingInterfaceErrorDiagnostic opts reason =
     HomeModError im ml -> homeModError im ml
     DynamicHashMismatchError m ml -> dynamicHashMismatchError m ml
     CantFindErr us module_or_interface cfi -> pprWithUnitState us $ cantFindError opts module_or_interface cfi
+    StaleProofDependency client provider ->
+      vcat [ text "The interface for" <+> quotes (ppr client) <+> text "uses a proof that depends on"
+           , text "a different version of" <+> quotes (either ppr ppr provider) <> dot
+           , text "Rebuild" <+> quotes (ppr client) <+> text "and its dependents." ]
     BadIfaceFile rie -> readInterfaceErrorDiagnostic rie
     FailedToLoadDynamicInterface wanted_mod err ->
       hang (text "Failed to load dynamic interface file for" <+> ppr wanted_mod <> colon)

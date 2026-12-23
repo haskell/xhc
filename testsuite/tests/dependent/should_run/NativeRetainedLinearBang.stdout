@@ -1,0 +1,17 @@
+fresh binder partial returned
+fresh binder A flag
+fresh binder B returned
+fresh binder B field flag
+lazy retained call returned
+lazy fallback returned
+shared fallback left A returned
+shared fallback right A returned
+shared fallback partial returned
+shared fallback left B flag
+shared fallback right B flag
+shared fallback neither flag
+shared fallback finite returned
+complete suffix left A returned
+complete suffix left B flag
+complete suffix right B flag
+complete suffix neither flag

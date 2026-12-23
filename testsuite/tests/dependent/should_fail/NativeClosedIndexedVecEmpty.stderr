@@ -1,0 +1,9 @@
+NativeClosedIndexedVecEmpty.hs:8:20: error: [GHC-83865]
+    • Couldn't match kind ‘V.Z’ with ‘V.S n0’
+      Expected kind ‘V.Vec (V.S n0) GHC.Internal.Bignum.Natural.Natural’,
+        but ‘P.empty 0’ has kind ‘V.Vec
+                                    V.Z GHC.Internal.Bignum.Natural.Natural’
+    • In the first argument of ‘V.safeHead’, namely ‘(P.empty 0)’
+      In the first argument of ‘(:~:)’, namely ‘V.safeHead (P.empty 0)’
+      In the type signature: bad :: V.safeHead (P.empty 0) :~: 3
+

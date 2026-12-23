@@ -1,0 +1,20 @@
+GadtNestedContextStock.hs:23:23: error: [GHC-71492]
+    • GADT constructor type signature cannot contain nested ‘forall’s or contexts
+    • In the definition of data constructor ‘Bigger’
+
+GadtNestedContextStock.hs:26:21: error: [GHC-71492]
+    • GADT constructor type signature cannot contain nested ‘forall’s or contexts
+    • In the definition of data constructor ‘Between’
+
+GadtNestedContextStock.hs:27:24: error: [GHC-71492]
+    • GADT constructor type signature cannot contain nested ‘forall’s or contexts
+    • In the definition of data constructor ‘AfterField’
+
+GadtNestedContextStock.hs:28:39: error: [GHC-71492]
+    • GADT constructor type signature cannot contain nested ‘forall’s or contexts
+    • In the definition of data constructor ‘AfterContext’
+
+GadtNestedContextStock.hs:29:34: error: [GHC-71492]
+    • GADT constructor type signature cannot contain nested ‘forall’s or contexts
+    • In the definition of data constructor ‘ParenthesizedRest’
+

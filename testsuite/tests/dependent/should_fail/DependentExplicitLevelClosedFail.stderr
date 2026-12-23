@@ -1,0 +1,4 @@
+DependentExplicitLevelClosedFail.hs:21:21: error: [GHC-70565]
+    Cannot evaluate ‘inc’ in a type.
+      Closed calls in types do not yet support ExplicitLevelImports.
+

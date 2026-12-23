@@ -1,0 +1,17 @@
+NativeIntLiteralsApartFail.hs:9:7: error: [GHC-83865]
+    • Couldn't match type ‘3#’ with ‘4#’
+      Expected: 3 :~: 4
+        Actual: 3 :~: 3
+    • In the expression: Refl
+      In an equation for ‘bad’: bad = Refl
+
+NativeIntLiteralsApartFail.hs:16:15: error: [GHC-83865]
+    • Couldn't match type ‘4#’ with ‘3#’
+      Expected: Proxy 3
+        Actual: Proxy 4
+    • In the second argument of ‘fi’, namely
+        ‘(Proxy :: Proxy (4 :: Int))’
+      In the expression: fi 3 (Proxy :: Proxy (4 :: Int))
+      In an equation for ‘wrong’:
+          wrong = fi 3 (Proxy :: Proxy (4 :: Int))
+

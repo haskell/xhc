@@ -32,16 +32,18 @@ import GHC.Core.Multiplicity
 import GHC.Core.TyCo.Tidy
 
 import GHC.Types.Id
+import GHC.Types.Id.Info (LogicalResultStatus(NoLogicalResult), logicalResultStatus, sourceProofRuleInfo, totalityInfo)
+import GHC.Types.Totality (TotalityInfo (..))
 import GHC.Types.Var.Env
 import GHC.Types.Var
 import GHC.Types.Name
 import GHC.Types.Basic
 import GHC.Types.TyThing
 
-import GHC.Utils.Panic.Plain
+import GHC.Utils.Misc (equalLength, zipEqual)
 
 import GHC.Data.Maybe
-import Data.List ( findIndex, mapAccumL )
+import Data.List ( elemIndex, findIndex, mapAccumL )
 
 {-
 ************************************************************************
@@ -69,7 +71,10 @@ idToIfaceDecl id
   = IfaceId { ifName      = getName id,
               ifType      = toIfaceType (idType id),
               ifIdDetails = toIfaceIdDetails (getName id) (idDetails id),
-              ifIdInfo    = toIfaceIdInfo (idInfo id) }
+              ifIdInfo    = toIfaceIdInfo (idInfo id),
+              ifIdSourceProofRules = toIfaceSourceProofRules (sourceProofRuleInfo (idInfo id)),
+              ifIdTotality = totalityInfo (idInfo id),
+              ifIdLogicalResult = logicalResultStatus (idInfo id) }
 
 --------------------------
 dataConToIfaceDecl :: DataCon -> IfaceDecl
@@ -77,7 +82,10 @@ dataConToIfaceDecl dataCon
   = IfaceId { ifName      = getName dataCon,
               ifType      = toIfaceType (dataConWrapperType dataCon),
               ifIdDetails = IfVanillaId,
-              ifIdInfo    = [] }
+              ifIdInfo    = [],
+              ifIdSourceProofRules = [],
+              ifIdTotality = TotalityUnchecked,
+              ifIdLogicalResult = NoLogicalResult }
 
 --------------------------
 coAxiomToIfaceDecl :: CoAxiom br -> IfaceDecl
@@ -90,7 +98,11 @@ coAxiomToIfaceDecl ax@(CoAxiom { co_ax_tc = tycon, co_ax_branches = branches
               , ifRole       = role
               , ifAxBranches = map (coAxBranchToIfaceBranch tycon
                                      (map coAxBranchLHS branch_list))
-                                   branch_list }
+                                   branch_list
+              , ifAxSourceProofRules = map (fmap toIfaceSourceProofRules) (co_ax_source_proof_rules ax)
+              , ifAxSourceSpans = case sourceTableTermOcc (getOccName tycon) of
+                  Nothing -> []
+                  Just _  -> map coAxBranchSpan branch_list }
  where
    branch_list = fromBranches branches
 
@@ -133,6 +145,7 @@ tyConToIfaceDecl env tycon
                      ifKind    = if_kind,
                      ifRoles   = tyConRoles tycon,
                      ifSynRhs  = if_syn_type syn_rhs,
+                     ifSynSourceProofRules = toIfaceSourceProofRules (synTyConSourceProofRules tycon),
                      ifBinders = if_binders,
                      ifResKind = if_res_kind
                    })
@@ -146,7 +159,8 @@ tyConToIfaceDecl env tycon
                     ifBinders = if_binders,
                     ifNbEtaBinders = tyConEtaBinders tycon,
                     ifResKind = if_res_kind,
-                    ifFamInj  = tyConInjectivityInfo tycon
+                    ifFamInj  = tyConInjectivityInfo tycon,
+                    ifFamLogicalResult = isLogicalResultTyCon tycon
                   })
 
   | isAlgTyCon tycon
@@ -161,7 +175,11 @@ tyConToIfaceDecl env tycon
                   ifCtxt    = tidyToIfaceContext tc_env1 (tyConStupidTheta tycon),
                   ifCons    = ifaceConDecls (algTyConRhs tycon),
                   ifGadtSyntax = isGadtSyntaxTyCon tycon,
-                  ifParent  = parent })
+                  ifParent  = parent,
+                  ifFixpoint = tyConFixpoint tycon,
+                  ifSizeVariances = tyConSizeVariances tycon,
+                  ifAssumedTrusted = isAssumedTrustedTyCon tycon,
+                  ifNamedCodataObservations = tyConNamedCodataObservations tycon })
 
   | otherwise  -- FunTyCon, PrimTyCon, promoted TyCon/DataCon
   -- We only convert these TyCons to IfaceTyCons when we are
@@ -178,12 +196,17 @@ tyConToIfaceDecl env tycon
                   ifCtxt       = [],
                   ifCons       = IfDataTyCon False [],
                   ifGadtSyntax = False,
-                  ifParent     = IfNoParent })
+                  ifParent     = IfNoParent,
+                  ifFixpoint   = InductiveData,
+                  ifSizeVariances = [],
+                  ifAssumedTrusted = False,
+                  ifNamedCodataObservations = [] })
   where
     -- NOTE: Not all TyCons have `tyConTyVars` field. Forcing this when `tycon`
     -- is one of these TyCons (FunTyCon, PrimTyCon, PromotedDataCon) will cause
     -- an error.
-    if_kind        = tidyToIfaceType emptyTidyEnv $ tyConKind tycon
+    if_kind        = tidyToIfaceType emptyTidyEnv $
+                       fromMaybe (tyConKind tycon) (standaloneFamilyConstrainedKind_maybe tycon)
                      -- emptyTidyEnv: the kind as a whole is not under any binders
     (tc_env1, tc_binders) = tidyTyConBinders env (tyConBinders tycon)
     if_binders     = toIfaceForAllBndrs tc_binders
@@ -200,6 +223,7 @@ tyConToIfaceDecl env tycon
 
     to_if_fam_flav :: FamTyConFlav -> IfaceFamTyConFlav
     to_if_fam_flav OpenTypeFamilyTyCon         = IfaceOpenTypeFamilyTyCon
+    to_if_fam_flav ConstrainedTypeFamilyTyCon  = IfaceConstrainedTypeFamilyTyCon
     to_if_fam_flav (DataFamilyTyCon {})        = IfaceDataFamilyTyCon
     to_if_fam_flav (ClosedTypeFamilyTyCon ctf) = IfaceClosedTypeFamilyTyCon (to_if_ctf ctf)
 
@@ -207,8 +231,13 @@ tyConToIfaceDecl env tycon
     to_if_ctf CTF_Abstract     = IfaceAbstractClosedTyFamTyCon
     to_if_ctf (CTF_BuiltIn {}) = IfaceBuiltInClosedTyFamTyCon
     to_if_ctf (CTF Nothing)    = IfaceClosedTyFamTyCon Nothing
-    to_if_ctf (CTF (Just ax))
-      = IfaceClosedTyFamTyCon (Just (axn, ibr))
+    to_if_ctf (CTF (Just ax))  = IfaceClosedTyFamTyCon (Just (iface_ax ax))
+    to_if_ctf (CTF_Scoped owner is_sum ax)
+      | not is_sum, owner == tyConName tycon
+      = IfaceLambdaClosedTyFamTyCon (iface_ax ax)
+      | otherwise = IfaceScopedClosedTyFamTyCon owner is_sum (iface_ax ax)
+
+    iface_ax ax = (axn, ibr)
       where defs = fromBranches $ coAxiomBranches ax
             lhss = map coAxBranchLHS defs
             ibr  = map (coAxBranchToIfaceBranch tycon lhss) defs
@@ -216,7 +245,12 @@ tyConToIfaceDecl env tycon
 
     ifaceConDecls (DataTyCon { data_cons = cons, is_type_data = type_data })
       = IfDataTyCon type_data (map ifaceConDecl cons)
-    ifaceConDecls (NewTyCon { data_con = con })        = IfNewTyCon        (ifaceConDecl con)
+    ifaceConDecls (NewTyCon { data_con = con })
+      = IfNewTyCon rep_poly (ifaceConDecl con)
+      where
+        rep_poly = case dataConSourceOrder con of
+          OrderedConArgs{} -> not (isFixedRuntimeRepKind (tyConResKind tycon))
+          LegacyConOrder{} -> False
     ifaceConDecls (UnaryClassTyCon { data_con = con})  = IfDataTyCon False [ifaceConDecl con]
     ifaceConDecls (TupleTyCon { data_con = con })      = IfDataTyCon False [ifaceConDecl con]
     ifaceConDecls (SumTyCon { data_cons = cons })      = IfDataTyCon False (map ifaceConDecl cons)
@@ -236,19 +270,22 @@ tyConToIfaceDecl env tycon
                     ifConUnivTvs = map toIfaceBndr univ_tvs',
                     ifConExTCvs  = map toIfaceBndr ex_tvs',
                     ifConUserTvBinders = toIfaceForAllTyBndrs user_bndrs',
+                    ifConSourceOrder = dataConSourceOrder data_con,
                     ifConEqSpec  = map (to_eq_spec . eqSpecPair) eq_spec,
                     ifConCtxt    = tidyToIfaceContext con_env3 theta,
-                    ifConArgTys  =
-                      map (\(Scaled w t) -> (tidyToIfaceType con_env3 w
-                                          , (tidyToIfaceType con_env3 t))) arg_tys,
+                    ifConArgTys  = if_arg_tys,
+                    ifConArgBinders = if_arg_binders,
+                    ifConRetainedFlags = if_retained_flags,
+                    ifConTeleBndrs = if_tele_bndrs,
                     ifConFields  = dataConFieldLabels data_con,
                     ifConStricts = map (toIfaceBang con_env1)
                                        (dataConImplBangs data_con),
                     ifConSrcStricts = map toIfaceSrcBang
                                           (dataConSrcBangs data_con)}
         where
-          (univ_tvs, ex_tvs, eq_spec, theta, arg_tys, _)
+          (univ_tvs, _, eq_spec, theta, arg_tys, _)
             = dataConFullSig data_con
+          ex_tvs = dataConExTyCoVars data_con
           user_bndrs = dataConUserTyVarBinders data_con
 
           -- Start with 'emptyTidyEnv' not 'tc_env1', because the type of the
@@ -256,13 +293,53 @@ tyConToIfaceDecl env tycon
           (con_env1, user_bndrs') = tidyForAllTyBinders emptyTidyEnv user_bndrs
           (con_env2, univ_tvs') = mapAccumL tidyFreeTyCoVarX con_env1 univ_tvs
           (con_env3, ex_tvs') = mapAccumL tidyFreeTyCoVarX con_env2 ex_tvs
-          to_eq_spec (tv,ty) = (tidyTyVar con_env3 tv, tidyToIfaceType con_env3 ty)
+          to_eq_spec (tv,ty) = (tidyTyVar con_env3 tv, tidyToIfaceType con_env4 ty)
+
+          arg_binders = dataConRepArgBinders data_con
+          raw_retained_flags =
+            [ setDepFunTermMode (varTermMode b) $ if isInvisibleRetainedBinder b
+              then if isInferredRetainedBinder b then DepFunInferred else DepFunInvisible
+              else DepFunVisible
+            | Just b <- arg_binders ]
+          if_retained_flags
+            | all (== DepFunVisible) raw_retained_flags = []
+            | otherwise = raw_retained_flags
+          (con_env4, (if_arg_binders, if_arg_tys, if_tele_bndrs))
+            | null arg_binders
+            = (con_env3, ([], map (\(Scaled w t) -> (tidyToIfaceType con_env3 w
+                                                    , tidyToIfaceType con_env3 t)) arg_tys, []))
+            | otherwise
+            = tidy_tele_args con_env3 0 (dataConTeleBndrs data_con) (zipEqual arg_binders arg_tys)
+
+          -- Tidy each telescope binder at its position: a later field can
+          -- mention a type binder.
+          -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+          tidy_tele_args env n (ConTeleBndr after var vis : tele) fields
+            | after <= n
+            , (env', var') <- tidyVarBndr env var
+            , (env'', (bs, ts, tl)) <- tidy_tele_args env' n tele fields
+            = (env'', (bs, ts, (after, Bndr (toIfaceBndr var') (IfaceForAllTyFlag vis)) : tl))
+          tidy_tele_args env n tele (field : fields)
+            | (env', (b, t)) <- tidy_arg env field
+            , (env'', (bs, ts, tl)) <- tidy_tele_args env' (n + 1) tele fields
+            = (env'', (b : bs, t : ts, tl))
+          tidy_tele_args env _ _ [] = (env, ([], [], []))
+
+          -- See Note [Retained constructor fields in interfaces].
+          tidy_arg env (mb_binder, Scaled w ty)
+            = (body_env, (if_binder, (tidyToIfaceType env w, tidyToIfaceType env ty)))
+            where
+              (body_env, if_binder) = case mb_binder of
+                Nothing -> (env, Nothing)
+                Just binder -> let (env', binder') = tidyVarBndr env binder
+                               in (env', Just (mkIfLclName (getOccFS binder')))
 
 classToIfaceDecl :: TidyEnv -> Class -> (TidyEnv, IfaceDecl)
 classToIfaceDecl env clas
   = ( env1
     , IfaceClass { ifName   = getName tycon,
-                   ifKind   = tidyToIfaceType env1 $ tyConKind tycon,
+                   ifKind   = tidyToIfaceType emptyTidyEnv $ tyConKind tycon,
+                     -- emptyTidyEnv: the kind as a whole is not under any binders
                    ifRoles  = tyConRoles (classTyCon clas),
                    ifBinders = toIfaceForAllBndrs tc_binders,
                    ifBody   = body,
@@ -291,18 +368,34 @@ classToIfaceDecl env clas
         (env2, if_decl) = tyConToIfaceDecl env1 tc
 
     toIfaceClassOp (sel_id, def_meth)
-        = assert (sel_tyvars == binderVars tc_binders) $
-          IfaceClassOp (getName sel_id)
+        = IfaceClassOp (getName sel_id)
                        (tidyToIfaceType env1 op_ty)
                        (fmap toDmSpec def_meth)
+                       mb_hdr
         where
                 -- Be careful when splitting the type, because of things
                 -- like         class Foo a where
                 --                op :: (?x :: String) => a -> a
                 -- and          class Baz a where
                 --                op :: (Ord a) => a -> a
-          (sel_tyvars, rho_ty) = splitForAllTyCoVars (idType sel_id)
-          op_ty                = funResultTy rho_ty
+          (sel_bndrs, rho_ty) = splitForAllForAllTyBinders (idType sel_id)
+          cls_tvs             = binderVars tc_binders
+          cls_bndrs           = take (length cls_tvs) (map snd sel_bndrs)
+          op_ty               = funResultTy rho_ty
+          hdr                 = [ (idx, binderFlag bndr)
+                                | bndr <- cls_bndrs
+                                , Just idx <- [elemIndex (binderVar bndr) cls_tvs] ]
+          default_flags       = map binderFlag (tyVarSpecToBinders (tyConInvisTVBinders tc_binders))
+          mb_hdr
+            | hdr `equalLength` cls_tvs
+            , map fst hdr /= [0 .. length cls_tvs - 1]
+              || any (isVisibleForAllTyFlag . snd) hdr
+              || not (equalLength hdr default_flags
+                      && and (zipWith (\f1 f2 -> cmpForAllTyFlagExactly f1 f2 == EQ)
+                                      (map snd hdr) default_flags))
+            = Just hdr
+            | otherwise
+            = Nothing
 
     toDmSpec :: (Name, DefMethSpec Type) -> DefMethSpec IfaceType
     toDmSpec (_, VanillaDM)       = VanillaDM

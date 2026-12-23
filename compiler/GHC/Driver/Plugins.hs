@@ -1,7 +1,8 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE MagicHash #-}
 
 #if defined(HAVE_INTERNAL_INTERPRETER) && defined(CAN_LOAD_DLL)
-{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE UnboxedTuples #-}
 #endif
 
@@ -15,6 +16,24 @@ module GHC.Driver.Plugins (
     , emptyPlugins
     , Plugin(..)
     , defaultPlugin
+    , defaultInstallCoreToDos
+    , defaultTcPlugin
+    , defaultTypeEvalPlugin
+    , defaultTotalityCheckPlugin
+    , defaultDefaultingPlugin
+    , defaultDriverPlugin
+    , defaultLatePlugin
+    , defaultParsedResultAction
+    , defaultRenamedResultAction
+    , defaultTypeCheckResultAction
+    , defaultSpliceRunAction
+    , defaultInterfaceLoadAction
+    , hasDefaultCorePlugin
+    , hasDefaultLatePlugin
+    , hasActiveCorePlugins
+    , hasActiveLatePlugins
+    , isHoleFitOnlyPlugin
+    , hasNonHoleFitPlugins
     , CommandLineOption
     , PsMessages(..)
     , ParsedResult(..)
@@ -36,6 +55,16 @@ module GHC.Driver.Plugins (
       -- | Typechecker plugins allow plugins to provide evidence to the
       -- typechecker.
     , TcPlugin
+      -- ** Open type-evaluation plugins
+      -- | Type-evaluation plugins supply nominal evidence for a stuck
+      -- type-family application.
+    , TypeEvalPlugin(..), TypeEvalCtx(..), TypeEvalResult(..), TypeEvalStep
+    , TypeEvalPluginHook
+      -- ** Totality-checking plugins
+      -- | Totality-checking plugins provide a fallback when GHC's built-in
+      -- totality checker cannot verify a strongly connected component.
+    , TotalityCheckPlugin(..), TotalityCheckCtx(..), TotalityBinding(..)
+    , TotalityPluginResult(..), TotalityCheckPluginHook
       -- ** Source plugins
       -- | GHC offers a number of points where plugins can access and modify its
       -- front-end (\"source\") representation. These include:
@@ -70,10 +99,12 @@ module GHC.Driver.Plugins (
 
 import GHC.Prelude
 
+import GHC.Driver.DynFlags (pluginModNames)
 import GHC.Driver.Env
 import GHC.Driver.Monad
 import GHC.Driver.Phases
 import GHC.Driver.Plugins.External
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 
 import GHC.Unit.Module
 import GHC.Unit.Module.ModIface
@@ -82,7 +113,11 @@ import GHC.Unit.Module.ModSummary
 import GHC.Parser.Errors.Types (PsWarning, PsError)
 
 import qualified GHC.Tc.Types
-import GHC.Tc.Types ( TcGblEnv, IfM, TcM, tcg_rn_decls, tcg_rn_exports  )
+import GHC.Tc.Types
+  ( TcGblEnv, IfM, TcM, tcg_rn_decls, tcg_rn_exports
+  , TypeEvalPlugin(..), TypeEvalCtx(..), TypeEvalResult(..), TypeEvalStep
+  , TotalityCheckPlugin(..), TotalityCheckCtx(..), TotalityBinding(..)
+  , TotalityPluginResult(..) )
 import GHC.Tc.Errors.Hole.Plugin ( HoleFitPluginR )
 
 import GHC.Core.Opt.Monad ( CoreM )
@@ -146,6 +181,13 @@ data Plugin = Plugin {
   , tcPlugin :: TcPlugin
     -- ^ An optional typechecker plugin, which may modify the
     -- behaviour of the constraint solver.
+  , typeEvalPlugin :: TypeEvalPluginHook
+    -- ^ An optional fallback for a stuck, saturated type-family application.
+    -- See Note [Type-evaluation plugins] in GHC.Tc.Gen.OpenTypeEval.
+  , totalityCheckPlugin :: TotalityCheckPluginHook
+    -- ^ An optional fallback for certifying or refuting SCCs that GHC's
+    -- built-in totality checker classifies as unknown.
+    -- See Note [Totality-checking plugins] in GHC.Tc.Gen.Totality.
   , defaultingPlugin :: DefaultingPlugin
     -- ^ An optional defaulting plugin, which may specify the
     -- additional type-defaulting rules.
@@ -270,6 +312,8 @@ instance Monoid PluginRecompile where
 
 type CorePlugin = [CommandLineOption] -> [CoreToDo] -> CoreM [CoreToDo]
 type TcPlugin = [CommandLineOption] -> Maybe GHC.Tc.Types.TcPlugin
+type TypeEvalPluginHook = [CommandLineOption] -> Maybe TypeEvalPlugin
+type TotalityCheckPluginHook = [CommandLineOption] -> Maybe TotalityCheckPlugin
 type DefaultingPlugin = [CommandLineOption] -> Maybe GHC.Tc.Types.DefaultingPlugin
 type HoleFitPlugin = [CommandLineOption] -> Maybe HoleFitPluginR
 type LatePlugin = HscEnv -> [CommandLineOption] -> (CgGuts, CostCentreState) -> IO (CgGuts, CostCentreState)
@@ -282,25 +326,202 @@ impurePlugin _args = return ForceRecompile
 flagRecompile =
   return . MaybeRecompile . fingerprintFingerprints . map fingerprintString . sort
 
+-- | Default 'installCoreToDos' hook that leaves the Core pipeline unchanged.
+defaultInstallCoreToDos :: CorePlugin
+defaultInstallCoreToDos _ todos = return todos
+{-# NOINLINE defaultInstallCoreToDos #-}
+
+-- | Default 'tcPlugin' hook that installs no typechecker plugin.
+defaultTcPlugin :: TcPlugin
+defaultTcPlugin _ = Nothing
+{-# NOINLINE defaultTcPlugin #-}
+
+-- | Default 'typeEvalPlugin' hook that installs no type-evaluation plugin.
+defaultTypeEvalPlugin :: TypeEvalPluginHook
+defaultTypeEvalPlugin _ = Nothing
+{-# NOINLINE defaultTypeEvalPlugin #-}
+
+-- | Default 'totalityCheckPlugin' hook that installs no totality-checking plugin.
+defaultTotalityCheckPlugin :: TotalityCheckPluginHook
+defaultTotalityCheckPlugin _ = Nothing
+{-# NOINLINE defaultTotalityCheckPlugin #-}
+
+-- | Default 'defaultingPlugin' hook that installs no defaulting plugin.
+defaultDefaultingPlugin :: DefaultingPlugin
+defaultDefaultingPlugin _ = Nothing
+{-# NOINLINE defaultDefaultingPlugin #-}
+
+-- | Default 'driverPlugin' hook that leaves 'HscEnv' unchanged.
+defaultDriverPlugin :: [CommandLineOption] -> HscEnv -> IO HscEnv
+defaultDriverPlugin _ env = return env
+{-# NOINLINE defaultDriverPlugin #-}
+
+-- | Default 'latePlugin' hook that leaves 'CgGuts' and cost centres unchanged.
+defaultLatePlugin :: LatePlugin
+defaultLatePlugin _ _ guts = return guts
+{-# NOINLINE defaultLatePlugin #-}
+
+-- | Default 'parsedResultAction' hook that leaves the parsed module unchanged.
+defaultParsedResultAction :: [CommandLineOption] -> ModSummary
+                          -> ParsedResult -> Hsc ParsedResult
+defaultParsedResultAction _ _ parsed = return parsed
+{-# NOINLINE defaultParsedResultAction #-}
+
+-- | Default 'renamedResultAction' hook that leaves the renamed group unchanged.
+defaultRenamedResultAction :: [CommandLineOption] -> TcGblEnv
+                           -> HsGroup GhcRn -> TcM (TcGblEnv, HsGroup GhcRn)
+defaultRenamedResultAction _ env grp = return (env, grp)
+{-# NOINLINE defaultRenamedResultAction #-}
+
+-- | Default 'typeCheckResultAction' hook that leaves 'TcGblEnv' unchanged.
+defaultTypeCheckResultAction :: [CommandLineOption] -> ModSummary -> TcGblEnv
+                             -> TcM TcGblEnv
+defaultTypeCheckResultAction _ _ env = return env
+{-# NOINLINE defaultTypeCheckResultAction #-}
+
+-- | Default 'spliceRunAction' hook that leaves the splice expression unchanged.
+defaultSpliceRunAction :: [CommandLineOption] -> LHsExpr GhcTc
+                       -> TcM (LHsExpr GhcTc)
+defaultSpliceRunAction _ expr = return expr
+{-# NOINLINE defaultSpliceRunAction #-}
+
+-- | Default 'interfaceLoadAction' hook that leaves the loaded interface unchanged.
+defaultInterfaceLoadAction :: forall lcl. [CommandLineOption] -> ModIface
+                           -> IfM lcl ModIface
+defaultInterfaceLoadAction _ iface = return iface
+{-# NOINLINE defaultInterfaceLoadAction #-}
+
 -- | Default plugin: does nothing at all, except for marking that safe
 -- inference has failed unless @-fplugin-trustworthy@ is passed. For
 -- compatibility reason you should base all your plugin definitions on this
 -- default value.
 defaultPlugin :: Plugin
 defaultPlugin = Plugin {
-        installCoreToDos      = const return
-      , tcPlugin              = const Nothing
-      , defaultingPlugin      = const Nothing
+        installCoreToDos      = defaultInstallCoreToDos
+      , tcPlugin              = defaultTcPlugin
+      , typeEvalPlugin        = defaultTypeEvalPlugin
+      , totalityCheckPlugin   = defaultTotalityCheckPlugin
+      , defaultingPlugin      = defaultDefaultingPlugin
       , holeFitPlugin         = const Nothing
-      , driverPlugin          = const return
-      , latePlugin            = \_ -> const return
+      , driverPlugin          = defaultDriverPlugin
+      , latePlugin            = defaultLatePlugin
       , pluginRecompile       = impurePlugin
-      , renamedResultAction   = \_ env grp -> return (env, grp)
-      , parsedResultAction    = \_ _ -> return
-      , typeCheckResultAction = \_ _ -> return
-      , spliceRunAction       = \_ -> return
-      , interfaceLoadAction   = \_ -> return
+      , renamedResultAction   = defaultRenamedResultAction
+      , parsedResultAction    = defaultParsedResultAction
+      , typeCheckResultAction = defaultTypeCheckResultAction
+      , spliceRunAction       = defaultSpliceRunAction
+      , interfaceLoadAction   = defaultInterfaceLoadAction
     }
+{-# NOINLINE defaultPlugin #-}
+
+-- | Force two hook closures to WHNF (normalizing dynamic pointer tags) and
+-- test whether they are the exact same closure.
+samePluginHook :: a -> a -> Bool
+samePluginHook !x !y = isTrue# (reallyUnsafePtrEquality# x y)
+
+-- | Return 'True' when a 'Plugin' keeps 'defaultInstallCoreToDos'.
+-- See Note [Plugin hooks and Dependent Haskell pipelines].
+hasDefaultCorePlugin :: Plugin -> Bool
+hasDefaultCorePlugin p = samePluginHook (installCoreToDos p) defaultInstallCoreToDos
+
+-- | Return 'True' when a 'Plugin' keeps 'defaultLatePlugin'.
+-- See Note [Plugin hooks and Dependent Haskell pipelines].
+hasDefaultLatePlugin :: Plugin -> Bool
+hasDefaultLatePlugin p = samePluginHook (latePlugin p) defaultLatePlugin
+
+-- | Return 'True' when 'HscEnv' carries a plugin whose hook fails @is_default@,
+-- or when 'DynFlags' names an unloaded plugin module.
+hasActivePluginHook :: (Plugin -> Bool) -> HscEnv -> Bool
+hasActivePluginHook is_default hsc_env =
+     any (not . is_default . paPlugin) (pluginsWithArgs ps)
+  || any (`notElem` loaded_names) (pluginModNames (hsc_dflags hsc_env))
+  where
+    ps = hsc_plugins hsc_env
+    loaded_names = map lpModuleName (loadedPlugins ps)
+
+-- | Return 'True' when 'HscEnv' carries a plugin that overrides
+-- 'installCoreToDos', or when 'DynFlags' names an unloaded plugin module.
+-- See Note [Plugin hooks and Dependent Haskell pipelines].
+hasActiveCorePlugins :: HscEnv -> Bool
+hasActiveCorePlugins = hasActivePluginHook hasDefaultCorePlugin
+
+-- | Return 'True' when 'HscEnv' carries a plugin that overrides 'latePlugin',
+-- or when 'DynFlags' names an unloaded plugin module.
+-- See Note [Plugin hooks and Dependent Haskell pipelines].
+hasActiveLatePlugins :: HscEnv -> Bool
+hasActiveLatePlugins = hasActivePluginHook hasDefaultLatePlugin
+
+-- | Return 'True' when a 'Plugin' keeps all twelve non-hole hooks from
+-- 'defaultPlugin', overriding at most 'holeFitPlugin' and 'pluginRecompile'.
+-- See Note [Plugin hooks and Dependent Haskell pipelines].
+isHoleFitOnlyPlugin :: Plugin -> Bool
+isHoleFitOnlyPlugin p =
+     hasDefaultCorePlugin p
+  && samePluginHook (tcPlugin p)              defaultTcPlugin
+  && samePluginHook (typeEvalPlugin p)        defaultTypeEvalPlugin
+  && samePluginHook (totalityCheckPlugin p)   defaultTotalityCheckPlugin
+  && samePluginHook (defaultingPlugin p)      defaultDefaultingPlugin
+  && samePluginHook (driverPlugin p)          defaultDriverPlugin
+  && hasDefaultLatePlugin p
+  && samePluginHook (parsedResultAction p)    defaultParsedResultAction
+  && samePluginHook (renamedResultAction p)   defaultRenamedResultAction
+  && samePluginHook (typeCheckResultAction p) defaultTypeCheckResultAction
+  && samePluginHook (spliceRunAction p)       defaultSpliceRunAction
+  && samePluginHook (ifaceHook p)             defaultInterfaceLoadAction
+  where
+    ifaceHook :: Plugin -> [CommandLineOption] -> ModIface -> IfM () ModIface
+    ifaceHook Plugin { interfaceLoadAction = act } = act
+
+-- | Return 'True' when 'HscEnv' carries a plugin that overrides a non-hole
+-- hook, or when 'DynFlags' names a plugin module not yet loaded into
+-- 'hsc_plugins'.
+-- See Note [Plugin hooks and Dependent Haskell pipelines].
+hasNonHoleFitPlugins :: HscEnv -> Bool
+hasNonHoleFitPlugins = hasActivePluginHook isHoleFitOnlyPlugin
+
+{- Note [Plugin hooks and Dependent Haskell pipelines]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC plugins hook into distinct compiler stages, and each stage interacts with
+source-equation publication and native dependent Core according to where its
+output is checked:
+
+1. Source, renamer, and splice hooks ('parsedResultAction',
+   'renamedResultAction', 'spliceRunAction') transform syntax *before*
+   typechecking and equation synthesis, so promoted source equations and
+   desugared Core observe the exact same AST.
+
+2. Driver, interface, solver, type-evaluation, defaulting, typecheck-result,
+   and hole-fit hooks ('driverPlugin', 'interfaceLoadAction', 'tcPlugin',
+   'typeEvalPlugin', 'defaultingPlugin', 'typeCheckResultAction',
+   'holeFitPlugin') run before or during typechecking. Their AST and solver
+   evidence are verified by Core Lint and by the post-optimization
+   source-equation validators in 'GHC.Driver.Main.Passes'.
+
+3. Core-to-Core hooks ('installCoreToDos' and Template Haskell 'addCorePlugin')
+   run inside 'hscSimplify'' (both when generating code and when validating
+   provisional equations under @-fno-code@) *before* 'keepValidatedSourceMappers',
+   'validateSimpleSourceTables', 'checkEarlyIndexedLookups', and
+   'publishCheckedSourceClosures' check @cg_binds@ / @opt_guts@ against the
+   staged equations. Read-only inspection Core plugins keep equations intact;
+   incompatible Core RHS rewrites are caught by those post-checks. On native
+   dependent modules ('RetainedCore'), 'core2coreRetained' and
+   'runRetainedCorePluginPasses' run 'installCoreToDos' passes under Dependent
+   Core Lint and re-verify supported retained Core shapes afterward.
+
+4. Late plugins ('latePlugin') run in 'GHC.Driver.Main.Compile' *after*
+   interface creation and post-optimization validation. Dependent Haskell
+   permits 'latePlugin' on both native dependent Core and modules with
+   certified source equations. Because 'latePlugin' runs after Core Lint,
+   totality checks, and source-equation validation, preserving Core
+   well-typedness and agreement with certified source equations in any
+   'latePlugin' rewrite is the plugin author's responsibility.
+
+Each default hook in 'defaultPlugin' is bound to a @NOINLINE@ top-level
+closure. 'samePluginHook' forces both closures to WHNF (normalizing dynamic
+pointer tags) before comparing them with 'reallyUnsafePtrEquality#', and
+'hasActiveCorePlugins' / 'hasActiveLatePlugins' fail closed if 'pluginModNames'
+names a module not yet present in 'loadedPlugins'.
+-}
 
 
 -- | A renamer plugin which mades the renamed source available in

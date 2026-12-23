@@ -44,6 +44,8 @@ instance Applicative (CS s) where
   {-# inline (<*>) #-}
 
 instance Monad (CS s) where
+  return a = CS $ \pure get put -> pure a
+  {-# inline return #-}
   CS ma >>= f = CS $ \pure get put ->
     ma (\a -> runCS (f a) pure get put) get put
   {-# inline (>>=) #-}

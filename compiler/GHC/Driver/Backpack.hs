@@ -831,6 +831,7 @@ summariseRequirement pn mod_name = do
                             hsmodAnn = noAnn,
                             hsmodLayout = EpNoLayout,
                             hsmodDeprecMessage = Nothing,
+                            hsmodTrustedPragma = Nothing,
                             hsmodHaddockModHeader = Nothing
                                              },
                         hsmodName = Just (L (noAnnSrcSpan loc) (toHsModuleName mod_name)),

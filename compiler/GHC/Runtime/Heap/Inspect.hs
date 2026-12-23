@@ -65,7 +65,9 @@ import GHC.Unit.Module
 import GHC.Iface.Env
 import GHC.Utils.Misc
 import GHC.Types.Var.Set
+import GHC.Types.Unique ( hasKey )
 import GHC.Types.Basic ( Boxity(..) )
+import GHC.Builtin.KnownKeys ( heqDataConKey )
 import GHC.Builtin.WiredIn.Prim
 import GHC.Builtin.WiredIn.Types
 import GHC.Driver.DynFlags
@@ -266,11 +268,13 @@ ppr_termM y p Term{dc=Right dc, subTerms=tt}
 -} -- TODO Printing infix constructors properly
   = do { tt_docs' <- mapM (y app_prec) tt
        ; return $ ifPprDebug (show_tm tt_docs')
-                             (show_tm (dropList (dataConTheta dc) tt_docs'))
-                  -- Don't show the dictionary arguments to
-                  -- constructors unless -dppr-debug is on
+                             (show_tm (dropList theta tt_docs'))
        }
   where
+    -- The heap inspector already drops the transported proof fields.
+    -- For other constructors, hide dictionaries unless -dppr-debug is on.
+    theta | Just _ <- dataConGadtProof_maybe dc = dataConOtherTheta dc
+          | otherwise = dataConTheta dc
     show_tm tt_docs
       | null tt_docs = ppr dc
       | otherwise    = cparen (p >= app_prec) $
@@ -859,9 +863,9 @@ cvObtainTerm hsc_env max_depth force old_ty hval = runTR hsc_env $ do
          traceTR (text "Following a MutVar")
          let contents_kind = mkTYPEapp (mkTyConApp boxedRepDataConTyCon [lev])
          contents_tv <- newVar contents_kind
-         (mutvar_ty,_) <- instScheme $ quantifyType $ mkVisFunTyMany
+         (mutvar_ty,_) <- instScheme $ quantifyType $ mkVisFunTyManyU
                             contents_ty (mkTyConApp tycon [lev, world,contents_ty])
-         addConstraint (mkVisFunTyMany contents_tv my_ty) mutvar_ty
+         addConstraint (mkVisFunTyManyU contents_tv my_ty) mutvar_ty
          x <- go (pred max_depth) contents_tv contents_ty contents
          return (RefWrap my_ty x)
 
@@ -874,23 +878,21 @@ cvObtainTerm hsc_env max_depth force old_ty hval = runTR hsc_env $ do
         Right dcname <- liftIO $ constrClosToName hsc_env clos
         (mb_dc, _)   <- tryTc (tcLookupDataCon dcname)
         case mb_dc of
-          Nothing -> do -- This can happen for private constructors compiled -O0
-                        -- where the .hi descriptor does not export them
-                        -- In such case, we return a best approximation:
-                        --  ignore the unpointed args, and recover the pointed ones
-                        -- This preserves laziness, and should be safe.
-                       traceTR (text "Not constructor" <+> ppr dcname)
-                       let dflags = hsc_dflags hsc_env
-                           tag = showPpr dflags dcname
-                       vars     <- mapM (const (newVar liftedTypeKind)) pArgs
-                       subTerms <- sequence $ zipWith (\x tv ->
-                           go (pred max_depth) tv tv x) pArgs vars
-                       return (Term my_ty (Left ('<' : tag ++ ">")) a subTerms)
-          Just dc -> do
+          Just dc | null (dataConRetainedResultProofs dc) -> do
             traceTR (text "Is constructor" <+> (ppr dc $$ ppr my_ty))
             subTtypes <- getDataConArgTys dc my_ty
             subTerms <- extractSubTerms (\ty -> go (pred max_depth) ty ty) pArgs dArgs subTtypes
             return (Term my_ty (Right dc) a subTerms)
+          _ -> do
+            -- A private constructor can be absent from an O0 interface.
+            -- See Note [RTTI and retained result proofs] for the other case.
+            traceTR (text "Inspecting pointer fields without constructor types" <+> ppr dcname)
+            let dflags = hsc_dflags hsc_env
+                tag = showPpr dflags dcname
+            vars     <- mapM (const (newVar liftedTypeKind)) pArgs
+            subTerms <- sequence $ zipWith (\x tv ->
+                go (pred max_depth) tv tv x) pArgs vars
+            return (Term my_ty (Left ('<' : tag ++ ">")) a subTerms)
 
       -- This is to support printing of Integers. It's not a general
       -- mechanism by any means; in particular we lose the size in
@@ -1119,16 +1121,16 @@ cvReconstructType hsc_env max_depth old_ty hval = runTR_maybe hsc_env $ do
         traceTR (text "Constr1" <+> ppr dcname)
         (mb_dc, _) <- tryTc (tcLookupDataCon dcname)
         case mb_dc of
-          Nothing->
-            forM pArgs $ \x -> do
-              tv <- newVar liftedTypeKind
-              return (tv, x)
-
-          Just dc -> do
+          Just dc | null (dataConRetainedResultProofs dc) -> do
             arg_tys <- getDataConArgTys dc my_ty
             (_, itys) <- findPtrTyss 0 arg_tys
             traceTR (text "Constr2" <+> ppr dcname <+> ppr arg_tys)
             return $ zipWith (\(_,ty) x -> (ty, x)) itys pArgs
+          _ ->
+            -- See Note [RTTI and retained result proofs].
+            forM pArgs $ \x -> do
+              tv <- newVar liftedTypeKind
+              return (tv, x)
       _ -> return []
 
 findPtrTys :: Int  -- Current pointer index
@@ -1181,14 +1183,33 @@ getDataConArgTys dc con_app_ty
        ; (subst, _) <- instTyVars (univ_tvs ++ ex_tvs)
        ; addConstraint rep_con_app_ty (substTy subst (dataConOrigResTy dc))
               -- See Note [Constructor arg types]
-       ; let con_arg_tys = substTys subst (map scaledThing $ dataConRepArgTys dc)
+       ; let con_arg_tys = substTys subst (map scaledThing rep_arg_tys)
        ; traceTR (text "getDataConArgTys 2" <+> (ppr rep_con_app_ty $$ ppr con_arg_tys $$ ppr subst))
        ; return con_arg_tys }
   where
     univ_tvs = dataConUnivTyVars dc
-    ex_tvs   = dataConExTyCoVars dc
+    -- Skip erased proof binders. Keep the result constraint and any
+    -- ordinary fields after the transported proofs.
+    ex_tvs | dc `hasKey` heqDataConKey = []
+           | otherwise = source_ex_tvs
+    (_, source_ex_tvs, _, _, _, _) = dataConFullSig dc
+    rep_arg_tys
+      | dc `hasKey` heqDataConKey = []
+      | Just (_, proof_fields) <- dataConGadtProof_maybe dc
+      = dropList proof_fields (dataConRepArgTys dc)
+      | otherwise = dataConRepArgTys dc
 
-{- Note [Constructor arg types]
+{- Note [RTTI and retained result proofs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained constructor can have a result proof whose type mentions an
+earlier runtime field, a late type binder, or an earlier proof. The
+heap stores the runtime field but erases the types and proofs. RTTI
+instantiates a flat list of argument types and cannot reconstruct
+this scope. Use the existing pointer-only approximation for these
+constructors. Keep the known outer type, and inspect each pointer
+field at a fresh lifted type.
+
+Note [Constructor arg types]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Consider a GADT (cf #7386)
    data family D a b
@@ -1332,7 +1353,7 @@ If that is not the case, then we consider two conditions.
 check1 :: [TyVar] -> Bool
 check1 tvs = not $ any isHigherKind (map tyVarKind tvs)
  where
-   isHigherKind = not . null . fst . splitPiTys
+   isHigherKind = \ty -> let (_, binders, _) = splitPiTys ty in not (null binders)
 
 check2 :: Type -> Type -> Bool
 check2 rtti_ty old_ty = check2' (tauPart rtti_ty) (tauPart old_ty)
@@ -1405,13 +1426,14 @@ congruenceNewtypes lhs rhs = go lhs rhs >>= \rhs' -> return (lhs,rhs')
                           ppr tv, equals, ppr ty_v]
          go ty_v r
 -- FunTy inductive case
-    | Just (af1,w1,l1,l2) <- splitFunTy_maybe l
-    , Just (af2,w2,r1,r2) <- splitFunTy_maybe r
+    | Just (af1,ma1,w1,l1,l2) <- splitFunTy_maybe l
+    , Just (af2,ma2,w2,r1,r2) <- splitFunTy_maybe r
     , af1==af2
+    , ma1 `eqType` ma2
     , w1 `eqType` w2
     = do r2' <- go l2 r2
          r1' <- go l1 r1
-         return (mkFunTy af1 w1 r1' r2')
+         return (mkFunTy af1 ma1 w1 r1' r2')
 -- TyconApp Inductive case; this is the interesting bit.
     | Just (tycon_l, _) <- tcSplitTyConApp_maybe lhs
     , Just (tycon_r, _) <- tcSplitTyConApp_maybe rhs
@@ -1476,7 +1498,7 @@ isMonomorphicOnNonPhantomArgs ty
   , concrete_args <- [ arg | (tyv,arg) <- tyConTyVars tc `zip` all_args
                            , tyv `notElem` phantom_vars]
   = all isMonomorphicOnNonPhantomArgs concrete_args
-  | Just (_, _, ty1, ty2) <- splitFunTy_maybe ty
+  | Just (_, _, _, ty1, ty2) <- splitFunTy_maybe ty
   = all isMonomorphicOnNonPhantomArgs [ty1,ty2]
   | otherwise = isMonomorphic ty
 

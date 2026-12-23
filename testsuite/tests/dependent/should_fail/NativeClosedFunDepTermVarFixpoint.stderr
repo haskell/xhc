@@ -1,0 +1,9 @@
+NativeClosedFunDepTermVarFixpoint.hs:18:17: error: [GHC-83865]
+    • Couldn't match type ‘sumF x x’ with ‘Zero’
+      Expected: sumF x x :~: Zero
+        Actual: sumF x x :~: sumF x x
+    • In the expression: Refl
+      In an equation for ‘holeSumSame’: holeSumSame _ = Refl
+    • Relevant bindings include
+        holeSumSame :: foreach (x :: Fin n) -> sumF x x :~: Zero
+          (bound at NativeClosedFunDepTermVarFixpoint.hs:18:1)

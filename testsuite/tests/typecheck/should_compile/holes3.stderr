@@ -46,8 +46,8 @@ holes3.hs:11:15: error: [GHC-88464]
         g :: Int -> Char
         h :: [Char]
         y :: [a]
-        z :: [a] -> [a]
         f :: forall {p}. p
+        z :: forall a. [a] -> [a]
         appendFile :: FilePath -> String -> IO ()
         getChar :: IO Char
         getContents :: IO String

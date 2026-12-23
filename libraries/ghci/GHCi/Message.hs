@@ -1,7 +1,7 @@
-{-# LANGUAGE RecursiveDo, GADTs, DeriveGeneric, StandaloneDeriving, ScopedTypeVariables,
-    GeneralizedNewtypeDeriving, ExistentialQuantification, RecordWildCards, CPP,
-    NamedFieldPuns, LambdaCase, TypeAbstractions, TypeApplications, PatternSynonyms,
-    LinearTypes, RankNTypes, UnboxedTuples, BlockArguments, TupleSections, MagicHash #-}
+{-# LANGUAGE GADTs, DeriveGeneric, StandaloneDeriving, ScopedTypeVariables,
+    GeneralizedNewtypeDeriving, ExistentialQuantification, RecordWildCards,
+    CPP, NamedFieldPuns #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# OPTIONS_GHC -fno-warn-name-shadowing -fno-warn-orphans #-}
 
 -- |
@@ -12,9 +12,6 @@
 --
 module GHCi.Message
   ( Message(..), Msg(..)
-  , CustomMessageMethods(CustomMessageMethods)
-  , RemoteResource(..)
-  , resultRemoteResources
   , ConInfoTable(..)
   , THMessage(..), THMsg(..)
   , QResult(..)
@@ -25,17 +22,7 @@ module GHCi.Message
   , THResult(..), THResultType(..)
   , QState(..)
   , getMessage, putMessage, getTHMessage, putTHMessage
-
-  , Pipe(..), mkPipeFromHandles, mkPipeFromContinuations, closePipe, isPipeOpen
-  , remoteCall, remoteCallInterleaving, remoteTHCall, remoteTHCall'
-  , handleRemoteCall, handleRemoteTHCall, writeReply
-  , RemoteProcessException(..), PipeClosedException(..)
-  , disposeTHMessage
-
-  , InboxId(..)
-  , newMailbox
-  , closeMailbox
-
+  , Pipe, mkPipeFromHandles, mkPipeFromContinuations, remoteCall, remoteTHCall, readPipe, writePipe
   , BreakModule
   , BreakUnitId
   , LoadedDLL
@@ -58,18 +45,21 @@ import qualified GHC.Exts.Heap as Heap
 import GHC.ForeignSrcLang
 import GHC.Fingerprint
 import GHC.Conc (pseq, par)
-import GHC.IO (IO(..))
 import Control.Concurrent
 import Control.DeepSeq
 import Control.Exception
+#if MIN_VERSION_base(4,20,0)
+import Control.Exception.Context
+#endif
 import Data.Binary
 import Data.Binary.Get
 import Data.Binary.Put
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Lazy as LB
 import qualified Data.ByteString.Short as BS
 import Data.Dynamic
-import Data.Foldable (toList)
 import Data.Typeable (TypeRep)
 import Data.IORef
 import Data.Map (Map)
@@ -78,7 +68,9 @@ import GHC.Generics
 import GHC.Stack.CCS
 import qualified GHC.Boot.TH.Syntax        as TH
 import qualified GHC.Boot.TH.Monad         as TH
-import GHCi.Message.Async
+import System.Exit
+import System.IO
+import System.IO.Error
 
 -- -----------------------------------------------------------------------------
 -- The RPC protocol between GHC and the interactive server
@@ -118,9 +110,6 @@ data Message a where
 
   -- | Release 'HValueRef's
   FreeHValueRefs :: [HValueRef] -> Message ()
-
-  -- | Release 'RemoteResource's.
-  FreeRemoteResources :: [RemoteResource] -> Message ()
 
   -- | Add entries to the Static Pointer Table
   AddSptEntry :: Fingerprint -> HValueRef -> Message ()
@@ -228,16 +217,14 @@ data Message a where
   -- they did, we have to serialize the value anyway, so we might
   -- as well serialize it to force it.
   RunTH
-   :: InboxId -- ^ announce mailbox for related 'remoteTHCall's
-   -> RemoteRef (IORef QState)
+   :: RemoteRef (IORef QState)
    -> HValueRef {- e.g. TH.Q TH.Exp -}
    -> THResultType
    -> Maybe TH.Loc
    -> Message (QResult ByteString)
 
   -- | Run the given mod finalizers.
-  RunModFinalizers :: InboxId -- ^ announce mailbox for related 'remoteTHCall's
-                   -> RemoteRef (IORef QState)
+  RunModFinalizers :: RemoteRef (IORef QState)
                    -> [RemoteRef (TH.Q ())]
                    -> Message (QResult ())
 
@@ -267,94 +254,11 @@ data Message a where
   -- | User-defined request encoded as a tag/payload pair.  This is left
   -- uninterpreted by GHC and is meant for GHC API applications to be able to supply
   -- their own interpreter which understands additional commands.
-  CustomMessage :: Word8 -> ByteString -> CustomMessageMethods -> Message ByteString
+  CustomMessage :: Word8 -> ByteString -> Message ByteString
+
+  HasSymbol :: !BS.ShortByteString -> Message Bool
 
 deriving instance Show (Message a)
-
--- | See 'FreeRemoteResources'
-data RemoteResource
-  = RemoteHValueRef !HValueRef
-  | RemoteRemotePtr !(RemotePtr ())        -- ^ 'MallocData', 'MallocStrings'
-  | RemoteFFI       !(RemotePtr C_ffi_cif) -- ^ 'PrepFFI'
-  | RemoteLibrarySearchPath !(RemotePtr ())
-  deriving Show
-
-data CustomMessageMethods
-     = CustomMessageMethods { customResultRemoteResources :: ByteString -> [RemoteResource] }
-     | Deserialized
-
-instance Show CustomMessageMethods where
-  show _ = "<CustomMessageMethods>"
-
--- | The 'RemoteResource's in the reply to a 'Message'.
---
--- Collected from replies to canceled requests, so they can be freed.
---
--- Fully explicit match so adding new messages requires update.
-resultRemoteResources :: Message a -> a -> [RemoteResource]
-resultRemoteResources msg res = case msg of
-  MallocData{}              -> [RemoteRemotePtr res]
-  MallocStrings{}           -> map RemoteRemotePtr res
-  PrepFFI{}                 -> [RemoteFFI res]
-  LookupClosure{}           -> map RemoteHValueRef $ toList res
-  CreateBCOs{}              -> map RemoteHValueRef $ res
-  EvalStmt{}                -> map RemoteHValueRef $ evalStatus id res
-  ResumeStmt{}              -> map RemoteHValueRef $ evalStatus id res
-  NewBreakArray{}           -> map RemoteHValueRef $ [castRemoteRef res]
-  GetBreakpointVar{}        -> map RemoteHValueRef $ toList res
-  StartTH{}                 -> [RemoteHValueRef $ castRemoteRef res]
-  GetClosure{}              -> map RemoteHValueRef $ toList res
-  Seq{}                     -> map RemoteHValueRef $ evalStatus (const []) res
-  ResumeSeq{}               -> map RemoteHValueRef $ evalStatus (const []) res
-  AddLibrarySearchPath{}    -> [RemoteLibrarySearchPath res]
-
-  (CustomMessage _ _ CustomMessageMethods{..})
-                            -> customResultRemoteResources res
-  (CustomMessage _ _ Deserialized)
-                            -> error "resultRemoteRefs on deserialized CustomMessage"
-
-  -- 'LoadDLLs' is idempotent.
-  LoadDLLs{}                -> []
-
-  -- Owned by the RTS.
-  MkCostCentres{}           -> []
-
-  MkConInfoTable{}          -> []
-  Shutdown{}                -> []
-  RtsRevertCAFs{}           -> []
-  InitLinker{}              -> []
-  LookupSymbol{}            -> []
-  LookupSymbolInDLL{}       -> []
-  LoadArchive{}             -> []
-  LoadObj{}                 -> []
-  UnloadObj{}               -> []
-  RemoveLibrarySearchPath{} -> []
-  ResolveObjs{}             -> []
-  FindSystemLibrary{}       -> []
-  FreeHValueRefs{}          -> []
-  AddSptEntry{}             -> []
-  AddHpcModule{}            -> []
-  FreeFFI{}                 -> []
-  AbandonStmt{}             -> []
-  EvalString{}              -> []
-  EvalStringToString{}      -> []
-  EvalIO{}                  -> []
-  CostCentreStackInfo{}     -> []
-  SetupBreakpoint{}         -> []
-  BreakpointStatus{}        -> []
-  RunTH{}                   -> []
-  RunModFinalizers{}        -> []
-  WhereFrom{}               -> []
-  FreeRemoteResources{}     -> []
-  PurgeObj{}                -> []
-  RemoveSptEntry{}          -> []
-  where
-    evalStatus :: (b -> [HValueRef]) -> EvalStatus b -> [HValueRef]
-    evalStatus f = \case
-      EvalComplete _ (EvalSuccess b)   -> f b
-      EvalComplete _ (EvalException _) -> []
-      -- the last field is the cost centre stack, which is owned by the cost centre tree.
-      EvalBreak apStack _ ctxt _       -> [apStack, castRemoteRef ctxt]
 
 -- | Used to dynamically create a data constructor's info table at
 -- run-time.
@@ -565,6 +469,45 @@ data BreakUnitId
 -- | A dummy type that tags pointers returned by 'LoadDLLs'.
 data LoadedDLL
 
+-- SomeException can't be serialized because it contains dynamic
+-- types.  However, we do very limited things with the exceptions that
+-- are thrown by interpreted computations:
+--
+-- * We print them, e.g. "*** Exception: <something>"
+-- * UserInterrupt has a special meaning
+-- * In ghc -e, exitWith should exit with the appropriate exit code
+--
+-- So all we need to do is distinguish UserInterrupt and ExitCode, and
+-- all other exceptions can be represented by their 'show' string.
+--
+data SerializableException
+  = EUserInterrupt
+  | EExitCode ExitCode
+  | EOtherException String
+  deriving (Generic, Show)
+
+toSerializableException :: SomeException -> SerializableException
+toSerializableException ex
+  | Just UserInterrupt <- fromException ex  = EUserInterrupt
+  | Just (ec::ExitCode) <- fromException ex = (EExitCode ec)
+  | otherwise = EOtherException $
+#if MIN_VERSION_base(4,20,0)
+      -- Exception plus backtrace as seen in `displayExceptionWithInfo`
+      case displayExceptionContext (someExceptionContext ex) of
+        "" -> displayException (ex :: SomeException)
+        cx -> displayException (ex :: SomeException) ++ "\n\n" ++ cx
+#else
+      show (ex :: SomeException)
+#endif
+
+fromSerializableException :: SerializableException -> SomeException
+fromSerializableException EUserInterrupt = toException UserInterrupt
+fromSerializableException (EExitCode c) = toException c
+fromSerializableException (EOtherException str) = toException (ErrorCall str)
+
+instance Binary ExitCode
+instance Binary SerializableException
+
 data THResult a
   = THException String
   | THComplete a
@@ -581,13 +524,11 @@ instance Binary THResultType
 -- StartTH message.  A new one is created per module that GHC
 -- typechecks.
 data QState = QState
-  { qsMap      :: Map TypeRep Dynamic
+  { qsMap        :: Map TypeRep Dynamic
        -- ^ persistent data between splices in a module
-  , qsLocation :: Maybe TH.Loc
+  , qsLocation   :: Maybe TH.Loc
        -- ^ location for current splice, if any
-  , qsInboxId  :: InboxId
-      -- ^ the mailbox expecting requests for each RunTH-like run
-  , qsPipe     :: Pipe
+  , qsPipe :: Pipe
        -- ^ pipe to communicate with GHC
   }
 instance Show QState where show _ = "<QState>"
@@ -631,23 +572,6 @@ instance Binary InfoProv where
   put (InfoProv x1 x2 x3 x4 x5 x6 x7) = put x1 >> put x2 >> put x3 >> put x4 >> put x5 >> put x6 >> put x7
 #endif
 
-instance Binary RemoteResource where
-  get = do
-    b <- getWord8
-    case b of
-      0 -> RemoteHValueRef <$> get
-      1 -> RemoteRemotePtr <$> get
-      2 -> RemoteFFI <$> get
-      3 -> RemoteLibrarySearchPath <$> get
-      _ -> error "Unknown RemoteResource code"
-
-  put r = do
-    case r of
-      RemoteHValueRef a -> putWord8 0 >> put a
-      RemoteRemotePtr a -> putWord8 1 >> put a
-      RemoteFFI a       -> putWord8 2 >> put a
-      RemoteLibrarySearchPath a -> putWord8 3 >> put a
-
 data Msg = forall a . (Binary a, Show a) => Msg (Message a)
 
 getMessage :: Get Msg
@@ -687,9 +611,9 @@ getMessage = do
       29 -> Msg <$> (BreakpointStatus <$> get <*> get)
       30 -> Msg <$> (GetBreakpointVar <$> get <*> get)
       31 -> Msg <$> return StartTH
-      32 -> Msg <$> (RunModFinalizers <$> get <*> get <*> get)
+      32 -> Msg <$> (RunModFinalizers <$> get <*> get)
       33 -> Msg <$> (AddSptEntry <$> get <*> get)
-      34 -> Msg <$> (RunTH <$> get <*> get <*> get <*> get <*> get)
+      34 -> Msg <$> (RunTH <$> get <*> get <*> get <*> get)
       35 -> Msg <$> (GetClosure <$> get)
       36 -> Msg <$> (Seq <$> get)
       37 -> Msg <$> return RtsRevertCAFs
@@ -697,10 +621,10 @@ getMessage = do
       39 -> Msg <$> (LookupSymbolInDLL <$> get <*> get)
       40 -> Msg <$> (WhereFrom <$> get)
       41 -> Msg <$> (AddHpcModule <$> get <*> get <*> get <*> get)
-      42 -> Msg <$> (CustomMessage <$> get <*> get <*> pure Deserialized)
+      42 -> Msg <$> (CustomMessage <$> get <*> get)
       43 -> Msg <$> PurgeObj <$> get
       44 -> Msg <$> RemoveSptEntry <$> get
-      45 -> Msg <$> (FreeRemoteResources <$> get)
+      45 -> Msg <$> HasSymbol <$> get
       _  -> error $ "Unknown Message code " ++ (show b)
 
 putMessage :: Message a -> Put
@@ -738,9 +662,9 @@ putMessage m = case m of
   BreakpointStatus arr ix     -> putWord8 29 >> put arr >> put ix
   GetBreakpointVar a b        -> putWord8 30 >> put a >> put b
   StartTH                     -> putWord8 31
-  RunModFinalizers a b c      -> putWord8 32 >> put a >> put b >> put c
+  RunModFinalizers a b        -> putWord8 32 >> put a >> put b
   AddSptEntry a b             -> putWord8 33 >> put a >> put b
-  RunTH ii st q loc ty        -> putWord8 34 >> put ii >> put st >> put q >> put loc >> put ty
+  RunTH st q loc ty           -> putWord8 34 >> put st >> put q >> put loc >> put ty
   GetClosure a                -> putWord8 35 >> put a
   Seq a                       -> putWord8 36 >> put a
   RtsRevertCAFs               -> putWord8 37
@@ -748,10 +672,10 @@ putMessage m = case m of
   LookupSymbolInDLL dll str   -> putWord8 39 >> put dll >> put str
   WhereFrom a                 -> putWord8 40 >> put a
   AddHpcModule m n h ticks    -> putWord8 41 >> put m >> put n >> put h >> put ticks
-  CustomMessage tag payload _ -> putWord8 42 >> put tag >> put payload
+  CustomMessage tag payload   -> putWord8 42 >> put tag >> put payload
   PurgeObj str                -> putWord8 43 >> put str
   RemoveSptEntry fpr          -> putWord8 44 >> put fpr
-  FreeRemoteResources ps      -> putWord8 45 >> put ps
+  HasSymbol str               -> putWord8 45 >> put str
 
 {-
 Note [Parallelize CreateBCOs serialization]
@@ -781,59 +705,73 @@ serializeBCOs rbcos = parMap doChunk (chunkList 100 rbcos)
   chunkList _ [] = []
   chunkList n xs = as : chunkList n bs where (as,bs) = splitAt n xs
 
--- | Send a 'Message' request to and wait for a reply from the interpreter
--- (blocks on the calling side, doesn't necessarily block the interpreter)
-remoteCall :: Binary a => Pipe -> Message a -> (a -> IO ()) -> IO a
-remoteCall pipe msg dispose =
-  either throwIO pure
-    =<< remoteCallInterleaving pipe msg (pure ()) (either (const $ pure ()) dispose)
+-- -----------------------------------------------------------------------------
+-- Reading/writing messages
 
-remoteCallInterleaving :: Binary a
-                       => Pipe
-                       -> Message a
-                       -> IO ()
-                       -> (Either SomeException a -> IO ())
-                       -> IO (Either SomeException a)
-remoteCallInterleaving pipe msg middle dispose = mask $ \restore ->
-  fmap (fmap (runGet get)) . getAsyncReqReply (restore middle) (dispose . fmap (runGet get))
-    =<< remoteAsyncReqWithResponse pipe (putMessage msg) Nothing
+-- | An opaque pipe for bidirectional binary data transmission.
+data Pipe = Pipe
+  { getSome :: !(IO ByteString)
+  , putAll :: !(B.Builder -> IO ())
+  , pipeLeftovers :: !(IORef (Maybe ByteString))
+  }
 
--- | Handle a single 'Message' request on the interpreter and reply to the host
-handleRemoteCall :: Pipe
-                 -> (Msg -> IO Msg) {-^ Msg hook -}
-                 -> (forall a. (Show a, Binary a) => WriteReply a %1 -> (IO () -> IO ()) -> Message a -> IO r)
-                 -> IO r
-handleRemoteCall pipe hook k =
-  handleAsyncReq pipe getMessage Nothing \(WriteReply writer) sa msg0 -> IO \s0 ->
-    case hook msg0 |#> s0 of -- unIO for linearity checking
-      (# s1, Msg msg #) -> k (WriteReply \x -> writer (fmap put x)) sa msg |#> s1
+-- | Make a 'Pipe' from a 'Handle' to read and a 'Handle' to write.
+mkPipeFromHandles :: Handle -> Handle -> IO Pipe
+mkPipeFromHandles pipeRead pipeWrite = do
+  let getSome = B.hGetSome pipeRead (32*1024)
+      putAll b = do
+        B.hPutBuilder pipeWrite b
+        hFlush pipeWrite
+  pipeLeftovers <- newIORef Nothing
+  pure $ Pipe { getSome, putAll, pipeLeftovers }
 
--- | Send a 'THMessage' request to the host and wait for a reply from the host
--- to the interpreter.
---
--- A 'THMessage' request from the interpreter is always associated with a
--- 'RunTH'-like run. Since the host may have many in-flight TH runs, we always
--- want a specific host 'InboxId' (which is announced in the 'RunTH' request)
-remoteTHCall :: Binary a => Pipe -> InboxId -> THMessage a -> IO a
-remoteTHCall pipe ii msg = either throwIO (pure . runGet get) =<< remoteAsyncReq pipe (putTHMessage msg) (Just ii) (disposeTHMessage msg)
+-- | Make a 'Pipe' from a reader function and a writer function.
+mkPipeFromContinuations :: IO ByteString -> (B.Builder -> IO ()) -> IO Pipe
+mkPipeFromContinuations getSome putAll = do
+  pipeLeftovers <- newIORef Nothing
+  pure $ Pipe { getSome, putAll, pipeLeftovers }
 
-remoteTHCall' :: Binary a => Pipe -> InboxId -> THMessage a -> IO (IO a)
-remoteTHCall' pipe ii msg =
-  remoteAsyncReqWithResponse pipe (putTHMessage msg) (Just ii) >>= \case
-    NotWritten e -> throwIO e
-    x -> pure $ mask_ $ either throwIO (pure . runGet get) =<< getAsyncReqReply (pure ()) (disposeTHMessage msg . fmap (runGet get)) x
+remoteCall :: Binary a => Pipe -> Message a -> IO a
+remoteCall pipe msg = do
+  writePipe pipe (putMessage msg)
+  readPipe pipe get
 
-disposeTHMessage :: THMessage a -> Either SomeException LB.ByteString -> IO ()
--- TODO: setup THMessage cleanups, even though atm there's none.
-disposeTHMessage _ _ = pure ()
+writePipe :: Pipe -> Put -> IO ()
+writePipe Pipe{..} put = putAll $ execPut put
 
--- | Handle a 'THMessage' request on the host and reply to the interpreter.
--- Symmterically to 'remoteTHCall', we always want to specify the 'InboxId' for
--- RunTH "reverse requests"
-handleRemoteTHCall
-  :: Pipe -> InboxId -> (forall a. (Show a, Binary a) => (IO () -> IO ()) -> THMessage a -> IO a) -> IO ()
-handleRemoteTHCall pipe ii k =
-  handleAsyncReq pipe getTHMessage (Just ii) \writer sa (THMsg msg) -> IO \s0 ->
-    case k sa msg |#> s0 of -- unIO for linearity checking
-      (# s1, a #) -> writeReply writer (put a) |#> s1
+remoteTHCall :: Binary a => Pipe -> THMessage a -> IO a
+remoteTHCall pipe msg = do
+  writePipe pipe (putTHMessage msg)
+  readPipe pipe get
 
+readPipe :: Pipe -> Get a -> IO a
+readPipe Pipe{..} get = do
+  leftovers <- readIORef pipeLeftovers
+  m <- getBin getSome get leftovers
+  case m of
+    Nothing -> throw $
+      mkIOError eofErrorType "GHCi.Message.readPipe" Nothing Nothing
+    Just (result, new_leftovers) -> do
+      writeIORef pipeLeftovers new_leftovers
+      return result
+
+getBin
+  :: (IO ByteString) -> Get a -> Maybe ByteString
+  -> IO (Maybe (a, Maybe ByteString))
+
+getBin getsome get leftover = go leftover (runGetIncremental get)
+ where
+   go Nothing (Done leftover _ msg) =
+     return (Just (msg, if B.null leftover then Nothing else Just leftover))
+   go _ Done{} = throwIO (ErrorCall "getBin: Done with leftovers")
+   go (Just leftover) (Partial fun) = do
+     go Nothing (fun (Just leftover))
+   go Nothing (Partial fun) = do
+     -- putStrLn "before hGetSome"
+     b <- getsome
+     -- putStrLn $ "hGetSome: " ++ show (B.length b)
+     if B.null b
+        then return Nothing
+        else go Nothing (fun (Just b))
+   go _lft (Fail _rest _off str) =
+     throwIO (ErrorCall ("getBin: " ++ str))

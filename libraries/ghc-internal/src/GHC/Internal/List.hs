@@ -1,6 +1,8 @@
 {-# LANGUAGE Trustworthy #-}
 {-# LANGUAGE NoImplicitPrelude, ScopedTypeVariables #-}
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DataKinds, Modifiers, PolyKinds, StandaloneKindSignatures,
+             TypeFamilies, TypeOperators, UndecidableInstances, UnsaturatedTypeFamilies #-}
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
 
 -----------------------------------------------------------------------------
@@ -30,11 +32,12 @@ module GHC.Internal.List (
 
    -- * Other functions
    foldl1', concat, concatMap,
+   ConcatMap,
    map, (++), filter, lookup,
    head, last, tail, init, uncons, unsnoc, (!?), (!!),
    scanl, scanl1, scanl', scanr, scanr1,
    iterate, iterate', repeat, replicate, cycle,
-   take, drop, splitAt, takeWhile, dropWhile, span, break, reverse,
+   take, drop, splitAt, takeWhile, dropWhile, span, break, reverse, reverseOnto,
    zip, zip3, zipWith, zipWith3, unzip, unzip3,
    errorEmptyList,
 
@@ -45,6 +48,7 @@ module GHC.Internal.List (
 
 import GHC.Internal.Base
 import GHC.Internal.Data.Maybe
+import GHC.Internal.Data.Tuple () -- Checked pair projections for span
 import GHC.Internal.Err (error)
 import GHC.Internal.Num (Num(..))
 import GHC.Internal.Bignum.Integer (Integer)
@@ -1353,10 +1357,12 @@ break p xs@(x:xs')
 -- >>> reverse [1..]
 -- * Hangs forever *
 reverse                 :: [a] -> [a]
-reverse l =  rev l []
-  where
-    rev []     a = a
-    rev (x:xs) a = rev xs (x:a)
+reverse xs = reverseOnto xs []
+
+-- | Reverse the first list onto the second list.
+reverseOnto :: [a] -> [a] -> [a]
+reverseOnto [] acc = acc
+reverseOnto (x : xs) acc = reverseOnto xs (x : acc)
 
 -- | 'and' returns the conjunction of a Boolean list. For the result to be
 -- 'True', the list must be finite; 'False', however, results from a 'False'
@@ -1587,6 +1593,19 @@ concatMap f             =  foldr ((++) . f) []
     build (\c n -> foldr (\x b -> foldr c b (f x)) n xs)
  #-}
 
+
+-- | Apply a function to the elements of a promoted list and append the results.
+-- The compiler uses this family for type-level list comprehensions.
+type ConcatMap :: (a %Unmatchable -> List b) -> List a -> List b
+type family ConcatMap f xs where
+  ConcatMap _ '[] = '[]
+  ConcatMap f (x ': xs) = Append (f x) (ConcatMap f xs)
+
+-- | Append promoted lists in order.
+type Append :: List a -> List a -> List a
+type family Append xs ys where
+  Append '[] ys = ys
+  Append (x ': xs) ys = x ': Append xs ys
 
 -- | Concatenate a list of lists.
 --

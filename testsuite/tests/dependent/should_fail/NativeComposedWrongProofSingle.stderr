@@ -1,0 +1,58 @@
+NativeComposedWrongProofSingle.hs:10:47: error: [GHC-05617]
+    • Could not deduce ‘(foreach (x :: a) -> g (h (f x)) :~: x)
+                        ~ (foreach (x :: a) -> g (to x) :~: x)’
+      from the context: to ~ h
+        bound by the local definition of ‘to’
+        at NativeComposedWrongProofSingle.hs:13:5-6
+    • In the fifth argument of ‘MkIso’, namely ‘left’
+      In the expression: MkIso @a @a to g left right
+      In an equation for ‘badSingle’:
+          badSingle _ g h left right
+            = MkIso @a @a to g left right
+            where
+                to :: a -> a
+                to x = h x
+    • Relevant bindings include
+        to :: a -> a (bound at NativeComposedWrongProofSingle.hs:13:5)
+        right :: foreach (y :: a) -> h (f (g y)) :~: y
+          (bound at NativeComposedWrongProofSingle.hs:10:22)
+        left :: foreach (x :: a) -> g (h (f x)) :~: x
+          (bound at NativeComposedWrongProofSingle.hs:10:17)
+        h :: a -> a (bound at NativeComposedWrongProofSingle.hs:10:15)
+        g :: a -> a (bound at NativeComposedWrongProofSingle.hs:10:13)
+        badSingle :: foreach (f :: a -> a)
+                     -> foreach (g :: a -> a)
+                        -> foreach (h :: a -> a)
+                           -> (foreach (x :: a) -> g (h (f x)) :~: x)
+                              -> (foreach (y :: a) -> h (f (g y)) :~: y) -> Iso a a
+          (bound at NativeComposedWrongProofSingle.hs:10:1)
+
+NativeComposedWrongProofSingle.hs:10:52: error: [GHC-05617]
+    • Could not deduce ‘(foreach (y :: a) -> h (f (g y)) :~: y)
+                        ~ (foreach (y :: a) -> to (g y) :~: y)’
+      from the context: to ~ h
+        bound by the local definition of ‘to’
+        at NativeComposedWrongProofSingle.hs:13:5-6
+    • In the sixth argument of ‘MkIso’, namely ‘right’
+      In the expression: MkIso @a @a to g left right
+      In an equation for ‘badSingle’:
+          badSingle _ g h left right
+            = MkIso @a @a to g left right
+            where
+                to :: a -> a
+                to x = h x
+    • Relevant bindings include
+        to :: a -> a (bound at NativeComposedWrongProofSingle.hs:13:5)
+        right :: foreach (y :: a) -> h (f (g y)) :~: y
+          (bound at NativeComposedWrongProofSingle.hs:10:22)
+        left :: foreach (x :: a) -> g (h (f x)) :~: x
+          (bound at NativeComposedWrongProofSingle.hs:10:17)
+        h :: a -> a (bound at NativeComposedWrongProofSingle.hs:10:15)
+        g :: a -> a (bound at NativeComposedWrongProofSingle.hs:10:13)
+        badSingle :: foreach (f :: a -> a)
+                     -> foreach (g :: a -> a)
+                        -> foreach (h :: a -> a)
+                           -> (foreach (x :: a) -> g (h (f x)) :~: x)
+                              -> (foreach (y :: a) -> h (f (g y)) :~: y) -> Iso a a
+          (bound at NativeComposedWrongProofSingle.hs:10:1)
+

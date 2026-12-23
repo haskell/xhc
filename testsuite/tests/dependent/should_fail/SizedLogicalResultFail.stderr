@@ -1,0 +1,12 @@
+SizedLogicalResultFail.hs:8:23: error: [GHC-89317]
+    • Logical type violates predicative universe stratification: ‘Size’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the type signature:
+        badSizeResult :: Bool %GHC.Internal.Types.Logical -> Size
+
+SizedLogicalResultFail.hs:11:26: error: [GHC-89317]
+    • Logical type violates predicative universe stratification: ‘ExtSize’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the type signature:
+        badExtSizeResult :: Bool %GHC.Internal.Types.Logical -> ExtSize
+

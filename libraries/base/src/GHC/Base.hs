@@ -279,6 +279,96 @@ import GHC.Internal.Prim hiding
   , minWord8X16#
   , minWord8X32#
   , minWord8X64#
+#if __GLASGOW_HASKELL__ >= 1001
+  -- Keep experimental vector operations out of base.
+  , gatherWord32X16Array#
+  , vpgatherqd#
+  , vpgatherdq#
+  , vpgatherqq#
+  , vpscatterdd#
+  , vpscatterqd#
+  , vpscatterdq#
+  , vpscatterqq#
+  , vgatherdps#
+  , vgatherdpd#
+  , vgatherqps#
+  , vgatherqpd#
+  , vscatterdps#
+  , vscatterdpd#
+  , popCntWord64X8#
+  , srlWord32X16#
+  , sllWord32X16#
+  , vpsllw#, vpsrlw#, vpsraw#, vpsravw#, vpsllvw#, vpsrlvw#, vpslld#, vpsrld#
+  , vpsrad#, vpsravd#, vpsllq#, vpsrlq#, vpsraq#, vpsravq#, vpsllvq#
+  , vpsrlvq#, vpopcntb#, vpopcntw#, vpopcntd#, vplzcntd#, vplzcntq#, vpandnd#
+  , vpandnq#, vpdpbusd#, vpdpbusds#, vpdpwssd#, vpdpwssds#, vpmaddwd#
+  , vpmaddubsw#, vpaddsb#, vpsubsb#, vpaddusb#, vpsubusb#, vpaddsw#, vpsubsw#
+  , vpaddusw#, vpsubusw#, vpmulhuw#, vpmulhw#, vpmuludq#, vpmuldq#
+  , vpmadd52luq#, vpmadd52huq#, vpermb#, vpermi2b#, vpermw#, vpermi2w#
+  , vpermd#, vpermi2d#, vpermq#, vpermi2q#, vpermps#, vpermi2ps#, vpermpd#
+  , vpermi2pd#, vpmovsxbw#, vpmovsxbd#, vpmovsxwd#, vpmovsxdq#, vpmovzxbw#
+  , vpmovzxbd#, vpmovzxwd#, vpmovzxdq#, vpmovdb#, vpmovdw#, vpmovsdb#
+  , vpmovsdw#, vpmovusdb#, vpmovusdw#, vpmovqd#, vpcompressd#, vpexpandd#
+  , vpcompressq#, vpexpandq#, vcompressps#, vexpandps#, vcompresspd#
+  , vexpandpd#, vpcmpeqb#, vpcmpgtb#, vpcmpb#, vpcmpub#, vpblendmb#
+  , vpmovb2m#, vpcmpeqw#, vpcmpgtw#, vpcmpw#, vpcmpuw#, vpblendmw#, vpmovw2m#
+  , vpcmpeqd#, vpcmpgtd#, vpcmpd#, vpcmpud#, vpblendmd#, vpmovd2m#, vpcmpeqq#
+  , vpcmpgtq#, vpcmpq#, vpcmpuq#, vpblendmq#, vpmovq2m#, vgf2p8affineqb#
+  , vpclmulqdq#, vrcp14ps#, vrsqrt14ps#, vgetexpps#, vgetmantps#, vscalefps#
+  , vrndscaleps#, vcmpps#, vblendmps#, vfmaddsub213ps#, vrcp14pd#
+  , vrsqrt14pd#, vgetexppd#, vgetmantpd#, vscalefpd#, vrndscalepd#, vcmppd#
+  , vblendmpd#, vfmaddsub213pd#, vcvtdq2ps#, vcvtudq2ps#, vcvtps2dq#
+  , vcvttps2dq#, vcvtqq2pd#, vcvtpd2qq#, vcvttpd2qq#, vcvtps2pd#, vcvtpd2ps#
+  , vcvtph2ps#, vcvtps2ph#, vcvtne2ps2bf16#, vcvtneps2bf16#, vdpbf16ps#
+  , hsumInt32X16#, hsumInt64X8#, hsumFloatX16#, hsumDoubleX8#, hminInt32X16#
+  , hminInt64X8#, hminFloatX16#, hminDoubleX8#, hmaxInt32X16#, hmaxInt64X8#
+  , hmaxFloatX16#, hmaxDoubleX8#
+  , bitcastInt8X64ToWord8X64#, bitcastInt8X64ToInt16X32#
+  , bitcastInt8X64ToWord16X32#, bitcastInt8X64ToInt32X16#
+  , bitcastInt8X64ToWord32X16#, bitcastInt8X64ToInt64X8#
+  , bitcastInt8X64ToWord64X8#, bitcastInt8X64ToFloatX16#
+  , bitcastInt8X64ToDoubleX8#, bitcastWord8X64ToInt8X64#
+  , bitcastWord8X64ToInt16X32#, bitcastWord8X64ToWord16X32#
+  , bitcastWord8X64ToInt32X16#, bitcastWord8X64ToWord32X16#
+  , bitcastWord8X64ToInt64X8#, bitcastWord8X64ToWord64X8#
+  , bitcastWord8X64ToFloatX16#, bitcastWord8X64ToDoubleX8#
+  , bitcastInt16X32ToInt8X64#, bitcastInt16X32ToWord8X64#
+  , bitcastInt16X32ToWord16X32#, bitcastInt16X32ToInt32X16#
+  , bitcastInt16X32ToWord32X16#, bitcastInt16X32ToInt64X8#
+  , bitcastInt16X32ToWord64X8#, bitcastInt16X32ToFloatX16#
+  , bitcastInt16X32ToDoubleX8#, bitcastWord16X32ToInt8X64#
+  , bitcastWord16X32ToWord8X64#, bitcastWord16X32ToInt16X32#
+  , bitcastWord16X32ToInt32X16#, bitcastWord16X32ToWord32X16#
+  , bitcastWord16X32ToInt64X8#, bitcastWord16X32ToWord64X8#
+  , bitcastWord16X32ToFloatX16#, bitcastWord16X32ToDoubleX8#
+  , bitcastInt32X16ToInt8X64#, bitcastInt32X16ToWord8X64#
+  , bitcastInt32X16ToInt16X32#, bitcastInt32X16ToWord16X32#
+  , bitcastInt32X16ToWord32X16#, bitcastInt32X16ToInt64X8#
+  , bitcastInt32X16ToWord64X8#, bitcastInt32X16ToFloatX16#
+  , bitcastInt32X16ToDoubleX8#, bitcastWord32X16ToInt8X64#
+  , bitcastWord32X16ToWord8X64#, bitcastWord32X16ToInt16X32#
+  , bitcastWord32X16ToWord16X32#, bitcastWord32X16ToInt32X16#
+  , bitcastWord32X16ToInt64X8#, bitcastWord32X16ToWord64X8#
+  , bitcastWord32X16ToFloatX16#, bitcastWord32X16ToDoubleX8#
+  , bitcastInt64X8ToInt8X64#, bitcastInt64X8ToWord8X64#
+  , bitcastInt64X8ToInt16X32#, bitcastInt64X8ToWord16X32#
+  , bitcastInt64X8ToInt32X16#, bitcastInt64X8ToWord32X16#
+  , bitcastInt64X8ToWord64X8#, bitcastInt64X8ToFloatX16#
+  , bitcastInt64X8ToDoubleX8#, bitcastWord64X8ToInt8X64#
+  , bitcastWord64X8ToWord8X64#, bitcastWord64X8ToInt16X32#
+  , bitcastWord64X8ToWord16X32#, bitcastWord64X8ToInt32X16#
+  , bitcastWord64X8ToWord32X16#, bitcastWord64X8ToInt64X8#
+  , bitcastWord64X8ToFloatX16#, bitcastWord64X8ToDoubleX8#
+  , bitcastFloatX16ToInt8X64#, bitcastFloatX16ToWord8X64#
+  , bitcastFloatX16ToInt16X32#, bitcastFloatX16ToWord16X32#
+  , bitcastFloatX16ToInt32X16#, bitcastFloatX16ToWord32X16#
+  , bitcastFloatX16ToInt64X8#, bitcastFloatX16ToWord64X8#
+  , bitcastFloatX16ToDoubleX8#, bitcastDoubleX8ToInt8X64#
+  , bitcastDoubleX8ToWord8X64#, bitcastDoubleX8ToInt16X32#
+  , bitcastDoubleX8ToWord16X32#, bitcastDoubleX8ToInt32X16#
+  , bitcastDoubleX8ToWord32X16#, bitcastDoubleX8ToInt64X8#
+  , bitcastDoubleX8ToWord64X8#, bitcastDoubleX8ToFloatX16#
+#endif
 #if __GLASGOW_HASKELL__ >= 1000
   -- Don't re-export vector logical primops
   , andDoubleX2#

@@ -1,0 +1,23 @@
+TotalityClassPositivityFail.hs:24:1: error: [GHC-92844]
+    Binding ‘bad1’ has a TOTAL pragma, but could not be verified as total: calls ‘g1’, which is not total (calls ‘TotalityClassPositivityFail.$fInto1T1’, which is not total) at 24:8.
+
+TotalityClassPositivityFail.hs:37:1: error: [GHC-92844]
+    Binding ‘bad2’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityClassPositivityFail.$fInto2T2’, which is not total (uses the non-positive type ‘Into2’).
+
+TotalityClassPositivityFail.hs:49:1: error: [GHC-92844]
+    Binding ‘bad3’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘T3’.
+
+TotalityClassPositivityFail.hs:60:1: error: [GHC-92844]
+    Binding ‘bad4’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘IsT4’.
+
+TotalityClassPositivityFail.hs:73:1: error: [GHC-92844]
+    Binding ‘bad5’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityClassPositivityFail.$fSub5T2’, which is not total (uses the non-positive type ‘Sub5’).
+
+TotalityClassPositivityFail.hs:83:1: error: [GHC-92844]
+    Binding ‘bad6’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityClassPositivityFail.$fInto1T1’, which is not total (uses the non-positive type ‘Into1’).
+
+TotalityClassPositivityFail.hs:95:1: error: [GHC-92844]
+    Binding ‘bad7’ has a TOTAL pragma, but could not be verified as total: calls ‘f7’, which is not total (uses the non-positive type ‘T7’) at 95:8.
+
+TotalityClassPositivityFail.hs:109:1: error: [GHC-92844]
+    Binding ‘bad8’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityClassPositivityFail.$fK8TYPEUnit’, which is not total (uses the non-positive type ‘K8’).

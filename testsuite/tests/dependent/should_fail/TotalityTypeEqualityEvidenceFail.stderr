@@ -1,0 +1,2 @@
+TotalityTypeEqualityEvidenceFail.hs:27:1: error: [GHC-92844]
+    Binding ‘bad’ has a TOTAL pragma, but could not be verified as total: calls ‘g’, which is not total (calls ‘GHC.Internal.Data.Typeable.Internal.mkTrCon’, which is not total (uses the non-positive type ‘GHC.Internal.Data.Typeable.Internal.TypeRep’)) at 27:7.

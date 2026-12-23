@@ -6,87 +6,79 @@ module GHC.Runtime.Utils
 where
 
 import GHC.Prelude
-import GHC.Utils.Exception (onException)
 
+#if defined(mingw32_HOST_OS)
+import Foreign.C
+import GHC.IO.Handle.FD (fdToHandle)
+import GHC.Utils.Exception as Ex
+# if defined(__IO_MANAGER_WINIO__)
+import GHC.IO.SubSystem ((<!>))
+import GHC.IO.Handle.Windows (handleToHANDLE)
+import GHC.Event.Windows (associateHandle')
+# endif
+#else
+import System.Posix as Posix
+#endif
 import System.Process
-import System.Process.CommunicationHandle
-import System.Process.CommunicationHandle.Internal (CommunicationHandle(..))
 import System.IO
 
-#if defined(mingw32_HOST_OS)
-import Control.Concurrent (rtsSupportsBoundThreads)
-import GHC.IO.Handle.Windows (handleToHANDLE)
-import GHC.IO.SubSystem (isWindowsNativeIO)
-import qualified System.Win32 as Win32
-#else
-import System.Posix.IO (closeFd)
-#endif
-
--- | Spawn a process connected to us by two pipes. Important to close our copy
--- of the endpoints passed to the child so each side only keeps open copies it
--- needs. If we don't do that, then closing one end wouldn't interrupt reads on
--- the other.
 runWithPipes :: (CreateProcess -> IO ProcessHandle)
              -> FilePath -> [String] -> [String] -> IO (ProcessHandle, Handle, Handle)
-runWithPipes createProc prog pre_opts opts = do
-    (rh, chTheyWrite) <- fixedCreateWeReadTheyWritePipe
-    (chTheyRead, wh)  <- fixedCreateTheyReadWeWritePipe
-    let args = pre_opts ++ (show chTheyWrite : show chTheyRead : opts)
-        closeTheirs = do
-          closeTheirEnd chTheyWrite
-          closeTheirEnd chTheyRead
-    -- These handles have no finalizers, so close them ourselves if the spawn fails.
+#if defined(mingw32_HOST_OS)
+foreign import ccall "io.h _close"
+   c__close :: CInt -> IO CInt
+
+foreign import ccall unsafe "io.h _get_osfhandle"
+   _get_osfhandle :: CInt -> IO CIntPtr
+
+runWithPipesPOSIX :: (CreateProcess -> IO ProcessHandle)
+                  -> FilePath -> [String] -> [String] -> IO (ProcessHandle, Handle, Handle)
+runWithPipesPOSIX createProc prog pre_opts opts = do
+    (rfd1, wfd1) <- createPipeFd -- we read on rfd1
+    (rfd2, wfd2) <- createPipeFd -- we write on wfd2
+    wh_client    <- _get_osfhandle wfd1
+    rh_client    <- _get_osfhandle rfd2
+    let args = pre_opts ++ (show wh_client : show rh_client : opts)
     ph <- createProc (proc prog args)
-            `onException` (closeTheirs >> hClose rh >> hClose wh)
-    closeTheirs
+    rh <- mkHandle rfd1
+    wh <- mkHandle wfd2
+    return (ph, rh, wh)
+      where mkHandle :: CInt -> IO Handle
+            mkHandle fd = (fdToHandle fd) `Ex.onException` (c__close fd)
+
+# if defined (__IO_MANAGER_WINIO__)
+runWithPipesNative :: (CreateProcess -> IO ProcessHandle)
+                   -> FilePath -> [String] -> [String] -> IO (ProcessHandle, Handle, Handle)
+runWithPipesNative createProc prog pre_opts opts = do
+    (rh, wfd1) <- createPipe -- we read on rfd1
+    (rfd2, wh) <- createPipe -- we write on wfd2
+    wh_client    <- handleToHANDLE wfd1
+    rh_client    <- handleToHANDLE rfd2
+    -- Associate the handle with the current manager
+    -- but don't touch the ones we're passing to the child
+    -- since it needs to register the handle with its own manager.
+    associateHandle' =<< handleToHANDLE rh
+    associateHandle' =<< handleToHANDLE wh
+    let args = pre_opts ++ (show wh_client : show rh_client : opts)
+    ph <- createProc (proc prog args)
     return (ph, rh, wh)
 
--- | 'createWeReadTheyWritePipe', except in a non-threaded runtime on Windows
--- without WinIO. There process gives us a synchronous native 'Handle', and
--- reading from it is a safe call to @ReadFile@, which blocks every Haskell
--- thread until data arrives. As 'GHCi.Message.Async' always has a thread
--- waiting to read the pipe, no other thread would get to run. So in that case
--- we swap our end for a file descriptor 'Handle', whose reads only block the
--- reading thread.
-fixedCreateWeReadTheyWritePipe :: IO (Handle, CommunicationHandle)
-fixedCreateWeReadTheyWritePipe = do
-    (h, ch) <- createWeReadTheyWritePipe
-    h' <- toFdHandleIfNeeded h
-    return (h', ch)
-
--- | 'createTheyReadWeWritePipe', with the same exception as
--- 'fixedCreateWeReadTheyWritePipe'.
-fixedCreateTheyReadWeWritePipe :: IO (CommunicationHandle, Handle)
-fixedCreateTheyReadWeWritePipe = do
-    (ch, h) <- createTheyReadWeWritePipe
-    h' <- toFdHandleIfNeeded h
-    return (ch, h')
-
-toFdHandleIfNeeded :: Handle -> IO Handle
-#if defined(mingw32_HOST_OS)
--- The native 'Handle' has a finalizer that closes its @HANDLE@, so we wrap a
--- duplicate and close the original.
-toFdHandleIfNeeded h
-  | not rtsSupportsBoundThreads && not isWindowsNativeIO = do
-      me <- Win32.getCurrentProcess
-      hh <- handleToHANDLE h
-      dup <- Win32.duplicateHandle me hh me 0 False Win32.dUPLICATE_SAME_ACCESS
-      hClose h
-      Win32.hANDLEToHandle dup
-  | otherwise = return h
+runWithPipes = runWithPipesPOSIX <!> runWithPipesNative
+# else
+runWithPipes = runWithPipesPOSIX
+# endif
 #else
-toFdHandleIfNeeded = return
+runWithPipes createProc prog pre_opts opts = do
+    (rfd1, wfd1) <- Posix.createPipe -- we read on rfd1
+    (rfd2, wfd2) <- Posix.createPipe -- we write on wfd2
+    setFdOption rfd1 CloseOnExec True
+    setFdOption wfd2 CloseOnExec True
+    let args = pre_opts ++ (show wfd1 : show rfd2 : opts)
+    ph <- createProc (proc prog args)
+    closeFd wfd1
+    closeFd rfd2
+    rh <- fdToHandle rfd1
+    wh <- fdToHandle wfd2
+    return (ph, rh, wh)
 #endif
 
--- | Workaround for locking prone closeCommunicationHandle on windows
---
--- Called after a createProcess: the subprocess might start reading from the
--- inherited raw handle before this close is scheduled, and, on windows,
--- closeCommunicationHandle will block on a pending read during its conversion
--- to Handle. Calling Win32.closeHandle directly avoids the blocking.
-closeTheirEnd :: CommunicationHandle -> IO ()
-#if defined(mingw32_HOST_OS)
-closeTheirEnd (CommunicationHandle h) = Win32.closeHandle h
-#else
-closeTheirEnd (CommunicationHandle fd) = closeFd fd -- FIXME: use `closeCommunicationHandle`, when process#398 is fixed
-#endif

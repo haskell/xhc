@@ -397,6 +397,11 @@ data UnitState = UnitState {
 
   homeUnitDepends    :: Set UnitId,
 
+  -- | Units loaded from the compiler's own global package database (after
+  -- wired-in unit rewriting). Used to verify boot-library provenance without
+  -- trusting user package databases or @-package-name@ spoofing.
+  globalDbUnits      :: !(Set UnitId),
+
   -- | This is a full map from 'ModuleName' to all modules which may possibly
   -- be providing it.  These providers may be hidden (but we'll still want
   -- to report them in error messages), or it may be an ambiguous import.
@@ -437,6 +442,7 @@ emptyUnitState = UnitState {
     preloadUnits   = [],
     explicitUnits  = [],
     homeUnitDepends = Set.empty,
+    globalDbUnits  = Set.empty,
     moduleNameProvidersMap       = emptyUniqMap,
     pluginModuleNameProvidersMap = emptyUniqMap,
     requirementContext           = emptyUniqMap,
@@ -974,6 +980,17 @@ mkUnitState logger unit_index cfg = do
   let mod_map1 = mkModuleNameProvidersMap logger (unitConfigAllowVirtual cfg) pkg_db vis_map
       mod_map2 = mkUnusableModuleNameProvidersMap unusable
       mod_map = mod_map2 `plusUniqMap` mod_map1
+      global_db_path = OsPath.unsafeEncodeUtf (unitConfigGlobalDB cfg)
+      raw_global_uids = Set.fromList
+        [ unitId u
+        | db <- dbs
+        , unitDatabasePath db == global_db_path
+        , u <- unitDatabaseUnits db
+        ]
+      global_db_units = foldl'
+        (\s (from, to) -> if from `Set.member` s then Set.insert to (Set.delete from s) else s)
+        raw_global_uids
+        (listWireMap wired_map)
 
   external_finder_cache <- newExternalFinderCache
 
@@ -982,6 +999,7 @@ mkUnitState logger unit_index cfg = do
          { preloadUnits                 = dep_preload
          , explicitUnits                = explicit_pkgs
          , homeUnitDepends              = home_unit_deps
+         , globalDbUnits                = global_db_units
          , unitInfoMap                  = pkg_db
          , trustedUnits                 = trustUnitsOverlay `extendForWireMap` wired_map
          , moduleNameProvidersMap       = mod_map

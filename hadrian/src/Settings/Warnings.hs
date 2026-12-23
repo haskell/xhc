@@ -40,6 +40,9 @@ ghcWarningsArgs = do
           ]
         , notStage0 ? mconcat
         [ libraryPackage       ? pure [ "-Wno-deprecated-flags" ]
+          -- The boot packages keep their complete user-supplied kind
+          -- signatures (CUSKs) for now, and -Wcompat includes -Wcusks.
+        , pure [ "-Wno-cusks" ]
         , package ghcInternal  ? pure [ "-Wno-trustworthy-safe" ]
         , package base         ? pure [ "-Wno-trustworthy-safe" ]
         , package binary       ? pure [ "-Wno-deprecations", "-Wno-redundant-canonical-methods" ]

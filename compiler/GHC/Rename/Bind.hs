@@ -13,14 +13,15 @@ they may be affected by renaming (which isn't fully worked out yet).
 
 module GHC.Rename.Bind (
    -- Renaming top-level bindings
-   rnTopBindsLHS, rnTopBindsLHSBoot, rnTopBindsBoot, rnValBindsRHS,
+   rnTopBindsLHS, rnTopBindsLHSBoot, rnTopBindsBoot, rnValBindsRHS, rnValBindsRHSWith,
 
    -- Renaming local bindings
    rnLocalBindsAndThen, rnLocalValBindsLHS, rnLocalValBindsRHS,
 
    -- Other bindings
    rnMethodBinds, renameSigs, bindRuleBndrs,
-   rnMatchGroup, rnGRHSs, rnGRHS, rnSrcFixityDecl,
+   rnMatchGroup, rnMatchGroupWithScopes, rnLExprWithInvisSlots, sigInvisRetainedSlots,
+   rnGRHSs, rnGRHS, rnSrcFixityDecl,
    makeMiniFixityEnv, MiniFixityEnv, emptyMiniFixityEnv,
    HsSigCtxt(..),
 
@@ -35,7 +36,9 @@ import GHC.Prelude
 
 import {-# SOURCE #-} GHC.Rename.Expr( rnExpr, rnLExpr, rnStmts )
 
+import GHC.Builtin ( isUnboundName )
 import GHC.Hs
+import GHC.Parser.PostProcess ( setRdrNameSpace )
 import GHC.Tc.Errors.Types
 import GHC.Tc.Utils.Monad
 import GHC.Rename.HsType
@@ -47,9 +50,9 @@ import GHC.Rename.Utils
 import GHC.Driver.DynFlags
 
 import GHC.Data.BooleanFormula ( bfTraverse )
-import GHC.Data.FastString     ( FastString )
-import GHC.Data.Graph.Directed ( SCC(..) )
-import GHC.Data.Maybe          ( orElse, mapMaybe )
+import GHC.Data.FastString     ( FastString, fsLit )
+import GHC.Data.Graph.Directed ( Node(..), SCC(..), stronglyConnCompFromEdgedVerticesUniq )
+import GHC.Data.Maybe          ( isJust, isNothing, orElse, mapMaybe )
 import GHC.Data.OrdList
 import GHC.Data.List.SetOps    ( findDupsEq )
 import GHC.Data.FastString (mkFastStringShortText)
@@ -63,8 +66,11 @@ import GHC.Types.Name.Env
 import GHC.Types.Name.Set
 import GHC.Types.Name.Reader
 import GHC.Types.SourceFile
+import GHC.Types.SourceText (SourceText(..))
 import GHC.Types.SrcLoc as SrcLoc
-import GHC.Types.Basic         ( RecFlag(..), TypeOrKind(..) )
+import GHC.Types.Basic         ( RecFlag(..), TyConFlavour(..), TypeOrKind(..), VisArity )
+import GHC.Types.Unique        ( getUnique )
+import GHC.Types.Var           ( isInvisibleDepFunFlag, Specificity(..) )
 
 import GHC.Types.CompleteMatch
 import GHC.Types.Hint ( SigLike(..) )
@@ -80,6 +86,8 @@ import GHC.Utils.Panic
 import qualified GHC.LanguageExtensions as LangExt
 
 import Control.Monad
+import Data.Data          ( Data, cast, gmapQ )
+import Data.Either        ( partitionEithers )
 import Data.List          ( partition )
 import Data.List.NonEmpty ( NonEmpty(..) )
 
@@ -244,9 +252,9 @@ rnLocalBindsAndThen :: HsLocalBinds GhcPs
 rnLocalBindsAndThen (EmptyLocalBinds x) thing_inside =
   thing_inside (EmptyLocalBinds x) emptyNameSet
 
-rnLocalBindsAndThen (HsValBinds x (L lb val_binds)) thing_inside
+rnLocalBindsAndThen (HsValBinds x val_binds) thing_inside
   = rnLocalValBindsAndThen val_binds $ \ val_binds' ->
-      thing_inside (HsValBinds x (L lb val_binds'))
+      thing_inside (HsValBinds x val_binds')
 
 rnLocalBindsAndThen (HsIPBinds x binds) thing_inside = do
     (binds',fv_binds) <- rnIPBinds binds
@@ -330,19 +338,29 @@ rnValBindsRHS :: HsSigCtxt
               -> HsValBindsLR GhcRn GhcPs
               -> RnM (HsValBinds GhcRn, DefUses)
 
-rnValBindsRHS ctxt (ValBinds _ vbinds)
+rnValBindsRHS = rnValBindsRHSWith rnHsSigWcType
+
+-- | Supply a value signature renamer without moving it ahead of other splices.
+rnValBindsRHSWith
+  :: (HsDocContext -> LHsSigWcType GhcPs -> RnM (LHsSigWcType GhcRn, FreeNames))
+  -> HsSigCtxt -> HsValBindsLR GhcRn GhcPs
+  -> RnM (HsValBinds GhcRn, DefUses)
+rnValBindsRHSWith rename_type ctxt (ValBinds _ vbinds)
   = do { let (mbinds, sigs) = val_binds_and_sigs vbinds
-       ; (sigs', sig_fvs) <- renameSigs ctxt sigs
+       ; (sigs', sig_fvs) <- renameSigsWith (renameValueSig rename_type ctxt) ctxt sigs
 
        -- Update the TcGblEnv with renamed COMPLETE pragmas from the current
        -- module, for pattern irrefutability checking in do notation.
        ; let localCompletePrags = localCompletePragmas sigs'
        ; updGblEnv (\gblEnv -> gblEnv { tcg_complete_matches = tcg_complete_matches gblEnv ++ localCompletePrags
                                       , tcg_complete_match_env = tcg_complete_match_env gblEnv ++ localCompletePrags }) $
-    do { binds_w_dus <- mapM (rnLBind (mkScopedTvFn sigs')) mbinds
-       ; let !(anal_binds, anal_dus) = depAnalBinds binds_w_dus
+    do { binds_w_dus0 <- mapM (rnLBind (mkScopedSigBndrs sigs')) mbinds
+       ; let binds_w_dus = case ctxt of
+               LocalBindCtxt bound_names -> addLocalSigBindDeps bound_names sigs' binds_w_dus0
+               _                         -> binds_w_dus0
+             !(anal_binds, anal_dus) = depAnalBinds binds_w_dus
 
-       ; let patsyn_fvs = foldr (unionNameSet . psb_ext) emptyNameSet $
+       ; let patsyn_fvs = foldr (unionNameSet . psb_fvs . psb_ext) emptyNameSet $
                           getPatSynBinds anal_binds
                 -- The uses in binds_w_dus for PatSynBinds do not include
                 -- variables used in the patsyn builders; see
@@ -359,7 +377,53 @@ rnValBindsRHS ctxt (ValBinds _ vbinds)
 
         ; return (XValBindsLR (HsVBG anal_binds sigs'), valbind'_dus) } }
 
-rnValBindsRHS _ b = pprPanic "rnValBindsRHS" (ppr b)
+rnValBindsRHSWith _ _ b = pprPanic "rnValBindsRHS" (ppr b)
+
+-- | Record dependencies from a local binding's type signature to earlier local
+-- value bindings in the same @let@/@where@ block so 'depAnalBinds' orders index
+-- bindings ahead of signatures that reference them.
+addLocalSigBindDeps
+  :: NameSet
+  -> [LSig GhcRn]
+  -> [(LHsBind GhcRn, [Name], Uses)]
+  -> [(LHsBind GhcRn, [Name], Uses)]
+addLocalSigBindDeps _ [] binds = binds
+addLocalSigBindDeps bound_names sigs binds
+  | isEmptyNameSet bound_names || isEmptyNameEnv sig_env = binds
+  | otherwise = map add_deps binds
+  where
+    sig_env = mkHsSigEnv get_sig sigs
+    get_sig (L _ (TypeSig _ _ names sig_ty)) =
+      let deps = intersectNameSet bound_names (mkNameSet (collect_names sig_ty []))
+      in if isEmptyNameSet deps then Nothing else Just (names, deps)
+    get_sig _ = Nothing
+
+    collect_names :: Data a => a -> [Name] -> [Name]
+    collect_names x acc
+      | Just (WithUserRdr _ nm) <- (cast x :: Maybe (WithUserRdr Name)) = nm : acc
+      | Just nm <- (cast x :: Maybe Name) = nm : acc
+      | Just _  <- (cast x :: Maybe SrcSpanAnnA) = acc
+      | Just _  <- (cast x :: Maybe SrcSpan) = acc
+      | Just _  <- (cast x :: Maybe RdrName) = acc
+      | otherwise = foldr ($) acc (gmapQ collect_names x)
+
+    add_deps entry@(L loc bind, defs, uses)
+      | isEmptyNameSet extra = entry
+      | otherwise =
+          let uses' = uses `unionNameSet` extra
+              bind' = case bind of
+                FunBind { fun_ext = fvs } ->
+                  let fvs' = fvs `unionNameSet` extra
+                  in fvs' `seq` bind { fun_ext = fvs' }
+                PatBind { pat_ext = fvs } ->
+                  let fvs' = fvs `unionNameSet` extra
+                  in fvs' `seq` bind { pat_ext = fvs' }
+                other -> other
+          in uses' `seq` (L loc bind', defs, uses')
+      where
+        extra = minusNameSet
+                  (unionNameSets [lookupNameEnv sig_env d `orElse` emptyNameSet | d <- defs])
+                  (mkNameSet defs)
 
 -- Wrapper for local binds
 --
@@ -382,6 +446,44 @@ rnLocalValBindsAndThen
   :: HsValBinds GhcPs
   -> (HsValBinds GhcRn -> FreeNames -> RnM (result, FreeNames))
   -> RnM (result, FreeNames)
+rnLocalValBindsAndThen (ValBinds x vbinds) thing_inside
+  | (local_syns@((first_syn_loc, _, _, _, _) : _), ordinary_vbinds)
+      <- partitionEithers (map splitLocalTySynVb vbinds)
+  = do  { enabled <- xoptM LangExt.DependentTypes
+        ; unless enabled $
+            setSrcSpanA first_syn_loc $ failWithTc TcRnTypeLetDisabled
+        ; let ordinary_binds = ValBinds x ordinary_vbinds
+              sigs = val_sigs ordinary_vbinds
+        ; new_fixities <- makeMiniFixityEnv [ L loc sig
+                                            | L loc (FixSig _ sig) <- sigs ]
+        ; (bound_names, (binds_lhs, sigs_ps)) <- rnLocalValBindsLHS new_fixities ordinary_binds
+        ; syn_names <- mapM (\(_, _, tc, _, _) -> newLocalBndrRn tc) local_syns
+        ; let is_wild_syn rdr = isTvNameSpace (rdrNameSpace rdr)
+                                && occNameFS (rdrNameOcc rdr) == fsLit "_"
+              named_syn_names =
+                [ nm
+                | (nm, (_, _, L _ rdr, _, _)) <- zip syn_names local_syns
+                , not (is_wild_syn rdr) ]
+        ; envs <- getRdrEnvs
+        ; checkDupAndShadowedNames envs named_syn_names
+        ; bindLocalNamesFV bound_names              $
+          addLocalFixities new_fixities bound_names $
+          bindLocalNamesFV named_syn_names          $ do
+        { let bound_set = mkNameSet bound_names
+        ; (syn_sigs_rn, syn_fvs) <- rnLocalTySyns bound_set (zip syn_names local_syns)
+        ; let new_lhs :: HsValBindsLR GhcRn GhcPs =
+                ValBinds noExtField (map VbBind binds_lhs ++ map VbSig sigs_ps)
+        ; (XValBindsLR (HsVBG anal_binds val_sigs_rn), dus) <-
+            rnLocalValBindsRHS bound_set new_lhs
+        ; let combined_binds = XValBindsLR (HsVBG anal_binds (syn_sigs_rn ++ val_sigs_rn))
+        ; (result, result_fvs) <- thing_inside combined_binds (allUses dus `plusFN` syn_fvs)
+        ; let real_uses = findUses dus result_fvs
+              rec_uses = hsValBindsImplicits (XValBindsLR (HsVBG anal_binds val_sigs_rn))
+              implicit_uses = mkNameSet $ concatMap (concatMap implFlBndr_binders . snd) rec_uses
+        ; mapM_ (\(loc, ns) -> checkUnusedRecordWildcard loc real_uses (Just ns)) rec_uses
+        ; warnUnusedLocalBinds bound_names (real_uses `unionNameSet` implicit_uses)
+        ; let all_uses = allUses dus `plusFN` syn_fvs `plusFN` result_fvs
+        ; return (result, all_uses) }}
 rnLocalValBindsAndThen binds@(ValBinds _ vbinds) thing_inside
  = do   { let sigs = val_sigs vbinds
              -- (A) Create the local fixity environment
@@ -396,7 +498,7 @@ rnLocalValBindsAndThen binds@(ValBinds _ vbinds) thing_inside
           addLocalFixities new_fixities bound_names $ do
 
         {      -- (C) Do the RHS and thing inside
-          let new_lhs :: HsValBindsLR GhcRn GhcPs = ValBinds noAnn (map VbBind binds' ++ map VbSig sigs')
+          let new_lhs :: HsValBindsLR GhcRn GhcPs = ValBinds noExtField (map VbBind binds' ++ map VbSig sigs')
         ; (binds', dus) <- rnLocalValBindsRHS (mkNameSet bound_names) new_lhs
         ; (result, result_fvs) <- thing_inside binds' (allUses dus)
 
@@ -441,6 +543,133 @@ rnLocalValBindsAndThen binds@(ValBinds _ vbinds) thing_inside
 
 rnLocalValBindsAndThen bs _ = pprPanic "rnLocalValBindsAndThen" (ppr bs)
 
+-- | Separate a parsed local @type@ synonym from ordinary value bindings and signatures.
+-- See Note [Local type synonyms in let and where].
+splitLocalTySynVb
+  :: ValBind GhcPs GhcPs
+  -> Either (SrcSpanAnnA, LexicalFixity, LocatedN RdrName, [LHsTyVarBndr Specificity GhcPs], LHsType GhcPs)
+            (ValBind GhcPs GhcPs)
+splitLocalTySynVb
+  (VbSig (L loc (TypeSig (ann, []) [] [tc]
+                  (HsWC _ (L _ (HsSig _ (HsOuterExplicit { hso_bndrs = tvbs }) rhs))))))
+  | isTcClsNameSpace (rdrNameSpace (unLoc tc)) || isTvNameSpace (rdrNameSpace (unLoc tc))
+  = let fixity = if isJust (asPattern ann) then Infix else Prefix
+    in Left (loc, fixity, tc, tvbs, rhs)
+splitLocalTySynVb other = Right other
+
+-- | Rename local @type@ synonyms in a @let@ or @where@ block, reject cycles,
+-- and return topologically ordered 'LSig' entries for 'tcWithLocalTySyns'.
+-- See Note [Local type synonyms in let and where].
+rnLocalTySyns
+  :: NameSet
+  -> [(Name, (SrcSpanAnnA, LexicalFixity, LocatedN RdrName, [LHsTyVarBndr Specificity GhcPs], LHsType GhcPs))]
+  -> RnM ([LSig GhcRn], FreeNames)
+rnLocalTySyns bound_set items = do
+  entries <- mapM rn_one items
+  let syn_name_set = mkNameSet (map fst items)
+      nodes =
+        [ DigraphNode (sig_rn, decl_rn) (getUnique nm)
+            [ getUnique u | u <- nonDetEltsUniqSet fvs, u `elemNameSet` syn_name_set ]
+        | (nm, sig_rn, decl_rn, fvs) <- entries ]
+      sccs = stronglyConnCompFromEdgedVerticesUniq nodes
+  case [ cyc | CyclicSCC cyc <- sccs ] of
+    (((_, L cyc_loc _) : _) : _) ->
+      let cyc_decls = concat [ map snd c | CyclicSCC c <- sccs ]
+      in setSrcSpanA cyc_loc $
+           failWithTc $ TcRnTypeSynonymCycle (map Right cyc_decls)
+    _ ->
+      let ordered = [ sig_rn | AcyclicSCC (sig_rn, _) <- sccs ]
+          total_fvs = plusFNs [ fvs | (_, _, _, fvs) <- entries ]
+      in pure (ordered, total_fvs)
+  where
+    rn_one (syn_name, (loc, fixity, tc_rdr@(L tc_loc _), spec_tvbs, rhs_ps)) = setSrcSpanA loc $ do
+      let bndr_rdrs =
+            [ rdr
+            | L _ (HsTvb _ _ (HsBndrVar _ (L _ rdr)) _) <- spec_tvbs ]
+          bndr_kinds_ps =
+            [ k
+            | L _ (HsTvb _ _ _ (HsBndrKind _ k)) <- spec_tvbs ]
+      raw_all_fvs <- filterInScopeM (extractHsTysRdrTyVars (rhs_ps : bndr_kinds_ps) [])
+      let alias_candidates = [ v | v <- raw_all_fvs, unLoc v `notElem` bndr_rdrs ]
+      rnWithRetainedAliases bound_set RetainedPartialSignature alias_candidates rhs_ps $ do
+        raw_bndr_fvs <- filterInScopeM (nubN (extractHsTysRdrTyVars bndr_kinds_ps []))
+        let bndr_k_rdrs = [ v | v <- raw_bndr_fvs, unLoc v `notElem` bndr_rdrs ]
+        bndr_k_names <- mapM (newTyVarNameRn Nothing) bndr_k_rdrs
+        let doc = TySynCtx tc_rdr
+        ((spec_tvbs_rn, rhs_rn), syn_fvs) <-
+          bindLocalNamesFV bndr_k_names $
+            bindLHsTyVarBndrs doc WarnUnusedForalls Nothing spec_tvbs $ \tvbs_rn -> do
+              (rhs', fvs) <- rnLHsType doc rhs_ps
+              pure ((tvbs_rn, rhs'), fvs)
+        let kvs_tvbs =
+              [ noLocA (HsTvb noAnn InferredSpec
+                         (HsBndrVar noExtField (noLocA kv))
+                         (HsBndrNoKind noExtField))
+              | kv <- bndr_k_names ]
+            vis_tvbs_rn =
+              [ L bl (HsTvb xb bvis bvar bkind)
+              | L bl (HsTvb xb spec bvar bkind) <- spec_tvbs_rn
+              , let bvis = case spec of
+                      SpecifiedSpec -> HsBndrRequired noExtField
+                      InferredSpec  -> HsBndrInvisible noExtField ]
+            outer_rn = HsOuterExplicit
+              { hso_xexplicit    = noExtField
+              , hso_bndrs        = kvs_tvbs ++ spec_tvbs_rn
+              , hso_matchability = Nothing }
+            wc_sig  = HsWC [] (L loc (HsSig noExtField outer_rn rhs_rn))
+            sig_rn  = L loc (TypeSig noAnn [] [L tc_loc syn_name] wc_sig)
+            decl_rn = L loc $ SynDecl
+              { tcdSExt   = syn_fvs
+              , tcdLName  = L tc_loc syn_name
+              , tcdTyVars = HsQTvs bndr_k_names vis_tvbs_rn
+              , tcdFixity = fixity
+              , tcdRhs    = rhs_rn }
+        pure (syn_name, sig_rn, decl_rn, syn_fvs)
+
+{- Note [Local type synonyms in let and where]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Proposal #523 (-XExtendedLet, implied by -XDependentTypes) allows non-recursive
+type synonym declarations inside term-level let and where binding groups:
+
+  let type PairOf a = (a, a)
+      x :: PairOf Int
+      x = (1, 2)
+  in fst x
+
+The parser accepts `type lhs = rhs` in `decls` and wraps each declaration as a
+tcClsName-headed TypeSig so ValBind and HsLocalBinds keep their existing layouts.
+
+Draft proposal #523 (PR 523, head f7861dfa72, section "let-binding types",
+items 2 and 3) also adds `decl -> 'type' tyvar '=' type` and wildcard
+`type _ = type`: a lower-case or anonymous synonym that has no parameters
+and is not allowed at the top level. The proposal is not accepted and can
+change. mkLocalTySynonym accepts a bare type variable or wildcard on the
+left-hand side only in a local block. The TypeSig then has a tvName head.
+A named lower-case synonym scopes over the group like an upper-case one.
+Thus a signature `x :: b -> b` in the same group refers to the synonym and
+does not quantify b implicitly. A wildcard `type _ = rhs` still renames and
+kind-checks `rhs` (including retained-index aliases), but does not enter the
+local RdrEnv or TcLclEnv, so multiple `type _ = ...` bindings do not collide
+and `_` retains its ordinary wildcard meaning in types. A top-level
+`type b = Int` or `type _ = Int` keeps the parse error for a malformed head,
+and `type f a = ...` or `type _ a = ...` is still malformed in a local block.
+
+In rnLocalValBindsAndThen:
+
+1. Check that -XExtendedLet (implied by -XDependentTypes) is active.
+2. Allocate fresh local Names for all local type synonyms in the group, check
+   for duplicates and shadowing, and scope those Names over the group's type
+   synonyms, value signatures, value bindings, and body.
+3. Rename each synonym RHS with aliases for enclosing runtime indices and reject
+   self-recursive or mutually recursive synonyms via TcRnTypeSynonymCycle.
+4. Emit topologically sorted entries to tcWithLocalTySyns in GHC.Tc.Gen.HsType.
+
+During typechecking, nullary synonyms bind ATcTypeLet directly in TcLclEnv, and
+parameterized synonyms build an internal SynonymTyCon that mkAppTyM expands
+immediately upon saturation. No local TyCon escapes GHC.Tc.Gen.HsType into Core
+or interface files, and undersaturated uses report TcRnArityMismatch.
+-}
+
 
 ---------------------
 
@@ -474,20 +703,20 @@ rnBindLHS name_maker _ (PatSynBind x psb@PSB{ psb_id = rdrname })
   = do { addLocM checkConName rdrname
        ; name <-
            lookupLocatedTopBndrRnN WL_ConLike rdrname -- Should be in scope already
-       ; return (PatSynBind x psb{ psb_ext = noAnn, psb_id = name }) }
+       ; return (PatSynBind x psb{ psb_id = name }) }
 
   | otherwise  -- Pattern synonym, not at top level
   = do { addErr localPatternSynonymErr  -- Complain, but make up a fake
                                         -- name so that we can carry on
        ; name <- applyNameMaker name_maker rdrname
-       ; return (PatSynBind x psb{ psb_ext = noAnn, psb_id = name }) }
+       ; return (PatSynBind x psb{ psb_id = name }) }
   where
     localPatternSynonymErr :: TcRnMessage
     localPatternSynonymErr = TcRnIllegalPatSynDecl rdrname
 
 rnBindLHS _ _ b = pprPanic "rnBindHS" (ppr b)
 
-rnLBind :: (Name -> [Name])      -- Signature tyvar function
+rnLBind :: (Name -> ScopedSignatureBinders)
         -> LHsBindLR GhcRn GhcPs
         -> RnM (LHsBind GhcRn, [Name], Uses)
 rnLBind sig_fn (L loc bind)
@@ -496,7 +725,7 @@ rnLBind sig_fn (L loc bind)
        ; return (L loc bind', bndrs, dus) }
 
 -- assumes the left-hands-side vars are in scope
-rnBind :: (Name -> [Name])        -- Signature tyvar function
+rnBind :: (Name -> ScopedSignatureBinders)
        -> HsBindLR GhcRn GhcPs
        -> RnM (HsBind GhcRn, [Name], Uses)
 rnBind _ bind@(PatBind { pat_lhs = pat
@@ -530,11 +759,20 @@ rnBind sig_fn bind@(FunBind { fun_id = name
                             , fun_matches = matches })
        -- invariant: no free vars here when it's a FunBind
   = do  { let plain_name = unLoc name
+              (ty_names, runtime_scopes, mb_invis_slots, written_kinds, _) = sig_fn plain_name
+              (leading, interior) = span ((== 0) . fst) runtime_scopes
+              rn_rhs = case (mb_invis_slots, unLoc (mg_alts matches)) of
+                (Just slots, L _ (Match { m_pats = L _ ps0 }) : _)
+                  | let (vis_n, invis_tail) = count_lhs_pats ps0
+                        shifted = shift_invis_slots vis_n invis_tail slots
+                  -> rnLExprWithInvisSlots (Just shifted)
+                _ -> rnLExpr
 
-        ; (matches', rhs_fvs) <- bindSigTyVarsFV (sig_fn plain_name) $
-                                -- bindSigTyVars tests for LangExt.ScopedTyVars
-                                 rnMatchGroup (mkPrefixFunRhs name noAnn)
-                                              rnLExpr matches
+        ; (matches', rhs_fvs) <- bindSigTyVarsFV ty_names $
+                                  withWrittenSignatureKinds written_kinds $
+                                  bindLocalNamesFV (concatMap snd leading) $
+                                    rnMatchGroupWithScopes interior mb_invis_slots
+                                        (mkPrefixFunRhs name noAnn) rn_rhs matches
         ; let is_infix = isInfixFunBind bind
         ; when is_infix $ checkPrecMatch plain_name matches'
 
@@ -549,12 +787,48 @@ rnBind sig_fn bind@(FunBind { fun_id = name
                        , fun_ext     = fvs' },
                   [plain_name], rhs_fvs)
       }
+  where
+    count_lhs_pats = go 0 0
+      where
+        go !v !i [] = (v, i)
+        go !v !i (p : ps)
+          | isVisArgLPat p = go (v + 1) 0 ps
+          | otherwise      = go v (i + 1) ps
+
+    shift_invis_slots vis_n invis_tail slots =
+      [ (pos - vis_n, flags')
+      | (pos, flags) <- slots
+      , pos >= vis_n
+      , let flags' = if pos == vis_n then drop invis_tail flags else flags
+      , not (null flags')
+      ]
 
 rnBind sig_fn (PatSynBind x bind)
-  = do  { (bind', name, fvs) <- rnPatSynBind sig_fn bind
+  = do  { let patsyn_sig_fn n = let (tvs, _, _, _, vis_counts) = sig_fn n in (tvs, vis_counts)
+        ; (bind', name, fvs) <- rnPatSynBind patsyn_sig_fn bind
         ; return (PatSynBind x bind', name, fvs) }
 
 rnBind _ (VarBind { var_ext = x }) = dataConCantHappen x
+
+-- | Rename an expression while threading signature invisible-binder retention
+-- slots into a top-level lambda (through parentheses), so @f = \\ \@n _ -> n@
+-- and @(\\ \@n _ -> n) :: sig@ know whether @\@n@ is retained or erased.
+-- Only peel 'HsPar' around a lambda so section parentheses stay intact for
+-- @rnExpr (HsPar _ SectionL/SectionR)@.
+rnLExprWithInvisSlots :: Maybe [(VisArity, [Bool])]
+                      -> LHsExpr GhcPs -> RnM (LHsExpr GhcRn, FreeNames)
+rnLExprWithInvisSlots slots (L l (HsPar _ inner))
+  | has_lam inner = do
+      (inner', fvs) <- rnLExprWithInvisSlots slots inner
+      pure (L l (HsPar noExtField inner'), fvs)
+  where
+    has_lam (L _ (HsPar _ e)) = has_lam e
+    has_lam (L _ HsLam{})     = True
+    has_lam _                 = False
+rnLExprWithInvisSlots slots (L l (HsLam x lam_variant lam_matches)) = do
+  (matches', fvs_ms) <- rnMatchGroupWithScopes [] slots (LamAlt lam_variant) rnLExpr lam_matches
+  pure (L l (HsLam x lam_variant matches'), fvs_ms)
+rnLExprWithInvisSlots _ other = rnLExpr other
 
  -- See Note [Pattern bindings that bind no variables]
 isOkNoBindPattern :: LPat GhcRn -> Bool
@@ -679,22 +953,146 @@ depAnalBinds binds_w_dus
 --           (x,y) = e
 --      In e, 'a' will be in scope, and it'll be the one from 'y'!
 
-mkScopedTvFn :: [LSig GhcRn] -> (Name -> [Name])
--- Return a lookup function that maps an Id Name to the names
--- of the type variables that should scope over its body.
-mkScopedTvFn sigs = \n -> lookupNameEnv env n `orElse` []
-  where
-    env = mkHsSigEnv get_scoped_tvs sigs
+-- | The erased names, retained names, invisible-binder retention flags,
+-- written kinds, and pattern-synonym visible forall counts scoped over a
+-- definition.
+type ScopedSignatureBinders =
+  ([Name], [(VisArity, [Name])], Maybe [(VisArity, [Bool])], LocalSignatureKinds, (Int, Int, [(Int, [Bool])]))
 
-    get_scoped_tvs :: LSig GhcRn -> Maybe ([LocatedN Name], [Name])
-    -- Returns (binders, scoped tvs for those binders)
-    get_scoped_tvs (L _ (ClassOpSig _ _ names sig_ty))
-      = Just (names, hsScopedTvs sig_ty)
-    get_scoped_tvs (L _ (TypeSig _ _ names sig_ty))
-      = Just (names, hsWcScopedTvs sig_ty)
-    get_scoped_tvs (L _ (PatSynSig _ names sig_ty))
-      = Just (names, hsScopedTvs sig_ty)
-    get_scoped_tvs _ = Nothing
+-- | Unwrap parentheses and top-level type splices in a renamed signature.
+stripParensAndSplice :: LHsType GhcRn -> LHsType GhcRn
+stripParensAndSplice (L _ (HsParTy _ ty)) = stripParensAndSplice ty
+stripParensAndSplice (L _ (HsSpliceTy (HsUntypedSpliceTop _ ty) _)) = stripParensAndSplice ty
+stripParensAndSplice ty = ty
+
+-- | Record, at each visible argument position, whether each specified
+-- invisible binder in a signature is retained ('True', @foreach (...) .@)
+-- or erased ('False', @forall a .@). Inferred binders (@{a}@, @{x :: t}@)
+-- cannot be matched by an explicit @\@p@ pattern and are skipped.
+sigInvisRetainedSlots :: LHsSigType GhcRn -> [(VisArity, [Bool])]
+sigInvisRetainedSlots (L _ (HsSig { sig_bndrs = outer, sig_body = body })) =
+  add_slots 0 outer_erased (go 0 body)
+  where
+    outer_erased = case outer of
+      HsOuterImplicit { hso_ximplicit = tvs } -> replicate (length tvs) False
+      HsOuterExplicit { hso_bndrs = bndrs }   ->
+        [ False | L _ bndr <- bndrs, hsTyVarBndrFlag bndr == SpecifiedSpec ]
+
+    go !pos ty = case unLoc (stripParensAndSplice ty) of
+      HsQualTy _ _ inner -> go pos inner
+      HsForAllTy { hst_tele = HsForAllInvis { hsf_invis_bndrs = bndrs }, hst_body = inner } ->
+        let spec_erased = [ False | L _ bndr <- bndrs
+                                  , hsTyVarBndrFlag bndr == SpecifiedSpec ]
+        in add_slots pos spec_erased (go pos inner)
+      HsForAllTy { hst_tele = HsForAllVis { hsf_vis_bndrs = bndrs }, hst_body = inner } ->
+        go (pos + length bndrs) inner
+      HsForEachTy ann bndrs inner
+        | isInvisibleDepFunFlag (hsForEachVisibility ann) ->
+            let spec_retained = [ True | L _ bndr <- bndrs
+                                       , not (isInferredForEachBndr bndr) ]
+            in add_slots pos spec_retained (go pos inner)
+        | otherwise ->
+            go (pos + length bndrs) inner
+      HsFunTy _ _ _ res -> go (pos + 1) res
+      _ -> []
+
+    add_slots _ [] rest = rest
+    add_slots pos bs ((pos', bs') : rest)
+      | pos == pos' = (pos, bs ++ bs') : rest
+    add_slots pos bs rest = (pos, bs) : rest
+
+-- | Find erased and invisible retained names that scope over a definition.
+-- See Note [Invisible retained definitions].
+mkScopedSigBndrs :: [LSig GhcRn] -> Name -> ScopedSignatureBinders
+mkScopedSigBndrs sigs = \n -> lookupNameEnv env n `orElse` ([], [], Nothing, [], (0, 0, []))
+  where
+    env = mkHsSigEnv get_scoped sigs
+
+    get_scoped (L _ (ClassOpSig _ _ names sig_ty))
+      = Just (names, (hsScopedTvs sig_ty, [], Just (sigInvisRetainedSlots sig_ty), [], (0, 0, [])))
+    get_scoped (L _ (TypeSig _ _ names sig_ty@HsWC{hswc_body = sig}))
+      = let scoped = hsWcScopedTvs sig_ty
+        in Just (names, (scoped, after_context (hsSigWcType sig_ty), Just (sigInvisRetainedSlots sig), signatureWrittenKinds scoped sig, (0, 0, [])))
+    get_scoped (L _ (PatSynSig _ names sig_ty))
+      = Just (names, (hsScopedTvs sig_ty, [], Nothing, [], patSynSigVisCounts sig_ty))
+    get_scoped _ = Nothing
+
+    -- Count visible prefix binders and locate visible suffix binders.
+    -- Each suffix slot records the cumulative count of preceding value arrows
+    -- and, for each visible binder at that position, whether its name appears
+    -- in the syntactic result type (closing over written kind annotations of
+    -- late binders).
+    patSynSigVisCounts :: LHsSigType GhcRn -> (Int, Int, [(Int, [Bool])])
+    patSynSigVisCounts sig_ty =
+      let (_, univ_teles, _, ex_teles, _, body) = splitLHsPatSynSigTy sig_ty
+          (late_items, res_ty) = patSynLateItems body
+          late_teles = [ tele | (_, HsPatSynLateForAll tele) <- late_items ]
+          all_late_bndrs = concatMap hsForAllTelescopeBndrs late_teles
+          res_names = close_written_kinds all_late_bndrs (collect_names res_ty)
+          slots = group_slots
+            [ (n, [ maybe True (`elemNameSet` res_names) (hsLTyVarName b) | b <- bndrs ])
+            | (n, HsPatSynLateForAll (HsForAllVis { hsf_vis_bndrs = bndrs@(_ : _) })) <- late_items
+            ]
+      in (count_vis univ_teles, count_vis ex_teles, slots)
+      where
+        count_vis = sum . map tele_vis
+        tele_vis (HsForAllVis { hsf_vis_bndrs = bndrs }) = length bndrs
+        tele_vis _                                       = 0
+
+        group_slots [] = []
+        group_slots ((n, bs) : (m, bs') : rest)
+          | n == m = group_slots ((n, bs ++ bs') : rest)
+        group_slots (x : rest) = x : group_slots rest
+
+        collect_names :: Data a => a -> NameSet
+        collect_names node
+          | Just nm <- cast node :: Maybe Name = unitNameSet nm
+          | otherwise                          = unionNameSets (gmapQ collect_names node)
+
+        close_written_kinds bndrs names0 = foldr step names0 bndrs
+          where
+            step bndr acc = case hsLTyVarName bndr of
+              Just nm | nm `elemNameSet` acc -> acc `unionNameSet` collect_names bndr
+              _                              -> acc
+
+    after_context ty
+      | L _ (HsQualTy _ _ body) <- stripParensAndSplice ty = after_context body
+      | otherwise = retained_scopes 0 ty
+
+    retained_scopes pos ty
+      | L _ (HsForEachTy ann bndrs body) <- stripParensAndSplice ty
+      , isInvisibleDepFunFlag (hsForEachVisibility ann)
+      = (pos, mapMaybe hsLTyVarName bndrs) : retained_scopes pos body
+      | L _ (HsForEachTy _ bndrs body) <- stripParensAndSplice ty
+      = retained_scopes (pos + length bndrs) body
+      -- An erased invisible forall takes no value pattern.
+      | L _ (HsForAllTy { hst_tele = HsForAllInvis {}, hst_body = body }) <- stripParensAndSplice ty
+      = retained_scopes pos body
+      | otherwise = []
+
+{- Note [Invisible retained definitions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Proposal #378 scopes a signature's invisible retained binder over its
+definition. Bind its existing term Name around the source equations. Written
+patterns can shadow it. The runtime Name follows retained quantification's
+scope rule. ScopedTypeVariables still controls the separate erased names.
+
+Use the prefix after the outer context because complete-signature checking
+skolemises that context before checking value patterns. GHC.Tc.Gen.Match
+adds runtime patterns for this prefix once it has the checked domains.
+The renamed equations keep their written pattern list.
+
+The prefix can have erased invisible forall binders between the retained
+binders, as in foreach n. forall a. foreach m. Vec a n -> Vec a m -> Int.
+They take no value pattern, so m scopes over the definition too.
+
+A contiguous retained telescope can also put an invisible binder after
+visible retained binders. Count the preceding visible binders. Add the
+invisible names to the renamer's scope at that position when the equation
+has a later visible pattern. This keeps the preceding patterns outside
+the scope of the invisible names. See Note [Erased suffixes in retained
+matches] in GHC.Tc.Gen.Match.
+-}
 
 -- Process the fixity declarations, making a FastString -> (Located Fixity) map
 -- (We keep the location around for reporting duplicate fixity declarations.)
@@ -756,50 +1154,100 @@ makeMiniFixityEnv decls = foldlM add_one_sig emptyMiniFixityEnv decls
 *                                                                      *
 ********************************************************************* -}
 
-rnPatSynBind :: (Name -> [Name])           -- Signature tyvar function
+rnPatSynBind :: (Name -> ([Name], (Int, Int, [(Int, [Bool])]))) -- Signature variables and visible binder slots
              -> PatSynBind GhcRn GhcPs
              -> RnM (PatSynBind GhcRn GhcRn, [Name], Uses)
-rnPatSynBind sig_fn bind@(PSB { psb_id = L l name
+rnPatSynBind sig_fn bind@(PSB { psb_ext = ann_psb
+                              , psb_id = L l name
                               , psb_args = details
                               , psb_def = pat
                               , psb_dir = dir })
        -- invariant: no free vars here when it's a FunBind
   = do  { pattern_synonym_ok <- xoptM LangExt.PatternSynonyms
         ; unless pattern_synonym_ok (addErr TcRnIllegalPatternSynonymDecl)
-        ; let scoped_tvs = sig_fn name
+        ; let (scoped_tvs, (n_vis_univ, n_vis_ex, late_slots)) = sig_fn name
+              has_vis_foralls = n_vis_univ + n_vis_ex > 0 || not (null late_slots)
 
-        ; ((pat', details'), fvs1) <- bindSigTyVarsFV scoped_tvs $
-                                      rnPat PatSynCtx pat $ \pat' ->
-         -- We check the 'RdrName's instead of the 'Name's
-         -- so that the binding locations are reported
-         -- from the left-hand side
+        ; ((pat', details', invis_arg_set), fvs1) <-
+            -- We check the 'RdrName's instead of the 'Name's
+            -- so that the binding locations are reported
+            -- from the left-hand side.
+            -- Invisible universal (@a) and visible universal parameters do not
+            -- need to be bound by the RHS pattern, so pre-bind them before
+            -- renaming 'pat'.
             case details of
                PrefixCon x vars ->
-                   do { checkDupRdrNames vars
-                      ; names <- mapM lookupPatSynBndr vars
-                      ; return ( (pat', PrefixCon x names)
-                               , mkFNs (map unLoc names)) }
+                   do { checkDupRdrNames
+                          [ L loc (setRdrNameSpace r varName)
+                          | L loc r <- vars
+                          , not (is_wild_rdr r) ]
+                      ; let tagged = tag_prefix_args n_vis_univ n_vis_ex 0 late_slots vars
+                            type_arg_idxs = ap_type_args ann_psb
+                      ; forM_ (zip [0 :: Int ..] tagged) $ \(i, (role, lv)) ->
+                          when (i `elem` type_arg_idxs && role == LhsTerm) $
+                            setSrcSpanA (getLoc lv) $ addErr TcRnIllegalTypePattern
+                      ; pre_entries <- mapM pre_alloc tagged
+                      ; unlessXOptM LangExt.TypeAbstractions $
+                          forM_ pre_entries $ \(role, lv, mb_n) ->
+                            case (role, mb_n) of
+                              (LhsInvisTy, Just (L nloc n)) ->
+                                let tp = if is_wild_rdr (unLoc lv)
+                                           then HsTP (HsTPRn [] [] [])
+                                                  (L (l2l nloc) (HsWildCardTy (HoleVar (noLocA unnamedHoleRdrName))))
+                                           else HsTP (HsTPRn [] [] [n])
+                                                  (L (l2l nloc) (HsTyVar noAnn NotPromoted (L nloc (noUserRdr n))))
+                                in setSrcSpanA (getLoc lv) $
+                                   addErr (TcRnIllegalInvisibleTypePattern tp InvisPatWithoutFlag)
+                              _ -> pure ()
+                      ; let pre_bind_names =
+                              [ unLoc n
+                              | (role, lv, Just n) <- pre_entries
+                              , role `elem` [LhsInvisTy, LhsVisUniv]
+                              , not (is_wild_rdr (unLoc lv)) ]
+                      ; bindSigTyVarsFV scoped_tvs $
+                        do { pre_tvs <- mapM (\(role, lv, _) ->
+                               case role of
+                                 LhsVisUniv | not (is_wild_rdr (unLoc lv)) ->
+                                   lookupLocalOccRn_maybe (setRdrNameSpace (unLoc lv) tvName)
+                                 _ -> return Nothing) pre_entries
+                           ; bindLocalNamesFV pre_bind_names $
+                             rnPat PatSynCtx pat $ \pat' ->
+                               do { resolved <- zipWithM resolve_arg pre_entries pre_tvs
+                                  ; let names     = map fst resolved
+                                        invis_set = mkNameSet [ unLoc n | (n, True) <- resolved ]
+                                  ; return ( (pat', PrefixCon x names, invis_set)
+                                           , mkFNs (map unLoc names)) } } }
                InfixCon x var1 var2 ->
-                   do { checkDupRdrNames [var1, var2]
-                      ; name1 <- lookupPatSynBndr var1
-                      ; name2 <- lookupPatSynBndr var2
-                      -- ; checkPrecMatch -- TODO
-                      ; return ( (pat', InfixCon x name1 name2)
-                               , mkFNs (map unLoc [name1, name2])) }
+                   do { when has_vis_foralls $
+                          addErr (TcRnPatSynVisForAllNonPrefix name False)
+                      ; bindSigTyVarsFV scoped_tvs $
+                        rnPat PatSynCtx pat $ \pat' ->
+                          do { checkDupRdrNames [var1, var2]
+                             ; name1 <- if has_vis_foralls then newLocLocalBndrRn var1 else lookupPatSynBndr var1
+                             ; name2 <- if has_vis_foralls then newLocLocalBndrRn var2 else lookupPatSynBndr var2
+                             -- ; checkPrecMatch -- TODO
+                             ; return ( (pat', InfixCon x name1 name2, emptyNameSet)
+                                      , mkFNs (map unLoc [name1, name2])) } }
                RecCon x vars ->
-                   do { checkDupRdrNames (map (foLabel . recordPatSynField) vars)
-                      ; fls <- lookupConstructorFields $ noUserRdr name
-                      ; let fld_env = mkFsEnv [ (mkFastStringShortText (field_label $ flLabel fl), fl) | fl <- fls ]
-                      ; let rnRecordPatSynField
-                              (RecordPatSynField { recordPatSynField  = visible
-                                                 , recordPatSynPatVar = hidden })
-                              = do { let visible' = lookupField fld_env visible
-                                   ; hidden'  <- lookupPatSynBndr hidden
-                                   ; return $ RecordPatSynField { recordPatSynField  = visible'
-                                                                , recordPatSynPatVar = hidden' } }
-                      ; names <- mapM rnRecordPatSynField  vars
-                      ; return ( (pat', RecCon x names)
-                               , mkFNs (map (unLoc . recordPatSynPatVar) names)) }
+                   do { when has_vis_foralls $
+                          addErr (TcRnPatSynVisForAllNonPrefix name True)
+                      ; bindSigTyVarsFV scoped_tvs $
+                        rnPat PatSynCtx pat $ \pat' ->
+                          do { checkDupRdrNames (map (foLabel . recordPatSynField) vars)
+                             ; fls <- lookupConstructorFields $ noUserRdr name
+                             ; let fld_env = mkFsEnv [ (mkFastStringShortText (field_label $ flLabel fl), fl) | fl <- fls ]
+                             ; let rnRecordPatSynField
+                                     (RecordPatSynField { recordPatSynField  = visible
+                                                        , recordPatSynPatVar = hidden })
+                                     = do { let visible' = lookupField fld_env visible
+                                          ; hidden'  <- if has_vis_foralls
+                                                        then newLocLocalBndrRn hidden
+                                                        else lookupPatSynBndr hidden
+                                          ; return $ RecordPatSynField { recordPatSynField  = visible'
+                                                                       , recordPatSynPatVar = hidden' } }
+                             ; names <- mapM rnRecordPatSynField vars
+                             ; return ( (pat', RecCon x names, emptyNameSet)
+                                      , mkFNs (map (unLoc . recordPatSynPatVar) names)) } }
 
         ; (dir', fvs2) <- case dir of
             Unidirectional -> return (Unidirectional, emptyFNs)
@@ -820,7 +1268,7 @@ rnPatSynBind sig_fn bind@(PSB { psb_id = L l name
               bind' = bind{ psb_args = details'
                           , psb_def = pat'
                           , psb_dir = dir'
-                          , psb_ext = fvs' }
+                          , psb_ext = PatSynBindExtRn fvs' invis_arg_set }
               selector_names = case details' of
                                  RecCon _ names ->
                                       map (unLoc . foLabel . recordPatSynField) names
@@ -831,8 +1279,74 @@ rnPatSynBind sig_fn bind@(PSB { psb_id = L l name
           -- Why fvs1?  See Note [Pattern synonym builders don't yield dependencies]
       }
   where
+    is_wild_rdr :: RdrName -> Bool
+    is_wild_rdr r = occNameFS (rdrNameOcc r) == fsLit "_"
+
+    tag_prefix_args :: Int -> Int -> Int -> [(Int, [Bool])]
+                    -> [LocatedN RdrName] -> [(PatSynLhsArgRole, LocatedN RdrName)]
+    tag_prefix_args _ _ _ _ [] = []
+    tag_prefix_args n_univ n_ex n_vals slots (lv : lvs)
+      | isTvOcc (rdrNameOcc (unLoc lv))
+      = (LhsInvisTy, lv) : tag_prefix_args n_univ n_ex n_vals slots lvs
+      | n_univ > 0
+      = (LhsVisUniv, lv) : tag_prefix_args (n_univ - 1) n_ex n_vals slots lvs
+      | n_ex > 0
+      = (LhsVisEx, lv) : tag_prefix_args 0 (n_ex - 1) n_vals slots lvs
+      | (pos, is_univ : more) : rest <- slots, pos == n_vals
+      = (if is_univ then LhsVisUniv else LhsVisEx, lv)
+          : tag_prefix_args 0 0 n_vals
+              (if null more then rest else (pos, more) : rest) lvs
+      | otherwise
+      = (LhsTerm, lv) : tag_prefix_args 0 0 (n_vals + 1) slots lvs
+
+    newLocLocalBndrRn :: LocatedN RdrName -> RnM (LocatedN Name)
+    newLocLocalBndrRn lv = do { n <- newLocalBndrRn lv; return (L (getLoc lv) n) }
+
+    pre_alloc :: (PatSynLhsArgRole, LocatedN RdrName)
+              -> RnM (PatSynLhsArgRole, LocatedN RdrName, Maybe (LocatedN Name))
+    pre_alloc (LhsInvisTy, lv) = do { n <- newLocLocalBndrRn lv; return (LhsInvisTy, lv, Just n) }
+    pre_alloc (LhsVisUniv, lv) = do { n <- newLocLocalBndrRn lv; return (LhsVisUniv, lv, Just n) }
+    pre_alloc (role,       lv) = return (role, lv, Nothing)
+
+    resolve_arg :: (PatSynLhsArgRole, LocatedN RdrName, Maybe (LocatedN Name))
+                -> Maybe Name
+                -> RnM (LocatedN Name, Bool)
+    resolve_arg (LhsInvisTy, lv, Just pre_n) _
+      | is_wild_rdr (unLoc lv) = return (pre_n, True)
+      | otherwise              = do { n <- lookupPatSynBndr lv; return (n, True) }
+    resolve_arg (LhsVisUniv, lv, Just pre_n) pre_tv
+      | is_wild_rdr (unLoc lv) = return (pre_n, False)
+      | otherwise              = do { n <- lookupPatSynBndr lv
+                                    ; if unLoc n /= unLoc pre_n
+                                        then return (n, False)
+                                        else do { post_tv <- lookupLocalOccRn_maybe (setRdrNameSpace (unLoc lv) tvName)
+                                                ; case post_tv of
+                                                    Just tv_n | post_tv /= pre_tv -> return (L (getLoc lv) tv_n, False)
+                                                    _ -> return (n, False) } }
+    resolve_arg (LhsVisEx, lv, _) _
+      | is_wild_rdr (unLoc lv) = do { n <- newLocLocalBndrRn lv; return (n, False) }
+      | otherwise              = do { n <- lookupPatSynTyBndr lv; return (n, False) }
+    resolve_arg (LhsTerm, lv, _) _
+      = do { n <- lookupPatSynBndr lv; return (n, False) }
+    resolve_arg _ _ = panic "rnPatSynBind: unexpected pre_entry"
+
     -- See Note [Renaming pattern synonym variables]
     lookupPatSynBndr = wrapLocMA lookupLocalOccRn
+
+    -- Look up a visible existential parameter bound by the RHS pattern.
+    -- Accept either a term-namespace binding (from a required type pattern)
+    -- or a type-variable-namespace binding (from a pattern signature or @-app).
+    lookupPatSynTyBndr = wrapLocMA $ \rdr ->
+      do { mb_val <- lookupLocalOccRn_maybe rdr
+         ; case mb_val of
+             Just n  -> return n
+             Nothing -> do { mb_tv <- lookupLocalOccRn_maybe (setRdrNameSpace rdr tvName)
+                           ; case mb_tv of
+                               Just n  -> return n
+                               Nothing -> lookupLocalOccRn rdr } }
+
+data PatSynLhsArgRole = LhsInvisTy | LhsVisUniv | LhsVisEx | LhsTerm
+  deriving Eq
 
 
 {-
@@ -970,7 +1484,7 @@ rnMethodBinds is_cls_decl cls ktv_names binds sigs
        -- type variables from the class/instance head are in scope.
        -- Answer no in Haskell 2010, but yes if you have -XScopedTypeVariables
        ; (binds'', bind_fvs) <- bindSigTyVarsFV ktv_names $
-              do { binds_w_dus <- mapM (rnLBind (mkScopedTvFn other_sigs')) binds'
+              do { binds_w_dus <- mapM (rnLBind (mkScopedSigBndrs other_sigs')) binds'
                  ; let bind_fvs = foldr (\(_,_,fv1) fv2 -> fv1 `plusFN` fv2)
                                            emptyFNs binds_w_dus
                  ; return (map fstOf3 binds_w_dus, bind_fvs) }
@@ -1058,37 +1572,89 @@ renameSigs :: HsSigCtxt
            -> [LSig GhcPs]
            -> RnM ([LSig GhcRn], FreeNames)
 -- Renames the signatures and performs error checks
-renameSigs ctxt sigs
+renameSigs ctxt = renameSigsWith (renameSig ctxt) ctxt
+
+-- | Use the supplied signature renamer and keep ordinary signature checks.
+renameSigsWith :: (Sig GhcPs -> RnM (Sig GhcRn, FreeNames)) -> HsSigCtxt
+               -> [LSig GhcPs] -> RnM ([LSig GhcRn], FreeNames)
+renameSigsWith rename_sig ctxt sigs
   = do  { mapM_ dupSigDeclErr (findDupSigs sigs)
 
         ; checkDupMinimalSigs sigs
 
-        ; (sigs', sig_fvs) <- mapFvRn (wrapLocFstMA (renameSig ctxt)) sigs
+        ; (sigs', sig_fvs) <- mapFvRn (wrapLocFstMA rename_sig) sigs
 
         ; let (good_sigs, bad_sigs) = partition (okHsSig ctxt) sigs'
         ; mapM_ misplacedSigErr bad_sigs                 -- Misplaced
+        ; mapM_ (checkDeclarationMode ctxt) good_sigs
 
         ; return (good_sigs, sig_fvs) }
 
-----------------------
-renameSig :: HsSigCtxt -> Sig GhcPs -> RnM (Sig GhcRn, FreeNames)
-renameSig ctxt sig@(TypeSig _ mods vs ty)
+-- | Check a declaration mode after resolving the owners of its signature
+-- and all PROGRAMMATIC pragmas in the group. A marker applies to every name.
+checkDeclarationMode :: HsSigCtxt -> LSig GhcRn -> RnM ()
+checkDeclarationMode ctxt (L _ (TypeSig (_, mode:rest) _ names _))
+  = setSrcSpanA (getLoc mode) $ do
+      unlessXOptM LangExt.LogicalTypes $
+        failWithTc (TcRnInvalidDeclarationMode DeclarationModeRequiresLogicalTypes)
+      case ctxt of
+        TopSigCtxt{} -> pure ()
+        _ -> failWithTc (TcRnInvalidDeclarationMode DeclarationModeNotTopLevel)
+      case rest of
+        extra:_ -> setSrcSpanA (getLoc extra) $
+          failWithTc (TcRnInvalidDeclarationMode DuplicateDeclarationMode)
+        [] -> pure ()
+      env <- getGblEnv
+      case unLoc mode of
+        HsModifier _ (L _ (HsTyVar _ NotPromoted (L _ (Unqual occ))))
+          | occNameFS occ == fsLit "P" ->
+              updTcRef (tcg_programmatic env) $
+                unionNameSet (mkNameSet (map unLoc names))
+          | occNameFS occ == fsLit "L" -> do
+              programmatic <- readTcRef (tcg_programmatic env)
+              when (any ((`elemNameSet` programmatic) . unLoc) names) $
+                failWithTc (TcRnInvalidDeclarationMode ConflictingDeclarationMode)
+              updTcRef (tcg_logical env) $
+                unionNameSet (mkNameSet (map unLoc names))
+        _ -> failWithTc (TcRnInvalidDeclarationMode UnknownDeclarationMode)
+checkDeclarationMode _ _ = pure ()
+
+-- | Check a value signature with the supplied type renamer.
+renameValueSig
+  :: (HsDocContext -> LHsSigWcType GhcPs -> RnM (LHsSigWcType GhcRn, FreeNames))
+  -> HsSigCtxt -> Sig GhcPs -> RnM (Sig GhcRn, FreeNames)
+renameValueSig rename_type ctxt sig@(TypeSig (_, modes) mods vs ty)
   = do  { new_vs <- mapM (lookupSigOccRn ctxt sig) vs
         ; let doc = TypeSigCtx vs
-        ; (new_ty, fvs) <- rnHsSigWcType doc ty
+        ; retained <- xoptM LangExt.DependentTypes
+        ; (new_ty, fvs) <- case ctxt of
+            LocalBindCtxt bound_names | retained ->
+              let own_names = mkNameSet (map unLoc new_vs)
+                  sig_has_foreach = hsHasForEachTy (unLoc (sig_body (unLoc (hswc_body ty))))
+                  excluded = own_names `unionNameSet`
+                             (if sig_has_foreach then bound_names else emptyNameSet)
+              in rnLocalHsSigWcType excluded doc ty
+            _ -> rename_type doc ty
         ; (mods', mods_fvs) <- rnModifiersContext doc mods
-        ; return (TypeSig noAnn mods' new_vs new_ty, fvs `plusFN` mods_fvs) }
+        ; return (TypeSig (noAnn, modes) mods' new_vs new_ty, fvs `plusFN` mods_fvs) }
+renameValueSig _ ctxt sig = renameSig ctxt sig
 
-renameSig ctxt sig@(ClassOpSig _ is_deflt vs ty)
+----------------------
+renameSig :: HsSigCtxt -> Sig GhcPs -> RnM (Sig GhcRn, FreeNames)
+renameSig ctxt sig@TypeSig{} = renameValueSig rnHsSigWcType ctxt sig
+renameSig ctxt sig@(ClassOpSig (ClassOpSigAnn _ mb_hdr) is_deflt vs ty)
   = do  { defaultSigs_on <- xoptM LangExt.DefaultSignatures
         ; when (is_deflt && not defaultSigs_on) $
           addErr (TcRnUnexpectedDefaultSig sig)
         ; new_v <- mapM (lookupSigOccRn ctxt sig) vs
+        ; new_hdr <- traverse (mapM rn_hdr_bndr) mb_hdr
         ; (new_ty, fvs) <- rnHsSigType ty_ctxt TypeLevel ty
-        ; return (ClassOpSig noAnn is_deflt new_v new_ty, fvs) }
+        ; return (ClassOpSig (ClassOpSigAnn noAnn new_hdr) is_deflt new_v new_ty, fvs) }
   where
     v1:|_ = expectNonEmpty vs
     ty_ctxt = ClassMethodSigCtx v1
+    rn_hdr_bndr (HsClassMethodBndr vis bndr)
+      = HsClassMethodBndr vis <$> lookupLocatedOccRn WL_TyVar bndr
 
 renameSig _ (SpecInstSig (_, src) ty)
   = do  { checkInferredVars doc ty
@@ -1149,6 +1715,128 @@ renameSig ctxt sig@(SCCFunSig (_, st) v s)
         ; let new_s = fmap rnStringLit <$> s
         ; return (SCCFunSig (noAnn, st) new_v new_s, emptyFNs) }
 
+-- See Note [The TERMINATING pragma] in GHC.Tc.Gen.SourceTable.
+renameSig ctxt sig@(TerminatingSig (_, st) v)
+  = do  { new_v <- lookupSigOccRn ctxt sig v
+        ; env <- getGblEnv
+        ; updTcRef (tcg_terminating env) (`extendNameSet` unLoc new_v)
+        ; return (TerminatingSig (noAnn, st) new_v, emptyFNs) }
+
+-- See Note [The TOTAL and PARTIAL pragmas] in GHC.Tc.Gen.Totality.
+renameSig ctxt sig@(TotalSig (_, st) v)
+  = do  { new_v <- lookupSigOccRn ctxt sig v
+        ; env <- getGblEnv
+        ; updTcRef (tcg_total env) (`extendNameSet` unLoc new_v)
+        ; return (TotalSig (noAnn, st) new_v, emptyFNs) }
+
+renameSig ctxt sig@(PartialSig (_, st) v)
+  = do  { new_v <- lookupSigOccRn ctxt sig v
+        ; env <- getGblEnv
+        ; updTcRef (tcg_partial env) (`extendNameSet` unLoc new_v)
+        ; return (PartialSig (noAnn, st) new_v, emptyFNs) }
+
+-- See Note [Coinductive datatypes and future SizedTypes] in GHC.Tc.Gen.Totality.
+renameSig _ctxt (CoinductiveSig (_, st) tc)
+  = do  { env <- getGblEnv
+        ; new_tc <- wrapLocMA (lookup_coind_tc env) tc
+        ; let nm = unLoc new_tc
+              sp = locA (getLoc new_tc)
+              this_mod = tcg_mod env
+        ; unless (isUnboundName nm) $ do
+            { sized_enabled <- xoptM LangExt.SizedTypes
+            ; codata_enabled <- xoptM LangExt.GAcoDTs
+            ; let origin = case st of
+                      NoSourceText -> CodataDeclaration []
+                      SourceText _ -> CoinductivePragma
+                  enabled = case origin of
+                      CodataDeclaration{} -> codata_enabled
+                      CoinductivePragma -> sized_enabled
+            ; if not enabled
+                then addErrAt sp (TcRnIllegalCoinductivePragma nm CoinductiveRequiresSizedTypes)
+                else if not (nameIsLocalOrFrom this_mod nm)
+                  then addErrAt sp (TcRnIllegalCoinductivePragma nm CoinductiveNotLocal)
+                  else do { existing <- readTcRef (tcg_coinductive env)
+                          ; case lookupNameEnv existing nm of
+                              Just _ ->
+                                addErrAt sp (TcRnIllegalCoinductivePragma nm CoinductiveDuplicate)
+                              Nothing ->
+                                updTcRef (tcg_coinductive env)
+                                  (\m -> extendNameEnv m nm (nm, sp, origin)) } }
+        ; return (CoinductiveSig (noAnn, st) new_tc, emptyFNs) }
+  where
+    lookup_coind_tc env rdr_name =
+      case filter isLocalGRE
+             (lookupGRE (tcg_rdr_env env)
+                        (LookupRdrName rdr_name (RelevantGREsFOS WantNormal))) of
+        [gre] -> pure (greName gre)
+        _     -> lookupOccRn WL_TyCon rdr_name
+
+-- See Note [The TRUSTED pragma] in GHC.Tc.Gen.Totality.
+renameSig ctxt sig@(TrustedSig (_, st) nm)
+  = do  { env <- getGblEnv
+        ; let this_mod = tcg_mod env
+        ; if isTcClsNameSpace (rdrNameSpace (unLoc nm))
+            then do
+              let local_tc_names = mkNameSet
+                    [ greName gre
+                    | gre <- globalRdrEnvElts (tcg_rdr_env env)
+                    , isLocalGRE gre
+                    , isTcClsNameSpace (nameNameSpace (greName gre))
+                    , nameIsLocalOrFrom this_mod (greName gre)
+                    ]
+                  tc_ctxt = case ctxt of
+                    TopSigCtxt _ -> TopSigCtxt local_tc_names
+                    other        -> other
+              new_tc <- lookupSigOccRn tc_ctxt sig nm
+              updTcRef (tcg_trusted_tcs env) (`extendNameSet` unLoc new_tc)
+              return (TrustedSig (noAnn, st) new_tc, emptyFNs)
+            else do
+              let local_top_var_names = mkNameSet
+                    [ greName gre
+                    | gre <- globalRdrEnvElts (tcg_rdr_env env)
+                    , isLocalGRE gre
+                    , gre_par gre == NoParent
+                    , isValName (greName gre)
+                    , nameIsLocalOrFrom this_mod (greName gre)
+                    ]
+                  trusted_ctxt = case ctxt of
+                    TopSigCtxt ns -> TopSigCtxt (ns `unionNameSet` local_top_var_names)
+                    other         -> other
+              new_v <- lookupSigOccRn trusted_ctxt sig nm
+              updTcRef (tcg_trusted env) (`extendNameSet` unLoc new_v)
+              return (TrustedSig (noAnn, st) new_v, emptyFNs) }
+
+renameSig ctxt sig@(ProgrammaticSig (_, st) target)
+  = do  { env <- getGblEnv
+        ; let rdr = unLoc target
+              is_tycon = isTcClsNameSpace (rdrNameSpace rdr)
+              required_ext = if is_tycon then LangExt.LogicalData else LangExt.LogicalTypes
+              target_ctxt = case ctxt of
+                TopSigCtxt names ->
+                  TopSigCtxt $ mkNameSet
+                    [ greName gre
+                    | gre <- lookupGRE (tcg_rdr_env env)
+                        (LookupRdrName rdr (RelevantGREsFOS WantNormal))
+                    , isLocalGRE gre
+                    , valid_target names gre
+                    ]
+                _ -> ctxt
+              valid_target names gre
+                | is_tycon = case greInfo gre of
+                    IAmTyCon DataTypeFlavour -> True
+                    IAmTyCon NewtypeFlavour  -> True
+                    _                        -> False
+                | otherwise = greName gre `elemNameSet` names
+        ; enabled <- xoptM required_ext
+        ; unless enabled $
+            addErrAt (getLocA target) (TcRnProgrammaticPragmaRequiresExtension required_ext)
+        ; name <- lookupSigOccRn target_ctxt sig target
+        ; case ctxt of
+            TopSigCtxt _ | enabled, not (isUnboundName (unLoc name)) ->
+              updTcRef (tcg_programmatic env) (`extendNameSet` unLoc name)
+            _ -> pure ()
+        ; return (ProgrammaticSig (noAnn, st) name, emptyFNs) }
+
 -- COMPLETE Sigs can refer to imported IDs which is why we use
 -- lookupLocatedOccRn rather than lookupSigOccRn
 renameSig _ctxt (CompleteMatchSig (_, s) bf mty)
@@ -1204,7 +1892,7 @@ okHsSig :: HsSigCtxt -> LSig (GhcPass a) -> Bool
 okHsSig ctxt (L _ sig)
   = case (sig, ctxt) of
      (ClassOpSig {}, ClsDeclCtxt {})  -> True
-     (ClassOpSig {}, InstDeclCtxt {}) -> True
+     (ClassOpSig (ClassOpSigAnn _ Nothing) _ _ _, InstDeclCtxt {}) -> True
      (ClassOpSig {}, _)               -> False
 
      (TypeSig {}, ClsDeclCtxt {})  -> False
@@ -1231,6 +1919,25 @@ okHsSig ctxt (L _ sig)
 
      (SCCFunSig {}, HsBootCtxt {}) -> False
      (SCCFunSig {}, _)             -> True
+
+     (TerminatingSig {}, TopSigCtxt {}) -> True
+     (TerminatingSig {}, _)             -> False
+
+     (TotalSig {}, TopSigCtxt {})       -> True
+     (TotalSig {}, _)                   -> False
+
+     (PartialSig {}, TopSigCtxt {})     -> True
+     (PartialSig {}, _)                 -> False
+
+     (CoinductiveSig {}, TopSigCtxt {}) -> True
+     (CoinductiveSig {}, HsBootCtxt {}) -> True
+     (CoinductiveSig {}, _)             -> False
+
+     (TrustedSig {}, TopSigCtxt {})     -> True
+     (TrustedSig {}, _)                 -> False
+
+     (ProgrammaticSig {}, TopSigCtxt {}) -> True
+     (ProgrammaticSig {}, _)             -> False
 
      (CompleteMatchSig {}, TopSigCtxt {} ) -> True
      (CompleteMatchSig {}, _)              -> False
@@ -1266,6 +1973,12 @@ findDupSigs sigs
     expand_sig sig@(ClassOpSig _ _ ns _)         = [(n,sig) | n <- ns]
     expand_sig sig@(PatSynSig _ ns  _ )          = [(n,sig) | n <- ns]
     expand_sig sig@(SCCFunSig (_, _) n _)           = [(n,sig)]
+    expand_sig sig@(TerminatingSig _ n)             = [(n,sig)]
+    expand_sig sig@(TotalSig _ n)                   = [(n,sig)]
+    expand_sig sig@(PartialSig _ n)                 = [(n,sig)]
+    expand_sig sig@(CoinductiveSig _ n)             = [(n,sig)]
+    expand_sig sig@(TrustedSig _ n)                 = [(n,sig)]
+    expand_sig sig@(ProgrammaticSig _ n)            = [(n,sig)]
     expand_sig _ = []
 
     matching_sig :: (LocatedN RdrName, Sig GhcPs) -> (LocatedN RdrName, Sig GhcPs) -> Bool --AZ
@@ -1276,6 +1989,12 @@ findDupSigs sigs
     mtch (ClassOpSig _ d1 _ _) (ClassOpSig _ d2 _ _) = d1 == d2
     mtch (PatSynSig _ _ _)     (PatSynSig _ _ _)   = True
     mtch (SCCFunSig{})         (SCCFunSig{})       = True
+    mtch (TerminatingSig{})    (TerminatingSig{})  = True
+    mtch (TotalSig{})          (TotalSig{})        = True
+    mtch (PartialSig{})        (PartialSig{})      = True
+    mtch (CoinductiveSig{})    (CoinductiveSig{})  = True
+    mtch (TrustedSig{})        (TrustedSig{})      = True
+    mtch (ProgrammaticSig{})   (ProgrammaticSig{}) = True
     mtch _ _ = False
 
 -- Warn about multiple MINIMAL signatures
@@ -1323,20 +2042,46 @@ bindRuleTmVars doc tyvs vars names thing_inside
     bindLocalNamesFV names (thing_inside vars')
   where
     go ((L l (RuleBndr _ (L loc _))) : vars) (n : ns) thing_inside
-      = go vars ns $ \ vars' ->
+      = scope_index n $ go vars ns $ \ vars' ->
         thing_inside (L l (RuleBndr noAnn (L loc n)) : vars')
 
     go ((L l (RuleBndrSig _ (L loc _) bsig)) : vars)
        (n : ns) thing_inside
       = rnHsPatSigType bind_free_tvs doc bsig $ \ bsig' ->
-        go vars ns $ \ vars' ->
+        scope_index n $ go vars ns $ \ vars' ->
         thing_inside (L l (RuleBndrSig noAnn (L loc n) bsig') : vars')
 
     go [] [] thing_inside = thing_inside []
     go vars names _ = pprPanic "bindRuleVars" (ppr vars $$ ppr names)
 
+    -- See Note [Runtime indices in RULE binders].
+    scope_index name inside
+      | RuleCtx{} <- doc
+      = do { enabled <- xoptM LangExt.DependentTypes
+           ; env <- getLocalRdrEnv
+           ; let occ = setOccNameSpace tvName (nameOccName name)
+           ; if enabled && isNothing (lookupLocalRdrEnv env (Unqual occ))
+             then setLocalRdrEnv (extendLocalRdrEnvWithAlias env occ name) $
+                  bindLocalNamesFV [name] inside
+             else inside }
+      | otherwise = inside
+
     bind_free_tvs = case tyvs of Nothing -> AlwaysBind
                                  Just _  -> NeverBind
+
+{- Note [Runtime indices in RULE binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In forall (b :: Bool) (xs :: Vec (Length b)). keep b xs = xs, both
+occurrences of b denote the same term. Give an earlier rule variable a
+type-lookup alias after checking its own annotation. An explicit type
+binder with the same spelling keeps its scope. Without the alias the
+second annotation can quantify a fresh b, and rule checking discards
+the rule because the two lengths might differ.
+
+tcRuleBndrs in GHC.Tc.Gen.Sig already brings each Id into scope before
+checking the following binder. Use that Id as the runtime index when
+checking the renamed annotation in GHC.Tc.Gen.HsType.
+-}
 
 bindRuleTyVars :: HsDocContext -> Maybe [LHsTyVarBndr () GhcPs]
                -> (Maybe [LHsTyVarBndr () GhcRn]  -> RnM (b, FreeNames))
@@ -1390,10 +2135,20 @@ rnMatchGroup :: (Outputable (body GhcPs), AnnoBody body) => HsMatchContextRn
              -> (LocatedA (body GhcPs) -> RnM (LocatedA (body GhcRn), FreeNames))
              -> MatchGroup GhcPs (LocatedA (body GhcPs))
              -> RnM (MatchGroup GhcRn (LocatedA (body GhcRn)), FreeNames)
-rnMatchGroup ctxt rnBody (MG { mg_alts = L lm ms, mg_ext = (origin, mann) })
+rnMatchGroup = rnMatchGroupWithScopes [] Nothing
+
+-- | Rename a match group with implicit runtime names and invisible-binder
+-- retention flags from its signature.
+rnMatchGroupWithScopes :: (Outputable (body GhcPs), AnnoBody body)
+                       => [(VisArity, [Name])] -> Maybe [(VisArity, [Bool])]
+                       -> HsMatchContextRn
+                       -> (LocatedA (body GhcPs) -> RnM (LocatedA (body GhcRn), FreeNames))
+                       -> MatchGroup GhcPs (LocatedA (body GhcPs))
+                       -> RnM (MatchGroup GhcRn (LocatedA (body GhcRn)), FreeNames)
+rnMatchGroupWithScopes scopes mb_invis_slots ctxt rnBody (MG { mg_alts = L lm ms, mg_ext = (origin, mann) })
          -- see Note [Empty MatchGroups]
   = do { when (null ms) $ checkEmptyCase ctxt
-       ; (new_ms, ms_fvs) <- mapFvRn (rnMatch ctxt rnBody) ms
+       ; (new_ms, ms_fvs) <- mapFvRn (rnMatch scopes mb_invis_slots ctxt rnBody) ms
        ; return (mkMatchGroup origin mann (L lm new_ms), ms_fvs) }
 
 -- Check the validity of a MatchGroup with an empty list of alternatives.
@@ -1426,19 +2181,19 @@ checkEmptyCase ctxt
         _ -> False
 
 rnMatch :: AnnoBody body
-        => HsMatchContextRn
+        => [(VisArity, [Name])] -> Maybe [(VisArity, [Bool])] -> HsMatchContextRn
         -> (LocatedA (body GhcPs) -> RnM (LocatedA (body GhcRn), FreeNames))
         -> LMatch GhcPs (LocatedA (body GhcPs))
         -> RnM (LMatch GhcRn (LocatedA (body GhcRn)), FreeNames)
-rnMatch ctxt rnBody = wrapLocFstMA (rnMatch' ctxt rnBody)
+rnMatch scopes mb_invis_slots ctxt rnBody = wrapLocFstMA (rnMatch' scopes mb_invis_slots ctxt rnBody)
 
 rnMatch' :: (AnnoBody body)
-         => HsMatchContextRn
+         => [(VisArity, [Name])] -> Maybe [(VisArity, [Bool])] -> HsMatchContextRn
          -> (LocatedA (body GhcPs) -> RnM (LocatedA (body GhcRn), FreeNames))
          -> Match GhcPs (LocatedA (body GhcPs))
          -> RnM (Match GhcRn (LocatedA (body GhcRn)), FreeNames)
-rnMatch' ctxt rnBody (Match { m_ctxt = mf, m_pats = L l pats, m_grhss = grhss })
-  = rnPats ctxt pats $ \ pats' -> do
+rnMatch' scopes mb_invis_slots ctxt rnBody (Match { m_ctxt = mf, m_pats = L l pats, m_grhss = grhss })
+  = rnPats ctxt scopes mb_invis_slots pats $ \ pats' -> do
         { (grhss', grhss_fvs) <- rnGRHSs ctxt rnBody grhss
         ; let mf' = case (ctxt, mf) of
                       (FunRhs { mc_fun = L _ funid }, FunRhs { mc_fun = L lf _ })

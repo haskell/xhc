@@ -10,7 +10,8 @@ module GHC.Core.FamInstEnv (
 
         FamInstEnvs, FamInstEnv, emptyFamInstEnv, emptyFamInstEnvs,
         unionFamInstEnv, extendFamInstEnv, extendFamInstEnvList,
-        famInstEnvElts, famInstEnvSize, familyInstances, familyNameInstances,
+        famInstEnvElts, famInstEnvSize, familyInstances, familyInstancesFor, familyNameInstances,
+        filterFamInstEnvs,
 
         -- * CoAxioms
         mkCoAxBranch, mkBranchedCoAxiom, mkUnbranchedCoAxiom, mkSingleCoAxiom,
@@ -28,7 +29,8 @@ module GHC.Core.FamInstEnv (
         -- Normalisation
         topNormaliseType, topNormaliseType_maybe,
         normaliseType, normaliseTcApp,
-        topReduceTyFamApp_maybe, reduceTyFamApp_maybe
+        normaliseTypeWithFuel, normaliseTcAppWithFuel,
+        topReduceTyFamApp_maybe, reduceTyFamApp_maybe, reduceScopedSumPayload_maybe
     ) where
 
 import GHC.Prelude
@@ -46,11 +48,16 @@ import GHC.Core.Reduction
 import GHC.Core.RoughMap
 import GHC.Core.FVs( orphNamesOfAxiomLHS )
 
+import GHC.Builtin.CoercionRules
+  ( proveScopedSigmaClosure, proveScopedLambdaClosure, proveScopedLambdaEta )
+import GHC.Builtin.KnownKeys ( charDataConKey, hasKey )
 import GHC.Builtin.WiredIn.TypeLits( tryMatchFam )
 
 import GHC.Types.Var.Set
 import GHC.Types.Var.Env
 import GHC.Types.Name
+import GHC.Types.Name.Env ( emptyNameEnv, extendNameEnv_C, lookupNameEnv )
+import GHC.Types.Unique.FM ( addToUFM_C, emptyUFM, lookupUFM )
 import GHC.Types.Var
 import GHC.Types.SrcLoc
 import GHC.Types.Name.Set
@@ -66,8 +73,11 @@ import GHC.Data.List.Infinite (Infinite (..))
 import qualified GHC.Data.List.Infinite as Inf
 
 import Control.Monad
-import Data.List( mapAccumL )
-import Data.Array( Array, assocs )
+import Data.Char ( ord )
+import qualified Data.IntMap.Strict as IntMap
+import qualified Data.Map.Strict as Map
+import Data.List ( mapAccumL )
+import Data.Array ( Array, assocs, bounds )
 
 {-
 ************************************************************************
@@ -455,6 +465,21 @@ familyNameInstances (pkg_fie, home_fie) fam_nm
 unionFamInstEnv :: FamInstEnv -> FamInstEnv -> FamInstEnv
 unionFamInstEnv (FamIE sa a) (FamIE sb b) = FamIE (sa + sb) (a `unionRM` b)
 
+-- | The instances of a family that can match or unify with these arguments. The
+-- heads of the arguments exclude the others.
+familyInstancesFor :: FamInstEnvs -> TyCon -> [Type] -> [FamInst]
+familyInstancesFor (pkg_fie, home_fie) tc args = get home_fie ++ get pkg_fie
+  where
+    get (FamIE _ rm) = snd (lookupRM' (RML_KnownTc (tyConName tc) : roughMatchTcsLookup args) rm)
+
+-- | Keep the instances that satisfy a predicate. The program can have many instances,
+-- so this tests those of a family only when a lookup asks for the family. The size of
+-- the result is an upper bound.
+filterFamInstEnvs :: (FamInst -> Bool) -> FamInstEnvs -> FamInstEnvs
+filterFamInstEnvs keep (pkg_fie, home_fie) = (go pkg_fie, go home_fie)
+  where
+    go (FamIE size rm) = FamIE size (lazyFilterRM keep rm)
+
 extendFamInstEnvList :: FamInstEnv -> [FamInst] -> FamInstEnv
 extendFamInstEnvList inst_env fis = foldl' extendFamInstEnv inst_env fis
 
@@ -670,7 +695,21 @@ computeAxiomIncomps :: [CoAxBranch] -> [CoAxBranch]
 -- `cab_incomps` and `cab_overlaps` fields, and computes those fields
 -- properly from the list of branches.
 -- See Note [Storing compatibility] in GHC.Core.Coercion.Axiom
+-- See Note [Indexed dispatch for large Char axioms]
 computeAxiomIncomps branches
+  | Just (lit_brs, mb_def) <- splitDistinctCharBranches branches
+  = let clean_lits = [ br { cab_overlaps = [], cab_incomps = [] } | br <- lit_brs ]
+    in case mb_def of
+         Nothing -> clean_lits
+         Just def_br ->
+           let rev_lits = reverse clean_lits
+               incomps  = [ br | br <- rev_lits
+                               , case compareBranches def_br br of
+                                   BC_Incompat -> True
+                                   _           -> False ]
+               def_br'  = def_br { cab_overlaps = rev_lits, cab_incomps = incomps }
+           in clean_lits ++ [def_br']
+  | otherwise
   = snd (mapAccumL go [] branches)
   where
     go :: [CoAxBranch] -> CoAxBranch -> ([CoAxBranch], CoAxBranch)
@@ -794,10 +833,14 @@ mkBranchedCoAxiom role ax_name fam_tc branches
             , co_ax_name     = ax_name
             , co_ax_tc       = fam_tc
             , co_ax_role     = role
+            , co_ax_source_proof_rules = []
             , co_ax_implicit = False
-            , co_ax_branches = manyBranches (computeAxiomIncomps branches) }
+            , co_ax_branches = manyBranchesWithLookup mkClosedBranchLookup
+                                                      (computeAxiomIncomps branches) }
                                -- computeAxiomIncomps: see (SC1) in
                                --      Note [Storing compatibility]
+                               -- mkClosedBranchLookup: see
+                               --      Note [Indexed dispatch for large closed type families]
 
 mkUnbranchedCoAxiom :: Name -> TyCon -> CoAxBranch -> CoAxiom Unbranched
 mkUnbranchedCoAxiom ax_name fam_tc branch
@@ -805,6 +848,7 @@ mkUnbranchedCoAxiom ax_name fam_tc branch
             , co_ax_name     = ax_name
             , co_ax_tc       = fam_tc
             , co_ax_role     = Nominal
+            , co_ax_source_proof_rules = []
             , co_ax_implicit = False
             , co_ax_branches = unbranched (noAxiomIncomps branch) }
                                -- noAxiomIncomps: see (SC1) in
@@ -822,6 +866,7 @@ mkSingleCoAxiom role ax_name tvs eta_tvs cvs fam_tc lhs_tys rhs_ty
             , co_ax_name     = ax_name
             , co_ax_tc       = fam_tc
             , co_ax_role     = role
+            , co_ax_source_proof_rules = []
             , co_ax_implicit = False
             , co_ax_branches = unbranched (noAxiomIncomps branch) }
                                -- noAxiomIncomps: see (SC1) in
@@ -840,6 +885,7 @@ mkNewTypeCoAxiom :: Name -> TyCon -> [TyVar] -> [Role] -> Type -> CoAxiom Unbran
 mkNewTypeCoAxiom name tycon tvs roles rhs_ty
   = CoAxiom { co_ax_unique   = nameUnique name
             , co_ax_name     = name
+            , co_ax_source_proof_rules = []
             , co_ax_implicit = True  -- See Note [Implicit axioms] in GHC.Core.TyCon
             , co_ax_role     = Representational
             , co_ax_tc       = tycon
@@ -849,6 +895,55 @@ mkNewTypeCoAxiom name tycon tvs roles rhs_ty
   where
     branch = mkCoAxBranch tvs [] [] (mkTyVarTys tvs) rhs_ty
                           roles (getSrcSpan name)
+
+{- Note [Indexed dispatch for large Char axioms]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Unary character closed families (such as Unicode simple case mappings with
+~1,500 branches) consist of distinct `Char` literal equations followed by an
+optional unary variable default equation.
+
+* `computeAxiomIncomps` uses `splitDistinctCharBranches` to avoid an O(B^2)
+  all-pairs compatibility check (every distinct `Char` literal branch is apart
+  from all other literal branches, so `cab_overlaps = []` and `cab_incomps = []`
+  in O(B)).
+* Runtime concrete `Char` dispatch is handled uniformly by
+  `mkClosedBranchLookup` (`BHK_Char` `IntMap` bucket plus wildcard fallback).
+  See Note [Indexed dispatch for large closed type families].
+-}
+
+-- | Recognise a closed axiom whose branches are > 16 distinct unary Char
+-- literal equations followed by an optional unary variable default equation.
+splitDistinctCharBranches :: [CoAxBranch] -> Maybe ([CoAxBranch], Maybe CoAxBranch)
+splitDistinctCharBranches brs
+  | lengthAtLeast brs 17 = go IntMap.empty [] brs
+  | otherwise            = Nothing
+  where
+    go _ _ [] = Nothing
+    go seen rev_lits [last_br]
+      | Just cp <- unaryCharLitBranch last_br
+      , IntMap.notMember cp seen
+      = Just (reverse (last_br : rev_lits), Nothing)
+      | isUnaryVarDefaultBranch last_br
+      , not (null rev_lits)
+      = Just (reverse rev_lits, Just last_br)
+      | otherwise
+      = Nothing
+    go seen rev_lits (br : rest)
+      | Just cp <- unaryCharLitBranch br
+      , IntMap.notMember cp seen
+      = go (IntMap.insert cp () seen) (br : rev_lits) rest
+      | otherwise
+      = Nothing
+
+unaryCharLitBranch :: CoAxBranch -> Maybe Int
+unaryCharLitBranch CoAxBranch{ cab_tvs = [], cab_cvs = [], cab_lhs = [LitTy (CharTyLit c)] }
+  = Just (ord c)
+unaryCharLitBranch _ = Nothing
+
+isUnaryVarDefaultBranch :: CoAxBranch -> Bool
+isUnaryVarDefaultBranch CoAxBranch{ cab_tvs = [tv], cab_cvs = [], cab_lhs = [TyVarTy tv'] }
+  = tv == tv'
+isUnaryVarDefaultBranch _ = False
 
 {-
 ************************************************************************
@@ -1213,6 +1308,15 @@ The lookupFamInstEnv function does a nice job for *open* type families,
 but we also need to handle closed ones when normalising a type:
 -}
 
+-- | Reduce one checked payload of a retained sum.
+-- See Note [Constructors in a nested dependent sum] in GHC.Tc.Utils.Unify.
+reduceScopedSumPayload_maybe :: TyCon -> [Type] -> Maybe ReductionN
+reduceScopedSumPayload_maybe family args
+  | Just (_, True) <- closedFamilyScope_maybe family
+  = reduceTyFamApp_maybe emptyFamInstEnvs Nominal family args
+  | otherwise = Nothing
+
+
 reduceTyFamApp_maybe :: FamInstEnvs
                      -> Role              -- Desired role of result coercion
                      -> TyCon -> [Type]
@@ -1231,6 +1335,9 @@ reduceTyFamApp_maybe :: FamInstEnvs
 -- Always returns a *homogeneous* coercion -- type family reductions are always
 -- homogeneous
 reduceTyFamApp_maybe envs role tc tys
+  | isTypeFamilyTyCon tc, tys `lengthLessThan` tyConArity tc
+  = Nothing
+
   | Phantom <- role
   = Nothing
 
@@ -1253,10 +1360,15 @@ reduceTyFamApp_maybe envs role tc tys
   -- Closed type families
   | Just ctf <- closedTypeFamily_maybe tc
   = case ctf of
-      CTF (Just ax)
-        | Just (ind, inst_tys, inst_cos) <- chooseBranch ax tys
+      _ | Just ax <- closedTyFamCoAxiom_maybe ctf
+        , Just (ind, inst_tys, inst_cos, arg_cos) <- chooseBranch ax tys
         -> let co = mkAxInstCo role (BranchedAxiom ax ind) inst_tys inst_cos
-           in Just $ coercionRedn co
+               redn = coercionRedn co
+           in Just $ case arg_cos of
+                Nothing -> redn
+                Just cos ->
+                  downgradeRole role Nominal (mkTyConAppCo Nominal tc cos)
+                    `mkTransRedn` redn
       CTF_BuiltIn builtin_fam
         | Just (rewrite,ts,ty) <- tryMatchFam builtin_fam tys
         -> let co = mkAxiomCo rewrite (map mkNomReflCo ts)
@@ -1268,41 +1380,225 @@ reduceTyFamApp_maybe envs role tc tys
 
 -- The axiom can be oversaturated. (Closed families only.)
 chooseBranch :: CoAxiom Branched -> [Type]
-             -> Maybe (BranchIndex, [Type], [Coercion])  -- found match, with args
+             -> Maybe (BranchIndex, [Type], [Coercion], Maybe [CoercionN])
 chooseBranch axiom tys
   = do { let num_pats = coAxiomNumPats axiom
              (target_tys, extra_tys) = splitAt num_pats tys
              branches = coAxiomBranches axiom
-       ; (ind, inst_tys, inst_cos)
-           <- findBranch (unMkBranches branches) target_tys
-       ; return ( ind, inst_tys `chkAppend` extra_tys, inst_cos ) }
+       ; (ind, inst_tys, inst_cos, arg_cos)
+           <- findBranch (coAxiomTyCon axiom) branches target_tys
+       ; guard (isNothing arg_cos || null extra_tys)
+       ; return (ind, inst_tys `chkAppend` extra_tys, inst_cos, arg_cos) }
 
 -- The axiom must *not* be oversaturated
-findBranch :: Array BranchIndex CoAxBranch
+findBranch :: TyCon -> Branches Branched
            -> [Type]
-           -> Maybe (BranchIndex, [Type], [Coercion])
-    -- coercions relate requested types to returned axiom LHS at role N
-findBranch branches target_tys
+           -> Maybe (BranchIndex, [Type], [Coercion], Maybe [CoercionN])
+    -- The optional proofs relate the requested arguments to the axiom LHS.
+findBranch fam_tc branches target_tys
   = -- Implements the Closed Family Matching Rule
     -- in Note [Compatibility]
-    foldr go Nothing (assocs branches)
+    go_list True cands
   where
-    go :: (BranchIndex, CoAxBranch)
-       -> Maybe (BranchIndex, [Type], [Coercion])
-       -> Maybe (BranchIndex, [Type], [Coercion])
-    go (index, branch) other
-      = let (CoAxBranch { cab_tvs = tpl_tvs, cab_cvs = tpl_cvs
-                        , cab_lhs = tpl_lhs }) = branch
-        in case tcMatchTys tpl_lhs target_tys of
-        Just subst -- Matching worked. now, check for apartness.
-          |  apartnessCheck target_tys branch
+    (is_concrete_index, cands) = br_lookup_cands branches target_tys
+
+    go_list _ [] = Nothing
+    go_list !is_first ((index, branch) : rest)
+      = let CoAxBranch { cab_tvs = tpl_tvs, cab_cvs = tpl_cvs } = branch
+        in case matchClosedBranch fam_tc branch target_tys of
+        Just (subst, arg_cos)
+          -- See Note [Indexed dispatch for large closed type families].
+          |  (is_concrete_index && is_first) || apartnessCheck target_tys branch
+          ,  maybe True (\cos -> apartnessCheck (map coercionRKind cos) branch) arg_cos
           -> -- Matching worked & we're apart from all incompatible branches.
              -- success
              assert (all (isJust . lookupCoVar subst) tpl_cvs) $
-             Just (index, substTyVars subst tpl_tvs, substCoVars subst tpl_cvs)
+             Just (index, substTyVars subst tpl_tvs, substCoVars subst tpl_cvs, arg_cos)
 
         -- Failure. keep looking
-        _ -> other
+        _ -> go_list False rest
+
+{- Note [Indexed dispatch for large closed type families]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Large closed type families (such as promoted character-mapping tables with
+over a thousand equations) take O(B) time per lookup under a linear scan of
+'assocs branches', and hitting a late wildcard fallback equation also checks
+apartness against every earlier equation in 'cab_incomps'.
+
+For a branched axiom with more than 16 branches, 'mkClosedBranchLookup'
+lazily builds a single-position head index on the first lookup:
+
+1. Pick the argument position 'disc_pos' with the most concrete heads
+   ('LitTy' or a 'Nominal'-generative 'TyConApp' after 'coreFullView').
+   If fewer than half of the branches have a concrete head at 'disc_pos',
+   fall back to the linear list.
+2. Partition all branches in ascending 'BranchIndex' order into per-key maps
+   ('IntMap' for 'Char', 'Map' for 'Integer', 'UniqFM' for 'FastString',
+   'NameEnv' for generative 'TyCon' names) plus a sorted list of wildcard
+   branches whose pattern at 'disc_pos' is not a concrete head.
+3. On lookup of 'target_tys':
+   * If the target is a bare type variable and all branch heads at
+     'disc_pos' are concrete, return no candidates. Matching binds only
+     template variables. This result carries no apartness information.
+   * For all other inputs without a concrete head, keep the full branch
+     list and the ordinary matching and apartness checks.
+   * If 'target_tys !! disc_pos' has concrete key 'k', merge the bucket for
+     'k' with the wildcard list in ascending 'BranchIndex' order and return
+     @(True, cands)@. Every omitted branch has a concrete head disjoint from
+     'k' at 'disc_pos', so it can neither match nor fail 'SurelyApart'.
+   * When 'is_concrete_index' is True and the very first element of 'cands'
+     matches without scoped argument conversion, every earlier branch in the
+     axiom was omitted and is therefore guaranteed surely apart, so
+     'apartnessCheck target_tys branch' is skipped in O(1). Later candidates
+     and scoped conversions run the full 'apartnessCheck'.
+-}
+
+data BranchHeadKey
+  = BHK_Char !Char
+  | BHK_Nat  !Integer
+  | BHK_Str  !FastString
+  | BHK_Con  !Name
+  | BHK_Wild
+
+branchHeadKey :: Type -> BranchHeadKey
+branchHeadKey ty = case coreFullView ty of
+  LitTy (CharTyLit c) -> BHK_Char c
+  LitTy (NumTyLit n)  -> BHK_Nat  n
+  LitTy (StrTyLit s)  -> BHK_Str  s
+  -- Promoted 'C# can unify with CharTyLit in GHC.Core.Unify, so it is not
+  -- disjoint from BHK_Char buckets and must classify as BHK_Wild.
+  TyConApp tc _
+    | isGenerativeTyCon tc Nominal
+    , not (tc `hasKey` charDataConKey) -> BHK_Con (tyConName tc)
+  _ -> BHK_Wild
+
+isConcreteHeadKey :: BranchHeadKey -> Bool
+isConcreteHeadKey BHK_Wild = False
+isConcreteHeadKey _        = True
+
+-- | Lazily build a head-indexed branch dispatcher for large closed families.
+-- See Note [Indexed dispatch for large closed type families].
+mkClosedBranchLookup :: Array BranchIndex CoAxBranch
+                     -> [Type] -> (Bool, [(BranchIndex, CoAxBranch)])
+mkClosedBranchLookup arr
+  | n <= 16 || arity == 0 = \_ -> (False, all_assocs)
+  | otherwise = \target_tys ->
+      case dispatch_fn of
+        Nothing -> (False, all_assocs)
+        Just fn -> fn target_tys
+  where
+    (lo, hi)   = bounds arr
+    n          = hi - lo + 1
+    all_assocs = assocs arr
+    arity      = case all_assocs of
+                   ((_, br) : _) -> length (coAxBranchLHS br)
+                   []            -> 0
+    dispatch_fn = buildClosedBranchDispatch n arity all_assocs
+
+buildClosedBranchDispatch
+  :: Int -> Int -> [(BranchIndex, CoAxBranch)]
+  -> Maybe ([Type] -> (Bool, [(BranchIndex, CoAxBranch)]))
+buildClosedBranchDispatch n arity all_assocs
+  | best_count * 2 < n = Nothing
+  | otherwise = Just lookup_cands
+  where
+    nthMaybe :: Int -> [a] -> Maybe a
+    nthMaybe i xs = case drop i xs of
+      (x : _) -> Just x
+      []      -> Nothing
+
+    count_pos i =
+      length [ () | (_, br) <- all_assocs
+                  , Just ty <- [nthMaybe i (coAxBranchLHS br)]
+                  , isConcreteHeadKey (branchHeadKey ty) ]
+    (disc_pos, best_count) =
+      foldl' (\best@(_, bc) i -> let c = count_pos i in if c > bc then (i, c) else best)
+             (0, count_pos 0)
+             [1 .. arity - 1]
+
+    (char_map, nat_map, str_map, con_map, wilds) =
+      foldr add_entry (IntMap.empty, Map.empty, emptyUFM, emptyNameEnv, []) all_assocs
+
+    add_entry entry@(_, br) (!cm, !nm, !sm, !tm, ws) =
+      let key = maybe BHK_Wild branchHeadKey (nthMaybe disc_pos (coAxBranchLHS br))
+      in case key of
+           BHK_Char c -> (IntMap.insertWith (++) (ord c) [entry] cm, nm, sm, tm, ws)
+           BHK_Nat  k -> (cm, Map.insertWith (++) k [entry] nm, sm, tm, ws)
+           BHK_Str  s -> (cm, nm, addToUFM_C (\old new -> new ++ old) sm s [entry], tm, ws)
+           BHK_Con  t -> (cm, nm, sm, extendNameEnv_C (\old new -> new ++ old) tm t [entry], ws)
+           BHK_Wild   -> (cm, nm, sm, tm, entry : ws)
+
+    lookup_cands target_tys = case nthMaybe disc_pos target_tys of
+      Nothing -> (False, all_assocs)
+      Just (TyVarTy {}) | null wilds -> (False, [])
+      Just ty -> case branchHeadKey ty of
+        BHK_Char c -> (True, mergeByIndex (IntMap.findWithDefault [] (ord c) char_map) wilds)
+        BHK_Nat  k -> (True, mergeByIndex (Map.findWithDefault [] k nat_map) wilds)
+        BHK_Str  s -> (True, mergeByIndex (fromMaybe [] (lookupUFM str_map s)) wilds)
+        BHK_Con  t -> (True, mergeByIndex (fromMaybe [] (lookupNameEnv con_map t)) wilds)
+        BHK_Wild   -> (False, all_assocs)
+
+    mergeByIndex :: [(BranchIndex, CoAxBranch)] -> [(BranchIndex, CoAxBranch)]
+                 -> [(BranchIndex, CoAxBranch)]
+    mergeByIndex [] ys = ys
+    mergeByIndex xs [] = xs
+    mergeByIndex xs@(x@(ix, _) : xs') ys@(y@(iy, _) : ys')
+      | ix <= iy  = x : mergeByIndex xs' ys
+      | otherwise = y : mergeByIndex xs ys'
+
+{- Note [Scoped closures in closed family matches]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A repeated variable in a family pattern can encounter two independently
+generated sum codomains or type lambdas. The checked nominal proof
+identifies them only if their lexical closures agree. See Note
+[Scoped retained sum codomains] in
+GHC.Core.TyCo.Compare.
+It can also match a forwarding lambda with the family that it calls.
+See Note [Eta for a forwarding type lambda] in GHC.Builtin.CoercionRules.
+
+Try that proof only for a repeated template variable. If matching used
+it, instantiate the entire pattern and prove each argument equality.
+Compose the nominal argument conversion with the ordinary branch axiom.
+The axiom receives its exact instantiated pattern. The conversion requires
+equal result kinds and no extra arguments. Family reduction returns
+homogeneous evidence. Extra arguments can require dependent kind casts.
+
+Check apartness for the original arguments and for the converted arguments
+that Core Lint sees on the axiom. Unknown partial families remain opaque
+to apartness. A failed conversion therefore cannot select a fallback.
+The same match also defines what counts as an earlier match for injectivity.
+-}
+
+-- | Match a branch and produce nominal argument proofs if it used conversion.
+matchClosedBranch :: TyCon -> CoAxBranch -> [Type] -> Maybe (Subst, Maybe [CoercionN])
+matchClosedBranch fam_tc branch target = do
+    (subst, converted) <- tcMatchTysWithRepeated has_proof lhs target
+    if converted
+      then do
+        let instantiated = Type.substTys subst lhs
+        guard (result_kind target `eqType` result_kind instantiated)
+        cos <- zipWithM scopedMatchCo target instantiated
+        return (subst, Just cos)
+      else return (subst, Nothing)
+  where
+    lhs = coAxBranchLHS branch
+    has_proof a b = isJust (scopedMatchCo a b)
+    result_kind = typeKind . mkTyConApp fam_tc
+
+-- See Note [Scoped closures in closed family matches].
+scopedMatchCo :: Type -> Type -> Maybe CoercionN
+scopedMatchCo lhs rhs
+  | eqType lhs rhs = Just (mkNomReflCo lhs)
+  | not (eqType (typeKind lhs) (typeKind rhs)) = Nothing
+  | Just co <- proveScopedSigmaClosure lhs rhs = Just co
+  | Just co <- proveScopedLambdaClosure lhs rhs = Just co
+  | Just co <- proveScopedLambdaEta lhs rhs = Just co
+  | Just (tc, as) <- splitTyConApp_maybe lhs
+  , Just (tc', bs) <- splitTyConApp_maybe rhs
+  , tc == tc', isGenerativeTyCon tc Nominal
+  , equalLength as bs
+  = mkTyConAppCo Nominal tc <$> zipWithM scopedMatchCo as bs
+  | otherwise = Nothing
 
 -- | Do an apartness check, as described in the "Closed Type Families" paper
 -- (POPL '14). This should be used when determining if an equation
@@ -1322,17 +1618,17 @@ apartnessCheck target (CoAxBranch { cab_incomps = incomps })
 
 -- | Check whether an earlier branch matches these target types
 noEarlierMatchCheck
-  :: [Type]
+  :: TyCon -> [Type]
   -> CoAxBranch -- ^ The candidate equation we wish to use
   -> Bool       -- ^ True <=> equation can fire
-noEarlierMatchCheck target (CoAxBranch { cab_overlaps = overlaps })
+noEarlierMatchCheck fam_tc target (CoAxBranch { cab_overlaps = overlaps })
     -- NB: this is the /only/ use of the `cab_overlaps` field
     -- See Note [Storing compatibility] and
     -- (RW4) in Note [Relevance]
   = not (any matches overlaps)
   where
     matches earlier_branch
-      = isJust (tcMatchTys (coAxBranchLHS earlier_branch) target)
+      = isJust (matchClosedBranch fam_tc earlier_branch target)
 
 {-
 ************************************************************************
@@ -1473,11 +1769,20 @@ normaliseType :: FamInstEnvs
 normaliseType env role ty
   = initNormM env role (tyCoVarsOfType ty) $ normalise_type ty
 
+normaliseTypeWithFuel :: Int -> FamInstEnvs -> Role -> Type -> Reduction
+normaliseTypeWithFuel fuel env role ty
+  = initNormMWithFuel (Just fuel) env role (tyCoVarsOfType ty) $ normalise_type ty
+
 ---------------
 normaliseTcApp :: FamInstEnvs -> Role -> TyCon -> [Type] -> Reduction
 -- See comments on normaliseType for the arguments of this function
 normaliseTcApp env role tc tys
   = initNormM env role (tyCoVarsOfTypes tys) $
+    normalise_tc_app tc tys
+
+normaliseTcAppWithFuel :: Int -> FamInstEnvs -> Role -> TyCon -> [Type] -> Reduction
+normaliseTcAppWithFuel fuel env role tc tys
+  = initNormMWithFuel (Just fuel) env role (tyCoVarsOfTypes tys) $
     normalise_tc_app tc tys
 
 -------------------------------------------------------
@@ -1488,18 +1793,24 @@ normaliseTcApp env role tc tys
 normalise_tc_app :: TyCon -> [Type] -> NormM Reduction
 normalise_tc_app tc tys
   | ExpandsSyn tenv rhs tys' <- expandSynTyCon_maybe tc tys
-  , not (isFamFreeTyCon tc)  -- Expand and try again
+  , synAppCanReduce tc tys
   = -- A synonym with type families in the RHS
     -- Expand and try again
     -- See Note [Normalisation and type synonyms]
-    normalise_type (mkAppTys (substTy (mkTvSubstPrs tenv) rhs) tys')
+    do { ok <- consumeNormFuel
+       ; if ok
+         then normalise_type (mkAppTys (substTy (mkTvSubstPrs tenv) rhs) tys')
+         else do { ArgsReductions redns res_co <- normalise_tc_args tc tys
+                 ; role <- getRole
+                 ; return $ assemble_result role (mkTyConAppRedn role tc redns) res_co } }
 
   | isFamilyTyCon tc
   = -- A type-family application
     do { env <- getEnv
        ; role <- getRole
        ; ArgsReductions redns@(Reductions args_cos ntys) res_co <- normalise_tc_args tc tys
-       ; case reduceTyFamApp_maybe env role tc ntys of
+       ; ok <- consumeNormFuel
+       ; case (if ok then reduceTyFamApp_maybe env role tc ntys else Nothing) of
            Just redn1
              -> do { redn2 <- normalise_reduction redn1
                    ; let redn3 = mkTyConAppCo role tc args_cos `mkTransRedn` redn2
@@ -1544,22 +1855,123 @@ normalise_type ty
   = go ty
   where
     go :: Type -> NormM Reduction
+    -- Keep the substituted head identical on both sides. An enclosing erased
+    -- binder can have a fresh name. Lift only nominal argument evidence.
+    -- See Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+    go ty@(TermAppTy f arg)
+      | Just _ <- nativeTermAppKind_maybe f arg
+      = do { lc <- getLC
+           ; role <- getRole
+           ; let left = substTy (lcSubstLeft lc) ty
+                 right = substTy (lcSubstRight lc) ty
+           ; case (left, right) of
+               (TermAppTy f' _, TermAppTy g' _)
+                 | f' == g', isNativeIndexFunctionId f' || isNativeDepFunctionId f'
+                 , varType f' `eqType` varType g'
+                 -> do { Reduction co arg' <- withRole Nominal $ go arg
+                       ; return $ downgradeRedn role Nominal $
+                           mkReduction (mkTermAppCo f' co) (TermAppTy f' arg') }
+               _ -> do { Reduction arg_co _ <- withRole Nominal $ go arg
+                       ; let head_co = liftCoSubstNative lc Nominal f
+                       ; case nativeIndexFunctionTypeTys_maybe (typeKind (coercionRKind head_co)) of
+                           Just (dom_r, _)
+                             | typeKind (coercionRKind arg_co) `eqType` dom_r
+                             -> let co = mkAppCo head_co arg_co
+                                in return $ downgradeRedn role Nominal $
+                                     mkReduction co (coercionRKind co)
+                           _ -> pprPanic "normalise_type: native call head changed by lifting context"
+                                  (ppr ty $$ ppr left $$ ppr right) } }
+      | otherwise
+      = pprPanic "normalise_type: invalid native call" (ppr ty)
+    go (TermVarTy v)
+      -- See Note [Normalising retained runtime indices].
+      | isNativeOpaqueValueId v
+        || isNativeNamedOpaqueValueId v || isNativeNamedOpaqueFunctionId v
+      = do { lc <- getLC
+           ; r <- getRole
+           ; return $ coercionRedn (liftCoSubstNative lc r v) }
+      | otherwise
+      = pprPanic "normalise_type: invalid runtime index" (ppr v)
+    go (DepFunTy vis v body)
+      | isNativeOpaqueValueId v
+      , typeKind body `eqType` liftedTypeKind
+      = do { lc <- getLC
+           ; env <- getEnv
+           ; fuel0 <- getFuel
+           ; let callback ctx domain
+                   -- See Note [Closed retained domains].
+                   | Just ty <- retainedReflDomain_maybe ctx domain = mkReflRedn Nominal ty
+                   | otherwise = fst (runNormM (normalise_type domain) env ctx Nominal fuel0)
+                 (lc', v', domain) = liftCoSubstNativeBndrUsing reductionCoercion callback lc v
+           ; Reduction body_co _ <- withLC lc' $ normalise_type body
+           ; let co = mkDepFunCoWithVis vis vis v' (coToMCo (reductionCoercion domain)) body_co
+           ; return $ mkReduction co (coercionRKind co) }
+      | otherwise
+      = pprPanic "normalise_type: invalid retained function"
+          (ppr v $$ ppr (varType v) $$ ppr body)
+    go ty@(DepDictTy {})
+      = do { lc <- getLC
+           ; role <- getRole
+           ; case lcOpaqueTypeRefl_maybe lc ty of
+               Just left -> return (mkReflRedn role left)
+               Nothing -> pprPanic "normalise_type: dependent dictionary changed by lifting context"
+                            (ppr ty) }
+    go ty@(ClassAppTy sel insts (TermVarTy dict) op kind)
+      = do { lc <- getLC
+           ; role <- getRole
+           ; case ( traverse (lcOpaqueTypeRefl_maybe lc) insts
+                  , lcOpaqueTypeRefl_maybe lc (TermVarTy dict)
+                  , lcOpaqueTypeRefl_maybe lc kind ) of
+               (Just insts_l, Just (TermVarTy dict_l), Just kind_l) -> do
+                 { Reduction op_co op' <- withRole Nominal (normalise_type op)
+                 ; let co = downgradeRole role Nominal (mkClassAppCongCo sel insts_l dict_l op_co kind_l)
+                 ; return (mkReduction co (ClassAppTy sel insts_l (TermVarTy dict_l) op' kind_l)) }
+               _ -> case lcOpaqueTypeRefl_maybe lc ty of
+                      Just left -> return (mkReflRedn role left)
+                      Nothing -> pprPanic "normalise_type: class application changed by lifting context"
+                                   (ppr ty) }
+    go ty@(ClassAppTy {})
+      = do { lc <- getLC
+           ; role <- getRole
+           ; case lcOpaqueTypeRefl_maybe lc ty of
+               Just left -> return (mkReflRedn role left)
+               Nothing -> pprPanic "normalise_type: class application changed by lifting context"
+                            (ppr ty) }
+    -- Lift family normalisation and outer binder coercions under an erased
+    -- existential via existsCoRule.
+    go ty@(ExistsTy flag tv body)
+      = do { r <- getRole
+           ; if r /= Phantom
+                && isTyVar tv
+                && typeKind (varType tv) `eqType` liftedTypeKind
+                && typeKind body `eqType` liftedTypeKind
+             then do { Reduction scoped_co _ <- go (existsCoScope tv body)
+                     ; if isReflCo scoped_co
+                       then do { lc <- getLC
+                               ; return (mkReflRedn r (lcSubstLeftRefl lc ty)) }
+                       else let co = mkExistsCo flag r scoped_co
+                            in return (mkReduction co (coercionRKind co)) }
+             else do { lc <- getLC
+                     ; return (mkReflRedn r (lcSubstLeftRefl lc ty)) } }
     go (TyConApp tc tys) = normalise_tc_app tc tys
     go ty@(LitTy {})
       = do { r <- getRole
            ; return $ mkReflRedn r ty }
     go (AppTy ty1 ty2) = go_app_tys ty1 [ty2]
 
-    go (FunTy { ft_af = vis, ft_mult = w, ft_arg = ty1, ft_res = ty2 })
+    go (FunTy { ft_af = vis, ft_ma = ma, ft_mult = w, ft_arg = ty1, ft_res = ty2 })
+      -- See Note [Function reduction multiplicity roles] in GHC.Core.Reduction.
       = do { arg_redn <- go ty1
            ; res_redn <- go ty2
+           ; ma_redn <- withRole Nominal $ go ma
            ; w_redn <- withRole Nominal $ go w
            ; r <- getRole
-           ; return $ mkFunRedn r vis w_redn arg_redn res_redn }
-    go (ForAllTy (Bndr tcvar vis) ty)
-      = do { (lc', tv', k_redn) <- normalise_var_bndr tcvar
+           ; return $ mkFunRedn r vis ma_redn w_redn arg_redn res_redn }
+    go (ForAllTy ma (Bndr tcvar vis) ty)
+      = do { ma_redn <- withRole Nominal $ go ma
+           ; (lc', tv', k_redn) <- normalise_var_bndr tcvar
            ; redn <- withLC lc' $ normalise_type ty
-           ; return $ mkForAllRedn vis tv' k_redn redn }
+           ; return $ mkForAllRedn vis tv' ma_redn k_redn redn }
     go (TyVarTy tv)    = normalise_tyvar tv
     go (CastTy ty co)
       = do { redn <- go ty
@@ -1601,6 +2013,15 @@ normalise_type ty
                           (mkAppRedns fun_redn redns)
                           (mkSymMCo res_co) } }
 
+{- Note [Keeping existential types opaque during normalisation]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Inferred bindings normalise their types in mkInferredPolyId. An explicit
+Pack application can supply an existential type directly. Apply the ambient
+substitution to the existential as a unit. The Core coercion language has
+no congruence rule for existentials. Return reflexive evidence only when
+the two sides of the ambient substitution leave the same existential.
+-}
+
 normalise_args :: Kind    -- of the function
                -> Infinite Role  -- roles at which to normalise args
                -> [Type]  -- args
@@ -1613,13 +2034,81 @@ normalise_args :: Kind    -- of the function
 -- cf. GHC.Tc.Solver.Rewrite.rewrite_args_slow
 normalise_args fun_ki roles args
   = do { normed_args <- zipWithM normalise1 (Inf.toList roles) args
-       ; return $ simplifyArgsWorker ki_binders inner_ki fvs roles args normed_args }
+       ; return $ simplifyArgsWorker (zip ki_mas ki_binders) inner_ki fvs roles args normed_args }
   where
-    (ki_binders, inner_ki) = splitPiTys fun_ki
+    (ki_mas, ki_binders, inner_ki) = splitPiTys fun_ki
     fvs = tyCoVarsOfTypes args
 
     normalise1 role ty
       = withRole role $ normalise_type ty
+
+{- Note [Normalising retained runtime indices]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained runtime index is an actual local Many Id of lifted type. See
+Note [Opaque runtime index values] in GHC.Core.Type. Use its scoped lifting
+relation for the target Id and nominal domain evidence. Do not inspect its
+unfolding or evaluate its value. Family matching keeps an opaque index
+MaybeApart from constructor indices; see Note [Apartness of retained runtime
+indices] in GHC.Core.Unify. A family can remain stuck at this index.
+
+NormM starts with an empty lifting context. Normalise an open binder domain
+nominally before installing its runtime relation in the common body prefix.
+Keep a closed domain unchanged; see Note [Closed retained domains]. Then
+normalise the body in that scope and bind its proof with DepFunCo. The body
+relation uses the target Id and its forward nominal domain cast. It does not
+assert equality between distinct runtime values. Eligible native function
+heads keep their fixed domain policy.
+
+A runtime index can also be a named opaque value or function: a closed
+top-level Id from another module. See isNativeNamedOpaqueValueId and
+isNativeNamedOpaqueFunctionId in GHC.Core.Type. It occurs after the simplifier
+inlines a local alias of that Id into a type. For example, with
+
+  withTrue k = withOp opTrue (\m Refl -> k m Refl Refl)
+
+in an imported module, the inlined body binds op' = opTrue, and a type such
+as El (ApplyH (Base op') u) becomes El (ApplyH (Base opTrue) u). Then
+improveSeq in the simplifier normalises that type. The type of a named Id is
+closed, so no lifting relation can change it: liftCoSubstNative gives
+reflexivity. Core Lint accepts the same three kinds of Id.
+
+Ordinary forall binders still normalise their kinds through normalise_var_bndr.
+Agda compares Pi codomains in one shared extended context. The System DC PiCong
+rule supplies explicit evidence for this abstraction; see Weirich et al.
+(ICFP 2017; ICFP 2019, §4.3).
+
+Note [Closed retained domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A closed retained domain has no free erased variable, runtime Id or coercion
+variable. No inherited lifting relation can change it. Keep nominal reflexivity
+for that domain while normalising a whole retained function. Still freshen the
+binder, install its runtime relation and normalise the body.
+
+For example, let A = Token (Loop Bool), where Loop Bool reduces to itself.
+Two retained binders can have the identical domain A. Reducing Loop here would
+reject that identity before the solver can compare the domains. This shortcut
+states that substitution cannot affect A. It makes no termination claim about
+closed families. For unequal domains, the retained equality solver still uses
+bounded rewriteFamilyAxioms on the standalone domains. Keep that reduction
+and its depth error. See Note [Solving retained function equalities] in
+GHC.Tc.Solver.Equality.
+
+A retained callback occurrence carries the type of its lexical head. If
+the enclosing lifting context gives the same callback type at both
+endpoints, keep that type. For example, when checking ambiguity in
+`foreach (f :: Bool -> F tag) -> ...`, a Wanted may rewrite `F tag0` to
+`F tag`. Using it to rewrite the binder would require a cast between
+two different function types at each occurrence of f. The existing
+call representation requires the head to keep its complete type.
+The family equality remains available to the ordinary solver.
+
+An open domain can depend on an outer type variable or an earlier runtime Id.
+Keep its nominal normalisation and transport. Body arguments still use the
+ordinary argument normaliser. If Element reduces to Int while a binder keeps
+domain [Element], simplifyArgsWorker retains the corresponding kind cast on
+that binder's occurrence in GenericCount @Int. It must not retype the Id as
+[Int]. See Note [simplifyArgsWorker] in GHC.Core.Reduction.
+-}
 
 normalise_tyvar :: TyVar -> NormM Reduction
 normalise_tyvar tv
@@ -1640,44 +2129,60 @@ normalise_var_bndr tcvar
   -- works for both tvar and covar
   = do { lc1 <- getLC
        ; env <- getEnv
-       ; let callback lc ki = runNormM (normalise_type ki) env lc Nominal
+       ; fuel0 <- getFuel
+       ; let callback lc ki = fst (runNormM (normalise_type ki) env lc Nominal fuel0)
        ; return $ liftCoSubstVarBndrUsing reductionCoercion callback lc1 tcvar }
 
 -- | a monad for the normalisation functions, reading 'FamInstEnvs',
--- a 'LiftingContext', and a 'Role'.
+-- a 'LiftingContext', a 'Role', and an optional reduction fuel counter.
 newtype NormM a = NormM { runNormM ::
-                            FamInstEnvs -> LiftingContext -> Role -> a }
+                            FamInstEnvs -> LiftingContext -> Role -> Maybe Int -> (a, Maybe Int) }
     deriving (Functor)
 
 initNormM :: FamInstEnvs -> Role
           -> TyCoVarSet   -- the in-scope variables
           -> NormM a -> a
-initNormM env role vars (NormM thing_inside)
-  = thing_inside env lc role
+initNormM = initNormMWithFuel Nothing
+
+initNormMWithFuel :: Maybe Int -> FamInstEnvs -> Role
+                  -> TyCoVarSet
+                  -> NormM a -> a
+initNormMWithFuel mb_fuel env role vars (NormM thing_inside)
+  = fst (thing_inside env lc role mb_fuel)
   where
     in_scope = mkInScopeSet vars
     lc       = emptyLiftingContext in_scope
 
+consumeNormFuel :: NormM Bool
+consumeNormFuel = NormM $ \ _ _ _ mb_fuel -> case mb_fuel of
+  Nothing -> (True, Nothing)
+  Just n
+    | n <= 0    -> (False, Just 0)
+    | otherwise -> let !n' = n - 1 in (True, Just n')
+
+getFuel :: NormM (Maybe Int)
+getFuel = NormM (\ _ _ _ f -> (f, f))
+
 getRole :: NormM Role
-getRole = NormM (\ _ _ r -> r)
+getRole = NormM (\ _ _ r f -> (r, f))
 
 getLC :: NormM LiftingContext
-getLC = NormM (\ _ lc _ -> lc)
+getLC = NormM (\ _ lc _ f -> (lc, f))
 
 getEnv :: NormM FamInstEnvs
-getEnv = NormM (\ env _ _ -> env)
+getEnv = NormM (\ env _ _ f -> (env, f))
 
 withRole :: Role -> NormM a -> NormM a
-withRole r thing = NormM $ \ envs lc _old_r -> runNormM thing envs lc r
+withRole r thing = NormM $ \ envs lc _old_r f -> runNormM thing envs lc r f
 
 withLC :: LiftingContext -> NormM a -> NormM a
-withLC lc thing = NormM $ \ envs _old_lc r -> runNormM thing envs lc r
+withLC lc thing = NormM $ \ envs _old_lc r f -> runNormM thing envs lc r f
 
 instance Monad NormM where
-  ma >>= fmb = NormM $ \env lc r ->
-               let a = runNormM ma env lc r in
-               runNormM (fmb a) env lc r
+  ma >>= fmb = NormM $ \env lc r f ->
+               case runNormM ma env lc r f of
+                 (a, f') -> runNormM (fmb a) env lc r f'
 
 instance Applicative NormM where
-  pure x = NormM $ \ _ _ _ -> x
+  pure x = NormM $ \ _ _ _ f -> (x, f)
   (<*>)  = ap

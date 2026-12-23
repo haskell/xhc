@@ -1,0 +1,10 @@
+StrictDeepLargeElimFail.hs:22:6: error: [GHC-83865]
+    • Couldn't match type ‘k (MkD2 (MkSB b))’ with ‘Bool’
+      Expected: k (MkD2 (MkSB b)) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rK’: rK = Refl
+    • Relevant bindings include
+        rK :: k (MkD2 (MkSB b)) :~: Bool
+          (bound at StrictDeepLargeElimFail.hs:22:1)
+

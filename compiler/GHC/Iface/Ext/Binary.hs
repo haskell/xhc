@@ -27,6 +27,7 @@ import GHC.Iface.Binary           ( putAllTables )
 import GHC.Types.Name
 import GHC.Types.Name.Cache
 import GHC.Types.SrcLoc as SrcLoc
+import GHC.Types.Var (ExistsTyFlag(..), TerminationMode(..), depFunTermMode, forAllTermMode)
 import GHC.Types.Unique.FM
 import qualified GHC.Utils.Binary as Binary
 import GHC.Utils.Panic
@@ -34,6 +35,7 @@ import GHC.Utils.Panic
 import qualified Data.Array        as A
 import qualified Data.Array.IO     as A
 import qualified Data.Array.Unsafe as A
+import qualified Data.Foldable as Foldable
 import Data.IORef
 import Data.ByteString            ( ByteString )
 import qualified Data.ByteString  as BS
@@ -75,7 +77,13 @@ writeHieFile hie_file_path hiefile = do
   -- Write the header: hieHeader followed by the
   -- hieVersion and the GHC version used to generate this file
   mapM_ (putByte bh0) hieMagic
-  putBinLine bh0 $ BSC.pack $ show hieVersion
+  let version = Foldable.foldl' requiredVersion hieVersion (hie_types hiefile)
+      requiredVersion _ HLogicalFunTy{} = hieLogicalBinderVersion
+      requiredVersion _ (HForAllTy _ (_, vis) _) | forAllTermMode vis == LogicalMode = hieLogicalBinderVersion
+      requiredVersion _ (HDepFunTy vis _ _) | depFunTermMode vis == LogicalMode = hieLogicalBinderVersion
+      requiredVersion v (HExistsTy ImplicitExists _ _) = max v hieImplicitExistsVersion
+      requiredVersion v _ = v
+  putBinLine bh0 $ BSC.pack $ show version
   putBinLine bh0 $ ghcVersion
 
   (fs_tbl, fs_w) <- initFastStringWriterTable
@@ -139,19 +147,20 @@ type HieHeader = (Integer, ByteString)
 
 -- | Read a `HieFile` from a `FilePath`. Can use
 -- an existing `NameCache`. Allows you to specify
--- which versions of hieFile to attempt to read.
--- `Left` case returns the failing header versions.
+-- which files with the current HIE format to read.
+-- `Left` case returns the rejected header versions.
 readHieFileWithVersion :: (HieHeader -> Bool) -> NameCache -> FilePath -> IO (Either HieHeader HieFileResult)
 readHieFileWithVersion readVersion name_cache file = do
   bh0 <- readBinMem file
 
-  (hieVersion, ghcVersion) <- readHieFileHeader file bh0
+  (readHieVersion, ghcVersion) <- readHieFileHeader file bh0
 
-  if readVersion (hieVersion, ghcVersion)
+  -- See Note [HIE arrow matchability] in GHC.Iface.Ext.Types.
+  if supportedHieVersion readHieVersion && readVersion (readHieVersion, ghcVersion)
   then do
     hieFile <- readHieFileContents bh0 name_cache
-    return $ Right (HieFileResult hieVersion ghcVersion hieFile)
-  else return $ Left (hieVersion, ghcVersion)
+    return $ Right (HieFileResult readHieVersion ghcVersion hieFile)
+  else return $ Left (readHieVersion, ghcVersion)
 
 
 -- | Read a `HieFile` from a `FilePath`. Can use
@@ -164,7 +173,8 @@ readHieFile name_cache file = do
   (readHieVersion, ghcVersion) <- readHieFileHeader file bh0
 
   -- Check if the versions match
-  when (readHieVersion /= hieVersion) $
+  -- See Note [HIE arrow matchability] in GHC.Iface.Ext.Types.
+  when (not (supportedHieVersion readHieVersion)) $
     panic $ unwords ["readHieFile: hie file versions don't match for file:"
                     , file
                     , "Expected"
@@ -172,7 +182,11 @@ readHieFile name_cache file = do
                     , "but got", show readHieVersion
                     ]
   hieFile <- readHieFileContents bh0 name_cache
-  return $ HieFileResult hieVersion ghcVersion hieFile
+  return $ HieFileResult readHieVersion ghcVersion hieFile
+
+-- | The supported type-table versions share the rest of the HIE format.
+supportedHieVersion :: Integer -> Bool
+supportedHieVersion v = v == hieVersion || v == hieImplicitExistsVersion || v == hieLogicalBinderVersion
 
 readBinLine :: ReadBinHandle -> IO ByteString
 readBinLine bh = BS.pack . reverse <$> loop []

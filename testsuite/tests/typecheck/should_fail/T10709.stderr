@@ -15,12 +15,12 @@ T10709.hs:6:21: error: [GHC-91028]
 
 T10709.hs:7:22: error: [GHC-91028]
     • Couldn't match type ‘a1’
-                     with ‘(forall a2. IO a2 -> IO a2) -> IO a’
+                     with ‘(forall a1. IO a1 -> IO a1) -> IO a’
       Expected: a1 -> IO a
         Actual: ((forall a1. IO a1 -> IO a1) -> IO a) -> IO a
       Cannot instantiate unification variable ‘a1’
       with a type involving polytypes:
-        (forall a2. IO a2 -> IO a2) -> IO a
+        (forall a1. IO a1 -> IO a1) -> IO a
     • In the second argument of ‘(.)’, namely ‘mask’
       In the expression: (replicateM 2 . mask) undefined
       In an equation for ‘x2’: x2 = (replicateM 2 . mask) undefined

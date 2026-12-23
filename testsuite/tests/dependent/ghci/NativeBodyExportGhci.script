@@ -1,0 +1,14 @@
+:set -XDependentTypes
+:load NativeBodyExportProv
+-- The full scope of the module.
+:kind! pr (Succ Zero)
+:kind! half (Succ (Succ Zero))
+-- The exports of the module.
+:module NativeBodyExportProv
+:kind! pr (Succ Zero)
+:kind! half (Succ (Succ Zero))
+:kind! notB True
+-- An import list cannot remove a published body.
+:module
+import NativeBodyExportProv (Nat (..), pr)
+:kind! pr (Succ Zero)

@@ -1,0 +1,13 @@
+NativeProposal378NoWriteSourceEqs.hs:7:13: error: [GHC-83865]
+    • Couldn't match type: replace (Bind (At (Old New))) (At s)
+                     with: Bind (At (Old s))
+      Expected: replace (Bind (At (Old New))) (At s)
+                :~: Bind (At (Old s))
+        Actual: Bind (At (Old s)) :~: Bind (At (Old s))
+    • In the expression: Refl
+      In an equation for ‘closureEq’: closureEq = Refl
+    • Relevant bindings include
+        closureEq :: replace (Bind (At (Old New))) (At s)
+                     :~: Bind (At (Old s))
+          (bound at NativeProposal378NoWriteSourceEqs.hs:7:1)
+

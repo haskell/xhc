@@ -1,0 +1,5 @@
+
+ThBadModifiedDeclFail.hs:7:2: error: [GHC-50909]
+    ModifiedD requires a declaration that accepts modifiers
+    When splicing a TH declaration: %()
+type S = GHC.Internal.Types.Int

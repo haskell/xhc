@@ -1,0 +1,17 @@
+(42,False,42,True)
+(41,True,True)
+(7,True)
+(True,True,True)
+(True,True,True)
+(42,True)
+43
+(47,48,True,True)
+(42,False,42,True)
+(41,True,True)
+(7,True)
+(True,True,True)
+(True,True,True)
+(42,True)
+43
+(47,48,True,True)
+Check.hs:6:7: error: [GHC-93017]
