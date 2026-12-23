@@ -1,0 +1,15 @@
+NativeTableLocalInstanceNoDT.hs:16:20: error: [GHC-43085]
+    • Overlapping instances for Show (Box b)
+        arising from a use of ‘show’
+      Matching instance:
+        instance [overlappable] Show (Box a)
+          -- Defined at NativeTableLocalInstanceNoDT.hs:9:31
+      Potentially matching instance:
+        instance [overlapping] Show (Box Other)
+          -- Defined at NativeTableLocalInstanceNoDT.hs:12:30
+      (The choice depends on the instantiation of ‘b’
+       To pick the first instance above, use IncoherentInstances
+       when compiling the other instance declarations)
+    • In the expression: show (MkBox x)
+      In an equation for ‘render’: render (MkBox x) = show (MkBox x)
+

@@ -1,0 +1,35 @@
+LargeElimColumnsStuck.hs:11:6: error: [GHC-83865]
+    • Couldn't match type ‘k x False’ with ‘Bool’
+      Expected: k x False :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘s1’: s1 = Refl
+    • Relevant bindings include
+        s1 :: k x False :~: Bool (bound at LargeElimColumnsStuck.hs:11:1)
+
+LargeElimColumnsStuck.hs:14:6: error: [GHC-83865]
+    • Couldn't match type ‘k True y’ with ‘Int’
+      Expected: k True y :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘s2’: s2 = Refl
+    • Relevant bindings include
+        s2 :: k True y :~: Int (bound at LargeElimColumnsStuck.hs:14:1)
+
+LargeElimColumnsStuck.hs:17:6: error: [GHC-83865]
+    • Couldn't match type ‘k False y’ with ‘Bool’
+      Expected: k False y :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘s3’: s3 = Refl
+    • Relevant bindings include
+        s3 :: k False y :~: Bool (bound at LargeElimColumnsStuck.hs:17:1)
+
+LargeElimColumnsStuck.hs:25:6: error: [GHC-83865]
+    • Couldn't match type ‘same x False’ with ‘Int’
+      Expected: same x False :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘s4’: s4 = Refl
+    • Relevant bindings include
+        s4 :: same x False :~: Int (bound at LargeElimColumnsStuck.hs:25:1)

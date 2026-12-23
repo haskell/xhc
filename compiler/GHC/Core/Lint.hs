@@ -15,17 +15,21 @@ module GHC.Core.Lint (
     LintPassResultConfig (..),
     LintFlags (..),
     StaticPtrCheck (..),
-    LintConfig (..),
+    LintConfig (..), trustLogicalEvidence,
     WarnsAndErrs,
 
     lintCoreBindings, lintUnfolding,
-    lintPassResult, lintExpr,
+    lintPassResult, lintScopedDictionaryPassResult, lintDetectedScopesPassResult, lintExpr, lintRule, lintScopedDictionaryType, lintScopedDictionaryExpr,
+    ScopedSelectorApp, checkScopedSelectorApp, eqScopedSelectorApp,
+    substScopedSelectorApp, scopedSelectorResultKind,
     lintAxioms,
-    lintTcCoercion, lintCoercion_InScope,
+    lintTcCoercion, lintCoercion_InScope, validateTypeEvalPluginRewrite,
+    lintEqType,
 
     -- ** Debug output
     EndPassConfig (..),
-    endPassIO,
+    withLogicalBodies, withLintLogicalBodies,
+    endPassIO, endScopedDictionaryPassIO, endDetectedScopesPassIO, endPassDumpFlag,
     lintMessage,
     displayLintResults, dumpPassResult
  ) where
@@ -44,22 +48,31 @@ import GHC.Platform
 import GHC.Core
 import GHC.Core.FVs
 import GHC.Core.Utils
+import GHC.Core.Dependent (hasScopedDictionaryExpr, hasScopedDictionaryProgram)
+import GHC.Core.Termination (isFiniteLogicalArgumentForLint, isFiniteLogicalIndex,
+                             isLogicalArgumentCo, isLogicalIndexedPremise,
+                             isLogicalProofArgumentForLint, isLogicalProofArrow,
+                             isLogicalEqualityAlias, isLogicalEqualityCon,
+                             isLogicalProofResultType, logicalProofEqualityKind_maybe)
 import GHC.Core.Stats ( coreBindsStats )
+import GHC.Core.Class (classMethods, classTyVars)
 import GHC.Core.DataCon
 import GHC.Core.Lint.SubstTypeLets( substTypeLets )
 import GHC.Core.Ppr
 import GHC.Core.Coercion
 import GHC.Core.Type as Type
-import GHC.Core.Predicate( isCoVarType )
+import GHC.Core.Predicate( getClassPredTys_maybe, getEqPredTys_maybe, isCoVarType, mkNomEqPred )
 import GHC.Core.Multiplicity
 import GHC.Core.UsageEnv
 import GHC.Core.TyCo.Rep   -- checks validity of types/coercions
-import GHC.Core.TyCo.Compare ( eqType, eqTypes, eqTypeIgnoringMultiplicity )
+import GHC.Core.TyCo.Compare ( eqType, eqTypeX, eqTypes, eqTypeIgnoringMultiplicity )
+import qualified GHC.Core.Subst as CoreSubst
 import GHC.Core.TyCo.Subst
 import GHC.Core.TyCo.FVs
 import GHC.Core.TyCo.Ppr
 import GHC.Core.TyCon as TyCon
 import GHC.Core.Coercion.Axiom
+import GHC.Builtin.CoercionRules ( fromNaturalNumName, validFromNaturalNumStepWithPlatform )
 import GHC.Core.FamInstEnv( compatibleBranches )
 import GHC.Core.Unify
 import GHC.Core.Opt.Arity    ( typeArity, exprIsDeadEnd )
@@ -69,7 +82,7 @@ import GHC.Types.Literal
 import GHC.Types.Var as Var
 import GHC.Types.Var.Env
 import GHC.Types.Var.Set
-import GHC.Types.Unique.Set ( nonDetEltsUniqSet )
+import GHC.Types.Unique.Set ( elementOfUniqSet, mkUniqSet, nonDetEltsUniqSet )
 import GHC.Types.Name
 import GHC.Types.Name.Env
 import GHC.Types.Id
@@ -83,6 +96,9 @@ import GHC.Types.Basic
 import GHC.Types.Demand      ( splitDmdSig, isDeadEndDiv )
 
 import GHC.Builtin.KnownKeys
+import GHC.Builtin.WiredIn.Size ( isAnySizeKind, isCloseCoId )
+import GHC.Core.Size ( CloseCoFailure(..), checkCloseCoTarget )
+import GHC.Builtin.WiredIn.Types (matchabilityTy, unmatchableDataConTy)
 import GHC.Builtin.WiredIn.Prim
 
 import GHC.Data.Bag
@@ -102,6 +118,7 @@ import GHC.Base (oneShot)
 import GHC.Data.Unboxed
 
 import Control.Monad
+import Data.Char (isSpace)
 import Data.Foldable      ( for_, toList )
 import Data.List.NonEmpty ( NonEmpty(..), groupWith, nonEmpty )
 import Data.Maybe
@@ -126,6 +143,10 @@ to decouple the safety of the resulting program from the type inference algorith
 However, do note point (4) above. Core Lint does not check for incomplete case-matches;
 see Note [Case expression invariants] in GHC.Core, invariant (4). As explained there,
 an incomplete case-match might slip by Core Lint and cause trouble at runtime.
+
+The native dependent forms are outside this guarantee. The retained pipeline,
+not the ordinary optimizer, simplifies them. Their Boolean proof alternatives
+have an additional coverage check. See Note [Native algebraic branch evidence].
 
 Note [GHC Formalism]
 ~~~~~~~~~~~~~~~~~~~~
@@ -292,18 +313,35 @@ endPassIO :: Logger
           -> CoreProgram -> [CoreRule]
           -> IO ()
 -- Used by the IO-is CorePrep too
-endPassIO logger cfg binds rules
+endPassIO = endPassIOWith lintPassResult
+
+-- | Dump and lint a program at a checked private dictionary boundary.
+endScopedDictionaryPassIO :: Logger -> EndPassConfig -> CoreProgram -> [CoreRule] -> IO ()
+endScopedDictionaryPassIO = endPassIOWith lintScopedDictionaryPassResult
+
+-- | Dump and lint a program. Allow private dictionary indices only if the
+-- program has them. See Note [Deferred scoped dictionary Lint].
+endDetectedScopesPassIO :: Logger -> EndPassConfig -> CoreProgram -> [CoreRule] -> IO ()
+endDetectedScopesPassIO = endPassIOWith lintDetectedScopesPassResult
+
+endPassIOWith :: (Logger -> LintPassResultConfig -> CoreProgram -> IO ())
+              -> Logger -> EndPassConfig -> CoreProgram -> [CoreRule] -> IO ()
+endPassIOWith lint logger cfg binds rules
   = do { dumpPassResult logger (ep_dumpCoreSizes cfg) (ep_namePprCtx cfg) mb_flag
                         (renderWithContext defaultSDocContext (ep_prettyPass cfg))
                         (ep_passDetails cfg) binds rules
        ; for_ (ep_lintPassResult cfg) $ \lp_cfg ->
-           lintPassResult logger lp_cfg binds
+           lint logger lp_cfg binds
        }
   where
-    mb_flag = case ep_dumpFlag cfg of
-                Just flag | logHasDumpFlag logger flag                    -> Just flag
-                          | logHasDumpFlag logger Opt_D_verbose_core2core -> Just flag
-                _ -> Nothing
+    mb_flag = endPassDumpFlag logger cfg
+
+-- | The dump flag under which 'endPassIO' dumps the program, if it dumps it.
+endPassDumpFlag :: Logger -> EndPassConfig -> Maybe DumpFlag
+endPassDumpFlag logger cfg = case ep_dumpFlag cfg of
+    Just flag | logHasDumpFlag logger flag                    -> Just flag
+              | logHasDumpFlag logger Opt_D_verbose_core2core -> Just flag
+    _ -> Nothing
 
 dumpPassResult :: Logger
                -> Bool                  -- dump core sizes?
@@ -359,16 +397,72 @@ data LintPassResultConfig = LintPassResultConfig
   , lpr_preSubst         :: !Bool  -- True <=> run substTypeLets before linting
                                    -- See Note [Substituting type-lets]
   , lpr_localsInScope    :: ![Var]
+  , lpr_logicalBodies    :: !(VarEnv CoreExpr)
+  , lpr_importedRules    :: ![(Id, CoreRule)]
+      -- ^ The rules of this module for imported functions, with their heads.
+      -- See Note [Judging logical evidence one time].
   }
+
+-- | Attach published logical-result bodies to an 'EndPassConfig'.
+withLogicalBodies :: VarEnv CoreExpr -> EndPassConfig -> EndPassConfig
+withLogicalBodies bodies cfg
+  | isEmptyVarEnv bodies = cfg
+  | otherwise = cfg { ep_lintPassResult = fmap (withLintLogicalBodies bodies) (ep_lintPassResult cfg) }
+
+-- | Attach published logical-result bodies to a 'LintPassResultConfig'.
+withLintLogicalBodies :: VarEnv CoreExpr -> LintPassResultConfig -> LintPassResultConfig
+withLintLogicalBodies bodies cfg
+  | isEmptyVarEnv bodies = cfg
+  | otherwise = cfg { lpr_logicalBodies = bodies }
 
 lintPassResult :: Logger -> LintPassResultConfig
                -> CoreProgram -> IO ()
-lintPassResult logger cfg binds
+lintPassResult = lintPassResultWith (Just False)
+
+-- | Validate a complete program with scoped dictionary indices enabled.
+lintScopedDictionaryPassResult :: Logger -> LintPassResultConfig -> CoreProgram -> IO ()
+lintScopedDictionaryPassResult = lintPassResultWith (Just True)
+
+-- | Validate a complete program. Enable scoped dictionary indices only if the
+-- program has a private dictionary form.
+-- See Note [Deferred scoped dictionary Lint].
+lintDetectedScopesPassResult :: Logger -> LintPassResultConfig -> CoreProgram -> IO ()
+lintDetectedScopesPassResult = lintPassResultWith Nothing
+
+{- Note [Deferred scoped dictionary Lint]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Lint has two modes. The scoped dictionary mode also accepts private
+dependent dictionaries (see Note [Private dictionary programs] in
+GHC.Driver.Main.Passes). Several passes select the mode with
+'hasScopedDictionaryProgram'. That scan reads the whole program, with all
+types and unfoldings, after every pass. Most programs have no private
+dictionary, so the scan almost always reads everything and finds nothing.
+
+Invariant: the scoped dictionary mode only removes errors. Each
+mode-sensitive check ('lintScopedDictionaryMode') reports an error when the
+mode is off and skips that error when the mode is on. The other checks are
+the same in both modes. Thus an ordinary pass implies a scoped pass, with the
+same warnings, and it is sound to run the ordinary mode first. A new check
+that reads 'lintScopedDictionaryMode' must keep this invariant.
+
+'lintDetectedScopesPassResult' uses this invariant. It lints in the ordinary
+mode first. It scans for private dictionaries only if that Lint reports an
+error, and it then lints again in the scoped mode. The result is the same as
+that of selecting the mode with the scan first. The scan runs on the program
+before 'substTypeLets', as before.
+
+The cost moves to programs that have private dictionaries: if the ordinary
+mode reports an error, they get a second Lint. Such programs are rare.
+-}
+
+lintPassResultWith :: Maybe Bool -> Logger -> LintPassResultConfig -> CoreProgram -> IO ()
+lintPassResultWith mb_scoped logger cfg binds
   = do { let lint_config = LintConfig
                 { l_diagOpts = lpr_diagOpts cfg
                 , l_platform = lpr_platform cfg
                 , l_flags    = lpr_makeLintFlags cfg
                 , l_vars     = lpr_localsInScope cfg
+                , l_logical_bodies = lpr_logicalBodies cfg
                 }
 
        -- Do the pre-substitution if necessary
@@ -378,7 +472,15 @@ lintPassResult logger cfg binds
                     | otherwise        = binds
 
        -- Do the main Lint pass itself
-       ; let warns_and_errs = lintCoreBindings lint_config binds1
+       -- See Note [Deferred scoped dictionary Lint]
+       ; let lint scoped = lintCoreBindingsWith scoped (lpr_importedRules cfg) lint_config binds1
+             warns_and_errs = case mb_scoped of
+               Just scoped -> lint scoped
+               Nothing
+                 | ordinary@(_, errs) <- lint False
+                 , isEmptyBag errs || not (hasScopedDictionaryProgram binds)
+                 -> ordinary
+                 | otherwise -> lint True
 
        -- Report the results
        ; Err.showPass logger $
@@ -420,8 +522,12 @@ lintCoreBindings :: LintConfig -> CoreProgram -> WarnsAndErrs
 --   Returns (warnings, errors)
 -- If you edit this function, you may need to update the GHC formalism
 -- See Note [GHC Formalism]
-lintCoreBindings cfg binds
+lintCoreBindings = lintCoreBindingsWith False []
+
+lintCoreBindingsWith :: Bool -> [(Id, CoreRule)] -> LintConfig -> CoreProgram -> WarnsAndErrs
+lintCoreBindingsWith scoped imported_rules cfg binds
   = initL cfg $
+    withScopedDictionaryLint scoped $
     addLoc TopLevelBindings           $
     do { -- Check that all top-level binders are distinct
          -- We do not allow  [NonRec x=1, NonRec y=x, NonRec x=2]
@@ -432,7 +538,10 @@ lintCoreBindings cfg binds
        ; checkL (null ext_dups) (dupExtVars ext_dups)
 
          -- Typecheck the bindings
-       ; lintRecBindings TopLevel all_pairs $ return () }
+         -- The rules can mention the binders, so check them in the same scope
+       ; lintRecBindings TopLevel all_pairs binds $
+         forM_ imported_rules $ \(fun, rule) ->
+           addLoc (RuleOf fun) $ lintCoreRule fun (idType fun) rule }
   where
     all_pairs = flattenBinds binds
      -- Put all the top-level binders in scope at the start
@@ -485,7 +594,8 @@ lintUnfolding is_compulsory cfg locn expr
                        -- See Note [Checking for representation polymorphism]
                      then noFixedRuntimeRepChecks linter
                      else linter
-    linter = addLoc (ImportedUnfolding locn) $
+    linter = withScopedDictionaryLint (hasScopedDictionaryExpr expr) $
+             addLoc (ImportedUnfolding locn) $
              lintCoreExpr expr
 
 lintExpr :: LintConfig
@@ -497,8 +607,119 @@ lintExpr cfg expr
   | otherwise       = Just errs
   where
     (_warns, errs) = initL cfg linter
-    linter = addLoc TopLevelBindings $
+    linter = withScopedDictionaryLint (hasScopedDictionaryExpr expr) $
+             addLoc TopLevelBindings $
              lintCoreExpr expr
+
+-- | Check the scope of dictionary indices in a standalone type.
+-- Only tests use this entry point. It does not authorise ordinary Core or
+-- interface types with these evidence binders.
+lintScopedDictionaryType :: LintConfig -> Type -> Maybe (Bag SDoc)
+lintScopedDictionaryType cfg ty = lintScopedDictionary cfg (lintValueType ty)
+
+-- | Check a private dictionary expression and its expected type in memory.
+lintScopedDictionaryExpr :: LintConfig -> CoreExpr -> Type -> Maybe (Bag SDoc)
+lintScopedDictionaryExpr cfg expr expected =
+  lintScopedDictionary cfg $
+    do { lintValueType expected
+       ; (actual, _) <- lintCoreExpr expr
+       ; lintL (actual `eqType` expected) (text "Wrong dependent dictionary expression type") }
+
+lintScopedDictionary :: LintConfig -> LintM () -> Maybe (Bag SDoc)
+lintScopedDictionary cfg check
+  | isEmptyBag errs = Nothing
+  | otherwise       = Just errs
+  where
+    (_, errs) = initL cfg $
+      addLoc TopLevelBindings (withScopedDictionaryLint True check)
+
+withScopedDictionaryLint :: Bool -> LintM a -> LintM a
+withScopedDictionaryLint False check = check
+withScopedDictionaryLint True check = LintM $ \env lint_errs ->
+  unLintM check (env { le_scoped_dictionaries = True }) lint_errs
+
+-- | A neutral selector application held outside the Type AST.
+-- See Note [Scoped selector application].
+data ScopedSelectorApp = ScopedSelectorApp Id [Type] Id CoreExpr Id Type
+
+-- | Check a direct class selector with class type arguments and one value operand.
+checkScopedSelectorApp :: LintConfig -> Id -> [Type] -> Id -> Id -> Maybe ScopedSelectorApp
+checkScopedSelectorApp cfg selector insts dictionary operand
+  = do checked <- checkScopedSelectorShape (mkInScopeSetList (l_vars cfg)) selector insts dictionary operand
+       expr <- scopedSelectorExpr checked
+       guard (isNothing (lintExpr cfg expr))
+       return checked
+
+-- | Check the selector, class type arguments, and dictionary variable of a 'ClassAppTy'.
+checkScopedSelectorHead :: InScopeSet -> Id -> [Type] -> Id -> Maybe (Id, CoreExpr, Type, Type)
+checkScopedSelectorHead scope selector insts dictionary
+  = do cls <- isClassOpId_maybe selector
+       guard (isGlobalId selector
+               && any (\method -> method == selector && varType method `eqType` varType selector)
+                      (classMethods cls))
+       (predicate, domain, result) <- nativeClassSelectorTys selector insts
+       actual <- lookupInScope scope dictionary
+       guard (isNativeClassDictionaryId dictionary
+              && isNativeClassDictionaryId actual
+              && varType actual `eqType` varType dictionary)
+       dict_expr <- case projectUniqueClassDict predicate [actual] of
+         ScopedDirectDict d | d == actual -> Just (Var actual)
+         ScopedSuperclassDict d sc_expr | d == actual -> Just sc_expr
+         _ -> Nothing
+       return (actual, dict_expr, domain, result)
+
+checkScopedSelectorShape :: InScopeSet -> Id -> [Type] -> Id -> Id -> Maybe ScopedSelectorApp
+checkScopedSelectorShape scope selector insts dictionary operand
+  = do (dict, dict_expr, domain, result) <- checkScopedSelectorHead scope selector insts dictionary
+       arg <- lookupInScope scope operand
+       guard (isNativeOpaqueValueId operand
+              && isNativeOpaqueValueId arg
+              && varType arg `eqType` varType operand
+              && varType arg `eqType` domain)
+       return (ScopedSelectorApp selector insts dict dict_expr arg result)
+
+scopedSelectorExpr :: ScopedSelectorApp -> Maybe CoreExpr
+scopedSelectorExpr (ScopedSelectorApp selector insts _ dict_expr arg _) = do
+  cls <- isClassOpId_maybe selector
+  let (class_args, method_args) = splitAt (length (classTyVars cls)) insts
+  return (mkApps (Var selector) (map Type class_args ++ [dict_expr] ++ map Type method_args ++ [Var arg]))
+
+-- | Compare two neutral selector applications under a binder renaming.
+eqScopedSelectorApp :: RnEnv2 -> ScopedSelectorApp -> ScopedSelectorApp -> Bool
+eqScopedSelectorApp env (ScopedSelectorApp f as d _ x _) (ScopedSelectorApp g bs e _ y _)
+  = f == g && equalLength as bs && and (zipWith (eqTypeX env) as bs)
+    && rnOccL env d == rnOccR env e && rnOccL env x == rnOccR env y
+
+-- | Substitute scoped variables and recheck the application and its kind.
+substScopedSelectorApp :: LintConfig -> CoreSubst.Subst -> ScopedSelectorApp -> Maybe ScopedSelectorApp
+substScopedSelectorApp cfg subst (ScopedSelectorApp selector insts dictionary _ operand _)
+  = do dict <- replace dictionary
+       arg <- replace operand
+       checkScopedSelectorApp cfg selector (map (CoreSubst.substTy subst) insts) dict arg
+  where
+    replace var = case CoreSubst.lookupIdSubst_maybe subst var of
+      Just (Var replacement) -> Just replacement
+      Just _ -> Nothing
+      Nothing -> lookupInScope (CoreSubst.substInScopeSet subst) var
+
+-- | Return the result kind of a checked neutral selector application.
+scopedSelectorResultKind :: ScopedSelectorApp -> Type
+scopedSelectorResultKind (ScopedSelectorApp _ _ _ _ _ kind) = kind
+
+{- Note [Scoped selector application]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The kind-index checker needs a neutral term with the actual dictionary
+argument. Associating the selector with its class predicate would equate
+different dictionary bindings of the same type. Use the ordinary Core
+selector application to check the instantiation and argument types. Record
+the dictionary and operand as scoped Ids. Equality compares them under
+the same renaming as the type argument. Substitution must preserve a
+variable occurrence at both positions and recheck the resulting scope.
+
+Core Lint and the scoped interface reader check ClassAppTy against the
+same selector shape. The index remains opaque during typechecking.
+A runtime call can evaluate the method through its dictionary.
+-}
 
 {-
 ************************************************************************
@@ -513,10 +734,11 @@ Check a core binding, returning the list of variables bound.
 -- Returns a UsageEnv because this function is called in lintCoreExpr for
 -- Let
 
-lintRecBindings :: TopLevelFlag -> [(Id, CoreExpr)]
+lintRecBindings :: TopLevelFlag -> [(Id, CoreExpr)] -> [CoreBind]
                 -> LintM a -> LintM (a, [UsageEnv])
-lintRecBindings top_lvl pairs thing_inside
+lintRecBindings top_lvl pairs original_top_level_binds thing_inside
   = lintIdBndrs top_lvl bndrs $
+    withLogicalTopLevelBinds original_top_level_binds $
     do { ues <- zipWithM lint_pair bndrs rhss
        ; a <- thing_inside
        ; return (a, ues) }
@@ -531,6 +753,8 @@ lintRecBindings top_lvl pairs thing_inside
 lintLetBody :: LintLocInfo -> [Id] -> CoreExpr -> LintM (Type, UsageEnv)
 lintLetBody loc bndrs body
   = do { (body_ty, body_ue) <- addLoc loc (lintCoreExpr body)
+       ; lintL (not (any (\b -> isNonCoVarId b && b `elemVarSet` tyCoVarsOfType body_ty) bndrs))
+           (text "Let-bound runtime index escapes its scope:" <+> ppr body_ty)
        ; mapM_ (lintJoinBndrType body_ty) bndrs
        ; return (body_ty, body_ue) }
 
@@ -876,6 +1100,41 @@ lintCoreExpr (Lit lit)
 
        ; return (literalType lit, zeroUE) }
 
+lintCoreExpr (Pack package_ty witness payload)
+  = do { lintType package_ty
+       ; lintType witness
+       ; (payload_ty, usage) <- markAllJoinsBad (lintCoreExpr payload)
+       ; case coreFullView package_ty of
+           ExistsTy _ a body ->
+             do { ensureEqTys (varType a) (typeKind witness) (text "Pack witness has the wrong kind")
+                ; lintL (substTyWith [a] [witness] body `eqType` payload_ty) $
+                    text "Pack payload does not match the witness:" <+> ppr payload_ty
+                ; return (package_ty, usage) }
+           _ -> failWithL (text "Pack requires an existential type:" <+> ppr package_ty) }
+
+lintCoreExpr (Unpack witness payload package body)
+  = do { (package_ty, usage) <- markAllJoinsBad (lintCoreExpr package)
+       ; case coreFullView package_ty of
+           ExistsTy _ a payload_ty ->
+             do { lintL (isTyVar witness && varType witness `eqType` varType a) $
+                    text "Invalid Unpack witness:" <+> ppr witness
+                ; lintL (isNonCoVarId payload && not (isJoinId payload)) $
+                    text "Invalid Unpack payload binder:" <+> ppr payload
+                ; lintType (idMult payload)
+                ; lintL (isMultiplicityTy (typeKind (idMult payload))) $
+                    text "Invalid Unpack payload multiplicity:" <+> ppr (idMult payload)
+                ; lintTyCoBndr witness $
+                  lintBinder LetBind payload $
+             do { lintL (substTyWith [a] [mkTyVarTy witness] payload_ty `eqType` varType payload) $
+                    text "Unpack payload binder does not match the existential:" <+> ppr payload
+                ; addAliasUE payload usage $
+             do { (result, body_usage) <- lintCoreExpr body
+                ; let result_fvs = tyCoVarsOfType result
+                ; lintL (not (witness `elemVarSet` result_fvs || payload `elemVarSet` result_fvs)) $
+                    text "Unpack binder escapes its scope:" <+> ppr result
+                ; return (result, body_usage) } } }
+           _ -> failWithL (text "Unpack requires an existential package:" <+> ppr package_ty) }
+
 lintCoreExpr (Cast expr co)
   = do { (expr_ty, ue) <- markAllJoinsUnderCast (lintCoreExpr expr)
             -- markAllJoinsUnderCast: see Note [Linting join points with casts or ticks]
@@ -905,12 +1164,17 @@ lintCoreExpr (Let (NonRec bndr rhs) body)
   | isId bndr
   = do { -- First Lint the RHS, before bringing the binder into scope
          (rhs_ty, let_ue) <- lintRhs bndr rhs
+       ; finite <- logicalArgumentFact rhs
+       ; alias  <- logicalAliasFact bndr rhs
 
          -- See Note [Multiplicity of let binders] in Var
          -- Now lint the binder
        ; lintBinder LetBind bndr $
     do { lintLetBind NotTopLevel NonRecursive bndr rhs rhs_ty
        ; addAliasUE bndr let_ue $
+         markLetVars [bndr] $
+         withLogicalValue bndr finite $
+         (if alias then withLogicalGiven bndr else id) $
          lintLetBody (BodyOfLet bndr) [bndr] body } }
 
   | otherwise
@@ -930,7 +1194,8 @@ lintCoreExpr e@(Let (Rec pairs) body)
 
           -- See Note [Multiplicity of let binders] in Var
         ; ((body_type, body_ue), ues) <-
-            lintRecBindings NotTopLevel pairs $
+            lintRecBindings NotTopLevel pairs [] $
+            markLetVars bndrs $
             lintLetBody (BodyOfLetRec bndrs) bndrs body
         ; return (body_type, body_ue  `addUE` scaleUE ManyTy (foldr1WithDefault zeroUE addUE ues)) }
   where
@@ -954,13 +1219,23 @@ lintCoreExpr e@(App _ _)
              -- TODO: Look through ticks?
 
        ; runrw_pr <- lintApp (text "runRW# expression")
-                               lintTyArg lint_rw_cont
+                               lintCoreForAllArg lint_rw_cont
+                               (Just id) noLogicalTypeArg
                                (idType fun) [ty_arg1,ty_arg2,cont_arg] zeroUE
        ; lintCoreArgs runrw_pr rest }
 
   | otherwise
   = do { fun_pair <- lintCoreFun fun (length args)
        ; app_pair <- lintCoreArgs fun_pair args
+
+       -- Verify polarized size subtyping witness and closeCo applications.
+       ; case fun of
+           Var fun_id
+             | fun_id `hasKey` sizeSubCovIdKey || fun_id `hasKey` sizeSubContraIdKey
+             -> lintSizeSubApp fun_id args
+             | isCloseCoId fun_id
+             -> lintCloseCoApp fun_id args
+           _ -> return ()
 
        -- See Note [Linting representation-polymorphic builtins]
        ; checkRepPolyBuiltin fun args
@@ -986,13 +1261,16 @@ lintCoreExpr (Lam var expr)
 lintCoreExpr (Case scrut var alt_ty alts)
   = lintCaseExpr scrut var alt_ty alts
 
--- This case can't happen; linting types in expressions gets routed through lintTyArg
+-- This case can't happen; linting types in expressions gets routed through lintCoreForAllArg
 lintCoreExpr (Type ty)
   = failWithL (text "Type found as expression" <+> ppr ty)
 
 lintCoreExpr (Coercion co)
   -- See Note [Coercions in terms]
   = do { addLoc (InCo co) $ lintCoercion co
+       ; let Pair lhs rhs = coercionKind co
+       ; lintL (typeKind lhs `eqType` typeKind rhs)
+           (text "Mixed-kind coercion expression:" <+> ppr co)
        ; let ty = coercionType co
        ; return (ty, zeroUE) }
 
@@ -1081,7 +1359,15 @@ lintLambda :: Var -> LintM (Type, UsageEnv) -> LintM (Type, UsageEnv)
 lintLambda var lintBody =
     addLoc (LambdaBodyOf var) $
     lintBinder LambdaBind var $
+    withLogicalLambda var $
     do { (body_ty, ue) <- lintBody
+       ; when (isNonCoVarId var && anyFreeVarsOfType (== var) body_ty
+                              && not (isNativeOpaqueValueId var)) $
+         do { allow_dicts <- lintScopedDictionaryMode
+            ; lintL (allow_dicts && isNativeClassDictionaryId var
+                                 && typeKind body_ty `eqType` liftedTypeKind)
+                (text "Unsupported runtime dependency in lambda result:" <+> ppr var
+                 $$ ppr body_ty) }
        ; ue' <- checkLinearity ue var
        ; return (mkLamType var body_ty, ue') }
 
@@ -1095,7 +1381,6 @@ lintJoinBndrType :: Type -- Type of the body
 lintJoinBndrType body_ty bndr
   | JoinPoint arity <- idJoinPointHood bndr
   , let bndr_ty = idType bndr
-  , (bndrs, res) <- splitPiTys bndr_ty
   = do let
           ty_msg =
             hang (text "Join point returns different type than body")
@@ -1105,20 +1390,18 @@ lintJoinBndrType body_ty bndr
           arity_msg =
             hang (text "Join point is not saturated")
               2 (vcat [ text "Join bndr:" <+> ppr bndr <+> dcolon <+> ppr (idType bndr)
-                      , text "Join arity:" <+> ppr arity
-                      , text "Arguments:" <+> ppr bndrs ])
+                      , text "Join arity:" <+> ppr arity ])
 
        mb_join_info <- lookupJoinId bndr
        case mb_join_info of
          Nothing ->
           pprPanic "lintJoinBndrType: valid join marked bad" (ppr bndr)
-         Just (_, occ_info) -> do
-           checkL (length bndrs >= arity) arity_msg
-
-           -- See Note [Linting join points with casts or ticks] for why
-           -- we skip this check if there is an intervening cast.
-           unless (occ_info == JoinOccUnderCast) $
-             ensureEqTys body_ty (mkPiTys (drop arity bndrs) res) ty_msg
+         Just (_, occ_info) -> case joinPointResultType arity bndr_ty of
+           Nothing -> addErrL arity_msg
+           Just result ->
+             -- See Note [Linting join points with casts or ticks].
+             unless (occ_info == JoinOccUnderCast) $
+               ensureEqTys body_ty result ty_msg
   | otherwise
   = return ()
 
@@ -1188,6 +1471,88 @@ checkDataToTagPrimOpTyCon _ _ = pure ()
 -- | Check representation-polymorphic invariants in an application of a
 -- built-in function.
 --
+-- | Verify @sizeSubCov#@ and @sizeSubContra#@ witness applications against
+-- 'tyConFixpoint', 'tyConSizeVariance', and mandatory 'Nominal' size roles.
+lintSizeSubApp :: Id -> [CoreArg] -> LintM ()
+lintSizeSubApp fun_id (Type _r : Type k_ty : Type a_ty : Type b_ty : Type i_ty : Type j_ty : _ev : _) = do
+  let is_cov = fun_id `hasKey` sizeSubCovIdKey
+  lintL (isAnySizeKind k_ty) $
+    text "Size subtyping witness kind argument must be Size or ExtSize:" <+> ppr k_ty
+  case (splitTyConApp_maybe (coreFullView a_ty), splitTyConApp_maybe (coreFullView b_ty)) of
+    (Just (tc1, args1), Just (tc2, args2))
+      | tc1 == tc2
+      , isAlgTyCon tc1
+      , equalLength args1 args2 -> do
+          let tc_tvs   = tyConTyVars tc1
+              tc_roles = tyConRoles tc1
+              coind    = isCoinductiveTyCon tc1
+          lintL (if is_cov then not coind else coind) $
+            hang (text "Size subtyping witness does not match datatype fixpoint:" <+> ppr fun_id) 2
+                 (text "TyCon:" <+> ppr tc1)
+          lintL (all (\(tv, r) -> not (isAnySizeKind (tyVarKind tv)) || r == Nominal)
+                     (zip tc_tvs tc_roles)) $
+            text "Size subtyping witness on TyCon with non-Nominal Size/ExtSize parameter:" <+> ppr tc1
+          let extra_ok = all (uncurry eqType) (drop (length tc_tvs) (zip args1 args2))
+              diffs =
+                [ (k, tv, a1, a2)
+                | (k, tv, a1, a2) <- zip4 [0 :: Int ..] tc_tvs args1 args2
+                , not (a1 `eqType` a2)
+                ]
+          lintL extra_ok $
+            text "Size subtyping witness differs in extra arguments:" <+> ppr a_ty <+> text "vs" <+> ppr b_ty
+          case diffs of
+            [] -> return ()
+            [(k, tv, a1, a2)] -> do
+              lintL (isAnySizeKind (tyVarKind tv) && tyVarKind tv `eqType` k_ty) $
+                text "Size subtyping witness varies a non-Size/ExtSize parameter:" <+> ppr tv
+              lintL (a1 `eqType` i_ty && a2 `eqType` j_ty) $
+                hang (text "Size subtyping witness size endpoints mismatch:" <+> ppr fun_id) 2
+                     (vcat [ text "Expected:" <+> ppr i_ty <+> text "->" <+> ppr j_ty
+                           , text "Actual:  " <+> ppr a1 <+> text "->" <+> ppr a2 ])
+              let sv = tyConSizeVariance tc1 k
+                  var_ok = if is_cov
+                             then sv == SizeCovariant || sv == SizeIrrelevant
+                             else sv == SizeContravariant || sv == SizeIrrelevant
+              lintL var_ok $
+                hang (text "Size subtyping witness violates polarized size variance:" <+> ppr fun_id) 2
+                     (text "TyCon:" <+> ppr tc1 <+> text "param:" <+> ppr tv <+> text "variance:" <+> ppr sv)
+            _ -> failWithL $
+              text "Size subtyping witness must vary at most one Size/ExtSize parameter:" <+> ppr a_ty <+> text "vs" <+> ppr b_ty
+    _ -> failWithL $
+      hang (text "Invalid size subtyping witness application:" <+> ppr fun_id) 2
+           (ppr a_ty <+> text "vs" <+> ppr b_ty)
+  where
+    zip4 (x1:xs1) (x2:xs2) (x3:xs3) (x4:xs4) = (x1, x2, x3, x4) : zip4 xs1 xs2 xs3 xs4
+    zip4 _ _ _ _ = []
+lintSizeSubApp fun_id args =
+  failWithL $ text "Undersaturated size subtyping witness:" <+> ppr fun_id <+> ppr args
+
+-- | Verify that @closeCo#@ / @closeCo@ is applied to a strictly positive,
+-- contravariant @CoinductiveData@ target family @c :: ExtSize %U -> Type@.
+lintCloseCoApp :: Id -> [CoreArg] -> LintM ()
+lintCloseCoApp fun_id (Type c_ty : _) = do
+  locs <- getLintLocs
+  let in_closeco_def = any is_closeco_loc locs
+  unless in_closeco_def $
+    case checkCloseCoTarget Nothing c_ty of
+      Right () -> return ()
+      Left fail_reason -> failWithL $
+        hang (text "Invalid closeCo target family in" <+> ppr fun_id <> colon) 2 $
+          vcat [ text "Target:" <+> ppr c_ty
+               , case fail_reason of
+                   CloseCoNotCoinductiveApp body ->
+                     text "Expanded target is not a concrete COINDUCTIVE datatype:" <+> ppr body
+                   CloseCoNonContravariantParam tc idx sv ->
+                     text "TyCon" <+> ppr tc <+> text "param" <+> int idx <+> text "has invalid variance:" <+> ppr sv
+                   CloseCoInvalidParamUse tc arg ->
+                     text "Invalid ExtSize argument" <+> ppr arg <+> text "in" <+> ppr tc ]
+  where
+    is_closeco_loc (RhsOf b)       = isCloseCoId b
+    is_closeco_loc (UnfoldingOf b) = isCloseCoId b
+    is_closeco_loc _               = False
+lintCloseCoApp fun_id args =
+  failWithL $ text "Undersaturated closeCo application:" <+> ppr fun_id <+> ppr args
+
 -- See Note [Linting representation-polymorphic builtins].
 checkRepPolyBuiltin :: CoreExpr   -- ^ the function (head of the application) we are checking
                     -> [CoreArg]  -- ^ the arguments to the application
@@ -1279,7 +1644,7 @@ concreteTyVarPositions fun_id conc_tvs
       let positions =
             IntMap.fromList
               [ (pos, conc_orig)
-              | (tv, pos) <- zip tvs [1..]
+              | ((_ma, tv), pos) <- zip tvs [1..]
               , conc_orig <- maybeToList $ lookupNameEnv conc_tvs (tyVarName tv)
               ]
          -- Assert that we have as many positions as concrete type variables,
@@ -1440,19 +1805,43 @@ subtype of the required type, as one would expect.
 -- e.g. f :: Int -> Bool -> Int would return `Int` as result type.
 lintCoreArgs  :: (Type, UsageEnv) -> [CoreExpr] -> LintM (Type, UsageEnv)
 lintCoreArgs (fun_ty, fun_ue) args
-  = lintApp (text "expression") lintTyArg lintValArg fun_ty args fun_ue
+  = lintApp (text "expression") lintCoreForAllArg lintValArg (Just id) noLogicalTypeArg fun_ty args fun_ue
 
-lintTyArg :: CoreExpr -> LintM Type
-
--- Type argument
-lintTyArg (Type arg_ty)
+lintCoreForAllArg :: TyCoVar -> CoreExpr -> LintM Type
+lintCoreForAllArg tv (Type arg_ty)
+  | isTyVar tv
   = do { checkL (not (isCoercionTy arg_ty))
                 (text "Unnecessary coercion-to-type injection:"
                   <+> ppr arg_ty)
        ; lintType arg_ty
        ; return arg_ty }
-lintTyArg arg
-  = failWithL (hang (text "Expected type argument but found") 2 (ppr arg))
+lintCoreForAllArg cv (Coercion co)
+  | isCoVar cv
+  = do { lintCoercion co
+       ; let (_, _, role) = coVarTypesRole cv
+       ; lintRole co role (coercionRole co)
+       ; return (mkCoercionTy co) }
+    -- See Note [Linting coercion forall arguments].
+lintCoreForAllArg binder arg =
+  failWithL (hang (text "Expected" <+> sort <+> text "argument but found") 2 (ppr arg))
+  where
+    sort | isCoVar binder = text "coercion"
+         | otherwise      = text "type"
+
+{- Note [Linting coercion forall arguments]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A named coercion argument can appear in the type of a later argument.
+For example, a constructor can take ck :: k1 ~# k2, then a proof of
+(a |> ck) ~# b. A Core application passes a Coercion expression for
+ck. Check its scope and role before injecting it into the substitution.
+lintApp checks its type against the instantiated binder type.
+
+A DataAlt binds proofs in the same order. lintBinders checks scope and
+lintAltBinders checks each proof type against the constructor telescope.
+Substitute the matched CoVar before checking the remaining binders.
+A non-dependent coercion argument that uses a FunTy keeps the existing
+value application rule.
+-}
 
 lintValArg  :: CoreExpr -> Mult -> UsageEnv -> LintM (Type, UsageEnv)
 lintValArg arg mult fun_ue
@@ -1472,28 +1861,54 @@ lintValArg arg mult fun_ue
        ; return (arg_ty, app_ue) }
 
 -----------------
-lintAltBinders :: UsageEnv
-               -> Var      -- Case binder
-               -> Type     -- Scrutinee type
-               -> Type     -- Constructor type
-               -> [(Mult, OutVar)]    -- Binders
+lintAltBinders :: LintLocInfo
+               -> Bool      -- Finite, closed structural scrutinee
+               -> Var       -- Case binder
+               -> Type      -- Scrutinee type
+               -> Type      -- Constructor type
+               -> [(Mult, OutVar)]
+               -> LintM UsageEnv
                -> LintM UsageEnv
 -- If you edit this function, you may need to update the GHC formalism
 -- See Note [GHC Formalism]
-lintAltBinders rhs_ue _case_bndr scrut_ty con_ty []
-  = do { ensureEqTys con_ty scrut_ty (mkBadPatMsg con_ty scrut_ty)
-       ; return rhs_ue }
-lintAltBinders rhs_ue case_bndr scrut_ty con_ty ((var_w, bndr):bndrs)
-  | isTyVar bndr
-  = do { con_ty' <- lintTyApp con_ty (mkTyVarTy bndr)
-       ; lintAltBinders rhs_ue case_bndr scrut_ty con_ty'  bndrs }
-  | otherwise
-  = do { (con_ty', _) <- lintValApp (Var bndr) con_ty (idType bndr) zeroUE zeroUE
-         -- We can pass zeroUE to lintValApp because we ignore its usage
-         -- calculation and compute it in the call for checkCaseLinearity below.
-       ; rhs_ue' <- checkCaseLinearity rhs_ue case_bndr var_w bndr
-       ; lintAltBinders rhs_ue' case_bndr scrut_ty con_ty' bndrs }
-
+lintAltBinders pat_loc scrut_finite case_bndr scrut_ty con_ty fields lint_rhs
+  = go con_ty fields pure
+  where
+    in_pat :: LintM a -> LintM a
+    -- See Note [Dead occurrences].
+    in_pat m = allowDeadOccs (addLoc pat_loc m)
+    go ty [] check_usage
+      = do { in_pat (ensureEqTys ty scrut_ty (mkBadPatMsg ty scrut_ty))
+             -- See Note [Matched equalities as logical evidence] in GHC.Core.Termination.
+           ; ue <- case pat_loc of
+               CasePat (Alt (DataAlt con) _ _)
+                 | isLogicalEqualityCon con -> foldr (withLogicalGiven . snd) lint_rhs fields
+               _ -> lint_rhs
+           ; in_pat (check_usage ue) }
+    go ty ((var_w, bndr):bndrs) check_usage
+      = lintBinder CasePatBind bndr $
+        case () of
+          _ | isTyVar bndr
+            -> do { (body, mode) <- in_pat (lintCaseTyBinder ty bndr)
+                  ; withLogicalIndexBinder mode bndr (go body bndrs check_usage) }
+            | isCoVar bndr
+            , Just (_, cv, body) <- splitForAllCoVar_maybe ty
+            -> do { in_pat (ensureEqTys (varType cv) (varType bndr)
+                                       (mkBadPatMsg ty scrut_ty))
+                  ; in_scope <- getInScope
+                  ; let subst = extendCvSubst (mkEmptySubst in_scope) cv (mkCoVarCo bndr)
+                  ; go (substTy subst body) bndrs check_usage }
+              -- See Note [Linting coercion forall arguments].
+            | otherwise
+            -> do { (body, mode) <- in_pat (lintCaseField bndr ty)
+                  ; let structural = isNativeClosedIndexType (idType bndr)
+                                || isLogicalProofResultType (idType bndr)
+                                || isLogicalIndexedPremise (idType bndr)
+                  ; when (mode == LogicalMode) $
+                      in_pat (lintL (isNonCoVarId bndr && structural)
+                        (text "Logical case field requires a closed structural value domain:" <+> ppr bndr))
+                  ; withLogicalValue bndr (mode == LogicalMode || (scrut_finite && structural)) $
+                    go body bndrs (check_usage >=> \ue -> checkCaseLinearity ue case_bndr var_w bndr) }
 
 -- | Implements the case rules for linearity
 checkCaseLinearity :: UsageEnv -> Var -> Mult -> Var -> LintM UsageEnv
@@ -1519,35 +1934,123 @@ checkCaseLinearity ue case_bndr var_w bndr = do
 
 
 -----------------
-lintTyApp :: Type -> Type -> LintM Type
-lintTyApp fun_ty arg_ty
-  | Just (tv,body_ty) <- splitForAllTyVar_maybe fun_ty
+-- | Read an existential pattern variable's premise from the constructor.
+lintCaseTyBinder :: Type -> TyVar -> LintM (Type, TerminationMode)
+lintCaseTyBinder fun_ty bound
+  | Just (_, Bndr tv vis, body_ty) <- splitForAllForAllTyBinder_maybe fun_ty
+  , isTyVar tv
   = do  { lintTyKind tv arg_ty
+        ; let mode = forAllTermMode vis
+        ; when (mode == LogicalMode) $
+            lintL (isNativeClosedIndexType (tyVarKind bound))
+              (text "Logical case binder requires a closed structural kind:" <+> ppr bound)
         ; in_scope <- getInScope
         -- substTy needs the set of tyvars in scope to avoid generating
         -- uniques that are already in scope.
         -- See Note [The substitution invariant] in GHC.Core.TyCo.Subst
-        ; return (substTyWithInScope in_scope [tv] [arg_ty] body_ty) }
+        ; return (substTyWithInScope in_scope [tv] [arg_ty] body_ty, mode) }
 
   | otherwise
   = failWithL (mkTyAppMsg fun_ty arg_ty)
+  where arg_ty = mkTyVarTy bound
 
 -----------------
 
--- | @lintValApp arg fun_ty arg_ty@ lints an application of @fun arg@
--- where @fun :: fun_ty@ and @arg :: arg_ty@, returning the type of the
--- application.
-lintValApp :: CoreExpr -> Type -> Type -> UsageEnv -> UsageEnv
-           -> LintM (Type, UsageEnv)
-lintValApp arg fun_ty arg_ty fun_ue arg_ue
-  | Just (_, w, arg_ty', res_ty') <- splitFunTy_maybe fun_ty
+-- | Match a pattern binder against the constructor's field type.
+-- See Note [Linting retained constructor fields].
+lintCaseField :: Id -> Type -> LintM (Type, TerminationMode)
+lintCaseField field con_ty
+  | DepFunTy vis b res_ty <- coreFullView con_ty
+  = do { ensureEqTys (varType b) arg_ty (mkAppMsg (varType b) arg_ty arg)
+       ; lintRetainedIndex b res_ty arg
+       ; in_scope <- getInScope
+       ; let subst = Subst in_scope (unitVarEnv b arg) emptyVarEnv emptyVarEnv
+       ; return (substTy subst res_ty, depFunTermMode vis) }
+  | Just (af, _, _, arg_ty', res_ty) <- splitFunTy_maybe con_ty
   = do { ensureEqTys arg_ty' arg_ty (mkAppMsg arg_ty' arg_ty arg)
-       ; let app_ue =  addUE fun_ue (scaleUE w arg_ue)
-       ; return (res_ty', app_ue) }
+       ; return (res_ty, funTyTermMode af) }
   | otherwise
-  = failWithL err2
+  = failWithL (mkNonFunAppMsg con_ty arg_ty arg)
   where
-    err2 = mkNonFunAppMsg fun_ty arg_ty arg
+    arg_ty = idType field
+    arg = Var field
+
+-- | Check a retained operand in the current scope.
+-- See Note [Function-valued retained binders] in GHC.Core.Type.
+lintRetainedArgument :: DepFunTyFlag -> Id -> Type -> CoreExpr -> LintM ()
+lintRetainedArgument vis b body arg = do
+  when (depFunTermMode vis == LogicalMode) (lintLogicalArgument arg)
+  lintRetainedIndex b body arg
+
+-- | Check a logical operand in the current lexical context.
+lintLogicalArgument :: CoreExpr -> LintM ()
+lintLogicalArgument arg = whenJudgingEvidence $ do
+  finite <- logicalArgumentFact arg
+  lintL finite
+    (text "Logical argument requires a finite constructor value:" <+> ppr arg)
+
+lintRetainedIndex :: Id -> Type -> CoreExpr -> LintM ()
+lintRetainedIndex b body arg
+  -- See Note [Vacuous retained applications] in GHC.Core.Utils.
+  | isVacuousRetainedBinder b body
+  = return ()
+  | isNativeIndexFunctionId b
+  , Just index <- nativeIndexFunctionArgIndex arg
+  = do { lintType index
+       ; ensureEqTys (varType b) (typeKind index) unsupported
+       ; case index of
+           TermVarTy{} -> return ()
+           _ -> case (index, collectArgsTicks isTransparentNativeTick arg) of
+                  (TyConApp{}, (Var fun, _, _)) -> lint_source_owner fun
+                  _ -> return () }
+  | not (isNativeIndexFunctionId b), isNativeOpaqueValueId b
+  = do { lintL (isJust (retainedArgIndex arg)) unsupported
+       ; lint_source_owners arg }
+  | otherwise = failWithL unsupported
+  where
+    lint_source_owners (Tick tick body)
+      | isTransparentNativeTick tick = lint_source_owners body
+    lint_source_owners (Cast body _) = lint_source_owners body
+    lint_source_owners (App (Lam v (Cast (Var v') _)) inner)
+      | v == v' = lint_source_owners inner
+    lint_source_owners expr = case collectArgsTicks isTransparentNativeTick expr of
+      -- See Note [Linting source certificate owners].
+      (Var fun, args@(_:_), _) -> do
+        lint_source_owner fun
+        mapM_ lint_source_owners args
+      _ -> return ()
+
+    lint_source_owner fun = case sourceTableId_maybe fun of
+      Just fam -> do
+        env <- getInVarEnv
+        case lookupVarEnv env fun of
+          Just (bound, _) -> lintL (sourceTableId_maybe bound == Just fam)
+            (text "Retained source call has different equations at its binding:" <+> ppr fun)
+          Nothing -> return ()
+      Nothing -> case uninterpTableId_maybe fun of
+        Just fam -> do
+          env <- getInVarEnv
+          case lookupVarEnv env fun of
+            Just (bound, _) -> lintL (uninterpTableId_maybe bound == Just fam)
+              (text "Retained uninterpreted call has different family at its binding:" <+> ppr fun)
+            Nothing -> return ()
+        Nothing -> return ()
+
+    unsupported = text "Unsupported retained runtime argument:" <+> ppr arg
+
+{- Note [Linting source certificate owners]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A scalar index can use a certified call under a constructor. Check its
+source table against the binding in scope. An unapplied function in a
+field contributes its identity to the index, so its equations do not
+take part in this check.
+
+A named retained callback can use its source table with no value
+arguments. Here nativeIndexFunctionArgIndex gives a TyConApp for the
+source table. Check its head even with no arguments, or with only erased
+type arguments. A lexical callback gives a variable index or a cast of
+one, so it does not use a source table.
+-}
 
 lintTyKind :: OutTyVar -> Type -> LintM ()
 -- If you edit this function, you may need to update the GHC formalism
@@ -1576,9 +2079,36 @@ lintCaseExpr scrut case_bndr alt_ty alts
             -- See Note [Join points are less general than the paper]
             -- in GHC.Core
 
+       ; finite <- logicalArgumentFact scrut
+
        ; addLoc (CaseTy scrut) $ lintValueType alt_ty
 
        ; checkCaseAlts e scrut scrut_ty alts
+       ; when (any legacy_constructor_proof alts) $
+           lintL (any is_default alts || covers_domain scrut_ty)
+             (text "Native index proof alternatives must be exhaustive:" <+> ppr e)
+
+       ; let (nt_wrappers, scrut_base) = peelNewtypeUnwrapCast scrut
+       ; scrut_index <- if any isNativeIndexAliasAlt alts
+           then do { after_prep <- lf_after_core_prep <$> getLintFlags
+                   ; let alias_scrut | after_prep = prepared_alias_scrut
+                                     | otherwise  = scrut
+                         (_, alias_base) = peelNewtypeUnwrapCast alias_scrut
+                   ; in_scope <- getInScope
+                   ; lintL (isNativeIndexAliasBinder alias_scrut case_bndr
+                             && not (case_bndr `elemInScopeSet` in_scope))
+                       (text "Native index alias case requires a fresh unrestricted local index binder:"
+                        <+> ppr case_bndr)
+                   ; let alias_rhs = case alts of
+                           [Alt DEFAULT [cv] _]
+                             | isCoVar cv
+                             , Just (Nominal, _, rhs) <- getEqPredTys_maybe (varType cv)
+                             -> Just rhs
+                           _ -> Nothing
+                   ; return $ if after_prep
+                       then exprToPreparedNativeCaseIndex alias_rhs alias_base
+                       else exprToNativeCaseIndex alias_base }
+           else return (exprToNativeCaseIndex scrut_base)
 
        -- Lint the case-binder. Must do this after linting the scrutinee
        -- because the case-binder isn't in scope in the scrutineex
@@ -1591,10 +2121,59 @@ lintCaseExpr scrut case_bndr alt_ty alts
        ; ensureEqTys case_bndr_ty scrut_ty (mkScrutMsg case_bndr case_bndr_ty scrut_ty)
          -- See GHC.Core Note [Case expression invariants] item (7)
 
-       ; -- Check the alternatives
-       ; alt_ues <- mapM (lintCoreAlt case_bndr scrut_ty scrut_mult alt_ty) alts
+       ; let closed_scrut = isNativeClosedIndexType scrut_ty
+             scrut_finite = finite && (closed_scrut || isLogicalProofResultType scrut_ty
+                                       || isLogicalIndexedPremise scrut_ty)
+             lint_alt alt =
+               let observed = finiteCaseAlternative scrut_ty alt && closed_scrut
+                   checked = withLogicalValue case_bndr (scrut_finite || observed) $
+                     lintCoreAlt nt_wrappers scrut_index scrut_finite case_bndr scrut_ty scrut_mult alt_ty alt
+               in case scrut of
+                    Var v -> withLogicalValue v (observed || finite) checked
+                    _     -> checked
+       ; alt_ues <- mapM lint_alt alts
        ; let case_ue = (scaleUE scrut_mult scrut_ue) `addUE` supUEs alt_ues
        ; return (alt_ty, case_ue) } }
+  where
+    -- See Note [Large Natural literals in prepared Core] in GHC.CoreToStg.Prep.
+    prepared_alias_scrut
+      | App (Var worker) (Var _) <- scrut
+      , Just original@(App (Var original_worker) _) <-
+          maybeUnfoldingTemplate (idUnfolding case_bndr)
+      , worker == original_worker
+      , isBoxedBigNaturalLiteral original || isBoxedBigIntegerLiteral original
+      = original
+      | otherwise = scrut
+
+    -- See Note [Finite values in Core Lint].
+    finiteCaseAlternative ty (Alt (DataAlt con) fields _)
+      = fields `lengthIs` dataConRepArity con
+        && tyConAppTyCon_maybe ty == Just (dataConTyCon con)
+        && finiteCaseConstructor con
+    finiteCaseAlternative ty (Alt DEFAULT [] _)
+      | Just tc <- tyConAppTyCon_maybe ty, isBoxedDataTyCon tc
+      = isEnumerationTyCon tc ||
+          let matched = mkUniqSet [con | Alt (DataAlt con) _ _ <- alts]
+              remaining = filter (not . (`elementOfUniqSet` matched)) (tyConDataCons tc)
+          in not (null remaining) && all finiteCaseConstructor remaining
+    finiteCaseAlternative _ _ = False
+
+    finiteCaseConstructor con
+      = null (dataConExTyCoVars con) && all (machineField . scaledThing) (dataConRepArgTys con)
+    machineField ty = ty `eqType` intPrimTy || ty `eqType` wordPrimTy
+
+    legacy_constructor_proof (Alt (DataAlt con) args _)
+      = isNativeIndexDataAlt con args || isStrictRetainedRecordDataAlt con args
+    legacy_constructor_proof _ = False
+    is_default (Alt DEFAULT _ _) = True
+    is_default _ = False
+    covers_domain ty
+      | isNativeIndexType ty || isStrictRetainedRecordType ty
+      , Just (tc, _) <- splitTyConApp_maybe ty
+      = all (\con -> any (has_con con) alts) (tyConDataCons tc)
+      | otherwise = False
+    has_con expected (Alt (DataAlt con) _ _) = con == expected
+    has_con _ _ = False
 
 checkCaseAlts :: CoreExpr -> CoreExpr -> Type -> [CoreAlt] -> LintM ()
 -- a) Check that the alts are non-empty
@@ -1659,7 +2238,11 @@ checkCaseAlts e scrut scrut_ty alts
            _otherwise -> return ()
         }
   where
-    (con_alts, _maybe_deflt) = findDefault alts
+    -- findDefault requires an ordinary DEFAULT with no binders. Check native
+    -- alias proofs and malformed DEFAULT binders in lintCoreAlt instead.
+    con_alts = case alts of
+      Alt DEFAULT _ _ : rest -> rest
+      _ -> alts
 
         -- Check that successive alternatives have strictly increasing tags
     increasing_tag (alt1 : rest@( alt2 : _)) = alt1 `ltAlt` alt2 && increasing_tag rest
@@ -1678,7 +2261,10 @@ lintAltExpr expr ann_ty
        ; return ue }
          -- See GHC.Core Note [Case expression invariants] item (6)
 
-lintCoreAlt :: Id         -- Case binder
+lintCoreAlt :: [(DataCon, [Type])] -- Newtype unwrap layers peeled from scrutinee
+            -> Maybe Type -- Supported native index of the scrutinee
+            -> Bool       -- Finite, closed structural scrutinee
+            -> Id         -- Case binder
             -> Type       -- Type of scrutinee
             -> Mult          -- Multiplicity of scrutinee
             -> Type       -- Type of the alternative
@@ -1686,7 +2272,34 @@ lintCoreAlt :: Id         -- Case binder
             -> LintM UsageEnv
 -- If you edit this function, you may need to update the GHC formalism
 -- See Note [GHC Formalism]
-lintCoreAlt case_bndr _ scrut_mult alt_ty (Alt DEFAULT args rhs) =
+lintCoreAlt nt_wrappers scrut_index _ case_bndr _scrut_ty scrut_mult alt_ty alt@(Alt DEFAULT args rhs)
+  | isNativeIndexAliasAlt alt
+  = addLoc (CaseAlt alt) $ do
+    { index <- case scrut_index of
+        Just index -> return index
+        Nothing -> failWithL (text "Unsupported scrutinee for native index alias evidence")
+    ; cv <- case args of
+        [cv] | isCoVar cv -> return cv
+        _ -> failWithL (text "Native index alias alternative must bind exactly one CoVar")
+    ; in_scope <- getInScope
+    ; lintL (isLocalId cv && not (cv `elemInScopeSet` in_scope))
+        (text "Native index alias evidence requires a fresh local CoVar:" <+> ppr cv)
+    ; let wrapped_bndr = wrapPromotedNewtypes nt_wrappers (TermVarTy case_bndr)
+    ; ensureEqTys (typeKind index) (typeKind wrapped_bndr)
+        (text "Native index alias endpoints must have the same domain")
+    ; let expected = mkNomEqPred wrapped_bndr index
+    ; ensureEqTys (varType cv) expected
+        (text "Invalid nominal index alias evidence:" <+> ppr cv <+> dcolon <+> ppr (varType cv))
+    ; lintBinder CasePatBind cv $ do
+      { rhs_ue <- lintAltExpr rhs alt_ty
+      ; let (case_bndr_usage, rhs_ue') = popUE (deleteUE rhs_ue cv) case_bndr
+            err_msg = vcat [ text "Linearity failure in the DEFAULT clause:" <+> ppr case_bndr
+                           , ppr case_bndr_usage <+> text "⊈" <+> ppr scrut_mult ]
+      ; ensureSubUsage case_bndr_usage scrut_mult err_msg
+      ; return rhs_ue' }
+    }
+    -- See Note [Native index alias evidence].
+lintCoreAlt _ _ _ case_bndr _ scrut_mult alt_ty (Alt DEFAULT args rhs) =
   do { lintL (null args) (mkDefaultArgsMsg args)
      ; rhs_ue <- lintAltExpr rhs alt_ty
      ; let (case_bndr_usage, rhs_ue') = popUE rhs_ue case_bndr
@@ -1695,7 +2308,7 @@ lintCoreAlt case_bndr _ scrut_mult alt_ty (Alt DEFAULT args rhs) =
      ; ensureSubUsage case_bndr_usage scrut_mult err_msg
      ; return rhs_ue' }
 
-lintCoreAlt case_bndr scrut_ty _ alt_ty (Alt (LitAlt lit) args rhs)
+lintCoreAlt _ _ _ case_bndr scrut_ty _ alt_ty (Alt (LitAlt lit) args rhs)
   | litIsLifted lit
   = failWithL integerScrutinisedMsg
   | otherwise
@@ -1707,7 +2320,95 @@ lintCoreAlt case_bndr scrut_ty _ alt_ty (Alt (LitAlt lit) args rhs)
   where
     lit_ty = literalType lit
 
-lintCoreAlt case_bndr scrut_ty _scrut_mult alt_ty alt@(Alt (DataAlt con) args rhs)
+lintCoreAlt nt_wrappers scrut_index scrut_finite case_bndr scrut_ty _scrut_mult alt_ty alt@(Alt (DataAlt con) args rhs)
+  | isStrictRetainedRecordDataAlt con args
+  = addLoc (CaseAlt alt) $ do
+    { index <- case scrut_index of
+        Just index -> return index
+        Nothing -> failWithL (text "Unsupported scrutinee for strict retained record evidence")
+    ; let witness_slots = retainedRecordWitnessSlots con
+          (fields, cvs) = splitAt (dataConRepArity con) args
+    ; lintL (not (null witness_slots) && cvs `equalLength` witness_slots)
+        (text "Strict retained record alternative must bind its fields followed by one CoVar per witness")
+    ; witnesses <- forM witness_slots $ \(fl, _, rep_idx) ->
+        case drop rep_idx fields of
+          w : _ -> return (fl, w)
+          []    -> failWithL (text "Strict retained record alternative must bind its witness field:" <+> ppr fl)
+    ; in_scope <- getInScope
+    ; let field_set = mkVarSet fields
+          cv_set    = mkVarSet cvs
+    ; lintL (all (isNativeOpaqueValueId . snd) witnesses
+             && all (\v -> isLocalId v && not (v `elemInScopeSet` in_scope)) fields
+             && map isCoVar fields == map (isCoVarType . scaledThing) (dataConRepArgTys con)
+             && sizeVarSet field_set == length fields)
+        (text "Strict retained record fields must match the worker and bind fresh local identifiers:" <+> ppr fields)
+    ; lintL (all (\cv -> isCoVar cv && isLocalId cv && not (cv `elemInScopeSet` in_scope)
+                         && not (cv `elemVarSet` field_set)) cvs
+             && sizeVarSet cv_set == length cvs)
+        (text "Strict retained record evidence requires fresh distinct local CoVars:" <+> ppr cvs)
+    ; ty_args <- case strictRetainedRecordDataConTyArgs scrut_ty con of
+        Just tys -> return tys
+        Nothing -> failWithL (text "Unsupported strict retained record constructor domain:" <+> ppr scrut_ty)
+    ; let payload_ty = piResultTys (dataConRepType con) ty_args
+          multiplicities = map scaledMult (dataConRepArgTys con)
+    ; rhs_ue <- lintAltBinders (CasePat alt) scrut_finite case_bndr scrut_ty payload_ty
+                              (zipEqual multiplicities fields) $ do
+      { forM_ (zip witnesses cvs) $ \((fl, witness), cv) ->
+          case getEqPredTys_maybe (varType cv) of
+            Just (Nominal, lhs, rhs_ty)
+              | Just (fam, _) <- splitTyConApp_maybe lhs
+              , isValidRetainedRecordWitnessFamily fam (dataConTyCon con) (flLabel fl)
+              -> do { ensureEqTys lhs (mkTyConApp fam (ty_args ++ [index]))
+                        (text "Invalid strict retained record witness proof LHS:" <+> ppr cv <+> dcolon <+> ppr (varType cv))
+                    ; ensureEqTys rhs_ty (TermVarTy witness)
+                        (text "Invalid strict retained record witness proof RHS:" <+> ppr cv <+> dcolon <+> ppr (varType cv)) }
+            _ -> failWithL (text "Invalid strict retained record witness branch evidence:"
+                            <+> ppr cv <+> dcolon <+> ppr (varType cv))
+      ; foldr (\cv act -> lintBinder CasePatBind cv (fmap (`deleteUE` cv) act))
+              (lintAltExpr rhs alt_ty) cvs }
+    ; return (deleteUE rhs_ue case_bndr)
+    }
+    -- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+  | isNativeIndexDataAlt con args
+  = addLoc (CaseAlt alt) $ do
+    { index <- case scrut_index of
+        Just index -> return index
+        Nothing -> failWithL (text "Unsupported scrutinee for native index evidence")
+    ; (fields, cv) <- case splitAt (dataConRepArity con) args of
+        (fields, [cv]) -> return (fields, cv)
+        _ -> failWithL (text "Native index alternative must bind its fields followed by one CoVar")
+    ; in_scope <- getInScope
+    ; let field_set = mkVarSet fields
+    ; lintL (all isNativeOpaqueValueId fields
+             && all (\v -> not (v `elemInScopeSet` in_scope)) fields
+             && sizeVarSet field_set == length fields)
+        (text "Native index fields must be fresh unrestricted local identifiers:" <+> ppr fields)
+    ; lintL (isCoVar cv && isLocalId cv && not (cv `elemInScopeSet` in_scope)
+             && not (cv `elemVarSet` field_set))
+        (text "Native index evidence requires a fresh local CoVar:" <+> ppr cv)
+    ; ty_args <- case nativeIndexDataConTyArgs scrut_ty con of
+        Just tys -> return tys
+        Nothing -> failWithL (text "Unsupported native index constructor domain:" <+> ppr scrut_ty)
+    ; let payload_ty = piResultTys (dataConRepType con) ty_args
+          multiplicities
+            | dataConHasPromotedRetained con = map scaledMult (dataConRepArgTys con)
+            | otherwise = map scaledMult (dataConInstArgTys con ty_args)
+    ; rhs_ue <- lintAltBinders (CasePat alt) scrut_finite case_bndr scrut_ty payload_ty
+                              (zipEqual multiplicities fields) $ do
+      { let indices = map TermVarTy fields
+      ; lintL (nativeIndexArgKinds con ty_args indices)
+          (text "Invalid field kinds in native index evidence:" <+> ppr fields)
+      ; let con_idx = wrapPromotedNewtypes nt_wrappers (mkPromotedDataConApp con (ty_args ++ indices))
+            expected = mkNomEqPred index con_idx
+      ; ensureEqTys (varType cv) expected
+          (text "Invalid nominal index branch evidence:" <+> ppr cv <+> dcolon <+> ppr (varType cv))
+      ; let lint_rhs
+              | isEnumerationTyCon (dataConTyCon con) = withLogicalGiven cv (lintAltExpr rhs alt_ty)
+              | otherwise = lintAltExpr rhs alt_ty
+      ; lintBinder CasePatBind cv (fmap (`deleteUE` cv) lint_rhs) }
+    ; return (deleteUE rhs_ue case_bndr)
+    }
+    -- See Note [Native algebraic branch evidence].
   | isNewTyCon (dataConTyCon con)            -- (DALT1) in Note [DataAlt restrictions] in GHC.Core
   = zeroUE <$ addErrL (mkNewTyDataConAltMsg scrut_ty alt)
   | isUnaryClassTyCon (dataConTyCon con)     -- (DALT3) in Note [DataAlt restrictions] in GHC.Core
@@ -1720,24 +2421,135 @@ lintCoreAlt case_bndr scrut_ty _scrut_mult alt_ty alt@(Alt (DataAlt con) args rh
       -- Instantiate the universally quantified
       -- type variables of the data constructor
     ; let { con_payload_ty = piResultTys (dataConRepType con) tycon_arg_tys
-          ; binderMult (Named _)   = ManyTy
-          ; binderMult (Anon st _) = scaledMult st
           -- See Note [Validating multiplicities in a case]
-          ; multiplicities = map binderMult $ fst $ splitPiTys con_payload_ty }
+          ; multiplicities = constructorMults con_payload_ty
+          ; constructorMults ty = case coreFullView ty of
+              ForAllTy _ _ body -> ManyTy : constructorMults body
+              DepFunTy _ b body -> idMult b : constructorMults body
+              FunTy { ft_mult = mult, ft_res = body }
+                              -> mult : constructorMults body
+              _               -> [] }
+
+    ; unless (null (dataConRepArgBinders con)) $ do
+      { in_scope <- getInScope
+      ; lintL (all (\v -> not (v `elemInScopeSet` in_scope) && (isTyVar v || isLocalId v)) args
+               && sizeVarSet (mkVarSet args) == length args)
+          (text "Retained constructor fields require fresh local Ids:" <+> ppr args) }
 
         -- And now bring the new binders into scope
-    ; lintBinders CasePatBind args $ do
-      { rhs_ue <- lintAltExpr rhs alt_ty
-      ; rhs_ue' <- allowDeadOccs $  -- See Note [Dead occurrences]
-                   addLoc (CasePat alt) $
-                   lintAltBinders rhs_ue case_bndr scrut_ty con_payload_ty
-                                  (zipEqual multiplicities  args)
-      ; return $ deleteUE rhs_ue' case_bndr
-      }
+    ; let (ordinary_args, native_proof)
+            | isNativeIndexedDataAlt con args
+            , (bs, [proof]) <- splitAt (length args - 1) args
+            = (bs, Just proof)
+            | otherwise = (args, Nothing)
+    ; lintL (multiplicities `equalLength` ordinary_args)
+        (text "Wrong number of constructor alternative binders:" <+> ppr alt)
+    ; in_scope <- getInScope
+    ; let with_strict_enums body
+            | not (isLazyDataConRep con)
+            , null (dataConExTyCoVars con)
+            , null (dataConRepArgBinders con)
+            , let marks = dataConRepStrictness con
+            , marks `equalLength` ordinary_args
+            = foldr (\field rhs -> withLogicalValue field True rhs) body
+                [field | (mark, field) <- zip marks ordinary_args
+                       , isMarkedStrict mark
+                       , isNonCoVarId field
+                       , let ty = idType field
+                       , maybe False isEnumerationTyCon (tyConAppTyCon_maybe ty)
+                       , isNativeClosedIndexType ty]
+            | otherwise = body
+    ; rhs_ue <- lintAltBinders (CasePat alt) scrut_finite case_bndr scrut_ty con_payload_ty
+                              (zipEqual multiplicities ordinary_args) $ with_strict_enums $
+        case native_proof of
+          Nothing -> lintAltExpr rhs alt_ty
+          Just cv | Just index <- scrut_index, isNativeIndexedCaseScrutinee con index
+                  , Just constructor <- nativeIndexedCon_maybe scrut_ty con ordinary_args ->
+            do { lintL (isLocalId cv && isCoVar cv
+                        && all (not . (`elemInScopeSet` in_scope)) args
+                        && sizeVarSet (mkVarSet args) == length args)
+                   (text "Invalid indexed constructor proof binder:" <+> ppr cv)
+               ; ensureEqTys (varType cv) (mkNomEqPred index constructor)
+                   (text "Invalid nominal indexed constructor proof:" <+> ppr cv)
+               ; lintBinder CasePatBind cv (fmap (`deleteUE` cv) (lintAltExpr rhs alt_ty)) }
+          Just cv -> failWithL (text "Invalid indexed constructor proof:" <+> ppr cv)
+    ; return (deleteUE rhs_ue case_bndr)
    }
 
   | otherwise   -- Scrut-ty is wrong shape
   = zeroUE <$ addErrL (mkBadAltMsg scrut_ty alt)
+
+{- Note [Linting retained constructor fields]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Match the alternative's binders against the constructor telescope in order.
+A retained Pi binds one runtime field. Substitute the field Id into the
+remaining telescope to preserve dependencies on earlier fields.
+An unpacked equality field binds a CoVar. lintBinder checks its sort.
+lintAltBinders checks its type, including the endpoints and role,
+against the constructor worker's domain.
+
+Checking a pattern binder differs from checking an application argument.
+After matching the field type, the declared logical mode establishes a
+finite field in the branch. A programmatic field has this property only
+when the scrutinee already has a finite value of a closed structural type.
+That schema has only structural fields, so a field is a finite subtree.
+Reaching a constructor at runtime only establishes weak head normal form.
+It does not establish that a suspended ordinary field is finite.
+See Note [Finite values in Core Lint].
+
+Require fresh local field Ids before extending the alternative's scope. This
+prevents an outer runtime index from being captured by the new field binding.
+The case result annotation is checked outside that scope, so an unpacked index
+cannot escape. See Note [Retained constructor field telescopes] in
+GHC.Core.DataCon and Note [Instantiating retained constructor fields] in
+GHC.Core.Utils.
+-}
+
+{- Note [Native index alias evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A strict Core case binds the value of its scrutinee to the case binder. A
+DEFAULT alternative can bind one virtual nominal CoVar for this identity:
+cv :: TermVarTy case_bndr ~# index(scrutinee). Derive both endpoints from the
+checked case. Do not trust endpoints supplied by a producer. The case binder
+and proof must be fresh. The case binder must be an unrestricted local Id
+with a supported index domain. The result annotation remains outside their
+scope. The proof is available only in the alternative.
+
+The checker accepts any supported scrutinee index. CorePrep must separately
+preserve evaluation behavior when it inserts such a case. In particular, a
+case on a constructor WHNF does not force its lifted fields. A case on an
+unknown runtime Id can force that Id. CoreToStg removes the virtual proof
+after mandatory native Core Lint. Ordinary coercion slots keep their rules.
+
+Agda substitutes let definitions during checking. Dependent ANF compilation
+must preserve the identity of a named computation; see Weirich et al. (ICFP 2017)
+and Koronkevich et al. (JFP 2022, §4.1). This rule does not make ordinary let
+aliases definitionally equal.
+-}
+
+{- Note [Native algebraic branch evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A refining alternative binds its ordinary runtime fields, then one virtual
+CoVar. For Nat, S k cv has cv :: index(scrutinee) ~# 'S (TermVarTy k). Strict
+constructor discrimination justifies this nominal equality. Bring the real
+fields into scope before checking the proof. The proof is not a worker argument.
+Check the fields through lintAltBinders and erase only the proof in CoreToStg.
+An ordinary S k alternative has no virtual proof and keeps its existing rule.
+An eligible function field keeps its local Id and complete fixed type.
+See Note [Function fields in native index domains] in GHC.Core.Type.
+
+Require fresh fields as well as a fresh CoVar. If k captured the scrutinee's
+identifier, the expected equality would refer to the field on both sides.
+Retain the actual scrutinee index; do not substitute the case binder for it.
+The result annotation stays outside all alternative binders. lintCaseExpr checks
+coverage against the domain's ordinary constructors before admitting evidence.
+
+Agda's constructor splitting is the precedent for a refined field context
+(Cockx and Abel, ICFP 2018; Choudhury et al., POPL 2021, §7).
+Here fields remain lazy Haskell values. Constructor discrimination does not prove
+that the predecessor terminates or that a recursive runtime value is finite.
+The ordinary optimizer remains gated. See docs/dependent-haskell/CORE.md.
+-}
 
 {-
 Note [Validating multiplicities in a case]
@@ -1796,14 +2608,17 @@ lintTyCoBndr tcv thing_inside
        ; lintType (varType tcv)
          -- See (FORALL1) and (FORALL2) in GHC.Core.Type
        ; if (isTyVar tcv)
-         then -- Check that in (forall (a:ki). blah) we have ki:Type
-              lintL (isLiftedTypeKind tcv_kind) $
+         then -- Check that in (forall (a:ki). blah) we have ki : TYPE r or Constraint.
+              -- Erased type binders can have unlifted kinds such as Int#.
+              -- See Note [Unlifted kinds under DependentTypes] in GHC.Tc.Gen.HsType.
+              lintL (isTYPEorCONSTRAINT tcv_kind) $
               hang (text "TyVar whose kind does not have kind Type:")
                  2 (ppr tcv <+> dcolon <+> ppr tcv_type <+> dcolon <+> ppr tcv_kind)
-         else -- Check that in (forall (cv::ty). blah),
-              -- then ty looks like (t1 ~# t2)
-              lintL (isCoVarType tcv_type) $
-              text "CoVar with non-coercion type:" <+> pprTyVar tcv
+         else do { lintL (isCoVarType tcv_type) $
+                     text "CoVar with non-coercion type:" <+> pprTyVar tcv
+                 ; let (lhs, rhs, _) = coVarTypesRole tcv
+                 ; lintL (typeKind lhs `eqType` typeKind rhs) $
+                     text "Mixed-kind coercion binder:" <+> ppr tcv_type }
 
        ; addInScopeTyCoVar tcv thing_inside }
 
@@ -1851,6 +2666,10 @@ lintIdBndr top_lvl bind_site id thing_inside
        ; lintL (not (isCoVarType id_ty))
                (text "Non-CoVar has coercion type" <+> ppr id <+> dcolon <+> ppr id_ty)
 
+       -- Size and ExtSize are type-level-only index kinds; no runtime Id may have them.
+       ; lintL (not (isAnySizeKind id_ty))
+               (text "Runtime Id binder cannot have kind Size or ExtSize:" <+> ppr id <+> dcolon <+> ppr id_ty)
+
        -- Check that lambda-bound Ids have no unfolding; not even OtherCon
        -- See #21496
        ; let unf = idUnfolding id
@@ -1860,8 +2679,19 @@ lintIdBndr top_lvl bind_site id thing_inside
 
        -- Check that lambda, case, and case-alternative binders have
        -- only the IdInfo permitted by the table in
-       -- Note [Core binder IdInfo invariants] in GHC.Core
-       ; checkL (is_let_bind || lamBndrInfoOK id) $
+       -- Note [Core binder IdInfo invariants] in GHC.Core.
+       -- Permit the non-inlining literal unfolding attached after CorePrep;
+       -- see Note [Large Natural literals in prepared Core] in GHC.CoreToStg.Prep.
+       ; after_prep <- lf_after_core_prep <$> getLintFlags
+       ; let prep_big_lit_case_bndr
+               = after_prep
+                 && bind_site == CaseBind
+                 && lamBndrInfoOK (setIdUnfolding id noUnfolding)
+                 && case unf of
+                      CoreUnfolding { uf_tmpl = tmpl, uf_guidance = UnfNever } ->
+                        isBoxedBigNaturalLiteral tmpl || isBoxedBigIntegerLiteral tmpl
+                      _ -> False
+       ; checkL (is_let_bind || lamBndrInfoOK id || prep_big_lit_case_bndr) $
          hang (text "Non-let binder" <+> quotes (ppr id)
                <+> text "has IdInfo that only a let-binder may have")
             2 (vcat [ text "Binding site:" <+> text (show_site bind_site)
@@ -1869,7 +2699,8 @@ lintIdBndr top_lvl bind_site id thing_inside
 
        ; addLoc (IdTy id) (lintValueType id_ty)
 
-       ; addInScopeId id thing_inside }
+       ; (if is_let_bind then (\x -> x) else clearLetVar id) $
+         addInScopeId id thing_inside }
   where
     id_ty = idType id
 
@@ -1932,6 +2763,29 @@ checkTyCon tc
   = checkL (not (isTcTyCon tc)) (text "Found TcTyCon:" <+> ppr tc)
 
 -------------------
+-- | Check a call head against its actual scoped binding.
+-- See Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+lintNativeIndexFunction :: Id -> LintM (Type, Type)
+lintNativeIndexFunction f
+  = do { in_scope <- getInScope
+       ; lintL (isNativeIndexFunctionId f
+                 && (isNativeNamedOpaqueFunctionId f
+                     || maybe False (\actual -> isNativeIndexFunctionId actual
+                                         && varType actual `eqType` varType f)
+                                    (lookupInScope in_scope f)))
+           (text "Invalid opaque runtime call head:" <+> ppr f
+            <+> dcolon <+> ppr (varType f))
+       ; lintVarOcc f
+       ; case nativeIndexFunctionTys_maybe f of
+           Just domains -> return domains
+           Nothing -> failWithL (text "Unsupported opaque runtime call head:" <+> ppr f) }
+
+-- | The scoped dictionary mode may only remove errors.
+-- See the invariant in Note [Deferred scoped dictionary Lint].
+lintScopedDictionaryMode :: LintM Bool
+lintScopedDictionaryMode = LintM $ \env errs ->
+  fromBoxedLResult (Just (le_scoped_dictionaries env), errs)
+
 lintType :: Type -> LintM ()
 -- See Note [Linting types and coercions]
 --
@@ -1944,17 +2798,124 @@ lintType (TyVarTy tv)
   | otherwise
   = lintVarOcc tv
 
+lintType (TermVarTy v)
+  | isNativeNamedOpaqueFunctionId v || isNativeNamedOpaqueValueId v = lintVarOcc v
+  | otherwise
+  = do { in_scope <- getInScope
+       ; let_vars <- getLetVars
+       -- ClassAppTy checks its dictionary separately.
+       ; let eligible b = isNativeOpaqueValueId b
+                            && (not (b `elemVarSet` let_vars) || isManyTy (idMult b))
+       ; lintL (eligible v
+                 && maybe False (\b -> eligible b && varType b `eqType` varType v
+                                                  && idMult b `eqType` idMult v)
+                                (lookupInScope in_scope v))
+           (text "Invalid runtime index:" <+> ppr v <+> dcolon <+> ppr (varType v))
+       ; lintVarOcc v }
+
+lintType (TermAppTy f arg)
+  | Just mode <- nativeDependentCallMode_maybe f
+  , Just (domain, _) <- nativeTermAppKind_maybe f arg
+  = do { in_scope <- getInScope
+       ; lintL (maybe False (\actual -> isNativeDepFunctionId actual
+                                 && varType actual `eqType` varType f
+                                 && idMult actual `eqType` idMult f)
+                            (lookupInScope in_scope f))
+           (text "Invalid dependent runtime call head:" <+> ppr f
+            <+> dcolon <+> ppr (varType f))
+       ; lintVarOcc f
+       ; lintType arg
+       ; lintL (typeKind arg `eqType` domain)
+           (text "Dependent runtime call argument has the wrong kind:" <+> ppr arg
+            $$ text "Expected:" <+> ppr domain)
+       ; when (mode == LogicalMode) (lintLogicalIndex domain arg) }
+  | otherwise
+  = do { (domain, _) <- lintNativeIndexFunction f
+       ; lintType arg
+       ; lintL (typeKind arg `eqType` domain)
+           (text "Opaque runtime call argument has the wrong kind:" <+> ppr arg
+            $$ text "Expected:" <+> ppr domain) }
+
+lintType (ExistsTy _ b body)
+  = do { lintL (isTyVar b)
+           (text "Existential binder is not a type variable:" <+> ppr b)
+       ; lintBinder LambdaBind b $
+         do { lintL (typeKind (varType b) `eqType` liftedTypeKind)
+                (text "Existential binder kind must itself have type Type:" <+> ppr b)
+            ; lintType body
+            ; lintL (typeKind body `eqType` liftedTypeKind)
+                (text "Existential payload must have kind Type:" <+> ppr body) } }
+
+lintType (DepDictTy b body)
+  = do { allow_dicts <- lintScopedDictionaryMode
+       ; lintL allow_dicts (text "Experimental dependent dictionary binder")
+       ; lintL (isNativeClassDictionaryId b) (text "Invalid scoped dictionary binder:" <+> ppr b)
+       ; lintBinder LambdaBind b $
+         do { lintType body
+            ; lintL (typeKind body `eqType` liftedTypeKind)
+                (text "Dependent dictionary result must have kind Type") } }
+
+lintType (ClassAppTy selector insts (TermVarTy dict) arg kind)
+  = do { allow_dicts <- lintScopedDictionaryMode
+       ; lintL allow_dicts (text "Experimental class selector application")
+       ; scope <- getInScope
+       ; case checkScopedSelectorHead scope selector insts dict of
+           Just (_, dict_expr, domain, result_kind)
+             -> do { mapM_ lintType insts
+                   ; _ <- lintCoreExpr dict_expr
+                   ; lintType arg
+                   ; lintL (typeKind arg `eqType` domain)
+                       (text "Wrong operand kind of class selector application")
+                   ; lintType kind
+                   ; lintL (kind `eqType` result_kind)
+                       (text "Wrong result kind of class selector application") }
+           _ -> failWithL (text "Invalid scoped class selector application") }
+
+lintType ClassAppTy{} = failWithL (text "Class selector application requires a scoped dictionary variable")
+
+lintType (DepFunTy vis b body)
+  = do { lintL (not (isAnySizeKind (varType b)))
+           (text "Retained dependent binder cannot have kind Size or ExtSize:" <+> ppr b <+> dcolon <+> ppr (varType b))
+       ; lintL (isNativeOpaqueValueId b)
+           (text "Invalid retained runtime binder:" <+> ppr b <+> dcolon <+> ppr (varType b))
+       ; when (depFunTermMode vis == LogicalMode) $
+           lintL (isNativeClosedIndexType (varType b))
+             (text "Logical retained binder requires a closed structural domain:" <+> ppr b)
+       ; lintL (varTermMode b == depFunTermMode vis)
+           (text "Retained binder and function type have different termination modes:" <+> ppr b)
+       ; lintL (isInvisibleDepFunFlag vis || b `elemVarSet` tyCoVarsOfType body)
+           (text "Vacuous visible retained dependent binder:" <+> ppr b)
+       ; lintBinder LambdaBind b $
+         withLogicalIndexBinder (depFunTermMode vis) b $
+         do { lintType body
+            ; lintL (typeKind body `eqType` liftedTypeKind)
+                (text "Retained dependent result must have kind Type:" <+> ppr body) } }
+
 lintType ty@(AppTy t1 t2)
   | TyConApp {} <- t1
   = failWithL $ text "TyConApp to the left of AppTy:" <+> ppr ty
+  | TermVarTy f <- t1
+  , isNativeIndexFunctionId f || isNativeDepFunctionId f
+  = failWithL $ text "Non-canonical native function application:" <+> ppr ty
+    -- See Note [Native function-value application] in GHC.Core.TyCo.Make.
   | otherwise
   = do { let (fun_ty, arg_tys) = collect t1 [t2]
        ; lintType fun_ty
+       ; case fun_ty of
+           TermAppTy{} -> lintL (isJust (nativeCallSpine_maybe ty))
+             (text "Invalid curried runtime call:" <+> ppr ty)
+           ClassAppTy{} -> lintL (isJust (foldM apply (typeKind fun_ty) arg_tys))
+             (text "Invalid curried scoped class application:" <+> ppr ty)
+           _ -> return ()
        ; let fun_kind = typeKind fun_ty
        ; lint_ty_app ty fun_kind arg_tys }
   where
     collect (AppTy f a) as = collect f (a:as)
     collect fun         as = (fun, as)
+    -- See Note [Curried scoped class applications] in GHC.Core.TyCo.Rep.
+    apply kind arg = do
+      (domain, result) <- nativeTypeCallStep_maybe kind arg
+      result <$ guard (typeKind arg `eqType` domain)
 
 lintType ty@(TyConApp tc tys)
   | isTypeSynonymTyCon tc || isTypeFamilyTyCon tc
@@ -1967,36 +2928,68 @@ lintType ty@(TyConApp tc tys)
     -- See Note [Linting function types]
   = failWithL (hang (text "Saturated application of" <+> quotes (ppr tc)) 2 (ppr ty))
 
+  | tc == eqPrimTyCon || tc == eqReprPrimTyCon || tc == eqPhantPrimTyCon
+  , [k, t1, t2] <- tys
+  = do { checkTyCon tc
+       ; mapM_ lintType tys
+       ; checkValueType (typeKind k) (text "kind argument of" <+> ppr tc <+> text "in" <+> ppr ty)
+       ; ensureEqTys (typeKind t1) k (hang (text "Ill-kinded first argument of" <+> ppr tc) 2 (ppr ty))
+       ; ensureEqTys (typeKind t2) k (hang (text "Ill-kinded second argument of" <+> ppr tc) 2 (ppr ty)) }
+
   | otherwise  -- Data types, data families, primitive types
   = do { checkTyCon tc
+       ; when (tc `hasKey` sizeLtTyConKey || tc `hasKey` sizeLeTyConKey || tc `hasKey` delayedTyConKey) $
+           case tys of
+             k : _ -> lintL (isTyVarTy (coreFullView k) || isAnySizeKind k)
+                        (text "Sized primitive kind argument must be Size or ExtSize:" <+> ppr ty)
+             []    -> return ()
+       ; when (isAlgTyCon tc && isSizedTyCon tc) $
+           lintL (all (\(tv, r) -> not (isAnySizeKind (tyVarKind tv)) || r == Nominal)
+                      (zip (tyConTyVars tc) (tyConRoles tc)))
+                 (text "Sized algebraic TyCon has non-Nominal Size/ExtSize parameter:" <+> ppr tc)
        ; lint_ty_app ty (tyConKind tc) tys }
 
 -- arrows can related *unlifted* kinds, so this has to be separate from
 -- a dependent forall.
-lintType ty@(FunTy af tw t1 t2)
+lintType ty@(FunTy af ma tw t1 t2)
   = do { lintType t1
        ; lintType t2
        ; lintType tw
-       ; lintArrow (text "type or kind" <+> quotes (ppr ty)) af t1 t2 tw }
+       ; lintType ma
+       ; lintL (typeKind ma `eqType` matchabilityTy)
+           (text "Invalid function matchability:" <+> ppr ma)
+       ; lintArrow (text "type or kind" <+> quotes (ppr ty)) af ma t1 t2 tw }
 
 lintType ty@(ForAllTy {})
   = go [] ty
   where
     go :: [OutTyCoVar] -> Type -> LintM ()
     -- Loop, collecting the forall-binders
-    go tcvs ty@(ForAllTy (Bndr tcv _) body_ty)
+    go tcvs ty@(ForAllTy ma (Bndr tcv vis) body_ty)
       | not (isTyCoVar tcv)
       = failWithL (text "Non-TyVar or Non-CoVar bound in type:" <+> ppr ty)
 
       | otherwise
-      = lintTyCoBndr tcv $
-        do { -- See GHC.Core.TyCo.Rep Note [Unused coercion variable in ForAllTy]
+      = do { lintType ma
+           ; ensureEqTys (typeKind ma) matchabilityTy $
+               text "Invalid forall matchability:" <+> ppr ma
+           ; lintTyCoBndr tcv $
+        do { let mode = forAllTermMode vis
+           ; lintL (varTermMode tcv == mode) $
+               text "Forall binder has a different termination mode:" <+> ppr ty
+           ; when (mode == LogicalMode) $
+               lintL (isTyVar tcv && isNativeClosedIndexType (varType tcv)) $
+                 text "Logical forall requires a type variable of closed structural kind:" <+> ppr tcv
+           ; -- See GHC.Core.TyCo.Rep Note [Unused coercion variable in ForAllTy]
              -- Suspicious because it works on InTyCoVar; c.f. ForAllCo
              when (isCoVar tcv) $
-             lintL (anyFreeVarsOfType (== tcv) body_ty) $
-             text "Covar does not occur in the body:" <+> (ppr tcv $$ ppr body_ty)
+             do { lintL (isCoreTyLamForAllTyFlag vis) $
+                    text "Invalid visibility in CoVar forall:" <+> ppr ty
+                ; lintL (not (ma `eqType` unmatchableDataConTy)
+                         || anyFreeVarsOfType (== tcv) body_ty) $
+                    text "Vacuous unmatchable CoVar forall:" <+> ppr ty }
 
-           ; go (tcv : tcvs) body_ty }
+           ; withLogicalIndexBinder mode tcv (go (tcv : tcvs) body_ty) } }
 
     go tcvs body_ty
       = do { lintType body_ty
@@ -2009,7 +3002,11 @@ lintType (CastTy ty co)
        ; ensureEqTys ty_kind co_lk (mkCastTyErr ty co ty_kind co_lk) }
 
 lintType (LitTy l)       = lintTyLit l
-lintType (CoercionTy co) = lintCoercion co
+lintType (CoercionTy co)
+  = do { lintCoercion co
+       ; let Pair lhs rhs = coercionKind co
+       ; lintL (typeKind lhs `eqType` typeKind rhs)
+           (text "Mixed-kind coercion type:" <+> ppr co) }
 
 -----------------
 lintForAllBody :: [OutTyCoVar] -> Type -> LintM ()
@@ -2037,6 +3034,7 @@ lintTySynFamApp :: Bool -> Type -> TyCon -> [Type] -> LintM ()
 lintTySynFamApp report_unsat ty tc tys
   | report_unsat   -- Report unsaturated only if report_unsat is on
   , tys `lengthLessThan` tyConArity tc
+  , not (isPartialTypeFunction tc tys)
   = failWithL (hang (text "Un-saturated type application") 2 (ppr ty))
 
   -- Deal with type synonyms
@@ -2063,10 +3061,10 @@ checkValueType kind doc
            text "when checking" <+> doc)
 
 -----------------
-lintArrow :: SDoc -> FunTyFlag -> Type -> Type -> Type -> LintM ()
+lintArrow :: SDoc -> FunTyFlag -> Type -> Type -> Type -> Type -> LintM ()
 -- If you edit this function, you may need to update the GHC formalism
 -- See Note [GHC Formalism]
-lintArrow what af t1 t2 tw  -- Eg lintArrow "type or kind `blah'" k1 k2 kw
+lintArrow what af ma t1 t2 tw  -- Eg lintArrow "type or kind `blah'" k1 k2 kw
                             -- or lintArrow "coercion `blah'" k1 k2 kw
   = do { let k1 = typeKind t1
              k2 = typeKind t2
@@ -2074,9 +3072,16 @@ lintArrow what af t1 t2 tw  -- Eg lintArrow "type or kind `blah'" k1 k2 kw
        ; unless (isTYPEorCONSTRAINT k1) (report (text "argument")     t1 k1)
        ; unless (isTYPEorCONSTRAINT k2) (report (text "result")       t2 k2)
        ; unless (isMultiplicityTy kw)   (report (text "multiplicity") tw kw)
+       ; unless (isFUNArg af || ma `eqType` unmatchableDataConTy) $
+           addErrL (text "Constraint arrow must be unmatchable:" <+> ppr ma)
 
+       ; when (funTyTermMode af == LogicalMode) $
+           -- See Note [Indexed logical premises] in GHC.Core.Termination.
+           lintL (isNativeClosedIndexType t1 || isLogicalIndexedPremise t1
+                  || isLogicalProofArrow t1 t2 tw ma)
+             (text "Logical arrow requires a closed structural, indexed or equality premise:" <+> ppr t1)
        ; let real_af = chooseFunTyFlag t1 t2
-       ; unless (real_af == af) $ addErrL $
+       ; unless (real_af == funTyShape af) $ addErrL $
          hang (text "Bad FunTyFlag")
             2 (vcat [ text "FunTyFlag =" <+> ppr af
                     , text "Computed FunTyFlag =" <+> ppr real_af
@@ -2094,6 +3099,51 @@ lintTyLit (NumTyLit n)
     where msg = text "Negative type literal:" <+> integer n
 lintTyLit (StrTyLit _) = return ()
 lintTyLit (CharTyLit _) = return ()
+lintTyLit (IntPrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (platformInIntRange platform n)
+           (text "Machine integer type literal out of range:" <+> integer n) }
+lintTyLit (WordPrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (platformInWordRange platform n)
+           (text "Machine word type literal out of range:" <+> integer n) }
+lintTyLit (Int8PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumInt8 n)
+           (text "Int8# type literal out of range:" <+> integer n) }
+lintTyLit (Int16PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumInt16 n)
+           (text "Int16# type literal out of range:" <+> integer n) }
+lintTyLit (Int32PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumInt32 n)
+           (text "Int32# type literal out of range:" <+> integer n) }
+lintTyLit (Int64PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumInt64 n)
+           (text "Int64# type literal out of range:" <+> integer n) }
+lintTyLit (Word8PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumWord8 n)
+           (text "Word8# type literal out of range:" <+> integer n) }
+lintTyLit (Word16PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumWord16 n)
+           (text "Word16# type literal out of range:" <+> integer n) }
+lintTyLit (Word32PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumWord32 n)
+           (text "Word32# type literal out of range:" <+> integer n) }
+lintTyLit (Word64PrimTyLit n)
+  = do { platform <- getPlatform
+       ; lintL (litNumCheckRange platform LitNumWord64 n)
+           (text "Word64# type literal out of range:" <+> integer n) }
+lintTyLit (BigNatPrimTyLit n)
+  | n >= 0    = return ()
+  | otherwise = failWithL (text "Negative BigNat# type literal:" <+> integer n)
+lintTyLit (FloatPrimTyLit _)  = return ()
+lintTyLit (DoublePrimTyLit _) = return ()
 
 -----------------
 lint_ty_app :: Type -> Kind -> [Type] -> LintM ()
@@ -2105,16 +3155,24 @@ lint_co_app co = lint_tyco_app (text "coercion" <+> quotes (ppr co))
 lint_tyco_app :: SDoc -> Kind -> [Type] -> LintM ()
 lint_tyco_app msg fun_kind arg_tys
     -- See Note [Avoiding compiler perf traps when constructing error messages.]
-  = do { _ <- lintApp msg (\ty     -> do { lintType ty; return ty })
+  = do { _ <- lintApp msg (\_ ty   -> do { lintType ty; return ty })
                           (\ty _ _ -> do { lintType ty; return (typeKind ty,()) })
+                          Nothing
+                          lintLogicalIndex
                           fun_kind arg_tys ()
        ; return () }
+
+-- | A term application has no type argument at a logical arrow.
+noLogicalTypeArg :: Kind -> CoreExpr -> LintM ()
+noLogicalTypeArg _ _ = failWithL (text "Expected a logical value argument")
 
 ----------------
 lintApp :: forall a acc. Outputable a =>
              SDoc
-          -> (a -> LintM Type)                        -- Lint the thing and return its value
+          -> (TyCoVar -> a -> LintM Type)             -- Lint the forall argument for substitution
           -> (a -> Mult -> acc -> LintM (Kind, acc))  -- Lint the thing and return its type
+          -> Maybe (a -> CoreExpr)                  -- Runtime arguments only
+          -> (Kind -> a -> LintM ())                -- A type argument at a logical arrow
           -> Type
           -> [a]                          -- The arguments
           -> acc                          -- Used (only) for UsageEnv in /term/ applications
@@ -2135,7 +3193,7 @@ lintApp :: forall a acc. Outputable a =>
 {-# INLINE lintApp #-}    -- INLINE: very few call sites;
                           -- not recursive; specialised at its call sites
 
-lintApp msg lint_forall_arg lint_arrow_arg !orig_fun_ty all_args acc
+lintApp msg lint_forall_arg lint_arrow_arg runtime_arg lint_logical_ty_arg !orig_fun_ty all_args acc
     = do { !in_scope <- getInScope
          -- We need the in_scope set to satisfy the invariant in
          -- Note [The substitution invariant] in GHC.Core.TyCo.Subst
@@ -2150,8 +3208,8 @@ lintApp msg lint_forall_arg lint_arrow_arg !orig_fun_ty all_args acc
                go subst fun_ty acc []
                  = return (substTy subst fun_ty, acc)
 
-               go subst (ForAllTy (Bndr tv _vis) body_ty) acc (arg:args)
-                 = do { arg' <- lint_forall_arg arg
+               go subst (ForAllTy _ma (Bndr tv vis) body_ty) acc (arg:args)
+                 = do { arg' <- lint_forall_arg tv arg
                       ; let tv_kind = substTy subst (varType tv)
                             karg'   = typeKind arg'
                             subst'  = extendTCvSubst subst tv arg'
@@ -2159,10 +3217,46 @@ lintApp msg lint_forall_arg lint_arrow_arg !orig_fun_ty all_args acc
                         lint_app_fail_msg msg orig_fun_ty all_args
                             (hang (text "Forall:" <+> (ppr tv $$ ppr tv_kind))
                                 2 (ppr arg' <+> dcolon <+> ppr karg'))
+                      ; when (forAllTermMode vis == LogicalMode) (lintLogicalIndex tv_kind arg')
                       ; go subst' body_ty acc args }
 
-               go subst fun_ty@(FunTy _ mult exp_arg_ty res_ty) acc (arg:args)
-                 = do { (arg_ty, acc') <- lint_arrow_arg arg (substTy subst mult) acc
+               go subst (DepDictTy b body_ty) acc (arg:args)
+                 = do { allow_dicts <- lintScopedDictionaryMode
+                      ; lintL allow_dicts (text "Experimental dependent dictionary application")
+                      ; case runtime_arg of
+                          Just to_core | Var dict <- to_core arg -> do
+                            { (arg_ty, acc') <- lint_arrow_arg arg ManyTy acc
+                            ; lintL (isNativeClassDictionaryId b
+                                        && isNativeClassDictionaryId dict
+                                        && substTy subst (varType b) `eqType` arg_ty)
+                                (text "Invalid dependent dictionary argument")
+                            ; let Subst in_scope ids tvs cvs = subst
+                                  subst' = Subst in_scope (extendVarEnv ids b (Var dict)) tvs cvs
+                            ; go subst' body_ty acc' args }
+                          _ -> failWithL (text "Dependent dictionary application requires a variable argument") }
+
+               go subst (DepFunTy vis b body_ty) acc (arg:args)
+                 = case runtime_arg of
+                     Nothing -> failWithL (text "Retained runtime binder in a type application")
+                     Just to_core -> do
+                       { let b' = updateIdTypeAndMult (substTy subst) b
+                             -- See Note [Pending substitutions in retained applications].
+                       ; (arg_ty, acc') <- lint_arrow_arg arg (idMult b') acc
+                       ; ensureEqTys (varType b') arg_ty
+                           (text "Retained runtime argument has the wrong type:" <+> ppr arg)
+                       ; let arg_expr = to_core arg
+                       ; lintRetainedArgument vis b' body_ty arg_expr
+                       ; let Subst in_scope ids tvs cvs = subst
+                             subst' = Subst in_scope (extendVarEnv ids b arg_expr) tvs cvs
+                       ; go subst' body_ty acc' args }
+
+               go subst fun_ty@(FunTy af _ mult exp_arg_ty res_ty) acc (arg:args)
+                 = do { when (funTyTermMode af == LogicalMode) $
+                          case runtime_arg of
+                            Just operand -> lintLogicalArgument (operand arg)
+                            -- See Note [Logical arrow kinds] in GHC.Tc.Gen.HsType.
+                            Nothing -> lint_logical_ty_arg (substTy subst exp_arg_ty) arg
+                      ; (arg_ty, acc') <- lint_arrow_arg arg (substTy subst mult) acc
                       ; ensureEqTys (substTy subst exp_arg_ty) arg_ty $
                         lint_app_fail_msg msg orig_fun_ty all_args
                             (hang (text "Fun:" <+> ppr fun_ty)
@@ -2174,7 +3268,7 @@ lintApp msg lint_forall_arg lint_arrow_arg !orig_fun_ty all_args acc
                  | Just fun_ty' <- coreView fun_ty
                  = go subst fun_ty' acc args
 
-                 | not (isEmptyTCvSubst subst)  -- See Note [Care with kind instantiation]
+                 | not (isEmptySubst subst)  -- See Note [Care with kind instantiation]
                  = go init_subst (substTy subst fun_ty) acc args
 
                  | otherwise
@@ -2182,6 +3276,22 @@ lintApp msg lint_forall_arg lint_arrow_arg !orig_fun_ty all_args acc
                                   (text "Not a fun:" <+> (ppr fun_ty $$ ppr args)))
 
          ; go init_subst orig_fun_ty acc all_args }
+
+{- Note [Pending substitutions in retained applications]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+lintApp accumulates type and runtime arguments in a substitution. A retained
+binder's domain still belongs to that source context. For example, checking
+f @Int xs for f :: forall a. foreach (ys :: [a]) -> T ys must compare xs with
+[Int], not [a]. Instantiate the binder's type and multiplicity for both the
+domain check and the retained-argument classification.
+
+Keep the original source binder as the substitution key for the actual
+argument. The argument is a completed target expression. Keep the pending
+substitution for the source body, and do not apply it to that argument again.
+The temporary instantiated binder is only a checking view. It does not bind
+the body or enter the in-scope set. See Note [Substituting runtime Id metadata]
+in GHC.Core.TyCo.Subst.
+-}
 
 -- This is a top level definition to ensure we pass all variables of the error message
 -- explicitly and don't capture them as free variables. Otherwise this binder might
@@ -2200,6 +3310,16 @@ lint_app_fail_msg msg kfn arg_tys extra
 *                                                                      *
 ********************************************************************* -}
 
+-- | Lint a standalone rule using the checked type of its head.
+lintRule :: LintConfig -> Id -> CoreRule -> Maybe (Bag SDoc)
+lintRule cfg fun rule
+  | isEmptyBag errs = Nothing
+  | otherwise = Just errs
+  where
+    (_, errs) = initL cfg $ addLoc (RuleOf fun) $ do
+      lintType (idType fun)
+      lintCoreRule fun (idType fun) rule
+
 lintCoreRule :: OutVar -> Type -> CoreRule -> LintM ()
 lintCoreRule _ _ (BuiltinRule {})
   = return ()  -- Don't bother
@@ -2209,6 +3329,8 @@ lintCoreRule fun fun_ty rule@(Rule { ru_name = name, ru_bndrs = bndrs
   = noMultiplicityChecks $ -- Skip linearity checking for rules
                            -- See Note [Linting linearity]
     lintBinders LambdaBind bndrs $
+    -- See Note [Logical variables in rules]
+    flip (foldr withLogicalLambda) (filter (`elemVarSet` logicalPatternVars fun_ty args) bndrs) $
     do { (lhs_ty, _) <- allowDeadOccs $  -- See Note [Dead occurrences]
                         lintCoreArgs (fun_ty, zeroUE) args
        ; (rhs_ty, _) <- case idJoinPointHood fun of
@@ -2241,6 +3363,84 @@ lintCoreRule fun fun_ty rule@(Rule { ru_name = name, ru_bndrs = bndrs
                     && bndr `elemDVarSet` rhs_fvs
                     && isNothing (isReflCoVar_maybe bndr)
 
+
+-- | The variables of a rule's left-hand side that stand for a logical operand,
+-- or for a part of one. The arguments are the type of the function and its
+-- argument patterns. See Note [Logical variables in rules].
+logicalPatternVars :: Type -> [CoreExpr] -> VarSet
+logicalPatternVars = spine
+  where
+    spine _ [] = emptyVarSet
+    spine ty (arg : args) =
+      here `unionVarSet` maybe emptyVarSet (`spine` args) (applyTypeToArgs_maybe ty [arg])
+      where
+        here = case coreFullView ty of
+          FunTy { ft_af = af }
+            | funTyTermMode af == LogicalMode -> operand arg
+          DepFunTy vis _ _
+            | depFunTermMode vis == LogicalMode -> operand arg
+          ForAllTy _ (Bndr _ vis) _
+            | forAllTermMode vis == LogicalMode, Type ix <- arg -> index ix
+          _ -> expr arg
+
+    -- A pattern in a position that demands no evidence. It can contain a call
+    -- that does.
+    expr e = case collectArgs e of
+      (Cast body _, [])  -> expr body
+      (Tick _ body, [])  -> expr body
+      (Lam b body, [])   -> expr body `delVarSet` b
+      (_, [])            -> emptyVarSet
+      (fun, args)        -> spine (exprType fun) args
+
+    -- A pattern for a logical operand. Each field of a constructor is a part of
+    -- the operand.
+    operand e = case collectArgs e of
+      (Var v, [])        -> unitVarSet v
+      (Cast body _, [])  -> operand body
+      (Tick _ body, [])  -> operand body
+      (Var con, args)
+        | isDataConWorkId con || isDataConWrapId con
+        -> unionVarSets (map operand (filter isValArg args))
+      _                  -> expr e
+
+    index ty = case coreFullView ty of
+      TyVarTy v       -> unitVarSet v
+      TermVarTy v     -> unitVarSet v
+      TyConApp tc tys | isPromotedDataCon tc -> unionVarSets (map index tys)
+      _               -> emptyVarSet
+
+{- Note [Logical variables in rules]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+SpecConstr generates a rule such as
+
+  f :: Nat %L -> [Bool] -> Bool
+  forall (sc %L :: Nat) (y :: Bool) (ys :: [Bool]).
+    f sc (y : ys) = $sf sc y ys          -- $sf :: Nat %L -> Bool -> [Bool] -> Bool
+
+Both sides use sc as a logical operand, so Lint needs evidence for sc. The mode
+of the rule variable alone is not sufficient evidence. Consider
+
+  h :: Nat -> Bool
+  g :: Nat %L -> Bool
+  forall (sc %L :: Nat). h sc = g sc
+
+This rule matches each call of h, also a call with a programmatic argument, and
+moves that argument to a logical position. We cannot leave this to a Lint of
+the rewritten call, because GHC judges evidence only before the optimizer. See
+Note [Judging logical evidence one time].
+
+A rule matches only a call that exists. If the call has a logical operand, Lint
+has already accepted it there. So a logical variable gets its premise only if it
+occurs on the left-hand side
+
+* as an operand of a logical arrow or of a logical binder, or
+* as a field of a constructor in such an operand. If a finite value is
+  Succ e, then e is finite.
+
+The call with the logical operand can be nested, as in forall sc. k (f sc).
+logicalPatternVars collects these variables. In the rule for h it finds none,
+so Lint rejects g sc.
+-}
 
 {- Note [Linting rules]
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -2356,14 +3556,36 @@ lintCoercion co@(TyConAppCo r tc cos)
     -- All saturated TyConAppCos should be FunCos
 
   | Just {} <- synTyConDefn_maybe tc
+  , cos `lengthAtLeast` tyConArity tc
   = failWithL (text "Synonym in TyConAppCo:" <+> ppr co)
+
+  | tc == eqPrimTyCon || tc == eqReprPrimTyCon || tc == eqPhantPrimTyCon
+  , [co_k, co_t1, co_t2] <- cos
+  = do { checkTyCon tc
+       ; mapM_ lintCoercion cos
+       ; let Pair lk rk = coercionKind co_k
+             Pair lt1 rt1 = coercionKind co_t1
+             Pair lt2 rt2 = coercionKind co_t2
+       ; mapM_ (\k -> checkValueType (typeKind k)
+                        (text "kind argument of" <+> ppr tc <+> text "in" <+> ppr co))
+               [lk, rk]
+       ; ensureEqTys (typeKind lt1) lk (hang (text "Ill-kinded LHS of" <+> ppr tc) 2 (ppr co))
+       ; ensureEqTys (typeKind rt1) rk (hang (text "Ill-kinded RHS of" <+> ppr tc) 2 (ppr co))
+       ; ensureEqTys (typeKind lt2) lk (hang (text "Ill-kinded LHS of" <+> ppr tc) 2 (ppr co))
+       ; ensureEqTys (typeKind rt2) rk (hang (text "Ill-kinded RHS of" <+> ppr tc) 2 (ppr co))
+       ; zipWithM_ (lintRole co) (tyConRoleListX r tc) (map coercionRole cos) }
 
   | otherwise
   = do { checkTyCon tc
        ; mapM_ lintCoercion cos
        ; let tc_kind = tyConKind tc
-       ; lint_co_app co tc_kind (map coercionLKind cos)
-       ; lint_co_app co tc_kind (map coercionRKind cos)
+             lhs = map coercionLKind cos
+             rhs = map coercionRKind cos
+       ; when (tyConMustBeSaturated tc && cos `lengthLessThan` tyConArity tc) $
+           lintL (isPartialTypeFunction tc lhs && isPartialTypeFunction tc rhs)
+                 (text "Invalid partial type function in a coercion:" <+> ppr co)
+       ; lint_co_app co tc_kind lhs
+       ; lint_co_app co tc_kind rhs
        ; zipWithM_ (lintRole co) (tyConRoleListX r tc) (map coercionRole cos) }
 
 
@@ -2389,6 +3611,56 @@ lintCoercion co@(AppCo co1 co2)
          else lintRole co Nominal r2 }
 
 ----------
+lintCoercion (TermAppCo f arg_co)
+  = do { lintCoercion arg_co
+       ; lintL (coercionRole arg_co == Nominal)
+           (text "Opaque runtime call congruence requires nominal argument evidence."
+            $$ ppr arg_co)
+       ; let Pair left right = coercionKind arg_co
+       ; case nativeDependentCallMode_maybe f of
+           Just LogicalMode -> do
+             let lhs = TermAppTy f left
+                 rhs = TermAppTy f right
+             lintType lhs
+             lintType rhs
+             lintL (typeKind lhs `eqType` typeKind rhs)
+               (text "Logical call congruence requires equal result kinds:" <+> ppr f)
+           _ -> do
+             (domain, _) <- lintNativeIndexFunction f
+             lintL (typeKind left `eqType` domain && typeKind right `eqType` domain)
+               (text "Opaque runtime call congruence has the wrong argument kinds."
+                $$ ppr arg_co) }
+
+lintCoercion co@(DepFunCo visL visR b domain body_co)
+  = do { lintL (isNativeOpaqueValueId b)
+           (text "Invalid retained coercion binder:" <+> ppr b <+> dcolon <+> ppr (varType b))
+       ; case domain of
+           MRefl -> return ()
+           MCo delta ->
+             do { lintCoercion delta
+                ; lintL (coercionRole delta == Nominal)
+                    (text "Retained domain conversion requires nominal evidence:" <+> ppr delta)
+                ; let Pair source target = coercionKind delta
+                ; lintL (source `eqType` varType b)
+                    (text "Retained domain conversion has the wrong source domain:" <+> ppr delta)
+                ; lintL (isNativeIndexDomainConversion source target)
+                    (text "Unsupported retained domain conversion:" <+> ppr delta) }
+       ; lintBinder LambdaBind b $
+         -- A logical binder is a logical value in the body, as in DepFunTy.
+         withLogicalIndexBinder (depFunTermMode visL) b $
+         do { lintCoercion body_co
+            ; lintL (depFunTermMode visL == varTermMode b)
+                (text "Retained coercion binder has a different termination mode:" <+> ppr b)
+            ; lintL (depFunTermMode visL == depFunTermMode visR)
+                (text "Retained coercion changes the argument termination mode:" <+> ppr co)
+            ; lintL (coercionRole body_co /= Nominal || visL `eqDepFunVis` visR)
+                (text "Nominal retained coercion has different visibilities:" <+> ppr co)
+                -- See Note [Retained function visibility coercions] in GHC.Core.TyCo.Make.
+            ; let Pair left right = coercionKind body_co
+            ; lintL (typeKind left `eqType` liftedTypeKind
+                      && typeKind right `eqType` liftedTypeKind)
+                (text "Retained coercion results must have kind Type:" <+> ppr co) } }
+
 lintCoercion co@(ForAllCo {})
 -- See Note [ForAllCo] in GHC.Core.TyCo.Rep for the typing rule for ForAllCo
   = do { _ <- go [] co; return () }
@@ -2396,12 +3668,19 @@ lintCoercion co@(ForAllCo {})
     go :: [OutTyCoVar]   -- Binders in reverse order
        -> Coercion -> LintM Role
     go tcvs co@(ForAllCo { fco_tcv = tcv, fco_visL = visL, fco_visR = visR
-                         , fco_kind = kind_mco, fco_body = body_co })
+                         , fco_ma = ma_co, fco_kind = kind_mco, fco_body = body_co })
       | not (isTyCoVar tcv)
       = failWithL (text "Non tyco binder in ForAllCo:" <+> ppr co)
 
       | otherwise
-      = do { mb_lk <- case kind_mco of
+      = do { lintCoercion ma_co
+           ; lintRole ma_co Nominal (coercionRole ma_co)
+           ; let Pair ma1 ma2 = coercionKind ma_co
+           ; ensureEqTys (typeKind ma1) matchabilityTy $
+               text "Invalid left forall matchability:" <+> ppr ma_co
+           ; ensureEqTys (typeKind ma2) matchabilityTy $
+               text "Invalid right forall matchability:" <+> ppr ma_co
+           ; mb_lk <- case kind_mco of
                      MRefl -> return Nothing
                      MCo kind_co -> Just <$> lintStarCoercion kind_co
            ; lintTyCoBndr tcv $
@@ -2409,6 +3688,16 @@ lintCoercion co@(ForAllCo {})
                 Nothing -> return ()
                 Just lk -> ensureEqTys (varType tcv) lk $
                            text "Kind mis-match in ForallCo" <+> ppr co
+
+           ; let mode = forAllTermMode visL
+           ; lintL (mode == forAllTermMode visR && varTermMode tcv == mode) $
+               text "ForallCo changes the argument termination mode:" <+> ppr co
+           ; when (mode == LogicalMode) $
+               lintL (isTyVar tcv && isNativeClosedIndexType (varType tcv)
+                      && case kind_mco of
+                           MRefl -> True
+                           MCo kind_co -> isNativeClosedIndexType (coercionRKind kind_co)) $
+                 text "Logical ForallCo requires a type variable of closed structural kind:" <+> ppr tcv
 
            -- I'm not very sure about this part, because it traverses body_co
            -- but at least it's on a cold path (a ForallCo for a CoVar)
@@ -2445,21 +3734,32 @@ lintCoercion co@(ForAllCo {})
 
 
 lintCoercion (FunCo { fco_role = r, fco_afl = afl, fco_afr = afr
-                    , fco_mult = cow, fco_arg = co1, fco_res = co2 })
-  = do { lintCoercion co1
+                    , fco_ma = coma, fco_mult = cow, fco_arg = co1, fco_res = co2 })
+  = do { lintL (funTyTermMode afl == funTyTermMode afr)
+           (text "Function coercion changes the argument termination mode")
+         -- See Note [Casts of logical functions] in GHC.Core.Termination.
+       ; when (funTyTermMode afl == LogicalMode) $
+           lintL (isLogicalArgumentCo co1 && isReflexiveCo coma && isReflexiveCo cow)
+             (text "Function coercion changes a logical argument:" <+> ppr co1)
+       ; lintCoercion co1
        ; lintCoercion co2
        ; lintCoercion cow
+       ; lintCoercion coma
+       ; let Pair lma rma = coercionKind coma
+       ; lintL (typeKind lma `eqType` matchabilityTy && typeKind rma `eqType` matchabilityTy)
+           (text "Invalid function coercion matchability:" <+> ppr coma)
        ; let Pair lt1 rt1 = coercionKind co1
              Pair lt2 rt2 = coercionKind co2
              Pair ltw rtw = coercionKind cow
-       ; lintArrow (bad_co_msg "arrowl") afl lt1 lt2 ltw
-       ; lintArrow (bad_co_msg "arrowr") afr rt1 rt2 rtw
+       ; lintArrow (bad_co_msg "arrowl") afl lma lt1 lt2 ltw
+       ; lintArrow (bad_co_msg "arrowr") afr rma rt1 rt2 rtw
        ; lintRole co1 r (coercionRole co1)
        ; lintRole co2 r (coercionRole co2)
        ; let expected_mult_role = case r of
                                     Phantom -> Phantom
                                     _ -> Nominal
-       ; lintRole cow expected_mult_role (coercionRole cow) }
+       ; lintRole cow expected_mult_role (coercionRole cow)
+       ; lintRole coma expected_mult_role (coercionRole coma) }
   where
     bad_co_msg s = hang (text "Bad coercion" <+> parens (text s))
                       2 (vcat [ text "afl:" <+> ppr afl
@@ -2481,6 +3781,31 @@ lintCoercion co@(UnivCo { uco_role = r, uco_prov = prov
        ; lintType ty2
        ; let tk1 = typeKind ty1
              tk2 = typeKind ty2
+       ; case prov of
+           ProofIrrelProv ->
+             lintL (not (isAnySizeKind tk1) && not (isAnySizeKind tk2))
+               (text "ProofIrrelProv cannot equate types of kind Size or ExtSize:" <+> ppr ty1 <+> text "~" <+> ppr ty2)
+           _ -> return ()
+       ; let check_allowed allowed = do
+               scope <- getInScope
+               unless (any (matchesCompilerUnivCo scope co) allowed) $
+                 failWithL $
+                   text "Compiler-only provenance in type-evaluation plugin evidence:" <+> ppr prov
+       ; mb_allowed <- typeEvalPluginAllowedUnivCos
+       ; for_ mb_allowed $ \allowed -> case prov of
+           PhantomProv -> lintL (tk1 `eqType` tk2)
+             (text "Mixed-kind phantom coercion in type-evaluation plugin evidence")
+           ProofIrrelProv -> do
+             case (ty1, ty2) of
+               (CoercionTy {}, CoercionTy {}) -> return ()
+               _ -> failWithL (text "Proof irrelevance requires two coercions")
+             lintL (r /= Phantom && tk1 `eqType` tk2)
+               (text "Proof irrelevance requires homogeneous coercions at nominal or representational role")
+           PluginProv name -> lintL (not (all isSpace name))
+             (text "Unnamed type-evaluation plugin evidence")
+           SubMultProv   -> check_allowed allowed
+           CanonicalProv -> check_allowed allowed
+           ZappedProv    -> check_allowed allowed
 
          -- Runtime representations are not settled until after constraint solving,
          -- so skip those checks when dealing with a 'TcCoercion'.
@@ -2556,15 +3881,18 @@ lintCoercion the_co@(SelCo cs co)
        ; if -- forall (both TyVar and CoVar)
             | Just _ <- splitForAllTyCoVar_maybe s
             , Just _ <- splitForAllTyCoVar_maybe t
-            , SelForAll <- cs
+            , SelForAll _ <- cs
+            , coercionRole co /= Phantom
+              -- See Note [Phantom forall selectors] in GHC.Core.TyCo.Rep.
             ,   (isForAllTy_ty s && isForAllTy_ty t)
              || (isForAllTy_co s && isForAllTy_co t)
             -> return ()
 
             -- function
-            | isFunTy s
-            , isFunTy t
-            , SelFun {} <- cs
+            | SelFun {} <- cs
+            , Just (afL, _, _, _, _) <- splitFunTy_maybe s
+            , Just (afR, _, _, _, _) <- splitFunTy_maybe t
+            , funTyTermMode afL == funTyTermMode afR
             -> return ()
 
             -- TyCon
@@ -2589,13 +3917,14 @@ lintCoercion the_co@(LRCo _lr co)
        ; let Pair s t = coercionKind co
        ; lintRole co Nominal (coercionRole co)
        ; case (splitAppTy_maybe s, splitAppTy_maybe t) of
-           (Just {}, Just {}) -> return ()
+           (Just (f, _), Just (g, _))
+             | isMatchableFunTy (typeKind f), isMatchableFunTy (typeKind g) -> return ()
            _ -> failWithL (hang (text "Bad LRCo:")
                               2 (ppr the_co $$ ppr s $$ ppr t)) }
 
 
-lintCoercion orig_co@(InstCo co arg)
-  = go co [arg]
+lintCoercion orig_co@InstCo{}
+  = go orig_co []
   where
     go (InstCo co arg) args = do { lintCoercion arg; go co (arg:args) }
     go co              args = do { lintCoercion co
@@ -2621,12 +3950,19 @@ lintCoercion orig_co@(InstCo co arg)
            ; let Pair arg_lty arg_rty = coercionKind arg
 
            ; case (splitForAllTyCoVar_maybe lty, splitForAllTyCoVar_maybe rty) of
-              -- forall over tvar
-                (Just (ltv,lty1), Just (rtv,rty1))
+              -- forall over a type or coercion variable
+                (Just (_lma,ltv,lty1), Just (_rma,rtv,rty1))
+                  | (isCoVar ltv && not (isCoercionTy arg_lty))
+                    || (isCoVar rtv && not (isCoercionTy arg_rty))
+                  -> failWithL (text "InstCo expects a coercion argument:" <+> ppr arg)
                   | typeKind arg_lty `eqType` substTy lsubst (tyVarKind ltv)
                   , typeKind arg_rty `eqType` substTy rsubst (tyVarKind rtv)
-                  -> return ( (extendTCvSubst lsubst ltv arg_lty, lty1)
-                            , (extendTCvSubst rsubst rtv arg_rty, rty1) )
+                  -> do { when (varTermMode ltv == LogicalMode) $
+                            lintLogicalIndex (substTy lsubst (tyVarKind ltv)) arg_lty
+                        ; when (varTermMode rtv == LogicalMode) $
+                            lintLogicalIndex (substTy rsubst (tyVarKind rtv)) arg_rty
+                        ; return ( (extendTCvSubst lsubst ltv arg_lty, lty1)
+                                 , (extendTCvSubst rsubst rtv arg_rty, rty1) ) }
                   | otherwise
                   -> failWithL (hang (text "Kind mis-match in inst coercion")
                                    2 (vcat [ text "arg"  <+> ppr arg
@@ -2654,6 +3990,16 @@ lintCoercion this_co@(AxiomCo ax cos)
                   [pr] -> isJust (bifinj_proves bif pr)
                   _    -> False)
                bad_bif
+    lint_ax (BuiltInRule name _ _ proves) prs
+      -- See Note [Platform-exact FromNaturalNum axiom] in GHC.Builtin.CoercionRules.
+      | name == fromNaturalNumName
+      = do { platform <- getPlatform
+           ; checkL (case prs of
+                       [Pair lhs _, Pair rhs _] ->
+                         validFromNaturalNumStepWithPlatform platform lhs rhs
+                       _ -> False) bad_bif }
+      | otherwise
+      = checkL (isJust (proves prs)) bad_bif
     lint_ax (UnbranchedAxiom ax) prs
       = lintBranch this_co (coAxiomTyCon ax) (coAxiomSingleBranch ax) prs
     lint_ax (BranchedAxiom ax ind) prs
@@ -2708,12 +4054,11 @@ lintCoHoleOcc :: CoercionHole -> LintM ()
 lintCoHoleOcc h
   = do { tc_co <- lf_tc_coercion <$> getLintFlags
        ; if tc_co
-           -- When allowing coercion holes, don't try to look up the CoVar from
-           -- the environment: the coercion hole has no binding site.
-         then lintL (isCoVar cv) (mkBadCoVarMsg cv)
+           -- When allowing coercion holes, do not look up the hole in the
+           -- environment: a coercion hole has no binding site.
+         then lintL (coHoleRole h /= Phantom)
+                    (text "Phantom coercion hole:" <+> ppr h)
          else failWithL (text "Unfilled coercion hole:" <+> ppr h) }
-  where
-    cv = coHoleCoVar h
 
 -- | Lint a standalone 'Coercion'.
 lintCoercion_InScope
@@ -2724,6 +4069,7 @@ lintCoercion_InScope
 lintCoercion_InScope cfg in_scope co
   = initL (cfg { l_vars = nonDetEltsUniqSet (getInScopeVars in_scope) }) $
       -- nonDet is fine: 'initL' only builds a 'VarEnv' from these.
+    withScopedDictionaryLint (hasScopedDictionaryExpr (Coercion co)) $
     addLoc (InCo co) $
     lintCoercion co
 
@@ -2733,14 +4079,166 @@ lintCoercion_InScope cfg in_scope co
 -- Precondition: the coercion is zonked.
 lintTcCoercion :: LintConfig -> Coercion -> WarnsAndErrs
 lintTcCoercion cfg co
-  = lintCoercion_InScope cfg' in_scope co
+  = lintCoercion_InScope (tcCoercionLintConfig cfg) in_scope co
   where
     -- We don't have an InScopeSet to provide, so treat the free variables of
     -- the coercion as being in scope.
     in_scope = mkInScopeSet (tyCoVarsOfCo co)
-    cfg'     = cfg { l_flags = (l_flags cfg) { lf_tc_coercion       = True
-                                             , lf_check_fixed_rep   = False
-                                             , lf_report_unsat_syns = False } }
+
+-- | Set the lint flags for coercions still in the typechecker.
+tcCoercionLintConfig :: LintConfig -> LintConfig
+tcCoercionLintConfig cfg =
+  cfg { l_flags = (l_flags cfg) { lf_tc_coercion      = True
+                               , lf_check_fixed_rep   = False
+                               , lf_report_unsat_syns = False } }
+
+-- | Check zonked evidence for a type-evaluation plugin result. The caller
+-- supplies the original operand and the compiler's lexical scope.
+-- See Note [Validating type-evaluation plugin evidence].
+validateTypeEvalPluginRewrite
+  :: LintConfig -> InScopeSet -> Type -> Coercion -> Type -> Either SDoc ()
+validateTypeEvalPluginRewrite cfg in_scope lhs co rhs
+  | not (isEmptyCoHoleSet (coHolesOfCo co) && isEmptyCoHoleSet (coHolesOfType rhs))
+  = Left (text "Unfilled coercion hole in type-evaluation plugin evidence")
+  | not (isEmptyBag errs)
+  = Left (vcat (bagToList errs))
+  | coercionRole co /= Nominal
+  = Left (text "Type-evaluation plugin evidence must have nominal role")
+  | not (typeKind lhs `eqType` typeKind rhs)
+  = Left (text "Type-evaluation plugin rewrite changes kind")
+  | isReflCo co, not (lhs `eqType` rhs)
+  = Left (text "Reflexive evidence for unequal type-evaluation endpoints")
+  | Pair co_lhs co_rhs <- coercionKind co
+  , not (co_lhs `eqType` lhs && co_rhs `eqType` rhs)
+  = Left (text "Type-evaluation plugin evidence has incorrect endpoints")
+  | otherwise
+  = Right ()
+  where
+    vars = nonDetEltsUniqSet (getInScopeVars in_scope)
+    allowed_univcos = foldr collectCompilerUnivCosType [] (lhs : map varType vars)
+    cfg' = tcCoercionLintConfig (cfg { l_vars = vars
+                                    , l_flags = (l_flags cfg) { lf_check_linearity = True } })
+    (_, errs) = initL cfg' $ with_plugin_result $
+      withScopedDictionaryLint (hasScopedDictionaryExpr (Coercion co)
+                                  || hasScopedDictionaryExpr (Type rhs)) $
+      addLoc (InCo co) $ do
+        lintCoercion co
+        lintType rhs
+    with_plugin_result check = LintM $ \ env acc ->
+      unLintM check (env { le_type_eval_plugin_result = Just allowed_univcos }) acc
+    -- nonDet is fine: 'initL' only builds a 'VarEnv' from these.
+
+-- | Return True for compiler-only 'UnivCoProvenance' values.
+isCompilerOnlyProv :: UnivCoProvenance -> Bool
+isCompilerOnlyProv SubMultProv   = True
+isCompilerOnlyProv CanonicalProv = True
+isCompilerOnlyProv ZappedProv    = True
+isCompilerOnlyProv _             = False
+
+-- | Check whether a returned 'UnivCo' matches compiler evidence in this scope.
+matchesCompilerUnivCo :: InScopeSet -> Coercion -> Coercion -> Bool
+matchesCompilerUnivCo scope
+  (UnivCo { uco_prov = p1, uco_role = r1, uco_lty = l1, uco_rty = t1, uco_deps = d1 })
+  original@(UnivCo { uco_prov = p2, uco_role = r2, uco_lty = l2, uco_rty = t2, uco_deps = d2 })
+  = p1 == p2
+    && r1 == r2
+    && l1 `eqType` l2
+    && t1 `eqType` t2
+    && null (univCoDepsHoles d1)
+    && null (univCoDepsHoles d2)
+    && mkVarSet (univCoDepsCoVars d1) == mkVarSet (univCoDepsCoVars d2)
+    && allVarSet same_binding (tyCoVarsOfCo original)
+  where
+    same_binding v = case lookupInScope scope v of
+      Just b -> isTyVar v == isTyVar b
+                && isCoVar v == isCoVar b
+                && varType v `eqType` varType b
+                && (not (isId v) || idMult v `eqType` idMult b)
+      Nothing -> False
+matchesCompilerUnivCo _ _ _ = False
+
+-- | Collect compiler-only 'UnivCo' sub-coercions already present in a type.
+-- See Note [Validating type-evaluation plugin evidence].
+collectCompilerUnivCosType :: Type -> [Coercion] -> [Coercion]
+collectCompilerUnivCosType = go_ty
+  where
+    go_ty (TyVarTy _) acc   = acc
+    go_ty (TermVarTy _) acc = acc
+    go_ty (TermAppTy _ arg) acc = go_ty arg acc
+    go_ty (ExistsTy _ b body) acc = go_ty (varType b) (go_ty body acc)
+    go_ty (DepDictTy b body) acc = go_ty (varType b) (go_ty body acc)
+    go_ty (ClassAppTy _ insts dict arg kind) acc =
+      foldr go_ty (go_ty dict (go_ty arg (go_ty kind acc))) insts
+    go_ty (DepFunTy _ b body) acc =
+      go_ty (varType b) (go_ty (idMult b) (go_ty body acc))
+    go_ty (AppTy t1 t2) acc = go_ty t1 (go_ty t2 acc)
+    go_ty (TyConApp _ tys) acc = foldr go_ty acc tys
+    go_ty (FunTy { ft_ma = ma, ft_mult = w, ft_arg = arg, ft_res = res }) acc =
+      go_ty ma (go_ty w (go_ty arg (go_ty res acc)))
+    go_ty (ForAllTy ma (Bndr tv _) body) acc =
+      go_ty ma (go_ty (varType tv) (go_ty body acc))
+    go_ty (CastTy ty co) acc = go_ty ty (go_co co acc)
+    go_ty (LitTy _) acc = acc
+    go_ty (CoercionTy co) acc = go_co co acc
+
+    go_mco MRefl acc    = acc
+    go_mco (MCo co) acc = go_co co acc
+
+    go_co (CoVarCo _) acc = acc
+    go_co (Refl ty) acc = go_ty ty acc
+    go_co (GRefl _ ty mco) acc = go_ty ty (go_mco mco acc)
+    go_co (TyConAppCo _ _ cos) acc = foldr go_co acc cos
+    go_co (AppCo c1 c2) acc = go_co c1 (go_co c2 acc)
+    go_co (TermAppCo _ c) acc = go_co c acc
+    go_co (DepFunCo _ _ b dom body) acc =
+      go_ty (varType b) (go_ty (idMult b) (go_mco dom (go_co body acc)))
+    go_co (ForAllCo { fco_tcv = tcv, fco_ma = ma_co, fco_kind = k_co, fco_body = body }) acc =
+      go_ty (varType tcv) (go_co ma_co (go_mco k_co (go_co body acc)))
+    go_co (FunCo { fco_ma = cm, fco_mult = cw, fco_arg = c1, fco_res = c2 }) acc =
+      go_co cm (go_co cw (go_co c1 (go_co c2 acc)))
+    go_co co@(UnivCo { uco_prov = prov, uco_lty = t1, uco_rty = t2 }) acc =
+      let acc' = go_ty t1 (go_ty t2 acc)
+      in if isCompilerOnlyProv prov then co : acc' else acc'
+    go_co (SymCo c) acc = go_co c acc
+    go_co (TransCo c1 c2) acc = go_co c1 (go_co c2 acc)
+    go_co (SelCo _ c) acc = go_co c acc
+    go_co (LRCo _ c) acc = go_co c acc
+    go_co (InstCo c1 c2) acc = go_co c1 (go_co c2 acc)
+    go_co (AxiomCo _ cos) acc = foldr go_co acc cos
+    go_co (KindCo c) acc = go_co c acc
+    go_co (SubCo c) acc = go_co c acc
+    go_co (HoleCo _) acc = acc
+
+{- Note [Validating type-evaluation plugin evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The caller supplies the variables in scope at the original redex. Use
+that scope to lint the returned type and coercion. In particular,
+'lintTcCoercion' takes its scope from the coercion itself and cannot
+check for variables that escape the redex.
+Coercion holes have no lexical binding site. This hook cannot track a
+solver dependency on a hole. Reject any unfilled hole in the result.
+The hook requires a proof derivation or a named plugin assertion. The
+compiler may already have erased a proof, for example when it zaps a kind
+coercion during a native family reduction. A plugin can carry that cast
+through a rewrite. A compiler-only UnivCo in the result must match one
+from the original redex or an in-scope variable's type. Compare its
+provenance, role, endpoints and coercion dependencies. Check the bindings
+of its free variables at the result occurrence. The same Unique can bind
+a variable with a different type under an enclosing binder. A change to
+the type of a coercion dependency can invalidate the original proof.
+
+A heterogeneous PhantomProv or ProofIrrelProv needs a kind coercion that
+UnivCo does not retain. Require equal operand kinds for both. ProofIrrelProv
+must relate two CoercionTy operands at nominal or representational role.
+
+Check the proof structure before computing its endpoints. The reduction
+requires nominal evidence from the original redex to the returned type
+at the same kind. A proof with PluginProv records an assertion trusted
+from the plugin. Require its name. Lint checks the assertion's
+structure, scope and kinds.
+Ordinary lint rules rely on the compiler's type constructors and axioms.
+Lint checks their use, including roles and axiom branch applicability.
+-}
 
 {-
 Note [Conflict checking for axiom applications]
@@ -2910,16 +4408,27 @@ lint_axiom ax@(CoAxiom { co_ax_tc = tc, co_ax_branches = branches
 lint_branch :: TyCon -> CoAxBranch -> LintM ()
 lint_branch ax_tc (CoAxBranch { cab_tvs = tvs, cab_cvs = cvs
                               , cab_lhs = lhs_args, cab_rhs = rhs })
-  = lintBinders LambdaBind (tvs ++ cvs) $
-    do { let lhs = mkTyConApp ax_tc lhs_args
-       ; lintType lhs
-       ; lintType rhs
-       ; let lhs_kind = typeKind lhs
-             rhs_kind = typeKind rhs
-       ; lintL (not (lhs_kind `typesAreApart` rhs_kind)) $
-         hang (text "Inhomogeneous axiom")
-            2 (text "lhs:" <+> ppr lhs <+> dcolon <+> ppr lhs_kind $$
-               text "rhs:" <+> ppr rhs <+> dcolon <+> ppr rhs_kind) }
+  = foldr lint_pattern_binder (lintBinders LambdaBind cvs lint_body) tvs
+  where
+    -- Includes Int#, Word#, and Char# closed-family field binders.
+    -- See Note [Unboxed Char# and unboxed tuple promotion] in GHC.Tc.Gen.HsType.
+    lint_pattern_binder tv inside
+      | ClosedTypeFamilyFlavour <- tyConFlavour ax_tc
+      , isPrimFamilyPatBinder lhs_args rhs tv
+      = lintType (varType tv) >> addInScopeTyCoVar tv inside
+      -- A pattern variable at a logical arrow stands for a logical index.
+      -- See Note [Logical arrow kinds] in GHC.Tc.Gen.HsType.
+      | otherwise = lintTyCoBndr tv (withLogicalIndexBinder (varTermMode tv) tv inside)
+
+    lint_body = do { let lhs = mkTyConApp ax_tc lhs_args
+                   ; lintType lhs
+                   ; lintType rhs
+                   ; let lhs_kind = typeKind lhs
+                         rhs_kind = typeKind rhs
+                   ; lintL (not (lhs_kind `typesAreApart` rhs_kind)) $
+                     hang (text "Inhomogeneous axiom")
+                        2 (text "lhs:" <+> ppr lhs <+> dcolon <+> ppr lhs_kind $$
+                           text "rhs:" <+> ppr rhs <+> dcolon <+> ppr rhs_kind) }
 
 lint_family_branch :: TyCon -> CoAxBranch -> LintM ()
 -- These checks do not apply to newtype axioms
@@ -2938,8 +4447,8 @@ lint_family_branch fam_tc br@(CoAxBranch { cab_tvs     = tvs
        ; lintL (all (== Nominal) roles)
                (text "Non-nominal role in family axiom" $$
                 text "roles:" <+> sep (map ppr roles))
-       ; lintL (null cvs)
-               (text "Coercion variables bound in family axiom")
+       ; lintL (all (`elemVarSet` tyCoVarsOfTypes lhs) cvs)
+               (text "Quantified coercion variable in family axiom unused in LHS")
        ; forM_ incomps $ \ br' ->
            lintL (not (compatibleBranches br br')) $
            hang (text "Incorrect incompatible branches:")
@@ -2999,29 +4508,42 @@ type LintLevel = Int
 -- If you edit this type, you may need to update the GHC formalism
 -- See Note [GHC Formalism]
 data LintEnv
-  = LE { le_flags    :: LintFlags       -- Linting the result of this pass
+  = LE { le_scoped_dictionaries :: !Bool
+       , le_type_eval_plugin_result :: !(Maybe [Coercion])
+           -- ^ When 'Just allowed', check the evidence contract of a
+           -- type-evaluation plugin, permitting only compiler-only 'UnivCo'
+           -- coercions already present in @allowed@.
+       , le_flags    :: !LintFlags      -- Linting the result of this pass
        , le_loc      :: [LintLocInfo]   -- Locations
-       , le_level    :: LintLevel
-       , le_in_scope :: InScopeSet
+       , le_level    :: !LintLevel
+       , le_in_scope :: !InScopeSet
 
-       , le_vars     :: VarEnv (Var, LintLevel)
+       , le_vars     :: !(VarEnv (Var, LintLevel))
                      -- Maps a Var (i.e. its unique) to its binding Var and level
                      -- /All/ in-scope variables are here (term variables,
                      --    type variables, and coercion variables)
                      -- So the domain is the same as the le_in_scope in-scope set
                      -- Used at an occurrence of the Var
 
-       , le_joins :: UniqMap Id JoinOcc
+       , le_joins :: !(UniqMap Id JoinOcc)
            -- ^ Join points in scope that are valid
            -- See Note [Join points]
 
-       , le_ue_aliases :: NameEnv UsageEnv
+       , le_logical_values :: VarEnv Bool -- See Note [Finite values in Core Lint].
+       , le_logical_bodies :: !(VarEnv CoreExpr)
+           -- ^ Published Core bodies for imported logical-result functions.
+           -- See Note [Published logical constructor functions] in GHC.Core.Termination.
+       , le_logical_tyvars :: !TyVarSet -- Erased logical binders in scope.
+       , le_let_vars :: !VarSet
+           -- ^ Non-top-level let-bound Ids in scope (must be Many if used in TermVarTy)
+
+       , le_ue_aliases :: !(NameEnv UsageEnv)
              -- See Note [Linting linearity]
              -- Assigns usage environments to the alias-like binders,
              -- as found in non-recursive lets.
 
-       , le_platform   :: Platform         -- ^ Target platform
-       , le_diagOpts   :: DiagOpts         -- ^ Target platform
+       , le_platform   :: !Platform        -- ^ Target platform
+       , le_diagOpts   :: !DiagOpts        -- ^ Target platform
        }
 
 data LintFlags
@@ -3035,13 +4557,45 @@ data LintFlags
        , lf_allow_weak_joins   :: Bool -- ^ See Note [Linting join points with casts or ticks]
        , lf_allow_beta_joins   :: Bool -- ^ See Note [Join points and beta-redexes]
        , lf_allow_dead_occs    :: Bool -- ^ See Note [Dead occurrences]
+       , lf_after_core_prep    :: Bool
+           -- ^ See Note [Large Natural literals in prepared Core] in GHC.CoreToStg.Prep.
        , lf_tc_coercion        :: Bool
            -- ^ Are we linting a coercion which may contain unfilled
            -- metavariables and coercion holes?
            --
            -- See 'lintTcCoercion' and Note [Core Lint and zapped coercions]
            -- in GHC.Tc.Solver.Rewrite.
+       , lf_judge_evidence     :: Bool -- ^ See Note [Judging logical evidence one time]
     }
+
+-- | Accept the evidence of each logical argument. Use this for Core that GHC checked before it
+-- optimised it. See Note [Judging logical evidence one time].
+trustLogicalEvidence :: LintConfig -> LintConfig
+trustLogicalEvidence cfg = cfg { l_flags = (l_flags cfg) { lf_judge_evidence = False } }
+
+{- Note [Judging logical evidence one time]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The argument of a logical arrow needs evidence that it is a finite value or a proof. Core Lint
+judges this evidence one time, on the Core directly after the desugarer. See Note [Always-on
+pre-erasure logical verification] in GHC.Driver.Config.Core.Lint.
+
+A later Lint run checks types, scopes and modes as before, but it does not judge evidence.
+The optimiser keeps the meaning of a program, and not the form of its evidence. Consider
+
+  direct a q i = case q of Refl co -> .. reuse a (Refl |> co) ..
+
+Worker/wrapper unboxes q. The worker has co as an argument:
+
+  $wdirect a co i = .. reuse a (Refl |> co) ..
+
+The match that gave co is now in the wrapper. So the worker alone has no evidence, although the
+program is correct. The same holds for an unfolding or a rule from an interface: GHC judged its
+evidence when it compiled that module.
+
+GHC judges the rules of a module for imported functions together with its bindings. Such a rule
+hangs on no binder of the module, so lintCoreBindingsWith gets it separately. A false rule
+could otherwise put false evidence into the code of another module.
+-}
 
 -- See Note [Checking StaticPtrs]
 data StaticPtrCheck
@@ -3354,6 +4908,8 @@ data LintConfig = LintConfig
   , l_platform   :: !Platform         -- ^ Target platform
   , l_flags      :: !LintFlags        -- ^ Linting the result of this pass
   , l_vars       :: ![Var]            -- ^ 'Id's that should be treated as being in scope
+  , l_logical_bodies :: !(VarEnv CoreExpr)
+      -- ^ Published Core bodies for imported logical-result functions.
   }
 
 initL :: LintConfig
@@ -3368,16 +4924,173 @@ initL cfg m
   where
     vars = l_vars cfg
     init_level = 0
-    env = LE { le_flags    = l_flags cfg
+    env = LE { le_scoped_dictionaries = False
+             , le_type_eval_plugin_result = Nothing
+             , le_flags    = l_flags cfg
              , le_level    = init_level
              , le_vars     = mkVarEnv [ (v,(v, init_level)) | v <- vars ]
              , le_in_scope = mkInScopeSetList vars
              , le_joins    = emptyUniqMap
+             , le_logical_values = emptyVarEnv
+             , le_logical_bodies = l_logical_bodies cfg
+             , le_logical_tyvars = emptyVarSet
+             , le_let_vars = emptyVarSet
              , le_loc      = []
              , le_ue_aliases = emptyNameEnv
              , le_platform = l_platform cfg
              , le_diagOpts = l_diagOpts cfg
              }
+
+-- | Check the logical domain and record runtime evidence for a value lambda.
+withLogicalLambda :: Var -> LintM a -> LintM a
+withLogicalLambda v body
+  | varTermMode v == ProgrammaticMode = body
+  | isTyVar v = do
+      lintL (isNativeClosedIndexType (tyVarKind v))
+        (text "Logical type lambda requires a closed structural kind:" <+> ppr v)
+      withLogicalIndexBinder LogicalMode v body
+  | otherwise = do
+      lintL (isNonCoVarId v && (isNativeClosedIndexType (varType v)
+                               || isLogicalIndexedPremise (varType v)
+                               || isJust (logicalProofEqualityKind_maybe (varType v))))
+        (text "Logical lambda requires a closed structural, indexed or equality premise:" <+> ppr v)
+      withLogicalValue v True body
+
+-- | Record a finite-value judgment in its own lexical scope.
+withLogicalValue :: Id -> Bool -> LintM a -> LintM a
+withLogicalValue v finite body
+  | isNonCoVarId v, not (isJoinId v) = LintM $ \env errs ->
+      unLintM body (env { le_logical_values = extendVarEnv (le_logical_values env) v finite }) errs
+  | otherwise = body
+
+-- | Record a nominal CoVar from a checked case alternative, or an alias of one. See
+-- Note [Matched equalities as logical evidence] in GHC.Core.Termination.
+withLogicalGiven :: Var -> LintM a -> LintM a
+withLogicalGiven v body
+  | isCoVar v, coVarRole v == Nominal = LintM $ \env errs ->
+      unLintM body (env { le_logical_values = extendVarEnv (le_logical_values env) v True }) errs
+  | otherwise = body
+
+-- | Does this binding name a coercion that uses only recorded evidence?
+-- See Note [Matched equalities as logical evidence] in GHC.Core.Termination.
+logicalAliasFact :: Id -> CoreExpr -> LintM Bool
+logicalAliasFact v rhs = LintM $ \env errs ->
+  let recorded cv = fromMaybe False (lookupVarEnv (le_logical_values env) cv)
+  in fromBoxedLResult (Just (case rhs of
+       Coercion co | isCoVar v -> isLogicalEqualityAlias recorded v co
+       _                       -> False), errs)
+
+-- | The finite-argument check is evaluated only if its result is needed.
+logicalArgumentFact :: CoreExpr -> LintM Bool
+logicalArgumentFact arg = LintM $ \env errs ->
+  fromBoxedLResult
+    (Just (isFiniteLogicalArgumentForLint
+             (lookupVarEnv (le_logical_bodies env))
+             (le_logical_values env)
+             arg
+           || isLogicalProofArgumentForLint (le_logical_values env) arg),
+     errs)
+
+-- | Use the original binding groups before the top-level lint scope gloms them.
+withLogicalTopLevelBinds :: [CoreBind] -> LintM a -> LintM a
+withLogicalTopLevelBinds [] body = body
+withLogicalTopLevelBinds binds body = LintM $ \env errs ->
+  let bodies = le_logical_bodies env
+      values = foldl' (add bodies (lf_after_core_prep (le_flags env))) (le_logical_values env) binds
+  in unLintM body (env { le_logical_values = values }) errs
+  where
+    add bodies _ values (NonRec v rhs) = add_binding bodies values (v, rhs)
+    add bodies True values (Rec pairs) =
+      foldl' (add_binding bodies) (delVarEnvList values (map fst pairs)) pairs
+    add _ False values (Rec _) = values
+
+    add_binding bodies values (v, rhs)
+      | isNonCoVarId v, not (isJoinId v)
+      = extendVarEnv values v (isFiniteLogicalArgumentForLint (lookupVarEnv bodies) values rhs
+                                || isLogicalProofArgumentForLint values rhs)
+      | otherwise = values
+
+{- Note [Finite values in Core Lint]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The judgment follows value bindings. An occurrence annotation supplies no
+evidence. A logical value lambda introduces a checked premise. A checked
+nonrecursive binding can reuse the judgment for its RHS in the outer scope.
+Entering another binder of the same Unique removes the outer fact.
+At top level the ordinary lint scope contains all binders for rule lookup.
+The finite judgment uses the original ordered binding groups. Recursive
+bindings normally do not introduce facts.
+
+CorePrep may put ordered constructor floats into a top-level Rec group.
+For that pass, clear all facts for the group and check each RHS using facts
+from earlier bindings. A self-reference or forward reference supplies no
+finite premise. This admits an ordered constructor chain without relying
+on any recursive hypothesis.
+
+CorePrep can name a constructor tree or its fields in a let or case.
+An already finite scrutinee with a closed schema gives evidence for the
+case binder and for supported pattern fields. See Note [Linting retained
+constructor fields].
+
+At a closed structural type, a match can establish finiteness for the
+scrutinee when the constructor is nullary or stores only checked machine
+scalars. In a DEFAULT branch, every constructor still possible must
+satisfy this rule. For example, IntSet's DEFAULT after excluding Bin can
+match only Nil or Tip. Nil has no fields and Tip stores two unlifted
+machine scalars. A DEFAULT with no exclusions also permits Bin, so it
+supplies no finite-value fact.
+
+The optimizer can replace a constructor expression with the variable it
+matched. Record the fact for the case binder and for that exact variable
+when the scrutinee is a variable. The fact is available only in the branch.
+
+A strict worker field of an ordinary constructor also has a value fact
+when its instantiated type is a closed enumeration. See Note [Strict
+fields in Core] in GHC.Core. The worker's strictness mark establishes
+weak head normal form, which suffices for an enumeration. It gives no
+finite-value fact for a field whose type has constructors with fields.
+
+Keep the map and its values lazy. A program with no logical operands
+does not check its RHSs for finiteness or build the top-level value map.
+A demand for the judgment of a shared binding uses the same cached
+result at each occurrence. This judgment does not change Core.
+-}
+
+-- | The caller has checked the binder against its enclosing type or lambda.
+withLogicalIndexBinder :: TerminationMode -> Var -> LintM a -> LintM a
+withLogicalIndexBinder ProgrammaticMode _ body = body
+withLogicalIndexBinder LogicalMode v body
+  | isTyVar v = LintM $ \env errs ->
+      unLintM body (env { le_logical_tyvars = extendVarSet (le_logical_tyvars env) v }) errs
+  | otherwise = withLogicalValue v True body
+
+-- | Check a type argument against the original logical binding in this scope.
+lintLogicalIndex :: Type -> Type -> LintM ()
+lintLogicalIndex domain arg = whenJudgingEvidence $ LintM $ \env errs ->
+  let bound v = case lookupInScope (le_in_scope env) v of
+        Just actual | isTyVar actual == isTyVar v, varType actual `eqType` varType v ->
+          if isTyVar actual then actual `elemVarSet` le_logical_tyvars env
+                            else fromMaybe False (lookupVarEnv (le_logical_values env) actual)
+        _ -> False
+  in unLintM (lintL (isFiniteLogicalIndex bound domain arg)
+                (text "Logical type argument requires a finite constructor index:" <+> ppr arg)) env errs
+
+-- | Run a check of logical evidence, if this Lint run judges evidence.
+-- See Note [Judging logical evidence one time].
+whenJudgingEvidence :: LintM () -> LintM ()
+whenJudgingEvidence check = do
+  flags <- getLintFlags
+  when (lf_judge_evidence flags) check
+
+markLetVars :: [Id] -> LintM a -> LintM a
+markLetVars ids m = LintM $ \env errs ->
+  unLintM m (env { le_let_vars = extendVarSetList (le_let_vars env) ids }) errs
+
+clearLetVar :: Id -> LintM a -> LintM a
+clearLetVar v m = LintM $ \env errs ->
+  unLintM m (env { le_let_vars = delVarSet (le_let_vars env) v }) errs
+
+getLetVars :: LintM VarSet
+getLetVars = LintM $ \env errs -> fromBoxedLResult (Just (le_let_vars env), errs)
 
 setReportUnsat :: Bool -> LintM a -> LintM a
 -- Switch off lf_report_unsat_syns
@@ -3401,6 +5114,15 @@ allowDeadOccs =
 
 getLintFlags :: LintM LintFlags
 getLintFlags = LintM $ \ env errs -> fromBoxedLResult (Just (le_flags env), errs)
+
+getLintLocs :: LintM [LintLocInfo]
+getLintLocs = LintM $ \ env errs -> LResult (JustUB (le_loc env)) errs
+
+-- | Return the compiler-only 'UnivCo' coercions already present in the redex
+-- when Lint is validating a type-evaluation plugin result.
+typeEvalPluginAllowedUnivCos :: LintM (Maybe [Coercion])
+typeEvalPluginAllowedUnivCos =
+  LintM $ \ env errs -> fromBoxedLResult (Just (le_type_eval_plugin_result env), errs)
 
 updLintFlags :: (LintFlags -> LintFlags) -> LintM a -> LintM a
 updLintFlags upd_flags thing_inside
@@ -3471,9 +5193,11 @@ addInScopeId id thing_inside
                 , le_ue_aliases = aliases, le_in_scope = in_scope })
       = env { le_level = level1, le_vars = in_vars'
             , le_in_scope = in_scope `extendInScopeSet` id
+            , le_logical_values = delVarEnv (le_logical_values env) id
+            , le_logical_tyvars = delVarSet (le_logical_tyvars env) id
             , le_joins = valid_joins', le_ue_aliases = aliases' }
       where
-        level1 = level + 1
+        !level1 = level + 1
 
         in_vars' = extendVarEnv id_vars id (id, level1)
         aliases' = delFromNameEnv aliases (idName id)
@@ -3491,9 +5215,11 @@ addInScopeTyCoVar :: TyCoVar -> LintM a -> LintM a
 addInScopeTyCoVar tcv thing_inside
   = LintM $ \ env@(LE { le_level = level, le_vars = in_vars
                       , le_in_scope = in_scope }) errs ->
-    let level' = level + 1
+    let !level' = level + 1
         env' = env { le_level = level'
                    , le_in_scope = in_scope `extendInScopeSet` tcv
+                   , le_logical_values = delVarEnv (le_logical_values env) tcv
+                   , le_logical_tyvars = delVarSet (le_logical_tyvars env) tcv
                    , le_vars = extendVarEnv in_vars tcv (tcv, level') }
     in unLintM thing_inside env' errs
 
@@ -3640,13 +5366,14 @@ ensureEqTys :: Type -> Type -> SDoc -> LintM ()
 {-# INLINE ensureEqTys #-} -- See Note [INLINE ensureEqTys]
 ensureEqTys ty1 ty2 msg
   = do { flags <- getLintFlags
-       ; lintL (eq_type flags ty1 ty2) msg }
+       ; lintL (lintEqType flags ty1 ty2) msg }
 
-eq_type :: LintFlags -> Type -> Type -> Bool
+-- | Compare two types as Core Lint does.
 -- When `-dlinear-core-lint` is off, then consider `a -> b` and `a %1 -> b` to
 -- be equal. See Note [Linting linearity].
-eq_type flags ty1 ty2 | lf_check_linearity flags = eqType                     ty1 ty2
-                      | otherwise                = eqTypeIgnoringMultiplicity ty1 ty2
+lintEqType :: LintFlags -> Type -> Type -> Bool
+lintEqType flags ty1 ty2 | lf_check_linearity flags = eqType                     ty1 ty2
+                         | otherwise                = eqTypeIgnoringMultiplicity ty1 ty2
 
 {- Note [INLINE ensureEqTys]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

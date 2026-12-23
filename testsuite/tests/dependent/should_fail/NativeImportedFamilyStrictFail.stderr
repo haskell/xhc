@@ -1,0 +1,7 @@
+NativeImportedFamilyStrictFail.hs:15:15: error: [GHC-22979]
+    • The type-family application ‘keep Bool Char’
+        is no smaller than the LHS of the family instance ‘Payload Int’
+    • In the type family instance declaration for ‘Payload’
+    Suggested fix:
+      Perhaps you intended to use the ‘UndecidableInstances’ extension
+

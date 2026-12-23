@@ -1,0 +1,6 @@
+TotalityBootAssumeFail.hs:13:1: error: [GHC-92844]
+    Binding ‘strictTrusted’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘TotalityBootAssumeB.bootTrusted’).
+
+TotalityBootAssumeFail.hs:17:1: error: [GHC-92844]
+    Binding ‘strictTerm’ has a TOTAL pragma, but could not be verified as total: relies on TERMINATING (‘TotalityBootAssumeB.bootTerm’).
+

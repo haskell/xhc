@@ -69,7 +69,7 @@ import GHC.Driver.MakeAction
 
 import GHC.Types.UnresolvedImport
 
-import GHC.Iface.Load      ( cannotFindModule, readIface )
+import GHC.Iface.Load      ( cannotFindModule, checkInstalledProofDeps, readIface )
 import GHC.IfaceToCore     ( typecheckIface )
 import GHC.Iface.Recomp    ( RecompileRequired(..), CompileReason(..) )
 
@@ -96,6 +96,7 @@ import GHC.Types.PkgQual
 
 import GHC.Unit
 import GHC.Unit.Env
+import GHC.Unit.External (discardHomeSourceTables)
 import GHC.Unit.Finder
 import GHC.Unit.Module.ModSummary
 import GHC.Unit.Module.ModIface
@@ -110,6 +111,7 @@ import GHC.Types.Unique.Set
 import Control.Concurrent.STM ( STM, atomically )
 import Control.Monad
 import qualified Control.Monad.Catch as MC
+import Data.Containers.ListUtils (nubOrdOn)
 import Data.IORef
 import Data.Maybe
 import Data.List (sort, sortOn, groupBy, sortBy)
@@ -130,7 +132,6 @@ import GHC.Iface.Errors.Types
 import Data.Function
 import qualified GHC.Data.Maybe as M
 
-import GHC.Data.Graph.Directed.Reachability
 import qualified GHC.Unit.Home.Graph as HUG
 import GHC.Unit.Home.PackageTable
 
@@ -346,6 +347,9 @@ data LoadHowMuch
    | LoadUpTo [HomeUnitModule]
      -- ^ Load only the given modules and its dependencies.
      -- If empty, we load none of the targets
+   | LoadDependenciesOf HomeUnitModule
+     -- ^ Load only the dependencies of the given module, but not the module
+     -- itself.
 
 {-
 Note [Caching HomeModInfo]
@@ -522,10 +526,10 @@ countMods (ResolvedCycle ns) = length ns
 countMods (UnresolvedCycle ns) = length ns
 
 -- See Note [Upsweep] for a high-level description.
-createBuildPlan :: ModuleGraph -> Maybe [HomeUnitModule] -> [BuildPlan]
-createBuildPlan mod_graph maybe_top_mod =
+createBuildPlan :: Set.Set NodeKey -> ModuleGraph -> Maybe [HomeUnitModule] -> [BuildPlan]
+createBuildPlan keep_boot mod_graph maybe_top_mod =
     let -- Step 1: Compute SCCs without .hi-boot files, to find the cycles
-        cycle_mod_graph   = topSortModuleGraph True  mod_graph maybe_top_mod
+        cycle_mod_graph   = topSortModuleGraphKeepingBoot keep_boot True mod_graph maybe_top_mod
         acyclic_mod_graph = topSortModuleGraph False mod_graph maybe_top_mod
 
         -- Step 2: Reanalyse loops, with relevant boot modules, to solve the cycles.
@@ -569,7 +573,8 @@ createBuildPlan mod_graph maybe_top_mod =
           [ (mn, (m, boot_path (moduleName mn) (moduleUnitId mn)))
             | m@(ModuleNode _ ms) <- mgModSummaries' mod_graph
             , let mn = moduleNodeInfoModule ms
-            , isBootModuleNodeInfo ms == IsBoot]
+            , isBootModuleNodeInfo ms == IsBoot
+            , mkNodeKey m `Set.notMember` keep_boot ]
 
         select_boot_modules :: [ModuleGraphNode] -> [ModuleGraphNode]
         select_boot_modules = mapMaybe (fmap fst . get_boot_module)
@@ -603,7 +608,7 @@ createBuildPlan mod_graph maybe_top_mod =
         collapseAcyclic (CyclicSCC cy_nodes : nodes) = (UnresolvedCycle cy_nodes) : collapseAcyclic nodes
         collapseAcyclic [] = []
 
-        topSortWithBoot nodes = topSortModules False (select_boot_modules nodes ++ nodes) Nothing
+        topSortWithBoot nodes = topSortModules Set.empty False (select_boot_modules nodes ++ nodes) Nothing
   in
     -- We need to use 'acyclic_mod_graph', since if 'maybe_top_mod' is 'Just', then the resulting module
     -- graph is pruned, reducing the number of 'build_plan' elements.
@@ -615,6 +620,38 @@ createBuildPlan mod_graph maybe_top_mod =
   where
     lengthMGWithSCC :: [SCC a] -> Int
     lengthMGWithSCC = List.foldl' (\acc scc -> length scc + acc) 0
+
+-- | Plan only the dependencies of a single home module.
+-- See Note [Planning a dependencies-only load].
+createDependenciesBuildPlan :: ModuleGraph -> HomeUnitModule -> [BuildPlan]
+createDependenciesBuildPlan mod_graph (Module uid mn) =
+    createBuildPlan keep_boot (mkModuleGraph selected) Nothing
+  where
+    target = NodeKey_Module (ModNodeKeyWithUid (GWIB mn NotBoot) uid)
+    (graph, lookup_node) = moduleGraphNodes False (mgModSummaries' mod_graph)
+    reachable = map summaryNodeSummary (reachablesG graph [expectJust (lookup_node target)])
+    selected
+      | any (elem target . mgNodeDependencies False) reachable = reachable
+      | otherwise = filter ((/= target) . mkNodeKey) reachable
+    selected_keys = Set.fromList (map mkNodeKey selected)
+    keep_boot = Set.fromList
+      [ k | k@(NodeKey_Module (ModNodeKeyWithUid (GWIB name IsBoot) unit)) <- Set.toList selected_keys
+          , NodeKey_Module (ModNodeKeyWithUid (GWIB name NotBoot) unit) `Set.notMember` selected_keys ]
+
+{- Note [Planning a dependencies-only load]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Find the dependencies of the requested module using the graph with boot
+nodes. A SOURCE import requires the boot interface. It does not by itself
+require the corresponding source module. Remove the requested source node
+before planning. If a reachable node depends on that source node, there
+is an unresolved cycle. Keep the cycle so the normal upsweep reports it.
+
+The selected graph can contain a boot node whose source is absent. Keep
+that node and its edges distinct when finding SCCs. The ordinary planner
+can then build the boot interface and still hydrate complete module loops
+in the selected graph. The session keeps the original module graph for
+later loads and for GHC API clients that parse or typecheck the target.
+-}
 
 -- | Generalized version of 'load' which also supports a custom
 -- 'Messager' (for reporting progress) and 'ModuleGraph' (generally
@@ -666,7 +703,8 @@ load' mhmi_cache how_much diag_wrapper mHscMessage mod_graph0 = do
 
     -- check that the module given in HowMuch actually exists, otherwise
     -- topSortModuleGraph will bomb later.
-    let checkHowMuch (LoadUpTo ms) = checkMods ms
+    let checkHowMuch (LoadUpTo ms)          = checkMods ms
+        checkHowMuch (LoadDependenciesOf m) = checkMods [m]
         checkHowMuch _ = id
 
         checkMods ms and_then =
@@ -691,11 +729,10 @@ load' mhmi_cache how_much diag_wrapper mHscMessage mod_graph0 = do
     -- are definitely unnecessary, then emit a warning.
     warnUnnecessarySourceImports (filterToposortToModules mg2_with_srcimps)
 
-    let maybe_top_mods = case how_much of
-                          LoadUpTo m -> Just m
-                          _          -> Nothing
-
-        build_plan = createBuildPlan mod_graph maybe_top_mods
+    let build_plan = case how_much of
+          LoadAllTargets       -> createBuildPlan Set.empty mod_graph Nothing
+          LoadUpTo roots       -> createBuildPlan Set.empty mod_graph (Just roots)
+          LoadDependenciesOf m -> createDependenciesBuildPlan mod_graph m
 
 
     cache <- liftIO $ maybe (return []) iface_clearCache mhmi_cache
@@ -716,6 +753,8 @@ load' mhmi_cache how_much diag_wrapper mHscMessage mod_graph0 = do
           pure $! hme{ homeUnitEnv_hpt = emptyHPT }
     hug' <- traverse pruneHomeUnitEnv (ue_home_unit_graph $ hsc_unit_env hsc_env)
     let ue' = (hsc_unit_env hsc_env){ ue_home_unit_graph = hug' }
+    -- See Note [Reloading home source tables] in GHC.Unit.External.
+    liftIO $ discardHomeSourceTables (ue_eps ue')
     setSession $ discardIC hsc_env{hsc_unit_env = ue' }
     hsc_env <- getSession
 
@@ -832,7 +871,7 @@ pruneCache hpt summ
 -- ---------------------------------------------------------------------------
 --
 -- | Unloading
-unload :: SafeInterp -> HscEnv -> IO ()
+unload :: Interp -> HscEnv -> IO ()
 unload interp hsc_env
   = case ghcLink (hsc_dflags hsc_env) of
         LinkInMemory -> Linker.unload interp hsc_env
@@ -1331,8 +1370,12 @@ topSortModuleGraph
 -- - @True@:    eliminate the hi-boot nodes, and instead pretend
 --              the a source-import of Foo is an import of Foo
 --              The resulting graph has no hi-boot nodes, but can be cyclic
-topSortModuleGraph drop_hs_boot_nodes module_graph mb_root_mod =
-  topSortModules drop_hs_boot_nodes
+topSortModuleGraph = topSortModuleGraphKeepingBoot Set.empty
+
+topSortModuleGraphKeepingBoot :: Set.Set NodeKey -> Bool -> ModuleGraph
+                               -> Maybe [HomeUnitModule] -> [SCC ModuleGraphNode]
+topSortModuleGraphKeepingBoot keep_boot drop_hs_boot_nodes module_graph mb_root_mod =
+  topSortModules keep_boot drop_hs_boot_nodes
     (sortBy (cmpModuleGraphNodes `on` mkNodeKey) $ mgModSummaries' module_graph)
     mb_root_mod
 
@@ -1364,12 +1407,12 @@ topSortModuleGraph drop_hs_boot_nodes module_graph mb_root_mod =
     cmpModuleGraphNodes k1 k2 = compare (moduleGraphNodeRank k1) (moduleGraphNodeRank k2)
                                   `mappend` compare k2 k1
 
-topSortModules :: Bool -> [ModuleGraphNode] -> Maybe [HomeUnitModule] -> [SCC ModuleGraphNode]
-topSortModules drop_hs_boot_nodes summaries mb_root_mod
+topSortModules :: Set.Set NodeKey -> Bool -> [ModuleGraphNode] -> Maybe [HomeUnitModule] -> [SCC ModuleGraphNode]
+topSortModules keep_boot drop_hs_boot_nodes summaries mb_root_mod
   = map (fmap summaryNodeSummary) $ stronglyConnCompG initial_graph
   where
     (graph, lookup_node) =
-      moduleGraphNodes drop_hs_boot_nodes summaries
+      moduleGraphNodesKeepingBoot keep_boot drop_hs_boot_nodes summaries
 
     initial_graph = case mb_root_mod of
         Nothing -> graph
@@ -1385,8 +1428,14 @@ topSortModules drop_hs_boot_nodes summaries mb_root_mod
                 = seq node node
                 | otherwise
                 = throwGhcException (ProgramError "module does not exist")
-              roots = fmap findNodeForModule mods
-            in graphFromEdgedVerticesUniq (seq roots (roots ++ allReachableMany (graphReachability graph) roots))
+              -- Boot edges can be collapsed here, so the input can contain cycles.
+              -- Keep the roots in request order, then retain the original graph order.
+              roots = nubOrdOn summaryNodeKey (map findNodeForModule mods)
+              root_keys = Set.fromList (map summaryNodeKey roots)
+              dependencies = sortOn summaryNodeKey
+                [ node | node <- reachablesG graph roots
+                       , summaryNodeKey node `Set.notMember` root_keys ]
+            in graphFromEdgedVerticesUniq (roots ++ dependencies)
 
 newtype ModNodeMap a = ModNodeMap { unModNodeMap :: Map.Map ModNodeKey a }
   deriving (Functor, Traversable, Foldable)
@@ -1626,10 +1675,13 @@ executeCompileNode k n !old_hmi hug mrehydrate_mods mni = do
         forM_ me_messager $ \hscMessage -> hscMessage hsc_env (k, n) UpToDate (ModuleNode [] (ModuleNodeFixed mod loc))
         read_result <- readIface (hsc_hooks hsc_env) (hsc_logger hsc_env) (hsc_dflags hsc_env) (hsc_NC hsc_env) (mnkToModule mod) (ml_hi_file loc)
         let sec = initSourceErrorContext (hsc_dflags hsc_env)
-        case read_result of
+        checked <- case read_result of
+          M.Failed err -> pure (M.Failed (BadIfaceFile err))
+          M.Succeeded iface -> checkInstalledProofDeps hsc_env iface
+        case checked of
           M.Failed interface_err ->
             let mn = mnkModuleName mod
-                err = Can'tFindInterface (BadIfaceFile interface_err) (LookingForModule (gwib_mod mn) (gwib_isBoot mn))
+                err = Can'tFindInterface interface_err (LookingForModule (gwib_mod mn) (gwib_isBoot mn))
             in throwErrors sec $ singleMessage $ mkPlainErrorMsgEnvelope noSrcSpan (GhcDriverMessage (DriverInterfaceError err))
           M.Succeeded iface -> do
             details <- genModDetails hsc_env iface

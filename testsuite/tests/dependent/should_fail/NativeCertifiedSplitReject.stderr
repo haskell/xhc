@@ -1,0 +1,220 @@
+NativeCertifiedSplitReject.hs:19:47: error: [GHC-05617]
+    • Could not deduce ‘P.appendVec left right ~ xs2’
+      from the context: (_ ~ P.S k,
+                         P.Vec a (P.plus _ m) ~ P.Vec a (P.plus (P.S k) m))
+        bound by a pattern with constructor: P.S :: P.Nat -> P.Nat,
+                 in a lambda abstraction
+        at NativeCertifiedSplitReject.hs:16:17-19
+      or from: P.Add _ m ~ P.S n
+        bound by a pattern with constructor:
+                   P.VCons :: forall a (n :: P.Nat).
+                              a -> P.Vec a n -> P.Vec a (P.S n),
+                 in a case alternative
+        at NativeCertifiedSplitReject.hs:16:25-36
+      or from: _1 ~ P.VCons x xs2
+        bound by a pattern with constructor:
+                   P.VCons :: forall a (n :: P.Nat).
+                              a -> P.Vec a n -> P.Vec a (P.S n),
+                 in a case alternative
+        at NativeCertifiedSplitReject.hs:16:35-36
+      Expected: P.appendVec (P.VCons x left) right :~: P.VCons x xs2
+        Actual: P.VCons x xs2 :~: P.VCons x xs2
+    • In the second argument of ‘Pair’, namely ‘Refl’
+      In the second argument of ‘Pair’, namely ‘(Pair right Refl)’
+      In the expression: Pair (P.VCons x left) (Pair right Refl)
+    • Relevant bindings include
+        _premise :: P.appendVec left right :~: xs2
+          (bound at NativeCertifiedSplitReject.hs:18:31)
+        right :: P.Vec a m (bound at NativeCertifiedSplitReject.hs:18:25)
+        left :: P.Vec a k (bound at NativeCertifiedSplitReject.hs:18:14)
+        xs :: P.Vec a n (bound at NativeCertifiedSplitReject.hs:16:35)
+        x :: a (bound at NativeCertifiedSplitReject.hs:16:33)
+        missingPremise :: foreach (cut :: P.Nat)
+                          -> foreach (v :: P.Vec a (P.Add cut m)) -> SplitAtValue a cut m v
+          (bound at NativeCertifiedSplitReject.hs:15:1)
+
+NativeCertifiedSplitReject.hs:27:42: error: [GHC-05617]
+    • Could not deduce ‘CertifiedSplit.$lambda:SplitAtValue:0-sigma
+                          a cut2 suffix2 other
+                        ~ CertifiedSplit.$lambda:SplitAtValue:0-sigma a cut2 suffix2 v’
+      from the context: total2 ~ P.plus cut2 suffix2
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in a case alternative
+        at NativeCertifiedSplitReject.hs:26:23-26
+      Expected: SplitAtValue a cut2 suffix2 v
+        Actual: SplitAtValue a cut2 suffix2 other
+      Note: GHC cannot infer the captured indices of this retained sum from its payload type.
+    • In the first argument of ‘SplitAtWidth’, namely
+        ‘(splitAtValue cut other)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitAtWidth (splitAtValue cut other))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair suffix (SplitAtWidth (splitAtValue cut other)))’
+    • Relevant bindings include
+        other :: P.Vec a total2
+          (bound at NativeCertifiedSplitReject.hs:24:25)
+        otherVector :: foreach (cut :: P.Nat)
+                       -> foreach (total :: P.Nat)
+                          -> foreach (v :: P.Vec a total)
+                             -> P.Vec a total -> Maybe (CheckedSplitAtValue a cut total v)
+          (bound at NativeCertifiedSplitReject.hs:24:1)
+
+NativeCertifiedSplitReject.hs:36:14: error: [GHC-05617]
+    • Could not deduce ‘CertifiedSplit.$lambda:SplitAtValue:0-sigma
+                          a cut1 suffix1 ys1
+                        ~ CertifiedSplit.$lambda:SplitAtValue:0-sigma a cut1 suffix1 xs1’
+      from the context: total1 ~ P.plus cut1 suffix1
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in a case alternative
+        at NativeCertifiedSplitReject.hs:34:23-26
+      Expected: SplitAtValue a cut1 suffix1 xs1
+        Actual: SplitAtValue a cut1 suffix1 ys1
+      Note: GHC cannot infer the captured indices of this retained sum from its payload type.
+    • In the first argument of ‘SplitBothAtWidth’, namely
+        ‘(splitAtValue cut ys)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut ys) (splitAtValue cut xs))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut ys) (splitAtValue cut xs)))’
+    • Relevant bindings include
+        ys :: P.Vec a total1 (bound at NativeCertifiedSplitReject.hs:32:29)
+        xs :: P.Vec a total1 (bound at NativeCertifiedSplitReject.hs:32:26)
+        swappedVectors :: foreach (cut :: P.Nat)
+                          -> foreach (total :: P.Nat)
+                             -> foreach (xs :: P.Vec a total)
+                                -> foreach (ys :: P.Vec a total)
+                                   -> Maybe (CheckedSplitBoth a a cut total xs ys)
+          (bound at NativeCertifiedSplitReject.hs:32:1)
+
+NativeCertifiedSplitReject.hs:36:36: error: [GHC-05617]
+    • Could not deduce ‘CertifiedSplit.$lambda:SplitAtValue:0-sigma
+                          a cut1 suffix1 xs1
+                        ~ CertifiedSplit.$lambda:SplitAtValue:0-sigma a cut1 suffix1 ys1’
+      from the context: total1 ~ P.plus cut1 suffix1
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in a case alternative
+        at NativeCertifiedSplitReject.hs:34:23-26
+      Expected: SplitAtValue a cut1 suffix1 ys1
+        Actual: SplitAtValue a cut1 suffix1 xs1
+      Note: GHC cannot infer the captured indices of this retained sum from its payload type.
+    • In the second argument of ‘SplitBothAtWidth’, namely
+        ‘(splitAtValue cut xs)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut ys) (splitAtValue cut xs))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut ys) (splitAtValue cut xs)))’
+    • Relevant bindings include
+        ys :: P.Vec a total1 (bound at NativeCertifiedSplitReject.hs:32:29)
+        xs :: P.Vec a total1 (bound at NativeCertifiedSplitReject.hs:32:26)
+        swappedVectors :: foreach (cut :: P.Nat)
+                          -> foreach (total :: P.Nat)
+                             -> foreach (xs :: P.Vec a total)
+                                -> foreach (ys :: P.Vec a total)
+                                   -> Maybe (CheckedSplitBoth a a cut total xs ys)
+          (bound at NativeCertifiedSplitReject.hs:32:1)
+
+NativeCertifiedSplitReject.hs:44:28: error: [GHC-83865]
+    • Couldn't match kind ‘P.plus cut suffix’ with ‘total’
+      Expected: SplitBothAtWidth a b cut suffix total xs ys
+        Actual: SplitBothAtWidth
+                  a b cut suffix (P.plus cut suffix) xs0 ys0
+    • In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys)))’
+      In the expression:
+        Just
+          (Pair
+             suffix
+             (SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys)))
+    • Relevant bindings include
+        ys :: P.Vec b total (bound at NativeCertifiedSplitReject.hs:41:28)
+        xs :: P.Vec a total (bound at NativeCertifiedSplitReject.hs:41:25)
+
+NativeCertifiedSplitReject.hs:45:14: error: [GHC-83865]
+    • Couldn't match expected type: SplitAtValue a cut suffix xs0
+                  with actual type: SplitAtValue a cut suffix xs
+      Note: GHC cannot infer the captured indices of this retained sum from its payload type.
+      The type variable ‘xs0’ is ambiguous
+    • In the first argument of ‘SplitBothAtWidth’, namely
+        ‘(splitAtValue cut xs)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys)))’
+    • Relevant bindings include
+        ys :: P.Vec b total (bound at NativeCertifiedSplitReject.hs:41:28)
+        xs :: P.Vec a total (bound at NativeCertifiedSplitReject.hs:41:25)
+        noLengthProof :: foreach (cut :: P.Nat)
+                         -> foreach (total :: P.Nat)
+                            -> foreach (xs :: P.Vec a total)
+                               -> foreach (ys :: P.Vec b total)
+                                  -> Maybe (CheckedSplitBoth a b cut total xs ys)
+          (bound at NativeCertifiedSplitReject.hs:41:1)
+
+NativeCertifiedSplitReject.hs:45:31: error: [GHC-83865]
+    • Couldn't match type ‘P.plus cut suffix’ with ‘total’
+      Expected: P.Vec a (P.plus cut suffix)
+        Actual: P.Vec a total
+    • In the first argument of ‘SplitBothAtWidth’, namely
+        ‘(splitAtValue cut xs)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys)))’
+    • Relevant bindings include
+        ys :: P.Vec b total (bound at NativeCertifiedSplitReject.hs:41:28)
+        xs :: P.Vec a total (bound at NativeCertifiedSplitReject.hs:41:25)
+
+NativeCertifiedSplitReject.hs:45:36: error: [GHC-83865]
+    • Couldn't match expected type: SplitAtValue b cut suffix ys0
+                  with actual type: SplitAtValue b cut suffix ys
+      Note: GHC cannot infer the captured indices of this retained sum from its payload type.
+      The type variable ‘ys0’ is ambiguous
+    • In the second argument of ‘SplitBothAtWidth’, namely
+        ‘(splitAtValue cut ys)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys)))’
+    • Relevant bindings include
+        ys :: P.Vec b total (bound at NativeCertifiedSplitReject.hs:41:28)
+        xs :: P.Vec a total (bound at NativeCertifiedSplitReject.hs:41:25)
+        noLengthProof :: foreach (cut :: P.Nat)
+                         -> foreach (total :: P.Nat)
+                            -> foreach (xs :: P.Vec a total)
+                               -> foreach (ys :: P.Vec b total)
+                                  -> Maybe (CheckedSplitBoth a b cut total xs ys)
+          (bound at NativeCertifiedSplitReject.hs:41:1)
+
+NativeCertifiedSplitReject.hs:45:53: error: [GHC-83865]
+    • Couldn't match type ‘P.plus cut suffix’ with ‘total’
+      Expected: P.Vec b (P.plus cut suffix)
+        Actual: P.Vec b total
+    • In the second argument of ‘SplitBothAtWidth’, namely
+        ‘(splitAtValue cut ys)’
+      In the second argument of ‘Pair’, namely
+        ‘(SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys))’
+      In the first argument of ‘Just’, namely
+        ‘(Pair
+            suffix
+            (SplitBothAtWidth (splitAtValue cut xs) (splitAtValue cut ys)))’
+    • Relevant bindings include
+        ys :: P.Vec b total (bound at NativeCertifiedSplitReject.hs:41:28)
+        xs :: P.Vec a total (bound at NativeCertifiedSplitReject.hs:41:25)
+

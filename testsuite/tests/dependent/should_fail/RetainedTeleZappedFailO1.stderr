@@ -1,0 +1,33 @@
+RetainedTeleZappedFail.hs:11:14: error: [GHC-83865]
+    • Couldn't match type: swapOp (Var n)
+                     with: Var n
+      Expected: swapOp (Var n) :~: Var n
+        Actual: Var n :~: Var n
+    • In the expression: Refl
+      In an equation for ‘swapOpFail’: swapOpFail = Refl
+    • Relevant bindings include
+        swapOpFail :: swapOp (Var n) :~: Var n
+          (bound at RetainedTeleZappedFail.hs:11:1)
+
+RetainedTeleZappedFail.hs:14:16: error: [GHC-83865]
+    • Couldn't match type: resetToA (Var n)
+                     with: Var n
+      Expected: resetToA (Var n) :~: Var n
+        Actual: Var n :~: Var n
+    • In the expression: Refl
+      In an equation for ‘resetToAFail’: resetToAFail = Refl
+    • Relevant bindings include
+        resetToAFail :: resetToA (Var n) :~: Var n
+          (bound at RetainedTeleZappedFail.hs:14:1)
+
+RetainedTeleZappedFail.hs:17:13: error: [GHC-83865]
+    • Couldn't match type: mkOpA as
+                     with: Con OpA as
+      Expected: mkOpA as :~: Con OpA as
+        Actual: Con OpA as :~: Con OpA as
+    • In the expression: Refl
+      In an equation for ‘mkOpAFail’: mkOpAFail = Refl
+    • Relevant bindings include
+        mkOpAFail :: mkOpA as :~: Con OpA as
+          (bound at RetainedTeleZappedFail.hs:17:1)
+

@@ -1,0 +1,6 @@
+NativeTotalityFail.hs:7:1: error: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total), Werror=non-positive-datatypes]
+    Datatype ‘Bad’ is not strictly positive.
+
+NativeTotalityFail.hs:16:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘loop’ could not be verified as total: recursion does not decrease: ‘loop’ -> ‘loop’ at 16:10.
+

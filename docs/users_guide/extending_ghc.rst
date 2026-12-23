@@ -215,18 +215,18 @@ option. The list of enabled plugins can be reset with the
     :type: dynamic
     :category: plugins
 
-    Give arguments to a plugin module; module must be specified with
-    :ghc-flag:`-fplugin=⟨module⟩`. The order of plugin pragmas matter but the
-    order of arg pragmas does not. The same set of arguments go to all plugins
-    from the same module.
+    Pass an argument to a module loaded with :ghc-flag:`-fplugin=⟨module⟩`.
+    GHC passes the arguments for each module in option order. Command-line
+    arguments precede arguments in ``OPTIONS_GHC`` pragmas. Each plugin
+    loaded from the same module receives the same ordered list.
 
     ::
 
-      -- Two Echo plugins will both get args A and B.
+      -- Both Echo plugins receive A followed by B.
       {-# OPTIONS -fplugin Echo -fplugin-opt Echo:A #-}
       {-# OPTIONS -fplugin Echo -fplugin-opt Echo:B #-}
 
-      -- While order of the plugins matters, arg order does not.
+      -- Echo1 receives A and runs first. Echo2 receives B and runs second.
       {-# OPTIONS -fplugin-opt Echo2:B #-}
 
       {-# OPTIONS -fplugin Echo1 #-}
@@ -234,7 +234,7 @@ option. The list of enabled plugins can be reset with the
 
       {-# OPTIONS -fplugin Echo2 #-}
 
-    If you want to use the same plugin with different arguments then rexport the
+    If you want to use the same plugin with different arguments then re-export the
     same plugin from different lightweight modules.
 
     ::
@@ -859,6 +859,118 @@ As in :ref:`constraint-solving-with-plugins`, if the plugin used any Given
 constraints to justify the rewriting, the coercion must mention their evidence,
 e.g. by passing it as the dependencies of a coercion built with ``mkUnivCo``.
 
+Under :extension:`DependentTypes` (see :ref:`dependent-types`), when at least
+one ``tcPlugin`` is active, GHC elaborates uncertified open term applications
+``f arg_1 ... arg_n`` in types as saturated applications of a deterministic
+equationless closed type family (named ``U:<occ>`` in ``f``'s defining module,
+or ``U:@<unit>:<mod>:<occ>`` when ``f`` is imported without a predeclared
+family). A ``TcPluginSolver`` or ``TcPluginRewriter`` can recover the term
+``Id`` for ``f`` from the family's ``TyCon`` name and rewrite, discharge, or
+refute constraints mentioning that application. This uninterpreted-family
+interoperability is an extension beyond GHC Proposal #378.
+
+.. _type-evaluation-plugins:
+
+Type-evaluation plugins
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``typeEvalPlugin`` field of ``Plugin`` is an extension beyond GHC Proposal
+#378 that installs a fallback for open type-level evaluation under
+:extension:`DependentTypes`. GHC tries its own reductions first. The hook can
+supply a reduction for a stuck, saturated type family application. For example,
+a type-level case can use that reduction to inspect its scrutinee. A plugin that
+handles constraint-solver rewrites continues to register ``tcPluginRewrite``
+callbacks.
+
+Set ``typeEvalPlugin`` on ``defaultPlugin``. The field takes the
+plugin's command-line options and returns ``Maybe TypeEvalPlugin``.
+Returning ``Nothing`` keeps the standard evaluation path. When the
+field returns a plugin, GHC initializes its state each time it typechecks
+a module. The step uses this state and the current application. GHC
+calls the stop callback when that typechecking session ends::
+
+    data TypeEvalPlugin = forall s. TypeEvalPlugin
+      { typeEvalPluginInit :: HscEnv -> IO s
+      , typeEvalPluginStep :: s -> TypeEvalCtx -> Type -> IO TypeEvalResult
+      , typeEvalPluginStop :: s -> IO ()
+      }
+
+The context supplies the expected result kind, scoped variables of the
+application, the remaining reduction budget, and a totality lookup.
+For each active hook from a loaded plugin module, GHC records the
+resolved module and its options in order. It also records the order of
+the hooks. A change to this configuration requires the module to be
+recompiled. The plugin's ``pluginRecompile`` policy still applies.
+
+Return ``Nothing`` from ``typeEvalPlugin`` when the selected options
+provide no evaluation rules. Installing a hook changes how the rewriter
+retains coercions and uses the family application cache, even when native
+reductions handle every application in the module.
+
+Return ``TypeEvalNoRewrite`` when the plugin has no applicable rule.
+Return ``TypeEvalRewriteTo co rhs`` with a nominal coercion from the
+requested application to ``rhs`` when the plugin has a proof. The two
+endpoints must have the same kind. The proof and result may use the
+local variables scoped by the application. Provide a complete proof
+derivation with no unresolved coercion holes or compiler-only
+coercion provenance. Each accepted step uses
+part of the evaluator's reduction budget.
+
+Prefer evidence built from existing coercions and axioms. A nonempty
+``PluginProv`` name identifies an equality that the compiler trusts the
+plugin to establish. Checks on its kind, endpoints, role, and scope
+do not establish the asserted equality. GHC plugins run as native
+code in the compiler process.
+
+.. _totality-checking-plugins:
+
+Totality-checking plugins
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``totalityCheckPlugin`` field of ``Plugin`` is an extension beyond GHC
+Proposal #378 that installs a fallback when GHC's built-in totality checker
+classifies a strongly connected component (SCC) as unknown. GHC always runs its
+built-in coverage, strict-positivity, and size-change termination checks first.
+Plugins never run on SCCs that GHC already verified as ``total``, classified as
+``total assuming TERMINATING``, or classified as definitely ``not total`` (an
+explicit ``PARTIAL`` pragma or an unconditional bottom).
+
+Set ``totalityCheckPlugin`` on ``defaultPlugin``. The field takes the plugin's
+command-line options and returns ``Maybe TotalityCheckPlugin``. When totality
+checking is active for a module (via ``{-# TOTAL #-}``,
+:ghc-flag:`-Wnon-total-bindings`, :ghc-flag:`-Wterminating-pragmas`,
+:ghc-flag:`-ddump-totality`, or :ghc-flag:`-fwrite-totality`), GHC initializes
+each active plugin once, checks unverified SCCs in topological order, and
+always invokes ``totalityPluginStop`` when finished (protected by ``bracket``)::
+
+    data TotalityCheckPlugin = forall s. TotalityCheckPlugin
+      { totalityPluginInit  :: HscEnv -> IO s
+      , totalityPluginCheck :: s -> TotalityCheckCtx -> [TotalityBinding] -> IO TotalityPluginResult
+      , totalityPluginStop  :: s -> IO ()
+      }
+
+The context supplies the current ``HscEnv`` and ``TcGblEnv``, a pure verdict
+lookup ``tcc_lookup_verdict :: Name -> Maybe TotalityVerdict`` covering
+previously classified local SCCs and imported interfaces, and the built-in
+failure reason ``tcc_builtin_reason``.
+
+A plugin returns one of three results:
+
+- ``TotalityPluginTotal prov``: certify the SCC as total under a non-empty
+  provenance label ``prov`` (parallel to ``UnivCo (PluginProv prov)``) and stop
+  consulting later plugins. An empty or whitespace-only label is ignored.
+- ``TotalityPluginNotTotal prov doc``: refute the SCC as definitely
+  ``not total`` with diagnostic ``doc`` and stop consulting later plugins.
+- ``TotalityPluginUnknown``: defer to the next installed plugin, or keep GHC's
+  ``unknown`` verdict if no plugin decides.
+
+Plugin provenance ``PluginTotalityProv`` propagates transitively across local
+and cross-module callers, appears as ``total (plugin [p1, ...])`` in
+:ghc-flag:`-ddump-totality` and interface files, satisfies ``{-# TOTAL #-}``,
+and participates in :ghc-flag:`-ferase-total-proofs` erasure. Recompilation
+tracks active ``totalityCheckPlugin`` modules and their ordered options, just
+like ``typeEvalPlugin``.
+
 .. _source-plugins:
 
 Source plugins
@@ -1202,6 +1314,33 @@ field, a function that takes the ``CommandLineOption`` strings that are passed
 to the compiler using the :ghc-flag:`-fplugin-opt=⟨module⟩:⟨args⟩` flags and returns a
 ``HoleFitPluginR``. This function can be used to pass the ``CommandLineOption``
 strings along to the candidate and fit plugins respectively.
+
+Expression hole fits
+^^^^^^^^^^^^^^^^^^^^
+
+As a Dependent Haskell extension beyond GHC Proposal #378, ``HoleFit`` in
+``GHC.Tc.Errors.Hole.FitTypes`` provides an ``ExprHoleFit`` constructor for
+compound surface expressions checked by GHC's typechecker::
+
+    data ExprHoleFit = MkExprHoleFit
+      { ehfExpr    :: !(LHsExpr GhcRn)
+      , ehfType    :: !TcType
+      , ehfMatches :: ![(OccName, TcType)]
+      , ehfDoc     :: !(Maybe [HsDocString GhcTc])
+      }
+
+A fit plugin can synthesize a compound expression (such as a lemma application,
+a ``case`` expression, or a partial expression that contains sub-holes ``_``)
+and verify it speculatively against a ``TypedHole`` using ``GHC.Tc.Errors.Hole``::
+
+    tcCheckExprHoleFit   :: TypedHole -> LHsExpr GhcRn -> TcM (Maybe ExprHoleFit)
+    tcCheckPsExprHoleFit :: TypedHole -> LHsExpr GhcPs -> TcM (Maybe ExprHoleFit)
+
+Checking restores the hole's lexical scope, runtime index binders, and Given
+constraints, checks non-``Many`` binder multiplicities, records any expression
+sub-hole types in ``ehfMatches``, and rolls back all mutable ``TcGblEnv`` state
+and flexible metavariables unconditionally. ``findValidHoleFits`` tidies each
+``ExprHoleFit`` type against the hole's ``TidyEnv``.
 
 
 

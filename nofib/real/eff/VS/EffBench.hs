@@ -44,8 +44,10 @@ instance Applicative (VS s) where
   {-# inline (<*>) #-}
 
 instance Monad (VS s) where
+  return a = VS $ \pure (>>=) get put -> pure a
   VS ma >>= f = VS $ \pure (>>=) get put ->
     ma pure (>>=) get put >>= \a -> runVS (f a) pure (>>=) get put
+  {-# inline return #-}
 
 vmodify :: (s -> s) -> VS s ()
 vmodify f = VS $ \pure (>>=) get put ->

@@ -1,0 +1,50 @@
+SizedImplicitSubFail.hs:20:20: error: [GHC-05617]
+    • Could not deduce ‘SizeSub# (SList i a) (SList j a)’
+        arising from a use of ‘xs’
+      from the context: j <# i
+        bound by the type signature for:
+                   badShrinkList :: forall (i :: Size) (j :: Size) a.
+                                    (j <# i) =>
+                                    SList i a -> SList j a
+        at SizedImplicitSubFail.hs:19:1-85
+    • In the expression: xs
+      In an equation for ‘badShrinkList’: badShrinkList xs = xs
+    • Relevant bindings include
+        xs :: SList i a (bound at SizedImplicitSubFail.hs:20:15)
+        badShrinkList :: SList i a -> SList j a
+          (bound at SizedImplicitSubFail.hs:20:1)
+
+SizedImplicitSubFail.hs:24:20: error: [GHC-05617]
+    • Could not deduce ‘SizeSub# (Stream j a) (Stream i a)’
+        arising from a use of ‘s’
+      from the context: j <# i
+        bound by the type signature for:
+                   badWidenStream :: forall (i :: Size) (j :: Size) a.
+                                     (j <# i) =>
+                                     Stream j a -> Stream i a
+        at SizedImplicitSubFail.hs:23:1-88
+    • In the expression: s
+      In an equation for ‘badWidenStream’: badWidenStream s = s
+    • Relevant bindings include
+        s :: Stream j a (bound at SizedImplicitSubFail.hs:24:16)
+        badWidenStream :: Stream j a -> Stream i a
+          (bound at SizedImplicitSubFail.hs:24:1)
+
+SizedImplicitSubFail.hs:30:14: error: [GHC-05617]
+    • Could not deduce ‘SizeSub#
+                          (SList j a -> Stream j a) (SList i a -> Stream i a)’
+        arising from a use of ‘f’
+      from the context: j <# i
+        bound by the type signature for:
+                   badFnSub :: forall (i :: Size) (j :: Size) a.
+                               (j <# i) =>
+                               (SList j a -> Stream j a) -> SList i a -> Stream i a
+        at SizedImplicitSubFail.hs:(27,1)-(29,66)
+    • In the expression: f
+      In an equation for ‘badFnSub’: badFnSub f = f
+    • Relevant bindings include
+        f :: SList j a -> Stream j a
+          (bound at SizedImplicitSubFail.hs:30:10)
+        badFnSub :: (SList j a -> Stream j a) -> SList i a -> Stream i a
+          (bound at SizedImplicitSubFail.hs:30:1)
+

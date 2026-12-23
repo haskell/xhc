@@ -10,7 +10,7 @@ Core pass to saturate constructors and PrimOps
 module GHC.CoreToStg.Prep
    ( CorePrepConfig (..)
    , CorePrepPgmConfig (..)
-   , corePrepPgm
+   , corePrepPgm, corePrepScopedDictionaryPgm
    , corePrepExpr
    )
 where
@@ -32,15 +32,25 @@ import GHC.Builtin.WiredIn.Ids ( realWorldPrimId )
 
 import GHC.Core.Utils
 import GHC.Core.Opt.Arity
-import GHC.Core.Lint    ( EndPassConfig(..), endPassIO )
+import GHC.Core.Lint    ( EndPassConfig(..), LintPassResultConfig(..), LintFlags(..)
+                        , endPassIO, lintPassResult
+                        , endScopedDictionaryPassIO, lintScopedDictionaryPassResult )
 import GHC.Core hiding( FloatBind(..) )
+import GHC.Core.FVs (exprFreeVars)
+import GHC.Core.Dependent
 import GHC.Core.Subst
 import GHC.Core.Make
+import GHC.Core.Multiplicity ( scaledThing )
 import GHC.Core.Type
+import GHC.Core.Unfold.Make (mkCoreUnfolding)
+import GHC.Core.TyCo.Rep ( Type(..), Coercion(SubCo), UnivCoProvenance(PluginProv) )
+import GHC.Core.TyCo.Compare ( eqType )
+import GHC.Core.TyCo.Subst ( isEmptyTypeSubst )
 import GHC.Core.Coercion
+import GHC.Core.Predicate ( mkNomEqPred, getEqPredTys_maybe )
 import GHC.Core.TyCon
 import GHC.Core.DataCon
-import GHC.Core.Opt.OccurAnal ( occurAnalyseExpr_Prep )
+import GHC.Core.Opt.OccurAnal ( occurAnalyseExpr_Prep, occurAnalyseNativeExpr )
 import GHC.Core.SimpleOpt ( joinPointBinding_maybe, joinPointBindings_maybe )
 
 import GHC.Data.Maybe
@@ -60,8 +70,10 @@ import GHC.Types.Var
 import GHC.Types.Id
 import GHC.Types.Id.Info
 import GHC.Types.Basic
-import GHC.Types.Name   ( OccName, NamedThing(..), isInternalName )
-import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Types.Name   ( OccName, NamedThing(..), isInternalName, mkSystemName, mkSystemVarName )
+import GHC.Types.Name.Occurrence (occNameString, mkTyVarOccFS)
+import GHC.Types.Var.Env ( mkInScopeSet, mkVarEnv )
+import GHC.Types.Var.Set ( elemVarSet, unionVarSet, unionVarSets, extendVarSetList )
 import GHC.Types.Literal
 import GHC.Types.Tickish
 import GHC.Types.Unique.Supply
@@ -204,12 +216,12 @@ So our plan is:
 
   * So generally the TCvSubst is empty
 
-  * Apply the substitution to type and coercion arguments in Core; but
-    happily `substTy` has a no-op short-cut for an empty TCvSubst, so this
-    is usually very cheap.
+  * Apply the substitution to type and coercion arguments in Core.
+    `substTy` skips empty substitutions for types without runtime indices.
+    Runtime indices also use the Id substitution when an index Id is cloned.
 
-  * In `cpCloneBndr`, for a tyvar/covar binder, check for an empty substitution;
-    in that case just do nothing
+  * In `cpCloneBndr`, for a tyvar/covar binder, skip substitution only if
+    neither the TyCoVar environment nor a runtime index needs an update.
 -}
 
 type CpeArg  = CoreExpr    -- Non-terminal 'arg'
@@ -234,26 +246,92 @@ corePrepPgm :: Logger
             -> CorePrepPgmConfig
             -> Module -> CoreProgram
             -> IO CoreProgram
-corePrepPgm logger cp_cfg pgm_cfg
-            this_mod binds =
+corePrepPgm = corePrepPgmWith False
+
+-- | Prepare a checked in-memory dictionary program for the native backend.
+corePrepScopedDictionaryPgm :: Logger -> CorePrepConfig -> CorePrepPgmConfig
+                            -> Module -> CoreProgram -> IO CoreProgram
+corePrepScopedDictionaryPgm = corePrepPgmWith True
+
+corePrepPgmWith :: Bool -> Logger -> CorePrepConfig -> CorePrepPgmConfig
+                -> Module -> CoreProgram -> IO CoreProgram
+corePrepPgmWith scoped logger cp_cfg pgm_cfg this_mod binds =
     withTiming logger
                (text "CorePrep"<+>brackets (ppr this_mod))
                (\a -> a `seqList` ()) $ do
-    let initialCorePrepEnv = mkInitialCorePrepEnv cp_cfg
+    let native = cp_checkNativeDependent cp_cfg && hasNativeDependentProgram binds []
+        end_pass_cfg = cpPgm_endPassConfig pgm_cfg
+    -- See Note [CorePrep for retained dependent programs].
+    checked_end_pass_cfg <- if native
+      then do
+        unless scoped $ rejectScopedDictionaryProgram binds
+        unless (cp_allowNativeDependent cp_cfg) $
+          rejectNativeDependentProgram "CorePrep" binds []
+        when (cp_specEval cp_cfg || cp_specEvalDFun cp_cfg
+              || isJust (cp_arityOpts cp_cfg)) $
+          throwGhcExceptionIO (Sorry
+            "Native dependent Core requires CorePrep speculation and optional arity analysis to be disabled.")
+        case ep_lintPassResult end_pass_cfg of
+          Nothing -> return end_pass_cfg
+          Just lint_cfg -> do
+            let checked_lint_cfg = lint_cfg { lpr_preSubst = False }
+                before_lint_flags = (lpr_makeLintFlags checked_lint_cfg) { lf_check_rubbish_lits = False }
+            let lint = if scoped then lintScopedDictionaryPassResult else lintPassResult
+            lint logger
+              (checked_lint_cfg { lpr_passPpr = text "before native CorePrep"
+                                , lpr_makeLintFlags = before_lint_flags })
+              binds
+            let lint_flags = (lpr_makeLintFlags checked_lint_cfg) { lf_after_core_prep = True }
+            return (end_pass_cfg { ep_lintPassResult =
+                      Just (checked_lint_cfg { lpr_makeLintFlags = lint_flags }) })
+      else return end_pass_cfg
+    let cp_cfg' = cp_cfg { cp_doCoreLinting = cp_doCoreLinting cp_cfg
+                                           || isJust (ep_lintPassResult checked_end_pass_cfg) }
+        initialCorePrepEnv = mkInitialCorePrepEnv cp_cfg'
 
     us <- mkSplitUniqSupply StgTag
     let
         floats = initUs_ us $
                  corePrepTopBinds initialCorePrepEnv binds
-        binds_out = deFloatTop floats
+        binds_out = deFloatTop native floats
 
-    endPassIO logger (cpPgm_endPassConfig pgm_cfg)
-              binds_out []
+    let end_pass = if scoped then endScopedDictionaryPassIO else endPassIO
+    end_pass logger checked_end_pass_cfg binds_out []
 
     return binds_out
 
+{- Note [CorePrep for retained dependent programs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The native program path preserves retained algebraic types until CoreToStg.
+A scoped selector requires a variable receiver until CoreToStg erases
+the index. Preserve a local binding for a constructor such as True
+when inlining its RHS would change a variable index to a constructor.
+The caller must disable speculation and optional arity analysis. Under
+-dcore-lint, CorePrep lints the native input and output, with its weak-join
+rules. These checks inspect the actual program. They do not substitute type
+lets first. See Note [Native Core Lint is opt-in] in GHC.Driver.Main.Passes.
+
+deFloatTop must also preserve bindings that occur only in native type
+indices. Ordinary occurrence analysis does not count these runtime Ids.
+It can delete their bindings and leave an index out of scope. The native
+path therefore uses occurAnalyseNativeExpr instead of occurAnalyseExpr_Prep,
+removing dead local bindings while preserving every annotation dependency.
+corePrepExpr does not call deFloatTop and needs no corresponding change. When
+a retained trivial alias floats to top level, reset its demand to topDmd in
+mkNonRecFloat. Top-level static indirections have no entry info table and
+cannot use a local SingleEntry demand.
+
+This restriction preserves lazy bindings. Agda's application and runtime
+irrelevance rules do not justify forcing a Haskell runtime index; see
+Weirich et al. (ICFP 2017, §6) and Schmidt-Schauß, Sabel and Machkasova (LMCS 2015).
+-}
+
 corePrepExpr :: Logger -> CorePrepConfig -> CoreExpr -> IO CoreExpr
 corePrepExpr logger config expr = do
+    if cp_allowNativeDependent config
+      then when (hasNativeDependentExpr expr) $
+             rejectScopedDictionaryExpr expr
+      else rejectNativeDependentExpr "CorePrep" expr
     withTiming logger (text "CorePrep [expr]") (\e -> e `seq` ()) $ do
       us <- mkSplitUniqSupply StgTag
       let initialCorePrepEnv = mkInitialCorePrepEnv config
@@ -591,16 +669,44 @@ cpeBind top_lvl env (NonRec bndr rhs)
                                    dmd lev env bndr1 rhs
        -- See Note [Inlining in CorePrep]
        ; let triv_rhs = exprIsTrivial rhs1
+                     -- Keep lazy index and function-head bindings when their
+                     -- RHSs cannot replace the Id in native types.
+                     -- See Note [Opaque call arguments in CorePrep].
+                     && (not (cp_allowNativeDependent (cpe_config env))
+                         || native_rhs_ok bndr1 rhs1)
+             (new_float, bndr2) = mkNonRecFloat env lev bndr1 rhs1
              env2    | triv_rhs  = extendCorePrepEnvExpr env1 bndr rhs1
-                     | otherwise = env1
+                     | otherwise = extendCorePrepEnv env bndr bndr2
              floats1 | triv_rhs, isInternalName (idName bndr)
                      = floats
                      | otherwise
                      = snocFloat floats new_float
 
-             (new_float, _bndr2) = mkNonRecFloat env lev bndr1 rhs1
-
        ; return (env2, floats1, Nothing) }
+  where
+    native_rhs_ok bndr rhs
+      | isNativeClassDictionaryId bndr
+      = case rhs of
+          Var actual -> isNativeClassDictionaryId actual && idType actual `eqType` idType bndr
+          _ -> False
+      | Just fam <- sourceTableId_maybe bndr
+      = case rhs of
+          Var fun -> sourceTableId_maybe fun == Just fam
+                  && idType fun `eqType` idType bndr
+          _ -> False
+      | Just fam <- uninterpTableId_maybe bndr
+      = case rhs of
+          Var fun -> uninterpTableId_maybe fun == Just fam
+                  && idType fun `eqType` idType bndr
+          _ -> False
+      | isNativeIndexFunctionId bndr
+      = case rhs of
+          Var fun -> isNativeIndexFunctionId fun
+                  && idType fun `eqType` idType bndr
+          _ -> False
+      | isNativeOpaqueValueId bndr
+      = isJust (exprToNativeIndex rhs)
+      | otherwise = True
 
 cpeBind top_lvl env (Rec pairs)
   -- A recursive join point.
@@ -811,6 +917,28 @@ cpeBodyF env (Tick tickish expr)
              | otherwise
              = tickish
 
+cpeBodyF env (Pack schema witness payload)
+  = do { (floats, payload') <- cpeBodyF env payload
+       ; return (floats, Pack (cpSubstTy env schema) (cpSubstTy env witness) payload') }
+
+cpeBodyF env (Unpack witness value package body)
+  = do { let clean_pkg
+               | isRubbishPackageExpr package
+               = mkImpossibleExpr (exprType package) "cpeBodyF: absent existential package"
+               | otherwise
+               = package
+       ; package' <- cpeBody env clean_pkg
+       ; (witness_env, witness') <- cpCloneBndr env witness
+       ; (body_env, value') <- cpCloneBndr witness_env value
+       ; body' <- cpeBody body_env body
+       ; return (emptyFloats, Unpack witness' value' package' body') }
+  where
+    isRubbishPackageExpr (Lit l)    = isLitRubbish l
+    isRubbishPackageExpr (App f _)  = isRubbishPackageExpr f
+    isRubbishPackageExpr (Cast e _) = isRubbishPackageExpr e
+    isRubbishPackageExpr (Tick _ e) = isRubbishPackageExpr e
+    isRubbishPackageExpr _          = False
+
 cpeBodyF env (Cast expr co)
    = do { (floats, expr') <- cpeBodyF env expr
         ; return (floats, Cast expr' (cpSubstCo env co)) }
@@ -880,9 +1008,30 @@ cpeBodyF env (Case scrut bndr _ [Alt (DataAlt dc) [token_out, res] rhs])
   = cpeBodyF (extendCorePrepEnv env token_out token_in') rhs
 
 cpeBodyF env (Case scrut bndr ty alts)
-  = do { (floats, scrut') <- cpeBodyF env scrut
+  | cp_allowNativeDependent (cpe_config env)
+  , any (\alt -> isNativeIndexAlt alt || isNativeIndexAliasAlt alt) alts
+  , Just {} <- exprToNativeCaseIndex scrut
+  , Just prepare <- prepareNativeCaseScrutinee (cp_doCoreLinting (cpe_config env))
+                                               (cp_platform (cpe_config env)) ty scrut
+  = do { (scrut', co, wrap) <- prepare
+       ; alts' <- mapM (transportNativeCaseAlt bndr co) alts
+       ; cpeBodyF env (wrap (Case scrut' bndr ty alts')) }
+  | otherwise
+  = do { (floats, scrut') <- prepare_case_scrut
        ; (env', bndr2) <- cpCloneBndr env bndr
-       ; let bndr3 = bndr2 `setIdUnfolding` evaldUnfolding
+       ; let bndr3 = bndr2 `setIdUnfolding` unfolding
+             unfolding
+               | [Alt DEFAULT [proof] _] <- alts
+               , isCoVar proof
+               , Just index <- exprToNativeCaseIndex scrut
+               , varType proof `eqType` mkNomEqPred (TermVarTy bndr) index
+               , (isBoxedBigNaturalLiteral scrut
+                  && maybe False (> platformMaxWord (cp_platform (cpe_config env))) (isNumLitTy index))
+                 || isBoxedBigIntegerLiteral scrut
+               -- See Note [Large Natural literals in prepared Core].
+               = mkCoreUnfolding VanillaSrc False scrut
+                   (Just (UnfoldingCache True True False False)) UnfNever
+               | otherwise = evaldUnfolding
        ; let alts'
                | cp_catchNonexhaustiveCases $ cpe_config env
                  -- Suppose the alternatives do not cover all the data constructors of the type.
@@ -897,15 +1046,64 @@ cpeBodyF env (Case scrut bndr ty alts)
        ; alts'' <- mapM (sat_alt env') alts'
 
        ; case alts'' of
-           [Alt DEFAULT _ rhs] -- See Note [Flatten case-binds]
+           [Alt DEFAULT [] rhs] -- See Note [Flatten case-binds]
+             -- A native alias proof must keep its alternative scope.
+             -- See Note [Retained constructor arguments in CorePrep].
              | let float = mkCaseFloat bndr3 scrut'
              -> return (snocFloat floats float, rhs)
            _ -> return (floats, Case scrut' bndr3 (cpSubstTy env ty) alts'') }
   where
+    -- Preserve deferred computed operands of a proof-bearing call or
+    -- ticked-operand scrutinee until STG erasure so ANF naming does not break
+    -- the proof.
+    -- See Note [Naming computed retained arguments at erasure].
+    prepare_case_scrut
+      | cp_allowNativeDependent (cpe_config env)
+      , any (\alt -> isNativeIndexAlt alt || isNativeIndexAliasAlt alt) alts
+      , Just index <- exprToNativeCaseIndex scrut
+      , has_deferred_case_operands scrut
+      = let call = prepareNativeComputation env scrut
+        in case exprToPreparedNativeCaseIndex (Just (cpSubstTy env index)) call of
+             Just index' | index' `eqType` cpSubstTy env index ->
+               return (emptyFloats, call)
+             _ -> throwGhcException (Sorry
+               "CorePrep could not preserve the index of a computed case scrutinee.")
+      | otherwise = cpeBodyF env scrut
+
+    has_deferred_case_operands expr =
+      let vals = collect_case_val_args expr []
+      in not (null vals)
+         && all (\a -> exprIsTrivial a || isJust (nativeDeferredArgIndex a)) vals
+         && any (\a -> not (exprIsTrivial a) && isJust (nativeDeferredArgIndex a)) vals
+
+    collect_case_val_args (Cast body _) acc = collect_case_val_args body acc
+    collect_case_val_args (Tick tick body) acc
+      | isTransparentNativeTick tick = collect_case_val_args body acc
+    collect_case_val_args (App fun arg) acc
+      | isTyCoArg arg = collect_case_val_args fun acc
+      | otherwise     = collect_case_val_args fun (arg : acc)
+    collect_case_val_args _ acc = acc
+
     sat_alt env (Alt con bs rhs)
        = do { (env2, bs') <- cpCloneBndrs env bs
             ; rhs' <- cpeBody env2 rhs
             ; return (Alt con bs' rhs') }
+
+{- Note [Large Natural literals in prepared Core]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Check the original NB alias against its boxed literal. This uses the target
+Word range and the exact equality in the DEFAULT alternative. CorePrep
+lowers the BigNat# to a byte array. The prepared scrutinee is NB applied
+to the variable bound by that lowering. Its syntax no longer contains the
+original literal.
+
+Retain the original closed value as a non-inlining unfolding on the
+evaluated alias binder. Output Lint checks the original literal and the
+exact alias proof against this unfolding when it sees the prepared NB form.
+Input Lint and interface decoding use the scrutinee itself. They cannot
+use a binder's unfolding as evidence. CoreToStg erases the proof and uses
+the prepared scrutinee for the runtime value.
+-}
 
 {- Note [mkTick breaks ANF]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1026,15 +1224,793 @@ body of the eta-expansion lambda, resulting in
 which is unproblematic.
 -}
 
+-- | Substitute local function heads and name scalar retained arguments.
+-- See Note [Retained constructor arguments in CorePrep].
+-- See Note [Function-valued retained binders] in GHC.Core.Type.
+nameNativeConstructorArgs :: Bool -> Platform -> CoreExpr -> UniqSM (Maybe CoreExpr)
+nameNativeConstructorArgs do_lint platform expr
+  | Cast inner co <- fun
+  , hasNativeDependentExpr (Coercion co)
+  , arg : rest <- args
+  , Just (arg', result_co) <- pushCoArg co arg
+  = return (Just (mkApps (mkCastMCo (App inner arg') result_co) rest))
+  | otherwise
+  = do { head' <- case fun of
+           Cast inner co -> fmap (`mkCast` co) <$> nameNativeConstructorArgs do_lint platform inner
+           Tick tick inner -> fmap (Tick tick) <$> nameNativeConstructorArgs do_lint platform inner
+           _ -> return Nothing
+       ; case head' of
+           Just fun' -> return (Just (mkApps fun' args))
+           Nothing
+             | any (\a -> not (isTyCoArg a) && not (exprIsTrivial a)) args
+             , let fun_ty = exprType fun
+             -- See Note [Fast spine check for retained dependent functions] in GHC.Core.Dependent.
+             , mayHaveNativeDepFunType fun_ty
+             , needs_names fun_ty args ->
+               Just <$> build fun_ty fun [] id args
+           Nothing -> return Nothing }
+  where
+    (fun, args) = collectArgs expr
+
+    needs_names _ [] = False
+    needs_names ty (arg : rest)
+      | isTypeArg arg
+      , let (ty_args, rest') = span isTypeArg rest
+      = case rest' of
+          [] -> False
+          _  -> let ty' = applyTypeToArgs ty (arg : ty_args) in
+                mayHaveNativeDepFunType ty' && needs_names ty' rest'
+      | FunTy _ _ _ _ res_ty <- coreFullView ty
+      = needs_names res_ty rest
+      | DepFunTy _ index body <- coreFullView ty
+      , not (exprIsTrivial arg)
+      , not (isVacuousRetainedBinder index body)
+      , Just {} <- normaliseNativeIndexExpr arg
+      , Nothing <- nativeDeferredArgIndex arg = True
+      | otherwise = case rest of
+          [] -> False
+          _  -> let ty' = applyTypeToArgs ty [arg] in
+                mayHaveNativeDepFunType ty' && needs_names ty' rest
+
+    build ty app transport wrap []
+      = do { co <- liftNativeIndexTransport do_lint platform "the application result" transport ty
+           ; return (wrap (mkCast app (mkSubCo co))) }
+    build ty app transport wrap (arg : rest)
+      | DepDictTy dict _ <- coreFullView ty
+      = keep_variable dict
+      | DepFunTy _ index body <- coreFullView ty
+      , isVacuousRetainedBinder index body
+      = apply_argument (varType index) body
+      | DepFunTy _ index body <- coreFullView ty
+      , Just call_index <- nativeDeferredArgIndex arg
+      -- See Note [Naming computed retained arguments at erasure].
+      -- See Note [Naming later retained domains].
+      = if not (mentions_marker transport (varType index))
+        then if typeKind call_index `eqType` varType index
+             then build (applyTypeToArgs ty [arg]) (App app arg) transport wrap rest
+             else nativeIndexTransportError "the domain of a computed retained argument"
+        else do
+          domain_co <- liftNativeIndexTransport do_lint platform
+                         "the domain of a computed retained argument" transport (varType index)
+          unless (typeKind call_index `eqType` coercionRKind domain_co) $
+            nativeIndexTransportError "the domain of a computed retained argument"
+          let prepared_arg
+                | isReflCo domain_co = arg
+                | otherwise = Cast arg (SubCo (mkSymCo domain_co))
+              expected_index
+                | isReflCo domain_co = call_index
+                | otherwise = call_index `mkCastTy` mkSymCo domain_co
+              marker_co
+                | isReflCo domain_co = mkNomReflCo call_index
+                | otherwise = mkGReflLeftCo Nominal call_index (mkSymCo domain_co)
+          case nativeDeferredArgIndex prepared_arg of
+            Just prepared_index | prepared_index `eqType` expected_index -> do
+              unique <- getUniqueM
+              let marker = mkTyVar (mkSystemName unique (mkTyVarOccFS (fsLit "retained_type_template")))
+                                   (varType index)
+                  ty' = replaceTermVarInType index (mkTyVarTy marker) body
+              build ty' (App app prepared_arg) ((marker, marker_co) : transport) wrap rest
+            _ -> nativeIndexTransportError "the domain of a computed retained argument"
+      | DepFunTy _ index _ <- coreFullView ty
+      , isNativeIndexFunctionId index
+      = case nativeIndexFunctionArgIndex arg of
+          Just argument_index
+            | typeKind argument_index `eqType` varType index
+            -> build (applyTypeToArgs ty [arg]) (App app arg)
+                     transport wrap rest
+          _ -> throwGhcException (Sorry
+                 "Native dependent Core requires a checked local callback in CorePrep.")
+      | DepFunTy _ index _ <- coreFullView ty
+      -- See Note [Naming later retained domains].
+      = do { domain_co <- liftNativeIndexTransport do_lint platform "a later retained domain" transport (varType index)
+           ; let prepared_arg
+                   | isReflCo domain_co = arg
+                   | otherwise = Cast arg (SubCo (mkSymCo domain_co))
+           ; (atom, naming_co, wrap_arg) <- nameNativeIndexArg do_lint platform (exprType expr) prepared_arg
+           ; marker <- mkSysLocalM (fsLit "retained_template") ManyTy (varType index)
+           ; let marker_co = mkTransCo naming_co
+                    (mkGReflRightCo Nominal (coercionRKind naming_co) domain_co)
+                 ty' = applyTypeToArgs ty [Var marker]
+           ; build ty' (App app atom) ((marker, marker_co) : transport)
+                   (wrap . wrap_arg) rest }
+      | Type arg_ty <- arg
+      , ForAllTy _ (Bndr binder _) _ <- coreFullView ty
+      , mentions_marker transport (varType binder)
+      -- See Note [Naming later retained domains].
+      = do { kind_co <- liftNativeIndexTransport do_lint platform "a dependent erased binder kind"
+                          transport (varType binder)
+           ; unique <- getUniqueM
+           ; let marker = mkTyVar (mkSystemName unique (mkTyVarOccFS (fsLit "retained_type_template")))
+                                  (varType binder)
+                 prepared_ty = arg_ty `mkCastTy` mkSymCo kind_co
+                 marker_co = mkGReflLeftCo Nominal arg_ty (mkSymCo kind_co)
+           ; build (piResultTy ty (mkTyVarTy marker)) (App app (Type prepared_ty))
+                   ((marker, marker_co) : transport) wrap rest }
+      | Type {} <- arg
+      = build (applyTypeToArgs ty [arg]) (App app arg) transport wrap rest
+      | Just (_, _, _, arg_ty, res_ty) <- splitFunTy_maybe ty
+      = apply_argument arg_ty res_ty
+      | Coercion co_arg <- arg
+      , ForAllTy _ (Bndr binder _) _ <- coreFullView ty
+      , isCoVar binder
+      , mentions_marker transport (varType binder)
+      -- See Note [Naming later retained domains].
+      = do { kind_co <- liftNativeIndexTransport do_lint platform "a dependent coercion binder"
+                          transport (varType binder)
+           ; let prepared_co
+                   | isReflCo kind_co = co_arg
+                   | otherwise        = mkCoCast co_arg (mkSymCo (mkSubCo kind_co))
+           ; marker <- mkSysLocalOrCoVarM (fsLit "retained_co_template") ManyTy (varType binder)
+           ; let marker_co = mkProofIrrelCo Nominal kind_co prepared_co co_arg
+           ; build (applyTypeToArgs ty [Coercion (mkCoVarCo marker)])
+                   (App app (Coercion prepared_co))
+                   ((marker, marker_co) : transport) wrap rest }
+      | Coercion {} <- arg
+      = build (applyTypeToArgs ty [arg]) (App app arg) transport wrap rest
+      | otherwise = pprPanic "nameNativeConstructorArgs: application type" (ppr ty $$ ppr expr)
+      where
+        -- The selector records these variables by identity. Do not replace
+        -- either of them with the marker used to name a later constructor.
+        keep_variable binder
+          = do { co <- liftNativeIndexTransport do_lint platform "a scoped method argument" transport (varType binder)
+               ; case arg of
+                   Var v | isReflCo co, varType v `eqType` varType binder ->
+                     build (applyTypeToArgs ty [arg]) (App app arg) transport wrap rest
+                   _ -> nativeIndexTransportError "a scoped method argument" }
+
+        apply_argument arg_ty res_ty
+          = do { co <- liftNativeIndexTransport do_lint platform "a later argument" transport arg_ty
+               ; let arg' = mkCast arg (mkSymCo (mkSubCo co))
+               ; build res_ty (App app arg') transport wrap rest }
+
+    mentions_marker transport kind
+      = any (\(index, _) -> anyFreeVarsOfType (== index) kind) transport
+
+-- | Name a scalar index and prove its prepared-to-original equality.
+-- The wrapper evaluates constructor WHNFs, but does not evaluate their fields.
+nameNativeIndexArg :: Bool -> Platform -> Type -> CoreExpr
+                   -> UniqSM (CoreExpr, CoercionN, CoreExpr -> CoreExpr)
+nameNativeIndexArg do_lint platform result_ty arg
+  | Just (normal, index) <- normaliseNativeIndexExpr arg
+  = case normal of
+      Cast inner (SubCo delta)
+        -> do { (atom, proof, wrap) <- nameNativeIndexArg do_lint platform result_ty inner
+              ; return (Cast atom (SubCo delta), castNativeIndexCo delta proof, wrap) }
+      _ -> name_constructor normal index
+  | otherwise = nativeIndexTransportError "an unsupported retained argument"
+  where
+    name_constructor normal index
+      | isBoxedLiteralIndex index
+      -- See Notes [Boxed character literal indices],
+      -- [Boxed natural literal indices] and [Boxed Int literal indices] in GHC.Core.
+      = name_value normal normal (mkNomReflCo index) id
+      | Just (con, tys, body_args, mb_worker) <- splitNativeRetainedConApp normal
+      = do { (scrut, field_co, wrap_fields) <-
+                 nameNativeRetainedConFields do_lint platform result_ty con tys body_args mb_worker
+           ; assertPpr (coercionRKind field_co `eqType` index) (ppr field_co $$ ppr arg) $
+                name_value normal scrut field_co wrap_fields }
+      | Just (con, tys, build, field) <- splitNativeNewtypeConApp normal
+      = do { (atom, field_co, wrap_field) <-
+               case nativeDeferredArgIndex field of
+                 Just field_idx | not (exprIsTrivial field) ->
+                   return (field, mkNomReflCo field_idx, id)
+                 _ -> nameNativeIndexArg do_lint platform result_ty field
+           ; let ma_cos = replicate (promotedDataConMatchabilityArity con)
+                                    (mkNomReflCo unmatchableDataConTy)
+                 co = mkTyConAppCo Nominal (promoteDataCon con)
+                        (ma_cos ++ map mkNomReflCo tys ++ [field_co])
+           ; assertPpr (coercionRKind co `eqType` index) (ppr co $$ ppr arg) $
+               return (build atom, co, wrap_field) }
+      | Just (con, tys, build, fields) <- nativeConFields_maybe normal
+      , not (null fields) || isNativeConstructedGadtIndex index
+      = do { (scrut, field_co, wrap_fields) <-
+                 nameNativeConFields do_lint platform result_ty con tys build fields
+           ; assertPpr (coercionRKind field_co `eqType` index) (ppr field_co $$ ppr arg) $
+                name_value normal scrut field_co wrap_fields }
+      | (Var _, args) <- collectArgs normal, all isTypeArg args
+      = return (normal, mkNomReflCo index, id)
+      | otherwise = nativeIndexTransportError "an unsupported normalized retained argument"
+
+    name_value normal scrut field_co wrap_fields
+      = do { value <- mkSysLocalM (fsLit "retained_arg") ManyTy (exprType normal)
+           ; proof <- mkSysLocalOrCoVarM (fsLit "retained_alias") ManyTy
+                        (mkNomEqPred (TermVarTy value) (coercionLKind field_co))
+           ; let co = mkTransCo (mkCoVarCo proof) field_co
+                 wrap body = wrap_fields $
+                   Case scrut value result_ty [Alt DEFAULT [proof] body]
+           ; return (Var value, co, wrap) }
+
+-- | Apply the same nominal kind cast to both endpoints of an index equality.
+castNativeIndexCo :: CoercionN -> CoercionN -> CoercionN
+castNativeIndexCo delta co =
+  mkCoherenceLeftCo Nominal (coercionLKind co) delta $
+    mkCoherenceRightCo Nominal (coercionRKind co) delta co
+
+-- | Split a checked constructor application into its promotion arguments and builder.
+-- See Note [Naming fields of a dependent case scrutinee].
+nativeConFields_maybe :: CoreExpr
+                      -> Maybe (DataCon, [Type], [CoreArg] -> CoreExpr, [CoreArg])
+nativeConFields_maybe expr
+  | (head_expr, args) <- collectArgs expr
+  , let (prefix, fields) = span isTyCoArg args
+        build = mkApps (mkApps head_expr prefix)
+  , Just (con, tys) <- constructor head_expr prefix
+  = Just (con, tys, build, fields)
+  | otherwise = Nothing
+  where
+    constructor head_expr prefix
+      | Just (con, tys, _) <- splitNativeIndexedConApp expr = Just (con, tys)
+      | Var worker <- head_expr
+      , Just con <- isDataConWorkId_maybe worker
+      , let tys = [ty | Type ty <- prefix]
+      , tys `equalLength` dataConUnivTyVars con
+      , prefix `equalLength` tys
+      = Just (con, tys)
+      | otherwise = Nothing
+
+-- | Name fields of a retained late-evidence constructor and transport any
+-- interleaved post-field equality coercions and retained result equalities.
+-- See Note [Naming fields of a dependent case scrutinee].
+nameNativeRetainedConFields
+  :: Bool -> Platform -> Type -> DataCon -> [Type]
+  -> [Either Coercion CoreExpr] -> Maybe ([Type], [Coercion])
+  -> UniqSM (CoreExpr, CoercionN, CoreExpr -> CoreExpr)
+nameNativeRetainedConFields do_lint platform result_ty con user_tys body_args mb_worker = do
+  let inst = substTyWith (dataConUserTyVars con) user_tys
+      (_, _, specs, _, orig_arg_tys, orig_res_ty) = dataConFullSig con
+      name_body _ transport pairs left_pairs [] [] [] []
+        = return ([], [], [], transport, pairs, left_pairs)
+      name_body pos transport pairs left_pairs
+                (ConTeleBndr after cv _ : tl) bs tys (Left co_orig : rest)
+        | after <= pos = do
+            let pred_ty = inst (instRetainedFieldType pairs (varType cv))
+            (lhs, rhs) <- case getEqPredTys_maybe pred_ty of
+              Just (Nominal, l, r) -> return (l, r)
+              _ -> nativeIndexTransportError "a retained constructor equality"
+            eta1 <- liftNativeIndexTransport do_lint platform "a retained constructor equality" transport lhs
+            eta2 <- liftNativeIndexTransport do_lint platform "a retained constructor equality" transport rhs
+            let (co_prep, arg_co)
+                  | isReflCo eta1 && isReflCo eta2
+                  = (co_orig, mkNomReflCo (mkCoercionTy co_orig))
+                  | otherwise
+                  = let co' = eta1 `mkTransCo` co_orig `mkTransCo` mkSymCo eta2
+                        kco = mkTyConAppCo Nominal eqPrimTyCon [mkKindCo eta1, eta1, eta2]
+                    in (co', mkProofIrrelCo Nominal kco co' co_orig)
+            (as, cs, ws, tr, ps, lps) <- name_body pos transport pairs left_pairs tl bs tys rest
+            return (Coercion co_prep : as, arg_co : cs, id : ws, tr, ps, lps)
+      name_body pos transport pairs left_pairs tl (mb_bndr : bs) (ty : tys) (Right field : rest) = do
+        let field_ty = inst (instRetainedFieldType pairs ty)
+        domain_co <- liftNativeIndexTransport do_lint platform "a retained constructor field" transport field_ty
+        let prepared_field
+              | isReflCo domain_co = field
+              | otherwise = Cast field (SubCo (mkSymCo domain_co))
+        (atom, naming_co, wrap_field) <-
+          case nativeDeferredArgIndex prepared_field of
+            Just index | not (exprIsTrivial prepared_field) ->
+              return (prepared_field, mkNomReflCo index, id)
+            _ -> nameNativeIndexArg do_lint platform result_ty prepared_field
+        let field_co = mkTransCo naming_co
+              (mkGReflRightCo Nominal (coercionRKind naming_co) domain_co)
+        (transport', pairs', left_pairs') <- case mb_bndr of
+          Just binder -> do
+            marker <- mkSysLocalM (fsLit "retained_template") ManyTy field_ty
+            return ((marker, field_co) : transport,
+                    (binder, TermVarTy marker) : pairs,
+                    (binder, coercionLKind field_co) : left_pairs)
+          Nothing -> return (transport, pairs, left_pairs)
+        (as, cs, ws, tr, ps, lps) <-
+          name_body (pos + 1) transport' pairs' left_pairs' tl bs tys rest
+        return (atom : as, field_co : cs, wrap_field : ws, tr, ps, lps)
+      name_body _ _ _ _ _ _ _ _ =
+        nativeIndexTransportError "a misaligned retained constructor application"
+
+  (prep_args, arg_cos, wraps, final_transport, final_pairs, final_left_pairs) <-
+    name_body 0 [] [] [] (dataConTeleBndrs con) (dataConRepArgBinders con)
+              (map scaledThing orig_arg_tys) body_args
+
+  let res_ty_template = inst (instRetainedFieldType final_pairs orig_res_ty)
+  res_co <- liftNativeIndexTransport do_lint platform "a retained constructor result"
+              final_transport res_ty_template
+  let scrut_raw = case mb_worker of
+        Nothing ->
+          let builder = fromMaybe (dataConWorkId con) (dataConWrapId_maybe con)
+          in mkApps (Var builder) (map Type user_tys ++ prep_args)
+        Just _ ->
+          let inst_left = instRetainedFieldType final_left_pairs
+                        . substTyWith (dataConUserTyVars con) user_tys
+              univ_tys' = map inst_left (dataConResRepTyArgs con)
+              eq_cos' = [Coercion (mkNomReflCo (inst_left (eqSpecType spec))) | spec <- specs]
+          in mkConApp con (map Type univ_tys' ++ prep_args ++ eq_cos')
+      ma_cos = replicate (promotedDataConMatchabilityArity con) (mkNomReflCo unmatchableDataConTy)
+      raw_co = mkTyConAppCo Nominal (promoteDataCon con)
+                 (ma_cos ++ map mkNomReflCo user_tys ++ arg_cos)
+      (scrut, final_co)
+        | isReflCo res_co = (scrut_raw, raw_co)
+        | otherwise       = (Cast scrut_raw (SubCo res_co),
+                             mkCoherenceLeftCo Nominal (coercionLKind raw_co) res_co raw_co)
+  return (scrut, final_co, foldr (.) id wraps)
+
+-- | Name constructor fields and lift their equalities through the constructor.
+-- See Note [Naming fields of a dependent case scrutinee].
+nameNativeConFields :: Bool -> Platform -> Type -> DataCon -> [Type] -> ([CoreArg] -> CoreExpr) -> [CoreArg]
+                    -> UniqSM (CoreExpr, CoercionN, CoreExpr -> CoreExpr)
+nameNativeConFields do_lint platform result_ty con tys build fields
+  | Just telescope <- promotedRetainedConFields con
+  , telescope `equalLength` fields
+  = do { let inst = substTyWith (dataConUnivTyVars con) tys
+             -- Each retained field gets a marker Id. Its naming coercion
+             -- transports the types of the later fields.
+             -- See Note [Promoting one retained witness] in GHC.Core.DataCon.
+             name_fields _ _ [] = return []
+             name_fields transport pairs (((mb_binder, ty), field) : rest) = do
+               let field_ty = inst (instRetainedFieldType pairs ty)
+               domain_co <- liftNativeIndexTransport do_lint platform
+                              "a retained constructor field" transport field_ty
+               let prepared_field
+                     | isReflCo domain_co = field
+                     | otherwise = Cast field (SubCo (mkSymCo domain_co))
+               (atom, naming_co, wrap_field) <-
+                 case nativeDeferredArgIndex prepared_field of
+                   Just index | not (exprIsTrivial prepared_field) ->
+                     return (prepared_field, mkNomReflCo index, id)
+                   _ -> nameNativeIndexArg do_lint platform result_ty prepared_field
+               let field_co = mkTransCo naming_co
+                     (mkGReflRightCo Nominal (coercionRKind naming_co) domain_co)
+               later <- case mb_binder of
+                 Just binder -> do
+                   marker <- mkSysLocalM (fsLit "retained_template") ManyTy field_ty
+                   name_fields ((marker, field_co) : transport)
+                               ((binder, TermVarTy marker) : pairs) rest
+                 Nothing -> name_fields transport pairs rest
+               return ((atom, field_co, wrap_field) : later)
+       ; named <- name_fields [] [] (zip telescope fields)
+       ; let scrut = build [atom | (atom, _, _) <- named]
+             ma_cos = replicate (promotedDataConMatchabilityArity con) (mkNomReflCo unmatchableDataConTy)
+             co = mkTyConAppCo Nominal (promoteDataCon con)
+                    (ma_cos ++ map mkNomReflCo tys ++ [field_co | (_, field_co, _) <- named])
+       ; return (scrut, co, foldr (.) id [wrap | (_, _, wrap) <- named]) }
+nameNativeConFields do_lint platform result_ty con tys build fields
+  = do { named <- mapM name_field fields
+       ; let scrut = build [atom | (atom, _, _) <- named]
+             ma_cos = replicate (promotedDataConMatchabilityArity con) (mkNomReflCo unmatchableDataConTy)
+             co = mkTyConAppCo Nominal (promoteDataCon con)
+                    (ma_cos ++ map mkNomReflCo tys ++ [field_co | (_, field_co, _) <- named])
+       ; return (scrut, co, foldr (.) id [wrap | (_, _, wrap) <- named]) }
+  where
+    name_field field
+      | not (exprIsTrivial field)
+      , Just index <- nativeDeferredArgIndex field
+      = return (field, mkNomReflCo index, id)
+      | otherwise = nameNativeIndexArg do_lint platform result_ty field
+
+-- | Prepare a scrutinee whose branch proofs refer to its original index.
+-- See Note [Naming fields of a dependent case scrutinee].
+prepareNativeCaseScrutinee :: Bool -> Platform -> Type -> CoreExpr
+                           -> Maybe (UniqSM (CoreExpr, CoercionN, CoreExpr -> CoreExpr))
+prepareNativeCaseScrutinee do_lint platform ty scrut
+  | Tick tick inner <- scrut
+  , isTransparentNativeTick tick
+  , Just prepare_inner <- prepareNativeCaseScrutinee do_lint platform ty inner
+  = Just $ do { (inner', inner_co, wrap) <- prepare_inner
+              ; return (Tick tick inner', inner_co, wrap) }
+  | Cast inner co <- scrut
+  , Just (mb_prefix, _, _, tail_co) <- splitTrailingForwardNewtypeCo co
+  , let inner_scrut = maybe inner (Cast inner) mb_prefix
+  , Just prepare_inner <- prepareNativeCaseScrutinee do_lint platform ty inner_scrut
+  = Just $ do { (inner', inner_co, wrap) <- prepare_inner
+              ; return (Cast inner' tail_co, inner_co, wrap) }
+  | Cast inner co <- scrut
+  , coercionRole co == Representational
+  , Just nominal <- setNominalRole_maybe Representational co
+  , coercionRole nominal == Nominal
+  , Just {} <- nativeSourceCallIndex scrut
+  , Just prepare_inner <- prepareNativeCaseScrutinee do_lint platform ty inner
+  = Just $ do { (inner', inner_co, wrap) <- prepare_inner
+              ; return (Cast inner' co, castNativeIndexCo nominal inner_co, wrap) }
+  -- A call of a function with a source table: name its non-deferred operands,
+  -- keep deferred computed operands intact until erasure, and lift their
+  -- proofs through the checked family.
+  -- See Note [Source opaque call refinement] in GHC.Tc.Gen.Match.
+  -- See Note [Naming computed retained arguments at erasure].
+  | Just (TyConApp family indices) <- nativeSourceCallIndex scrut
+  , (fun_head, args) <- collectArgs scrut
+  , let (ty_args, vals) = span isTypeArg args
+  , any needs_name vals
+  , all valid_operand vals
+  , vals `leLength` indices
+  = Just $ do { named <- mapM name_operand vals
+              ; let erased = take (length indices - length vals) indices
+                    co = mkTyConAppCo Nominal family
+                           (map mkNomReflCo erased ++ [c | (_, c, _) <- named])
+              ; return ( mkApps fun_head (ty_args ++ [a | (a, _, _) <- named]), co
+                       , foldr (.) id [w | (_, _, w) <- named] ) }
+  where
+    needs_name v = not (exprIsTrivial v) && isNothing (nativeDeferredArgIndex v)
+    valid_operand v = isJust (nativeDeferredArgIndex v) || isJust (normaliseNativeIndexExpr v)
+    name_operand v
+      | Just index <- nativeDeferredArgIndex v = pure (v, mkNomReflCo index, id)
+      | exprIsTrivial v, Just (_, index) <- normaliseNativeIndexExpr v = pure (v, mkNomReflCo index, id)
+      | otherwise = nameNativeIndexArg do_lint platform ty v
+prepareNativeCaseScrutinee do_lint platform ty (App (Var fun) arg)
+  | isNativeIndexFunctionId fun, not (exprIsTrivial arg)
+  , isNothing (nativeDeferredArgIndex arg)
+  = Just $ do { (atom, co, wrap) <- nameNativeIndexArg do_lint platform ty arg
+              ; return (App (Var fun) atom, mkTermAppCo fun co, wrap) }
+prepareNativeCaseScrutinee do_lint platform ty scrut
+  | Just (True, prepare) <- prepare_call scrut
+  = Just prepare
+  | Just (con, tys, body_args, mb_worker) <- splitNativeRetainedConApp scrut
+  , any needs_field_name [f | Right f <- body_args]
+  , Just index <- exprToNativeCaseIndex scrut
+  , not (isBoxedLiteralIndex index)
+  = Just (nameNativeRetainedConFields do_lint platform ty con tys body_args mb_worker)
+  | Just (con, tys, build, field) <- splitNativeNewtypeConApp scrut
+  , needs_field_name field
+  , Just index <- exprToNativeCaseIndex scrut
+  , not (isBoxedLiteralIndex index)
+  = Just $ do { (atom, field_co, wrap) <- nameNativeIndexArg do_lint platform ty field
+              ; let co = liftPromotedNewtypeCo [(con, tys)] field_co
+              ; return (build atom, co, wrap) }
+  | Just (con, tys, build, fields) <- nativeConFields_maybe scrut
+  , any needs_field_name fields
+  , Just index <- exprToNativeCaseIndex scrut
+  , not (isBoxedLiteralIndex index)
+  = Just (nameNativeConFields do_lint platform ty con tys build fields)
+  | otherwise = Nothing
+  where
+    needs_field_name f = not (exprIsTrivial f) && isNothing (nativeDeferredArgIndex f)
+
+    prepare_call (Tick tick inner)
+      | isTransparentNativeTick tick
+      , Just (names, prepare) <- prepare_call inner
+      = Just (names, do
+           (inner', proof, wrap) <- prepare
+           pure (Tick tick inner', proof, wrap))
+    prepare_call (App fun arg)
+      | Just index <- nativeDeferredArgIndex arg
+      , Just (names, prepare) <- prepare_call fun
+      = Just (names, do
+           (fun', fun_co, wrap_fun) <- prepare
+           pure (App fun' arg, mkAppCo fun_co (mkNomReflCo index), wrap_fun))
+      | Just index <- exprToNativeIndex arg
+      , Just (names, prepare) <- prepare_call fun
+      = let name_arg = not (exprIsTrivial arg)
+        in Just (names || name_arg, do
+           (fun', fun_co, wrap_fun) <- prepare
+           (arg', arg_co, wrap_arg) <- if name_arg then nameNativeIndexArg do_lint platform ty arg
+                                      else pure (arg, mkNomReflCo index, id)
+           pure (App fun' arg', mkAppCo fun_co arg_co, wrap_fun . wrap_arg))
+    prepare_call (Cast prefix@App{} co)
+      | coercionRole co == Representational
+      , Just nominal <- setNominalRole_maybe Representational co
+      , coercionRole nominal == Nominal
+      , Just (names, prepare) <- prepare_call prefix
+      = Just (names, do
+           (prefix', proof, wrap) <- prepare
+           pure (Cast prefix' co, castNativeIndexCo nominal proof, wrap))
+    prepare_call head_expr
+      | Just index <- nativeLocalFunctionArgIndex head_expr
+      = Just (False, pure (head_expr, mkNomReflCo index, id))
+      | otherwise = Nothing
+
+-- | Give the alternative its prepared proof and recover the original proof in its RHS.
+transportNativeCaseAlt :: Id -> CoercionN -> CoreAlt -> UniqSM CoreAlt
+transportNativeCaseAlt bndr scrut_co alt@(Alt con args rhs)
+  | DataAlt dc <- con
+  , isStrictRetainedRecordDataAlt dc args
+  , let (fields, old_cvs) = splitAt (dataConRepArity dc) args
+  , not (null old_cvs)
+  = do { (new_cvs, subst_prs) <- fmap unzip $ forM old_cvs $ \old_cv ->
+           case splitTyConApp_maybe (coVarLType old_cv) of
+             Just (fam_tc, fam_args)
+               | Just (ty_args, _) <- snocView fam_args -> do
+                   let lifted_scrut_co = mkTyConAppCo Nominal fam_tc (map mkNomReflCo ty_args ++ [scrut_co])
+                       prepared_lhs    = mkTyConApp fam_tc (ty_args ++ [prepared_index])
+                   cv <- mkSysLocalOrCoVarM (fsLit "native_case") ManyTy
+                           (mkNomEqPred prepared_lhs (coVarRType old_cv))
+                   let old_co = mkTransCo (mkSymCo lifted_scrut_co) (mkCoVarCo cv)
+                   return (cv, (old_cv, old_co))
+             _ -> pprPanic "transportNativeCaseAlt: invalid strict retained record proof" (ppr old_cv)
+       ; return (Alt con (fields ++ new_cvs) (replace_proofs subst_prs rhs)) }
+  | isNativeIndexAlt alt
+  , Just (fields, old_cv) <- snocView args
+  = do { cv <- mkSysLocalOrCoVarM (fsLit "native_case") ManyTy
+                 (mkNomEqPred prepared_index (coVarRType old_cv))
+       ; let old_co = mkTransCo (mkSymCo scrut_co) (mkCoVarCo cv)
+       ; return (Alt con (fields ++ [cv]) (replace_proof old_cv old_co rhs)) }
+  | isNativeIndexAliasAlt alt, [old_cv] <- args
+  = do { cv <- mkSysLocalOrCoVarM (fsLit "native_case_alias") ManyTy
+                 (mkNomEqPred (coVarLType old_cv) prepared_index)
+       ; let old_co = mkTransCo (mkCoVarCo cv) scrut_co
+       ; return (Alt con [cv] (replace_proof old_cv old_co rhs)) }
+  | otherwise = return alt
+  where
+    prepared_index = coercionLKind scrut_co
+
+    replace_proof old_cv co rhs = replace_proofs [(old_cv, co)] rhs
+
+    replace_proofs prs rhs
+      = assertPpr (all (\(old_cv, co) -> coercionType co `eqType` varType old_cv) prs) (ppr prs) $
+        substExpr (foldl' (\s (old_cv, co) -> extendCvSubst s old_cv co) (mkEmptySubst in_scope) prs) rhs
+      where
+        in_scope = mkInScopeSet
+          (extendVarSetList (exprFreeVars rhs `unionVarSet` tyCoVarsOfCos (map snd prs)) [bndr])
+
+{- Note [Naming fields of a dependent case scrutinee]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Suppose a case scrutinises S (S k). Its Z branch has a proof whose
+left endpoint is 'S ('S k), even when that branch is unreachable.
+Ordinary CorePrep names the inner S k and scrutinises S x. A plain
+let does not give Core Lint the equality between x and 'S k.
+
+Name the inner constructor with the checked alias used for retained
+arguments. Lift its equality through the outer constructor to obtain
+q :: 'S x ~# 'S ('S k). The prepared branch binds p :: 'S x ~# 'Z.
+Use sym q ; p wherever the original branch used its proof. For a DEFAULT
+alias use p ; q, since its right endpoint is the scrutinee. The original
+case still scrutinises the outer constructor. Naming an inner constructor
+does not evaluate its fields. Variable fields keep their original names.
+
+An indexed constructor worker has a representation prefix. It includes
+the parent parameters, existentials, and nominal result evidence. The
+wrapper takes the constructor's user type arguments. Keep the actual
+prefix when rebuilding the expression. Use the promoted constructor's
+user type arguments when lifting the field equalities.
+
+A retained constructor binds its first field in the types of its remaining
+fields. Naming that first field changes its index from the original term to
+the prepared witness atom. Lift that witness equality through each payload
+domain, cast each payload field back to the prepared domain before naming it,
+and compose the resulting naming equality with GRefl on the right. See
+Note [Naming later retained domains].
+
+See Note [Retained constructor arguments in CorePrep].
+-}
+
+{- Note [Opaque call arguments in CorePrep]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A checked strict case can obtain evidence about f (S k), where f is an opaque
+local function. Ordinary ANF naming would replace S k with a fresh variable
+without preserving the original branch proof. Name the scalar argument with
+the existing checked constructor alias first. If q proves fresh ~# S k,
+TermAppCo f q proves f fresh ~# f (S k). Keep the actual call f fresh.
+
+A constructor branch now binds p :: f fresh ~# C fields. Replace its old proof
+with sym (TermAppCo f q) ; p. A DEFAULT alias instead binds
+p :: case_binder ~# f fresh; replace its old proof with p ; TermAppCo f q.
+Substitute these proofs through each RHS, including its types and coercions.
+Then use the ordinary CorePrep traversal for all binder cloning and naming.
+The argument wrappers evaluate only constructor WHNFs. Their fields stay lazy,
+so a bottom function still takes precedence over a bottom constructor field.
+Normalize supported immediate beta redexes before this step as for retained
+constructor arguments. Do not put a variable result under a strict alias case.
+
+For a curried call, name nontrivial operands across the checked application
+spine. Use AppCo to relate each prepared application to the original one.
+Keep a nominal cast at its original prefix and cast both proof endpoints
+there. This preserves the proof at the fully applied call after CorePrep
+names a constructor at any of its operand positions.
+
+This bridge belongs to an already strict case. Do not admit opaque calls as
+retained arguments through exprToNativeIndex: a strict alias for such a call
+could change the demand of a retained function that ignores its argument.
+Keep a local function head in its lazy binding unless its RHS is another
+eligible local variable of the same type. Keep a source-table or
+uninterpreted-table function head in its binding unless its RHS carries the
+same table family and type; otherwise eta-wrapping a floated binding would
+drop the table metadata from calls to that head. In particular, do not
+substitute a GlobalId or lambda into TermAppTy. Core Tidy supplies lazy
+aliases for free top-level heads; see Note [Local indices across Core Tidy]
+in GHC.Iface.Tidy.
+
+TermAppCo supplies forward argument congruence only. It neither evaluates the
+head nor decomposes an equality between call results; see Weirich et al.
+(ICFP 2019) and Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+-}
+
+{- Note [Naming later retained domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Naming an earlier retained argument changes its index from the original term
+to a prepared atom. A later domain can depend on that index. First lift the
+domain to delta : A_prepared ~N A_original, then cast the incoming argument
+back to A_prepared with raw SubCo (sym delta). This cast does not evaluate an
+opaque variable. Keep the marker at its source domain in the temporary type.
+
+Naming gives p : atom ~ (original |> sym delta), at kind A_prepared. Compose
+p with GRefl N (coercionRKind p) delta to obtain the marker relation
+atom :: A_prepared ~ original :: A_original. The nested kind casts cancel
+through mkCastTy. The nominal child stays present in the runtime value cast.
+
+A vacuous retained binder has no index to name. Treat its application as
+an ordinary arrow here. Transport its domain if an earlier index occurs
+there. The callee can still inspect the argument. For example, a function
+of type `foreach (n :: Nat). Int` can compute the integer from n. Use
+ordinary argument preparation for a call with `S (S Z)`, as well as one
+with a variable. In particular, a TypeRep
+witness can share an application with a constructed index. See
+Note [Vacuous retained applications] in GHC.Core.Utils.
+
+A deferred computed retained argument (such as an indexed constructor or
+certified call) can also depend on an earlier named index. Lift its binder
+domain to delta : A_prepared ~N A_original, cast the argument to A_prepared
+with SubCo (sym delta) when delta is non-reflexive, and verify that
+nativeDeferredArgIndex recovers (call_index |> sym delta). Continue the
+template with a fresh TyVar marker of the template domain and marker relation
+GRefl N call_index (sym delta) : (call_index |> sym delta) ~ call_index.
+Using a TyVar marker avoids reconstructing a Core term from call_index during
+template instantiation.
+
+An erased type argument can also depend on a named index. For example, in
+
+  f :: foreach (n :: Nat) -> forall (i :: Fin n). P n i -> Box
+  f (S Z) @FZ MkP
+
+the kind of i mentions n. Lift the binder kind to
+kappa : K_prepared ~N K_original and apply the prepared function to
+@(ty |> sym kappa). This is the cast of pushCoTyArg in GHC.Core.Opt.Arity.
+Continue the template at a fresh TyVar marker of the template kind. Its
+marker relation is GRefl N ty (sym kappa) : (ty |> sym kappa) ~ ty, at kinds
+K_prepared and K_original. Later domains and the result type then lift
+through this marker like through a retained marker. A TyVar marker occurs in
+the template as TyVarTy, and its endpoints go in the type substitution.
+
+A coercion argument whose binder kind mentions a named index arises when a
+retained constructor worker transports a later result index's kind across an
+earlier result equality, as in
+
+  At :: foreach (n :: Nat) -> forall (i :: Fin n) -> At n i
+
+Lift the CoVar binder's equality type along the active marker relations to
+kappa : (s_prep ~# t_prep) ~N (s_orig ~# t_orig), and transport the incoming
+coercion argument to prepared_co = mkCoCast co_arg (sym (SubCo kappa)).
+Continue the template at a fresh CoVar marker of the template equality type.
+Its marker relation is ProofIrrelCo Nominal kappa prepared_co co_arg, which
+relates CoercionTy prepared_co to CoercionTy co_arg. Later types that cast by
+this CoVar marker lift through abstractNativeIndices and liftCoSubst.
+
+The builder prepends marker relations. Reverse that list before constructing
+template TyVars: each later template kind needs the completed earlier prefix.
+
+Use the result type of the original expression for each enclosing case.
+For example, naming the two constructors in S (S Z) introduces two local
+coercion variables. The result type of the transported body can still
+mention them inside cancelling kind casts. A case result type is outside
+the scope of its alternative's proof binder.
+-}
+
+-- | Lift index equalities through value types and retained binder domains.
+-- Fresh symbolic Ids occur only in this temporary template, never in output Core.
+liftNativeIndexTransport :: Bool -> Platform -> String -> [(Id, CoercionN)] -> Type -> UniqSM CoercionN
+liftNativeIndexTransport do_lint platform context transport ty
+  | all (isReflCo . snd) relevant
+  = return (mkReflCo Nominal left_ty)
+  -- Without Core Lint, CoreToStg erases all coercions immediately after
+  -- CorePrep. Emit an endpoint-preserving nominal UnivCo directly so exprType
+  -- keeps exact prepared/original endpoints without template lifting.
+  | not do_lint
+  = return (mkUnivCo (PluginProv "CorePrep.native") [] Nominal left_ty (instantiate coercionRKind))
+  -- Lift each argument at nominal role. A sibling index can contain an
+  -- opaque selector with its original dictionary and receiver. The
+  -- reflexive case above keeps that whole index when it has no marker.
+  | TyConApp tc args <- ty
+  = mkTyConAppCo Nominal tc <$> mapM (liftNativeIndexTransport do_lint platform context transport) args
+  -- Lift a cast or coercion type structurally when its coercion mentions a
+  -- runtime marker (for example a promoted retained constructor carrying a
+  -- telescope proof or a family-cast field).
+  | CastTy body co <- ty
+  = do { body_co <- liftNativeIndexTransport do_lint platform context transport body
+       ; let co_left  = substCo (instantiateSubst coercionLKind) co
+             co_right = substCo (instantiateSubst coercionRKind) co
+       ; if coercionRole co_left == Nominal && coercionRole co_right == Nominal
+            && coercionLKind co_left `eqType` typeKind (coercionLKind body_co)
+            && coercionLKind co_right `eqType` typeKind (coercionRKind body_co)
+         then return (mkCoherenceRightCo Nominal (coercionRKind body_co) co_right
+                        (mkCoherenceLeftCo Nominal (coercionLKind body_co) co_left body_co))
+         else nativeIndexTransportError context }
+  | CoercionTy co <- ty
+  = do { kco <- liftNativeIndexTransport do_lint platform context transport (coercionType co)
+       ; let co_left  = substCo (instantiateSubst coercionLKind) co
+             co_right = substCo (instantiateSubst coercionRKind) co
+       ; if coercionLKind kco `eqType` coercionType co_left
+            && coercionRKind kco `eqType` coercionType co_right
+         then return (mkProofIrrelCo Nominal kco co_left co_right)
+         else nativeIndexTransportError context }
+  | otherwise
+  = do { bindings <- foldM template [] relevant
+       ; let templates = map snd bindings
+       ; template_ty <- case abstractNativeIndices bindings ty of
+           Just template_ty -> return template_ty
+           Nothing -> nativeIndexTransportError context
+       ; let lc = prepareNativeLiftingContext
+                    (mkLiftingContext (zip templates (map snd relevant))) template_ty
+             co = liftCoSubst Nominal lc template_ty
+             expected_left = substTy (lcSubstLeft lc) template_ty
+             expected_right = substTy (lcSubstRight lc) template_ty
+       ; if expected_left `eqType` left_ty
+            && coercionLKind co `eqType` expected_left
+            && coercionRKind co `eqType` expected_right
+         then return co
+         else pprPanic "liftNativeIndexTransport: endpoints" (ppr co $$ ppr ty) }
+  where
+    -- Restore the earlier prefix before constructing dependent template kinds.
+    -- See Note [Naming later retained domains].
+    relevant = reverse (filter (\(index, _) -> anyFreeVarsOfType (== index) ty) transport)
+    left_ty = instantiate coercionLKind
+    -- A marker is a retained Id, a TyVar for an erased type argument, or a
+    -- CoVar for a dependent coercion argument.
+    -- See Note [Naming later retained domains].
+    instantiate endpoint = substTy (instantiateSubst endpoint) ty
+    instantiateSubst endpoint
+      = Subst in_scope id_bindings tv_bindings cv_bindings
+      where
+        in_scope = mkInScopeSet (tyCoVarsOfType ty `unionVarSet`
+                                unionVarSets (map (tyCoVarsOfCo . snd) relevant))
+        id_bindings = mkVarEnv [(index, mapNativeIndexWithNatural (Just . mkNaturalExpr platform)
+                                        (const (endpoint co)) (Var index))
+                               | (index, co) <- relevant, isId index, not (isCoVar index)]
+        tv_bindings = mkVarEnv [(marker, endpoint co) | (marker, co) <- relevant, isTyVar marker]
+        cv_bindings = mkVarEnv [(marker, inner_co)
+                               | (marker, co) <- relevant, isCoVar marker
+                               , Just inner_co <- [isCoercionTy_maybe (endpoint co)]]
+
+    -- Each later template kind uses the completed earlier prefix.
+    template earlier (index, _) =
+      do { kind <- case abstractNativeIndices earlier (varType index) of
+             Just kind -> return kind
+             Nothing -> nativeIndexTransportError context
+         ; unique <- getUniqueM
+         ; let binder
+                 | isCoVar index = mkCoVar (mkSystemVarName unique (fsLit "retained_co")) kind
+                 | otherwise     = mkTyVar (mkSystemName unique (mkTyVarOccFS (fsLit "retained"))) kind
+               source
+                 | isCoVar index = CoercionTy (mkCoVarCo index)
+                 | isTyVar index = mkTyVarTy index
+                 | otherwise     = TermVarTy index
+         ; return (earlier ++ [(source, binder)]) }
+
+-- | Report the remaining coercion boundary without fabricating index evidence.
+nativeIndexTransportError :: String -> UniqSM a
+nativeIndexTransportError context
+  = throwGhcException (Sorry
+      ("Native dependent Core cannot transport constructed retained indices through "
+       ++ context ++ " in CorePrep. The required type or coercion congruence is not supported."))
+
 cpeApp :: CorePrepEnv -> CoreExpr -> UniqSM (Floats, CpeBody)
 -- May return a CpeBody (instead of CpeApp) because of saturating primops
 cpeApp top_env expr
-  = do { let (terminal, args) = collect_args expr
+  = do { named <- if cp_allowNativeDependent (cpe_config top_env)
+                  then nameNativeConstructorArgs (cp_doCoreLinting (cpe_config top_env))
+                                                 (cp_platform (cpe_config top_env)) expr
+                  else return Nothing
+       ; case named of
+           Just expr' -> cpeBodyF top_env expr'
+           Nothing -> ordinary_app }
+  where
+    ordinary_app = do
+      { let (terminal, args) = collect_args expr
       --  ; pprTraceM "cpeApp" $ (ppr expr)
        ; cpe_app top_env terminal args
        }
-
-  where
     -- We have a nested data structure of the form
     -- e `App` a1 `App` a2 ... `App` an, convert it into
     -- (e, [CpeApp a1, CpeApp a2, ..., CpeApp an], depth)
@@ -1098,6 +2074,22 @@ cpeApp top_env expr
         = let (terminal, args') = collect_args arg
           in cpe_app env terminal (args' ++ args)
 
+    -- Replace (requires# proof x) by x. See Note [requires# magic] in GHC.Builtin.WiredIn.Ids
+    cpe_app env (Var f) (AIApp Type{} : AIApp Type{} : AIApp Type{} : AIApp _proof : AIApp arg : args)
+        | f `hasKey` requiresIdKey
+        = let (terminal, args') = collect_args arg
+          in cpe_app env terminal (args' ++ args)
+
+    -- A coercion has no code, and nothing evaluates a proof from proofOf#.
+    -- See Note [Proofs without a size] in GHC.Builtin.WiredIn.Ids
+    cpe_app env (Var f) [AIApp (Type ty), AIApp _]
+        | f `hasKey` proofTokenIdKey
+        = pure (emptyFloats, Coercion (mkUnivCo (PluginProv "erase-total-proof") [] Nominal provedTy ty'))
+        | f `hasKey` proofOfIdKey
+        = pure (emptyFloats, Cast (Var (dataConWorkId unitDataCon))
+                                  (mkUnivCo (PluginProv "erase-total-proof") [] Representational unitTy ty'))
+        where ty' = cpSubstTy env ty
+
     -- runRW# magic
     cpe_app env (Var f) (AIApp _runtimeRep@Type{} : AIApp _type@Type{} : AIApp arg : rest)
         | f `hasKey` runRWKey
@@ -1126,7 +2118,7 @@ cpeApp top_env expr
         -- allocating CaseBound Floats for token and thing as needed
         = do { (floats1, token) <- cpeArg env topDmd token
              ; (floats2, thing) <- cpeBodyF env thing
-             ; case_bndr <- (`setIdUnfolding` evaldUnfolding) <$> newVar env ty
+             ; case_bndr <- (`setIdUnfolding` evaldUnfolding) <$> newVar env (cpSubstTy env ty)
              ; let tup = mkCoreUnboxedTuple [token, Var case_bndr]
              ; let float = mkCaseFloat case_bndr thing
              ; return (floats1 `appFloats` floats2 `snocFloat` float, tup) }
@@ -1195,6 +2187,32 @@ cpeApp top_env expr
                   | otherwise   = n+1
 
 
+    -- A vacuous argument follows the ordinary CorePrep binding and demand rules.
+    -- See Note [Opaque call arguments in CorePrep] and
+    -- Note [Fast spine check for retained dependent functions] in GHC.Core.Dependent.
+    needs_retained_index :: Maybe Type -> Bool
+    needs_retained_index (Just fun_ty) = case coreFullView fun_ty of
+      DepFunTy _ binder body -> not (isVacuousRetainedBinder binder body)
+      _ -> False
+    needs_retained_index Nothing = False
+
+    advance_fun_ty :: Maybe Type -> CoreExpr -> Maybe Type
+    advance_fun_ty Nothing _ = Nothing
+    advance_fun_ty (Just ty) arg'
+      | not (isTypeArg arg')
+      , FunTy _ _ _ _ res_ty <- coreFullView ty
+      = Just res_ty
+      | otherwise
+      = Just (applyTypeToArgs ty [arg'])
+
+    advance_cast_ty :: Maybe Type -> Coercion -> Maybe Type
+    advance_cast_ty Nothing _    = Nothing
+    advance_cast_ty (Just _) co' = Just (coercionRKind co')
+
+    is_cast_arg :: ArgInfo -> Bool
+    is_cast_arg AICast{} = True
+    is_cast_arg _        = False
+
     -- Deconstruct and rebuild the application, floating any non-atomic
     -- arguments to the outside.  We collect the type of the expression,
     -- the head of the application, and the number of actual value arguments,
@@ -1213,48 +2231,77 @@ cpeApp top_env expr
                   ,[CoreTickish] -- Underscoped ticks. See Note [Ticks and mandatory eta expansion]
                   )
     rebuild_app env args app floats ss req_depth =
-      rebuild_app' env args app floats ss [] (fromMaybe 0 req_depth)
+      rebuild_app' env args app mb_fun_ty floats ss [] (fromMaybe 0 req_depth)
+      where
+        mb_fun_ty
+          | cp_allowNativeDependent (cpe_config env)
+          , let app_ty = exprType app
+          , any is_cast_arg args || mayHaveNativeDepFunType app_ty
+          = Just app_ty
+          | otherwise = Nothing
 
     rebuild_app'
         :: CorePrepEnv
         -> [ArgInfo] -- The arguments (inner to outer); substitution not applied
         -> CpeApp    -- Substitution already applied
+        -> Maybe Type -- Current type of CpeApp when retained indices may occur
         -> Floats
         -> [Demand]
         -> [CoreTickish]
         -> Int -- Number of arguments required to satisfy minimal tick scopes.
         -> UniqSM (CpeApp, Floats, [CoreTickish])
-    rebuild_app' _ [] app floats ss rt_ticks !_req_depth
+    rebuild_app' _ [] app _ floats ss rt_ticks !_req_depth
       = assertPpr (null ss) (ppr ss)-- make sure we used all the strictness info
         return (app, floats, rt_ticks)
 
-    rebuild_app' env (a : as) fun' floats ss rt_ticks req_depth = case a of
+    rebuild_app' env (a : as) fun' mb_fun_ty floats ss rt_ticks req_depth = case a of
       -- See Note [Ticks and mandatory eta expansion]
       _ | not (null rt_ticks), req_depth <= 0
         -> let tick_fun = foldr mkTickCpe fun' rt_ticks
-           in rebuild_app' env (a : as) tick_fun floats ss rt_ticks req_depth
+           in rebuild_app' env (a : as) tick_fun mb_fun_ty floats ss rt_ticks req_depth
 
       AIApp (Type arg_ty)
-        -> rebuild_app' env as (App fun' (Type arg_ty')) floats ss rt_ticks req_depth
+        -> rebuild_app' env as (App fun' arg') (advance_fun_ty mb_fun_ty arg')
+                        floats ss rt_ticks req_depth
         where
-           arg_ty' = cpSubstTy env arg_ty
+           arg' = Type (cpSubstTy env arg_ty)
 
       AIApp (Coercion co)
-        -> rebuild_app' env as (App fun' (Coercion co')) floats (drop 1 ss) rt_ticks req_depth
+        -> rebuild_app' env as (App fun' arg') (advance_fun_ty mb_fun_ty arg')
+                        floats (drop 1 ss) rt_ticks req_depth
         where
-           co' = cpSubstCo env co
+           arg' = Coercion (cpSubstCo env co)
+
+      AIApp arg
+        | needs_retained_index mb_fun_ty
+        , Just index <- nativeDeferredArgIndex arg
+        -- See Note [Naming computed retained arguments at erasure].
+        -> let call = prepareNativeComputation env arg in
+           case nativeDeferredArgIndex call of
+             Just index' | index' `eqType` cpSubstTy env index
+               -> rebuild_app' env as (App fun' call) (advance_fun_ty mb_fun_ty call)
+                               floats (drop 1 ss) rt_ticks (req_depth-1)
+             _ -> throwGhcException (Sorry
+               "CorePrep could not preserve the index of a computed retained argument.")
 
       AIApp arg -> do
+        -- See Note [Retained constructor arguments in CorePrep].
+        when (needs_retained_index mb_fun_ty && not (exprIsTrivial arg)
+              && isJust (normaliseNativeIndexExpr arg)) $
+          throwGhcException (Sorry
+            "Native dependent Core cannot normalize a non-atomic retained argument across this application spine in CorePrep.")
         let (ss1, ss_rest)  -- See Note [lazyId magic] in GHC.Types.Id.Make
                = case (ss, isLazyExpr arg) of
                    (_   : ss_rest, True)  -> (topDmd, ss_rest)
                    (ss1 : ss_rest, False) -> (ss1,    ss_rest)
                    ([],            _)     -> (topDmd, [])
         (fs, arg') <- cpeArg env ss1 arg
-        rebuild_app' env as (App fun' arg') (fs `zipFloats` floats) ss_rest rt_ticks (req_depth-1)
+        rebuild_app' env as (App fun' arg') (advance_fun_ty mb_fun_ty arg')
+                     (fs `zipFloats` floats) ss_rest rt_ticks (req_depth-1)
 
       AICast co
-        -> rebuild_app' env as (Cast fun' co') floats ss rt_ticks req_depth
+        -> rebuild_app' env as (Cast fun' co') (advance_cast_ty mb_fun_ty co')
+                        floats ss rt_ticks req_depth
         where
            co' = cpSubstCo env co
 
@@ -1262,10 +2309,142 @@ cpeApp top_env expr
       AITick tickish
         | PlaceRuntime <- tickishPlace tickish
         , req_depth > 0
-        -> rebuild_app' env as fun' floats ss (tickish:rt_ticks) req_depth
+        -> rebuild_app' env as fun' mb_fun_ty floats ss (tickish:rt_ticks) req_depth
         | otherwise
         -- See [Floating Ticks in CorePrep]
-        -> rebuild_app' env as fun' (snocFloat floats (FloatTick tickish)) ss rt_ticks req_depth
+        -> rebuild_app' env as fun' mb_fun_ty (snocFloat floats (FloatTick tickish)) ss rt_ticks req_depth
+
+{- Note [Naming computed retained arguments at erasure]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In `f (plus n m) xs`, the type of xs and the result type can both contain
+the certified family application for `plus n m`. A fresh Core variable for
+the call has a different index. A case that names the call forces it even
+when f ignores it.
+
+Preserve the computed tree as a retained argument through the final Core
+Lint check. Substitute CorePrep's variables and types in its constructors
+and calls. Check that the tree still has the substituted index. At erasure,
+GHC.CoreToStg.coreToStgArgs allocates one lazy thunk for the call and
+passes its name to f. Inside that thunk, name each non-atomic operand
+with another lazy binding. Keep that operand's own bindings inside its
+thunk. This includes nested certified calls and constructors over calls.
+Each binding retains the actual source head and fields. No binding floats
+out of its enclosing computation. A nested call runs only when its caller
+demands that operand.
+
+A retained GADT constructor can determine a later witness or equality
+field. Preserve the checked constructor tree until erasure as well.
+Replacing it with a fresh Core variable would require transporting the
+later proof through its constructor's result index.
+
+In `toFrom (encode Base)`, the constructor `Base` can carry an index,
+while the outer call is headed by the local function `encode`. If the
+constructor check cannot describe the whole operand, try the local
+function check. Use its index for the whole call through CorePrep.
+
+An HPC tick leaves the nominal index unchanged. Preserve the tick in the
+same thunk that contains the instrumented operand. The strict alias case
+for an ordinary constructor would enter this thunk before the callee needs
+it and increment the coverage counter too early.
+
+The same rule applies to a proof-bearing case that scrutinises a certified
+source-table call with nested computed operands, such as
+`case th c (sh (S c) x) of call_index { __DEFAULT co -> ... }`. Naming any
+ordinary constructor operands first with `prepareNativeCaseScrutinee` leaves
+only trivial variables and deferred computed operands. CorePrep then
+substitutes `CorePrepEnv` through the call without ANF-lifting those deferred
+operands, so the DEFAULT or constructor branch proof keeps the exact
+scrutinee index through Core Lint. `GHC.CoreToStg.coreToStgArgs` then lowers
+each deferred operand into a lazy thunk inside the scrutinee application.
+-}
+
+-- | Substitute CorePrep's environment through a deferred computed operand or
+-- proof-bearing source-call scrutinee without ANF-lifting its sub-operands.
+-- See Note [Naming computed retained arguments at erasure].
+prepareNativeComputation :: CorePrepEnv -> CoreExpr -> CoreExpr
+-- Beta-reduce a newtype data-family instance wrapper lambda so
+-- CoreToStg never sees a Lam at the head of an App.
+prepareNativeComputation env' (App (Cast (Lam b (Cast (Var b') nt_co)) fun_fam_co) a)
+  | b == b'
+  , not (b `elemVarSet` tyCoVarsOfCo nt_co)
+  , isFunTy (coercionLKind fun_fam_co)
+  , isFunTy (coercionRKind fun_fam_co)
+  , let (_, _, arg_co, res_co) = decomposeFunCo fun_fam_co
+  , isReflCo arg_co
+  = Cast (prepareNativeComputation env' a)
+         (mkTransCo (cpSubstNativeCo env' nt_co) (cpSubstNativeCo env' res_co))
+prepareNativeComputation env' (App (Lam b (Cast (Var b') nt_co)) a)
+  | b == b'
+  , not (b `elemVarSet` tyCoVarsOfCo nt_co)
+  = Cast (prepareNativeComputation env' a) (cpSubstNativeCo env' nt_co)
+prepareNativeComputation env' (App f a) =
+  App (prepareNativeComputation env' f) (prepareNativeComputation env' a)
+prepareNativeComputation env' (Tick tick body)
+  | isTransparentNativeTick tick || not (tickishIsCode tick)
+  = Tick tick (prepareNativeComputation env' body)
+prepareNativeComputation env' (Type ty) = Type (cpSubstTy env' ty)
+prepareNativeComputation env' (Coercion co) = Coercion (cpSubstNativeCo env' co)
+prepareNativeComputation env' (Cast body co) =
+  Cast (prepareNativeComputation env' body) (cpSubstNativeCo env' co)
+prepareNativeComputation env' (Var v) = lookupCorePrepEnv env' v
+prepareNativeComputation _ literal@Lit{} = literal
+prepareNativeComputation _ e = pprPanic "CorePrep: malformed retained computation" (ppr e)
+
+{- Note [Retained constructor arguments in CorePrep]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+For a function-valued retained binder, substitute an eligible local Var at the
+same fixed function type. Keep the actual head Id. Do not create a scalar
+marker or a strict case for the function value. The transport list below
+contains only scalar indices. See Note [Function-valued retained binders] in
+GHC.Core.Type.
+
+Changing f (S k) to let t = S k in f t changes its index from 'S k to TermVarTy t.
+Name the constructor with a checked case alias instead:
+
+  case S k of t { DEFAULT [cv :: TermVarTy t ~# 'S (TermVarTy k)] -> ... }
+
+Core Lint derives this equality from the actual scrutinee and case binder.
+It is not an equality from an unfolding. The scrutinee is constructor WHNF,
+so this strict case does not force k. Name nested constructor fields recursively.
+Compose their equalities with the outer constructor equality. The outer proof
+then mentions the actual prepared fields, while transport recovers the original
+constructor tree. A variable field, including a bottom or cyclic value, stays lazy.
+
+Normalize a checked index beta redex before this naming step. Use the expression
+and index returned together by normaliseNativeIndexExpr. A variable result stays
+that variable. Do not put it under a strict alias case. A constructor result uses
+the checked naming rule above. Leaving the original redex for ordinary ANF naming
+would introduce a new Id whose index differs from the checked beta result.
+See Note [Checked native index beta exposure] in GHC.Core.
+
+Walk the complete supplied application with fresh symbolic index placeholders.
+For each later ordinary argument, lift the prepared-to-original index equalities
+through its formal type and cast the payload in the inverse direction. Cast the
+final result back to its original index. Worker/wrapper can replace a
+boxed equality dictionary with a coercion argument to an ordinary arrow.
+Transport that coercion across the same aliases as a value argument.
+mkCast composes the evidence for its two endpoints. A coercion supplied
+to a forall binder still follows the erased binder path.
+A result-only cast is insufficient.
+The placeholders occur only in temporary templates. Output contains checked
+type applications and nominal coercion lifting, with no universal axiom.
+
+Build this typed expression before ordinary CorePrep naming. Keep proof-bearing
+DEFAULT cases intact: a CaseBound float has no slot for their alternative proof.
+CoreToStg erases the checked proof and retains the case binder and real fields.
+For a remaining dependent function, lift the result equality under its unchanged
+closed domain with DepFunCo. Preserve a cast around the partial application.
+Do not eta-expand it: a lambda could hide a bottom function. Dependent erased
+binder kinds remain unsupported. Explicit scalar-domain congruence uses checked
+application transport before this naming pass. Converted index arguments keep
+their nominal evidence and their underlying field demand.
+See Note [Retained dependent function coercions] in GHC.Core.TyCo.Rep.
+
+Agda substitutes local lets and does not preserve their sharing. Dependent ANF
+compilation retains the defining computation in continuation typing
+(Koronkevich et al., JFP 2022, §4.1 and §7.4). See Note [Native index alias
+evidence] in GHC.Core.Lint.
+-}
 
 isLazyExpr :: CoreExpr -> Bool
 -- See Note [lazyId magic] in GHC.Types.Id.Make
@@ -1523,6 +2702,9 @@ Wrinkles:
 -- This is where we arrange that a non-trivial argument is let-bound
 cpeArg :: CorePrepEnv -> Demand
        -> CoreArg -> UniqSM (Floats, CpeArg)
+cpeArg env dmd (Pack schema witness payload)
+  = do { (floats, atom) <- cpeArg env dmd payload
+       ; return (floats, Pack (cpSubstTy env schema) (cpSubstTy env witness) atom) }
 cpeArg env dmd arg
   = do { (floats1, arg1) <- cpeBodyF env arg     -- arg1 can be a lambda
        ; let arg_ty = exprType arg1
@@ -1607,8 +2789,8 @@ maybeSaturate fn expr n_args unsat_ticks
 
   where
     must_eta_expand
-      =  (hasNoBinding fn && fn_arity > n_args)
-            -- hasNoBinding functions must be saturated
+      =  ((hasNoBinding fn || isSizeLoweredPrimIdKey (getUnique fn)) && fn_arity > n_args)
+            -- hasNoBinding and CoreToStg-lowered size primitives must be saturated
       || (mark_arity > n_args)
             -- CBV functions must be CBV-saturated
 
@@ -2354,8 +3536,11 @@ mkNonRecFloat env lev bndr rhs
       -- See Note [Speculative evaluation], Very Nasty Wrinkle
 
     -- See Note [Pin evaluatedness on floats]
-    bndr' | is_hnf    = bndr `setIdUnfolding` evaldUnfolding
-          | otherwise = bndr
+    -- See Note [CorePrep for retained dependent programs].
+    bndr0 | TopLvlFloatable <- info, exprIsTrivial rhs = setIdDemandInfo bndr topDmd
+          | otherwise                                  = bndr
+    bndr' | is_hnf    = bndr0 `setIdUnfolding` evaldUnfolding
+          | otherwise = bndr0
 
 -- | Wrap floats around an expression
 wrapBinds :: Floats -> CpeBody -> CpeBody
@@ -2377,9 +3562,9 @@ wrapBinds floats body
       = mkTickCpe tickish body
 
 -- | Put floats at top-level
-deFloatTop :: Floats -> [CoreBind]
+deFloatTop :: Bool -> Floats -> [CoreBind]
 -- Precondition: No Strict or LazyContextFloatable 'FloatInfo', no ticks!
-deFloatTop floats
+deFloatTop native floats
   = foldrOL get [] (getFloats floats)
   where
     get (Float b _ TopLvlFloatable) bs
@@ -2387,6 +3572,9 @@ deFloatTop floats
     get b _  = pprPanic "deFloatTop" (ppr b)
 
     -- See Note [Dead code in CorePrep]
+    -- See Note [CorePrep for retained dependent programs].
+    get_bind (NonRec x e) | native = NonRec x (occurAnalyseNativeExpr e)
+    get_bind (Rec xes)    | native = Rec [(x, occurAnalyseNativeExpr e) | (x, e) <- xes]
     get_bind (NonRec x e) = NonRec x (occurAnalyseExpr_Prep e)
     get_bind (Rec xes)    = Rec [(x, occurAnalyseExpr_Prep e) | (x, e) <- xes]
 
@@ -2580,6 +3768,20 @@ data CorePrepConfig = CorePrepConfig
   -- cases. This is helpful when debugging demand analysis or type
   -- checker bugs which can sometimes manifest as segmentation faults.
 
+  , cp_allowNativeDependent    :: !Bool
+  -- ^ Allow checked native dependent expressions and programs.
+  -- See Note [CorePrep for retained dependent programs].
+
+  , cp_checkNativeDependent    :: !Bool
+  -- ^ Scan the program for native dependent Core before preparing.
+  -- Set to 'False' when the driver has already verified that the module
+  -- contains no dependent constructs.
+
+  , cp_doCoreLinting           :: !Bool
+  -- ^ Whether Core Lint runs on CorePrep output. Coercion-only native index
+  -- transport is needed only when Core Lint checks the prepared program;
+  -- CoreToStg erases all coercions immediately after CorePrep.
+
   , cp_platform                :: Platform
 
   , cp_arityOpts               :: !(Maybe ArityOpts)
@@ -2649,11 +3851,19 @@ enterRecGroupRHSs env grp
 
 cpSubstTy :: CorePrepEnv -> Type -> Type
 cpSubstTy (CPE { cpe_subst = subst }) ty = substTy subst ty
-          -- substTy has a short-cut if the TCvSubst is empty
 
 cpSubstCo :: CorePrepEnv -> Coercion -> Coercion
-cpSubstCo (CPE { cpe_subst = subst }) co = substCo subst co
-          -- substCo has a short-cut if the TCvSubst is empty
+cpSubstCo (CPE { cpe_config = cfg, cpe_subst = subst }) co
+  | isEmptySubst subst = co
+  | cp_allowNativeDependent cfg && cp_doCoreLinting cfg
+  = mapNativeIndexCastCo (substCo subst) co
+  | otherwise
+  = substCo subst co
+
+cpSubstNativeCo :: CorePrepEnv -> Coercion -> Coercion
+cpSubstNativeCo (CPE { cpe_subst = subst }) co
+  | isEmptySubst subst = co
+  | otherwise          = mapNativeIndexCastCo (substCo subst) co
 
 -- | See Note [Binder context]
 pushBinderContext :: Id -> CorePrepEnv -> CorePrepEnv
@@ -2685,7 +3895,7 @@ cpCloneBndr  :: CorePrepEnv -> InVar -> UniqSM (CorePrepEnv, OutVar)
 -- See Note [Cloning in CorePrep]
 cpCloneBndr env@(CPE { cpe_subst = subst }) bndr
   | isTyCoVar bndr  -- See Note [Cloning CoVars and TyVars]
-  = if isEmptyTCvSubst subst    -- The common case
+  = if isEmptyTypeSubst subst [varType bndr] []
     then return (env { cpe_subst = extendSubstInScope subst bndr }, bndr)
     else -- No need to clone the Unique; but we must apply the substitution
          let bndr1  = updateVarType (substTy subst) bndr

@@ -1,0 +1,40 @@
+SIZE=100
+CASTS=150
+MODULE=TotalityManyCasts
+
+# Generates a module with two groups of three large type families, and many
+# casts over each group. The families of a group call each other:
+#
+#   type family A0 (t :: T) :: Type where
+#     A0 ('C0 x y) = (A1 x, A0 y)
+#     ...
+#     A0 'Leaf = Int
+#
+#   castA0 :: A0 ('C0 x y) -> (A1 x, A0 y)
+#   castA0 v = v
+#
+# The totality check of a cast looks for a non-positive equation that the cast
+# can use. It must not search the whole group again for each cast. The second
+# group has such an equation, so there a search is necessary.
+
+exec > $MODULE.hs
+echo "{-# LANGUAGE AllowAmbiguousTypes, DependentTypes, TypeFamilies, UndecidableInstances #-}"
+echo "module $MODULE where"
+echo "import Data.Kind (Type)"
+echo "type family Later (a :: Type) :: Type"
+echo "data T = Leaf"
+for i in $(seq 0 $((SIZE - 1))); do echo "  | C$i T T"; done
+for g in A B; do
+  for f in 0 1 2; do
+    echo "type family $g$f (t :: T) :: Type where"
+    for i in $(seq 0 $((SIZE - 1))); do
+      echo "  $g$f ('C$i x y) = ($g$(((f + 1) % 3)) x, $g$(((f + i) % 3)) y)"
+    done
+    if [ $g$f = B2 ]; then echo "  $g$f 'Leaf = Later Int -> Int"; else echo "  $g$f 'Leaf = Int"; fi
+  done
+  for k in $(seq 0 $((CASTS - 1))); do
+    f=$((k % 3)); i=$((k % SIZE))
+    echo "cast$g$k :: $g$f ('C$i x y) -> ($g$(((f + 1) % 3)) x, $g$(((f + i) % 3)) y)"
+    echo "cast$g$k v = v"
+  done
+done

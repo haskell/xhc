@@ -1,0 +1,68 @@
+NativeKeyTreeBadWorkerFail.hs:24:20: error: [GHC-83865]
+    • Couldn't match type: nodesLoop (mapValues f t)
+                     with: nodesLoop t
+      Expected: nodesLoop (mapValues f t) :~: nodesLoop t
+        Actual: nodesLoop (mapValues f t) :~: nodesLoop (mapValues f t)
+      Note: ‘nodesLoop’ is a non-injective type family.
+    • In the expression: Refl
+      In an equation for ‘nodesMapLoop’: nodesMapLoop _ _ = Refl
+    • Relevant bindings include
+        nodesMapLoop :: foreach (f :: a -> b)
+                        -> foreach (t :: Tree k a)
+                           -> nodesLoop (mapValues f t) :~: nodesLoop t
+          (bound at NativeKeyTreeBadWorkerFail.hs:24:1)
+
+NativeKeyTreeBadWorkerFail.hs:33:12: error: [GHC-83865]
+    • Couldn't match type ‘Zero’ with ‘Succ Zero’
+      Expected: nodes (mapValues f1 (Tip _)) :~: Succ (nodes (Tip _))
+        Actual: nodes (mapValues f1 (Tip _))
+                :~: nodes (mapValues f1 (Tip _))
+    • In the expression: Refl
+      In a \case alternative: Tip _ -> Refl
+      In the expression:
+        \case
+          Tip _ -> Refl
+          Branch _ l r
+            -> gcastWith (wrongMap f l) (gcastWith (wrongMap f r) Refl)
+
+NativeKeyTreeBadWorkerFail.hs:34:70: error: [GHC-05617]
+    • Could not deduce ‘plus (nodes l) (Succ (Succ (nodes r)))
+                        ~ plus (nodes l) (Succ (nodes r))’
+      from the context: t ~ Branch _ l r
+        bound by a pattern with constructor:
+                   Branch :: forall k v. k -> Tree k v -> Tree k v -> Tree k v,
+                 in a \case alternative
+        at NativeKeyTreeBadWorkerFail.hs:34:3-74
+      or from: nodes (mapValues f l) ~ Succ (nodes l)
+        bound by a type expected by the context:
+                   (nodes (mapValues f l) ~ Succ (nodes l)) =>
+                   plus (nodes (mapValues f l)) (Succ (nodes (mapValues f r)))
+                   :~: Succ (plus (nodes l) (Succ (nodes r)))
+        at NativeKeyTreeBadWorkerFail.hs:34:44-74
+      or from: nodes (mapValues f r) ~ Succ (nodes r)
+        bound by a type expected by the context:
+                   (nodes (mapValues f r) ~ Succ (nodes r)) =>
+                   plus (nodes (mapValues f l)) (Succ (nodes (mapValues f r)))
+                   :~: Succ (plus (nodes l) (Succ (nodes r)))
+        at NativeKeyTreeBadWorkerFail.hs:34:70-73
+      Expected: plus
+                  (nodes (mapValues f1 l)) (Succ (nodes (mapValues f1 r)))
+                :~: Succ (plus (nodes l) (Succ (nodes r)))
+        Actual: plus
+                  (nodes (mapValues f1 l)) (Succ (nodes (mapValues f1 r)))
+                :~: plus (nodes (mapValues f1 l)) (Succ (nodes (mapValues f1 r)))
+      Note: GHC cannot determine the arguments of the function ‘plus’ from its result.
+    • In the second argument of ‘gcastWith’, namely ‘Refl’
+      In the second argument of ‘gcastWith’, namely
+        ‘(gcastWith (wrongMap f r) Refl)’
+      In the expression:
+        gcastWith (wrongMap f l) (gcastWith (wrongMap f r) Refl)
+    • Relevant bindings include
+        r :: Tree k a (bound at NativeKeyTreeBadWorkerFail.hs:34:14)
+        l :: Tree k a (bound at NativeKeyTreeBadWorkerFail.hs:34:12)
+        f :: a -> b (bound at NativeKeyTreeBadWorkerFail.hs:32:10)
+        wrongMap :: foreach (f :: a -> b)
+                    -> foreach (t :: Tree k a)
+                       -> nodes (mapValues f t) :~: Succ (nodes t)
+          (bound at NativeKeyTreeBadWorkerFail.hs:32:1)
+

@@ -1,0 +1,5 @@
+direct-bang: RET_BANG_FIRED
+noinline-bang: RET_NOINLINE_FIRED
+direct-strictdata: SD_BANG_FIRED
+noinline-strictdata: SD_NOINLINE_FIRED
+42

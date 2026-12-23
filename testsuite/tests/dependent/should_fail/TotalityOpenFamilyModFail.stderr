@@ -1,0 +1,5 @@
+TotalityOpenFamilyModFail.hs:13:1: error: [GHC-92844]
+    Binding ‘badSplit’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyModFailA.$fAUnit’, which is not total (uses the non-positive type ‘A’).
+
+TotalityOpenFamilyModFail.hs:22:1: error: [GHC-92844]
+    Binding ‘badLate’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Inner’.

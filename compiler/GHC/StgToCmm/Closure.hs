@@ -928,22 +928,42 @@ getTyDescription ty
   = case (tcSplitSigmaTy ty) of { (_, _, tau_ty) ->
     case tau_ty of
       TyVarTy _              -> "*"
+      TermVarTy v            -> getOccString v
+      TermAppTy f _          -> getOccString f
+      ClassAppTy sel _ _ _ _ -> getOccString sel
+      DepFunTy {}            -> '-' : fun_result tau_ty
+      DepDictTy _ body       -> getTyDescription body
+      ExistsTy _ _ body      -> getTyDescription body
       AppTy fun _            -> getTyDescription fun
       TyConApp tycon _       -> getOccString tycon
-      FunTy {}              -> '-' : fun_result tau_ty
-      ForAllTy _  ty         -> getTyDescription ty
+      FunTy {}               -> '-' : fun_result tau_ty
+      ForAllTy _ _ ty        -> getTyDescription ty
       LitTy n                -> getTyLitDescription n
       CastTy ty _            -> getTyDescription ty
       CoercionTy co          -> pprPanic "getTyDescription" (ppr co)
     }
   where
     fun_result (FunTy { ft_res = res }) = '>' : fun_result res
+    fun_result (DepFunTy _ _ res)       = '>' : fun_result res
     fun_result other                    = getTyDescription other
 
 getTyLitDescription :: TyLit -> String
 getTyLitDescription l =
   case l of
     NumTyLit n -> show n
+    IntPrimTyLit n -> show n ++ "#"
+    WordPrimTyLit n -> show n ++ "##"
+    Int8PrimTyLit n -> show n ++ "#Int8"
+    Int16PrimTyLit n -> show n ++ "#Int16"
+    Int32PrimTyLit n -> show n ++ "#Int32"
+    Int64PrimTyLit n -> show n ++ "#Int64"
+    Word8PrimTyLit n -> show n ++ "#Word8"
+    Word16PrimTyLit n -> show n ++ "#Word16"
+    Word32PrimTyLit n -> show n ++ "#Word32"
+    Word64PrimTyLit n -> show n ++ "#Word64"
+    BigNatPrimTyLit n -> show n ++ "#bn"
+    FloatPrimTyLit w -> "f" ++ show w ++ "#"
+    DoublePrimTyLit w -> "d" ++ show w ++ "##"
     StrTyLit n -> show n
     CharTyLit n -> show n
 

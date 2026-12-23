@@ -1,0 +1,53 @@
+TotalityLargeProjectionFail.hs:21:1: error: [GHC-92844]
+    Binding ‘bad1’ has a TOTAL pragma, but could not be verified as total: calls ‘not1’, which is not total (takes a type constructor out of an equality of types) at 21:8.
+
+TotalityLargeProjectionFail.hs:31:1: error: [GHC-92844]
+    Binding ‘bad2’ has a TOTAL pragma, but could not be verified as total: calls ‘not2’, which is not total (takes a type constructor out of an equality of types) at 31:8.
+
+TotalityLargeProjectionFail.hs:42:1: error: [GHC-92844]
+    Binding ‘bad3’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘N3’.
+
+TotalityLargeProjectionFail.hs:56:1: error: [GHC-92844]
+    Binding ‘bad4’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘N4’.
+
+TotalityLargeProjectionFail.hs:73:1: error: [GHC-92844]
+    Binding ‘bad5’ has a TOTAL pragma, but could not be verified as total: calls ‘not5’, which is not total (calls ‘unProxy’, which is not total) at 73:8.
+
+TotalityLargeProjectionFail.hs:95:1: error: [GHC-92844]
+    Binding ‘bad6’ has a TOTAL pragma, but could not be verified as total: calls ‘not6’, which is not total (calls ‘unD6’, which is not total) at 95:8.
+
+TotalityLargeProjectionFail.hs:106:1: error: [GHC-92844]
+    Binding ‘bad7’ has a TOTAL pragma, but could not be verified as total: calls ‘not7’, which is not total (calls ‘outer’, which is not total (takes a type constructor out of an equality of types)) at 106:8.
+
+TotalityLargeProjectionFail.hs:118:1: error: [GHC-92844]
+    Binding ‘bad8’ has a TOTAL pragma, but could not be verified as total: calls ‘not8’, which is not total (takes a type constructor out of an equality of types) at 118:8.
+
+TotalityLargeProjectionFail.hs:127:1: error: [GHC-92844]
+    Binding ‘bad9’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Arg3’.
+
+TotalityLargeProjectionFail.hs:140:1: error: [GHC-92844]
+    Binding ‘unEx’ has a TOTAL pragma, but could not be verified as total: takes a type constructor out of an equality of types.
+
+TotalityLargeProjectionFail.hs:144:1: error: [GHC-92844]
+    Binding ‘unNest’ has a TOTAL pragma, but could not be verified as total: takes a type constructor out of an equality of types.
+
+TotalityLargeProjectionFail.hs:148:1: error: [GHC-92844]
+    Binding ‘unMaybe’ has a TOTAL pragma, but could not be verified as total: takes a type constructor out of an equality of types.
+
+TotalityLargeProjectionFail.hs:152:1: error: [GHC-92844]
+    Binding ‘unCompose’ has a TOTAL pragma, but could not be verified as total: takes a type constructor out of an equality of types.
+
+TotalityLargeProjectionFail.hs:156:1: error: [GHC-92844]
+    Binding ‘unTwo’ has a TOTAL pragma, but could not be verified as total: takes a type constructor out of an equality of types.
+
+TotalityLargeProjectionFail.hs:169:1: error: [GHC-92844]
+    Binding ‘useTwice’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘UsesTwice’.
+
+TotalityLargeProjectionFail.hs:173:1: error: [GHC-92844]
+    Binding ‘useMixed’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘UsesMixed’.
+
+TotalityLargeProjectionFail.hs:183:1: error: [GHC-92844]
+    Binding ‘box12’ has a TOTAL pragma, but could not be verified as total: takes a type constructor out of an equality of types.
+
+TotalityLargeProjectionFail.hs:202:1: error: [GHC-92844]
+    Binding ‘bad12’ has a TOTAL pragma, but could not be verified as total: calls ‘step12’, which is not total (calls ‘box12’, which is not total) at 202:22.

@@ -117,6 +117,7 @@ import qualified Data.List.NonEmpty as NE
 import qualified Data.Map as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
+import qualified GHC.LanguageExtensions as LangExt
 import Data.Time
 import Data.Bifunctor (first)
 import GHC.Generics ( Generic, Generically(..) )
@@ -1484,16 +1485,32 @@ enableCodeGenWhen logger tmpfs staticLife dynLife unit_env mod_graph = do
                                      , ml_dyn_obj_file_ospath = dyn_o_file }
                      , ms_hspp_opts = updOptLevel 0 $ new_dflags
                      }
+               -- With -fwrite-interface, write the byte code of a closed-call
+               -- dependency next to its interface output, as #16670 does for
+               -- Template Haskell objects.
+               -- See Note [Code for closed calls in types].
+               ms'' <-
+                 if gopt Opt_WriteInterface dflags && needs_closed_call_code ms
+                      && enables_byte_code enable_spec
+                   then write_closed_call_bytecode
+                          ms' { ms_hspp_opts = gopt_set (ms_hspp_opts ms') Opt_WriteByteCode }
+                   else return ms'
                -- Recursive call to catch the other cases
-               enable_code_gen_ms ms'
+               enable_code_gen_ms ms''
 
          -- If -fprefer-byte-code then satisfy dependency by enabling bytecode (if normal object not enough)
          -- we only get to this case if the default backend is already generating object files, but we need dynamic
          -- objects
          | bytecode_and_enable enable_spec ms -> do
-               let ms' = ms
-                     { ms_hspp_opts = gopt_set (ms_hspp_opts ms) Opt_ByteCodeAndObjectCode
-                     }
+               let both_dflags = gopt_set (ms_hspp_opts ms) Opt_ByteCodeAndObjectCode
+               ms' <-
+                 -- Write the byte code of a closed-call dependency, as
+                 -- -fbyte-code-and-object-code does.
+                 -- See Note [Code for closed calls in types].
+                 if needs_closed_call_code ms && backendWritesFiles (backend both_dflags)
+                   then write_closed_call_bytecode
+                          ms { ms_hspp_opts = gopt_set both_dflags Opt_WriteByteCode }
+                   else return ms { ms_hspp_opts = both_dflags }
                -- Recursive call to catch the other cases
                enable_code_gen_ms ms'
          | dynamic_too_enable enable_spec ms -> do
@@ -1517,6 +1534,21 @@ enableCodeGenWhen logger tmpfs staticLife dynLife unit_env mod_graph = do
          | otherwise -> return ms
 
     enable_code_gen_ms ms = return ms
+
+    -- Without -gbcdir, the .gbc file of a closed-call dependency goes next
+    -- to its object file, not next to its source file.
+    -- See Note [Code for closed calls in types].
+    write_closed_call_bytecode ms@(ModSummary { ms_location = loc, ms_hspp_opts = dflags })
+      | isJust (bytecodeDir dflags) = return ms
+      | otherwise = do
+          let bc_file = unsafeEncodeUtf $
+                unsafeDecodeUtf (ml_obj_file_ospath loc) -<.> bytecodeSuf dflags
+          bc_date <- modificationTimeIfExists bc_file
+          return ms { ms_location = loc { ml_bytecode_file_ospath = bc_file }
+                    , ms_bytecode_date = bc_date }
+
+    enables_byte_code EnableObject = False
+    enables_byte_code _            = True
 
     nocode_enable ms@(ModSummary { ms_hspp_opts = dflags }) =
       not (backendGeneratesCode (backend dflags)) &&
@@ -1589,6 +1621,19 @@ enableCodeGenWhen logger tmpfs staticLife dynLife unit_env mod_graph = do
       let !deps = queryReachable need_bc_set
       in \k -> deps (expectJust $ lookup_node k)
 
+    !query_closed =
+      let !deps = queryReachable need_closed_set
+      in \k -> deps (expectJust $ lookup_node k)
+
+    -- Only a checked native provider needs to distinguish this from
+    -- query_bc. Keep the extra reachability query lazy.
+    query_th_bc = queryReachable
+      [ (mkNodeKey m, RunStage)
+      | m@(ModuleNode _deps (ModuleNodeCompile ms)) <- nodes
+      , isTemplateHaskellOrQQNonBoot ms
+      , gopt Opt_UseBytecodeRatherThanObjects (ms_hspp_opts ms)
+      ]
+
     -- The direct dependencies of modules which require object code
     need_obj_set =
 
@@ -1600,13 +1645,27 @@ enableCodeGenWhen logger tmpfs staticLife dynLife unit_env mod_graph = do
         , not (gopt Opt_UseBytecodeRatherThanObjects (ms_hspp_opts ms))
         ]
 
-    -- The direct dependencies of modules which require byte code
+    -- The direct dependencies of modules which require byte code.
+    -- Closed calls in types always use byte code.
+    -- See Note [Code for closed calls in types].
     need_bc_set =
         [ (mkNodeKey m, RunStage)
         | m@(ModuleNode _deps (ModuleNodeCompile ms)) <- nodes
-        , isTemplateHaskellOrQQNonBoot ms
+        , needsImportCodeNonBoot ms
         , gopt Opt_UseBytecodeRatherThanObjects (ms_hspp_opts ms)
+            || xopt LangExt.DependentTypes (ms_hspp_opts ms)
         ]
+
+    -- The direct dependencies of modules which make closed calls in types
+    need_closed_set =
+        [ (mkNodeKey m, RunStage)
+        | m@(ModuleNode _deps (ModuleNodeCompile ms)) <- nodes
+        , needsImportCodeNonBoot ms
+        , xopt LangExt.DependentTypes (ms_hspp_opts ms)
+        ]
+
+    needs_closed_call_code :: ModSummary -> Bool
+    needs_closed_call_code ms = query_closed (NodeKey_Module (msKey ms), CompileStage)
 
     needs_obj_set, needs_bc_set :: ModNodeKeyWithUid -> Bool
     needs_obj_set k = query_obj (NodeKey_Module k, CompileStage)
@@ -1624,7 +1683,11 @@ enableCodeGenWhen logger tmpfs staticLife dynLife unit_env mod_graph = do
       in case (needs_obj_set nk, needs_bc_set nk) of
         (True, True)   -> Just EnableByteCodeAndObject
         (True, False)  -> Just EnableObject
-        (False, True)  -> Just EnableByteCode
+        (False, True)
+          | gopt Opt_CheckedNativeNatTransport (ms_hspp_opts ms)
+          , not (query_th_bc (expectJust $ lookup_node (NodeKey_Module nk, CompileStage)))
+          -> Nothing
+          | otherwise -> Just EnableByteCode
         (False, False) -> Nothing
 
     -- FIXME: Duplicated from makeDynFlagsConsistent
@@ -1639,6 +1702,88 @@ enableCodeGenWhen logger tmpfs staticLife dynLife unit_env mod_graph = do
                      $ concatMap (wayGeneralFlags platform)
                                  hostFullWays
         in dflags_b
+
+{- Note [Code for closed calls in types]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With DependentTypes, GHC evaluates a closed call in a type, such as
+`accPlus (Succ Zero) Zero`, with the interpreter while it checks the module.
+See Note [Closed literal type evaluation] in GHC.Tc.Gen.ClosedEval. The
+interpreter must load the code of the module that defines the function. In
+`ghc --make`, this code exists only if the driver makes it before the
+importer is checked. Without it, the loader fails with "cannot find object
+file".
+
+Template Haskell has the same need, so a non-boot DependentTypes module
+uses the same mechanism (needsImportCodeNonBoot): its imports are needed at
+every stage, and enableCodeGenWhen enables code generation for them. A
+DependentTypes module asks for byte code (need_bc_set), as a Template
+Haskell module does with -fprefer-byte-code. So with a dynamic internal
+interpreter, a dependency gets byte code as well as its objects
+(Opt_ByteCodeAndObjectCode), not -dynamic-too. Under -fno-code, it gets
+only byte code, so -fno-code writes no object files. A module that also
+uses Template Haskell without -fprefer-byte-code asks for both, and its
+splices use the objects as before.
+
+Closed evaluation loads with Opt_UseBytecodeRatherThanObjects (see
+GHC.Tc.Gen.ClosedEval). The loader otherwise takes the object linkable
+first and looks for a .dyn_o file, which can be left from an older build.
+
+Template Haskell with -fprefer-byte-code keeps this byte code in memory
+only. Then a new `ghc --make` session compiles the dependencies again,
+also when nothing changed ("Missing bytecode"). So when the backend writes
+files, a dependency of a closed call also gets -fwrite-byte-code, as the
+flag -fbyte-code-and-object-code implies, and the next session reads its
+.gbc file (need_closed_set).
+
+Under -fno-code, a dependency of a closed call gets only byte code. With
+-fwrite-interface, GHC writes its .gbc file next to the place of its
+object file, and writes no object file. This follows #16670, where
+-fno-code -fwrite-interface writes the objects that Template Haskell
+needs to -odir. So a new session reads the .gbc file and does not compile
+the dependency again. Without -fwrite-interface, -fno-code writes no
+files, and GHC compiles the dependencies again in each session.
+
+NOTE: upstream -outputdir does not set -gbcdir. Without -gbcdir, GHC
+writes a .gbc file next to the source file. So write_closed_call_bytecode
+puts the .gbc file of a closed-call dependency next to its object file,
+and reads the date of that file again for the recompilation check. Other
+modules keep the upstream location.
+
+Cost, measured on dependent-base (22 DependentTypes modules) as the CPU
+time of the whole build, the minimum of three runs on a loaded machine,
+compared with the compiler that built no code for closed calls:
+  * A clean build costs +7% at -O0, +21% at -O1 and +39% under -fno-code.
+    Objects with -dynamic-too cost +1%, +43% and +67%.
+  * A rebuild with no change compiles nothing at -O0 and -O1, because
+    GHC reads the .gbc files. Without them it compiled 19 of the 22
+    modules again (19 s at -O0 and 31 s at -O1). Under -fno-code it
+    compiled those 19 modules again (25 s against less than 1 s before).
+    These numbers are from before GHC wrote .gbc files under -fno-code
+    -fwrite-interface.
+
+The trigger is the extension, as for Template Haskell: every non-boot
+module with DependentTypes, also when it makes no closed call. Only the
+home modules that such a module reaches get code. A narrower trigger is
+not sound, because the driver decides before type checking. It cannot
+see which calls in types run code. A called function need not have a
+source table (accPlus at -O1 has none), and its code can call other home
+modules.
+
+A checked native transport provider is an exception to the automatic
+closed-call bytecode request. The native path emits an ordinary object
+and interface for its single checked declaration. It has no Core body
+from which to produce bytecode. The speculative request must not stop
+an ordinary import or runtime call. Keep the provider's original flags
+in this case. An explicit provider flag or a Template Haskell or
+quasiquote dependency still uses the normal mode checks. The provider
+does not supply a new way to execute the transport during compilation.
+
+A cheaper alternative is byte code made lazily from the Core in the
+interface (-fwrite-if-simplified-core). This costs code only for a module
+that a closed call runs, and a new session does not compile it again. The
+driver currently still uses .gbc files here until the lazy Core path is
+benchmarked across dependent packages.
+-}
 
 {- Note [-fno-code mode]
 ~~~~~~~~~~~~~~~~~~~~~~~~

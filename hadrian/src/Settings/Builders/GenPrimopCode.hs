@@ -6,6 +6,7 @@ genPrimopCodeBuilderArgs :: Args
 genPrimopCodeBuilderArgs = builder GenPrimopCode ? mconcat
     [ output "//PrimopWrappers.hs"                 ? arg "--make-haskell-wrappers"
     , output "//primop-data-decl.hs-incl"          ? arg "--data-decl"
+    , output "//primop-simd.hs-incl"               ? arg "--primop-simd"
     , output "//primop-tag.hs-incl"                ? arg "--primop-tag"
     , output "//primop-list.hs-incl"               ? arg "--primop-list"
     , output "//primop-effects.hs-incl"            ? arg "--primop-effects"

@@ -28,11 +28,21 @@ Roles4.$tc'C:C1 [InlPrag=[~]]
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepVar 0
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
-$krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
-$krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepFun
       GHC.Internal.Types.krepStar GHC.Internal.Types.krepConstraint
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tcFUN
+      ((:)
+         $krep
+         ((:) $krep ((:) $krep ((:) $krep ((:) $krep ((:) $krep []))))))
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tcFUN
+      ((:)
+         $krep
+         ((:) $krep ((:) $krep ((:) $krep ((:) $krep ((:) $krep []))))))
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepTyConApp
       GHC.Internal.Types.$tcList ((:) $krep [])
@@ -40,6 +50,17 @@ $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepTyConApp Roles4.$tcC3 ((:) $krep [])
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepTyConApp Roles4.$tcC1 ((:) $krep [])
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Unmatchable []
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp GHC.Internal.Types.$tc'Many []
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Lifted []
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'BoxedRep ((:) $krep [])
 Roles4.$trModule [InlPrag=[~]]
   = GHC.Internal.Types.Module
       (GHC.Internal.Types.TrNameS "main"#)

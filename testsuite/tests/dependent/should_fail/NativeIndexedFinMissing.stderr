@@ -1,0 +1,35 @@
+NativeIndexedFinMissing.hs:18:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘inhabited’:
+        Patterns of type ‘Gate’, ‘Ticket (Always g)’ not matched:
+            (Shut _) _
+
+NativeIndexedFinMissing.hs:26:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘noSplit’:
+        Patterns of type ‘Gate’, ‘Ticket (Ready g)’ not matched: (Shut _) _
+
+NativeIndexedFinMissing.hs:29:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘lazySplit’:
+        Patterns of type ‘Gate’, ‘Ticket (Ready g)’ not matched: (Shut _) _
+
+NativeIndexedFinMissing.hs:32:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘unrelatedLen’:
+        Patterns of type ‘[a]’, ‘m ~ sourceLength xs’, ‘Fin n’ not matched:
+            [] _ _
+
+NativeIndexedFinMissing.hs:37:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘onlyNil’:
+        Patterns of type ‘[a]’, ‘[b]’,
+                         ‘sourceLength xs ~ sourceLength ys’ not matched:
+            (_:_) (_:_) _
+
+NativeIndexedFinMissing.hs:41:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘unrelatedAmbient’:
+        Patterns of type ‘Nat’, ‘Nat’, ‘x ~ p’, ‘y ~ p’ not matched:
+            (S _) (S _) _ _
+

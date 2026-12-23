@@ -1,0 +1,24 @@
+NativeCallSpineGivenFail.hs:16:37: error: [GHC-05617]
+    • Could not deduce ‘step cmp (cmp x y) ~ True’
+      from the context: EQ ~ cmp x x
+        bound by a pattern with constructor:
+                   Refl :: forall {k} (a :: k). a :~: a,
+                 in a case alternative
+        at NativeCallSpineGivenFail.hs:16:29-32
+      Expected: step cmp (cmp x y) :~: True
+        Actual: step cmp (cmp x y) :~: step cmp (cmp x y)
+    • In the expression: Refl
+      In a case alternative: Refl -> Refl
+      In the expression: case prf of Refl -> Refl
+    • Relevant bindings include
+        prf :: cmp x x :~: EQ (bound at NativeCallSpineGivenFail.hs:16:11)
+        y :: a (bound at NativeCallSpineGivenFail.hs:16:9)
+        x :: a (bound at NativeCallSpineGivenFail.hs:16:7)
+        cmp :: a -> a -> Ordering
+          (bound at NativeCallSpineGivenFail.hs:16:3)
+        p :: foreach (cmp :: a -> a -> Ordering)
+             -> foreach (x :: a)
+                -> foreach (y :: a)
+                   -> (cmp x x :~: EQ) -> step cmp (cmp x y) :~: True
+          (bound at NativeCallSpineGivenFail.hs:16:1)
+

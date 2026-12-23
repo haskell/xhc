@@ -285,6 +285,7 @@ Library
         GHC.Internal.StaticPtr.Internal
         GHC.Internal.STRef
         GHC.Internal.Show
+        GHC.Internal.Size
         GHC.Internal.STM
         GHC.Internal.Stable
         GHC.Internal.StableName
@@ -371,6 +372,7 @@ Library
         GHC.Internal.Unicode.Char.UnicodeData.SimpleTitleCaseMapping
         GHC.Internal.Unicode.Char.UnicodeData.SimpleUpperCaseMapping
         GHC.Internal.System.Environment.ExecutablePath
+        GHC.Internal.TupleProjection
 
 
     ----------------------------------------

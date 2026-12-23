@@ -22,16 +22,19 @@ import GHC.Prelude
 import GHC.Platform
 
 import GHC.Core
+import GHC.Core.Dependent ( mayHaveNativeDepFunType )
 import GHC.Core.Opt.Arity( isOneShotBndr )
 import GHC.Core.Make hiding ( wrapFloats )
 import GHC.Core.Utils
 import GHC.Core.FVs
 import GHC.Core.Type
+import GHC.Core.TyCo.Rep ( Type(DepFunTy, DepDictTy, FunTy) )
 
 import GHC.Types.Basic      ( RecFlag(..), isRec )
 import GHC.Types.Id         ( idType, isJoinId, idJoinPointHood )
 import GHC.Types.Tickish
 import GHC.Types.Var
+import GHC.Types.Var.FV (runFVSelective)
 import GHC.Types.Var.Set
 
 import GHC.Utils.Misc
@@ -155,6 +158,12 @@ fiExpr _ to_drop (_, AnnLit lit)     = wrapFloats to_drop (Lit lit)
 fiExpr _ to_drop (_, AnnType ty)     = assert (null to_drop) $ Type ty
 fiExpr _ to_drop (_, AnnVar v)       = wrapFloats to_drop (Var v)
 fiExpr _ to_drop (_, AnnCoercion co) = wrapFloats to_drop (Coercion co)
+-- Keep incoming bindings outside the lazy package and its witness scope.
+fiExpr platform to_drop (_, AnnPack schema witness payload)
+  = wrapFloats to_drop (Pack schema witness (fiExpr platform [] payload))
+fiExpr platform to_drop (_, AnnUnpack witness payload package body)
+  = wrapFloats to_drop (Unpack witness payload (fiExpr platform [] package)
+                                               (fiExpr platform [] body))
 fiExpr platform to_drop (_, AnnCast expr (co_ann, co))
   = wrapFloats drop_here $
     Cast (fiExpr platform e_drop expr) co
@@ -189,7 +198,10 @@ fiExpr platform to_drop ann_expr@(_,AnnApp {})
          -- lists without evaluating extra_fvs, and hence without
          -- peering into each argument
 
-    (here_fvs, arg_fvs) = mapAccumL add_arg here_fvs0 ann_args
+    (here_fvs, arg_fvs)
+      | mayHaveNativeDepFunType fun_ty = add_dep_args here_fvs0 (Just fun_ty) ann_args
+      | otherwise                      = mapAccumL add_arg here_fvs0 ann_args
+    fun_ty = exprType (deAnnotate ann_fun)
     here_fvs0 = case ann_fun of
                    (_, AnnVar _) -> fun_fvs
                    _             -> emptyDVarSet
@@ -203,6 +215,31 @@ fiExpr platform to_drop ann_expr@(_,AnnApp {})
     add_arg here_fvs (arg_fvs, arg)
       | noFloatIntoArg arg = (here_fvs `unionDVarSet` arg_fvs, emptyDVarSet)
       | otherwise          = (here_fvs, arg_fvs)
+
+    -- Never float a let into a DepFunTy or DepDictTy argument: retained
+    -- arguments and dependent dictionary arguments must stay free of floats.
+    add_dep_args :: FreeVarSet -> Maybe Type -> [CoreExprWithFVs]
+                 -> (FreeVarSet, [FreeVarSet])
+    add_dep_args hf _ [] = (hf, [])
+    add_dep_args hf mb_ty (ann_arg@(arg_fvs, arg) : rest) =
+      let arg_expr = deAnnotate ann_arg
+          (is_dep_arg, next_ty) = case mb_ty of
+            Nothing -> (True, Nothing)
+            Just ty -> case arg_expr of
+              Type {}     -> (False, Just (applyTypeToArgs ty [arg_expr]))
+              Coercion {} -> (False, Just (applyTypeToArgs ty [arg_expr]))
+              _ -> case coreFullView ty of
+                DepFunTy {}  -> (True, Just (applyTypeToArgs ty [arg_expr]))
+                DepDictTy {} -> (True, Just (applyTypeToArgs ty [arg_expr]))
+                FunTy _ _ _ _ res -> (False, Just res)
+                _ -> (True, Nothing)
+          (hf1, this_fvs)
+            | is_dep_arg || noFloatIntoArg arg
+            = (hf `unionDVarSet` arg_fvs, emptyDVarSet)
+            | otherwise
+            = (hf, arg_fvs)
+          (hf2, rest_fvs) = add_dep_args hf1 next_ty rest
+      in (hf2, this_fvs : rest_fvs)
 
 {- Note [Dead bindings]
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -317,6 +354,11 @@ of the types of all the drop points involved. If any of the floaters
 bind a coercion variable mentioned in any of the types, that binder must
 be dropped right away.
 
+A retained runtime index can occur in the type of a case scrutinee.
+Moving its let into the scrutinee makes the scrutinee type refer to a
+binder that is out of scope. The case binder carries that type. Keep
+the free variables of its type and the case result type at the case.
+
 Note [Shadowing and name capture]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Suppose we have
@@ -362,10 +404,11 @@ fiExpr platform to_drop lam@(_, AnnLam _ _)
     (bndrs, body) = collectAnnBndrs lam
     body_fvs      = freeVarsOf body
 
-    -- Why sepBindsByDropPoint? Because of potential capture
-    -- See Note [Shadowing and name capture]
+    -- Why sepBindsByDropPoint? Because of potential capture and dependent
+    -- binder types. See Note [Shadowing and name capture].
     (drop_here, [body_drop]) = sepBindsByDropPoint platform False to_drop
-                                  (mkDVarSet bndrs) [body_fvs]
+                                  (mkDVarSet bndrs `unionDVarSet` bndrsTypeFVs bndrs)
+                                  [body_fvs]
 
 {-
 We don't float lets inwards past an SCC.
@@ -521,9 +564,10 @@ bindings are:
 
 -}
 
-fiExpr platform to_drop (_, AnnCase scrut case_bndr _ [AnnAlt con alt_bndrs rhs])
+fiExpr platform to_drop (_, AnnCase scrut case_bndr ty [alt@(AnnAlt con alt_bndrs rhs)])
   | isUnliftedType (idType case_bndr)
      -- binders have a fixed RuntimeRep so it's OK to call isUnliftedType
+  , not (isProofCaseAlt alt)
   , exprOkToDiscard (deAnnotate scrut)
       -- See Note [Floating primops]
   = wrapFloats shared_binds $
@@ -538,7 +582,9 @@ fiExpr platform to_drop (_, AnnCase scrut case_bndr _ [AnnAlt con alt_bndrs rhs]
 
     (shared_binds, [scrut_binds, rhs_binds])
        = sepBindsByDropPoint platform False to_drop
-                     all_bndrs [scrut_fvs, rhs_fvs]
+                     (all_bndrs `unionDVarSet` bndrsTypeFVs alt_bndrs
+                                `unionDVarSet` caseTypeFVs case_bndr ty)
+                     [scrut_fvs, rhs_fvs]
 
 fiExpr platform to_drop (_, AnnCase scrut case_bndr ty alts)
   = wrapFloats drop_here1 $
@@ -547,10 +593,15 @@ fiExpr platform to_drop (_, AnnCase scrut case_bndr ty alts)
          (zipWithEqual fi_alt alts_drops_s alts)
          -- use zipWithEqual, we should have length alts_drops_s = length alts
   where
-        -- Float into the scrut and alts-considered-together just like App
+    has_proof_alt = any isProofCaseAlt alts
+
+        -- Float into the scrut and alts-considered-together just like App.
+        -- Never float into a proof-bearing case scrutinee, and keep bindings
+        -- referenced by alternative binder types outside the case.
     (drop_here1, [scrut_drops, alts_drops])
        = sepBindsByDropPoint platform False to_drop
-             all_alt_bndrs [scrut_fvs, all_alt_fvs]
+             case_here_fvs
+             [scrut_drop_fvs, all_alt_fvs]
              -- all_alt_bndrs: see Note [Shadowing and name capture]
 
         -- Float into the alts with the is_case flag set
@@ -558,8 +609,16 @@ fiExpr platform to_drop (_, AnnCase scrut case_bndr ty alts)
        = sepBindsByDropPoint platform True alts_drops emptyDVarSet alts_fvs
 
     scrut_fvs = freeVarsOf scrut
+    scrut_drop_fvs | has_proof_alt = emptyDVarSet
+                   | otherwise     = scrut_fvs
+    case_here_fvs = all_alt_bndrs
+                    `unionDVarSet` all_alt_bndr_ty_fvs
+                    `unionDVarSet` caseTypeFVs case_bndr ty
+                    `unionDVarSet` (if has_proof_alt then scrut_fvs else emptyDVarSet)
 
     all_alt_bndrs = foldr (unionDVarSet . ann_alt_bndrs) (unitDVarSet case_bndr) alts
+    all_alt_bndr_ty_fvs = foldr (\(AnnAlt _ bndrs _) acc -> bndrsTypeFVs bndrs `unionDVarSet` acc)
+                                emptyDVarSet alts
     ann_alt_bndrs (AnnAlt _ bndrs _) = mkDVarSet bndrs
 
     alts_fvs :: [DVarSet]
@@ -571,6 +630,25 @@ fiExpr platform to_drop (_, AnnCase scrut case_bndr ty alts)
     all_alt_fvs = foldr unionDVarSet (unitDVarSet case_bndr) alts_fvs
 
     fi_alt to_drop (AnnAlt con args rhs) = Alt con args (fiExpr platform to_drop rhs)
+
+-- | True when a case alternative carries native dependent index/record proof evidence.
+isProofCaseAlt :: AnnAlt CoreBndr a -> Bool
+isProofCaseAlt (AnnAlt (DataAlt dc) bs _)
+  = isNativeIndexDataAlt dc bs
+    || isStrictRetainedRecordDataAlt dc bs
+    || isNativeIndexedDataAlt dc bs
+isProofCaseAlt (AnnAlt DEFAULT [cv] _) = isCoVar cv
+isProofCaseAlt _ = False
+
+-- | Local free variables mentioned in the types and multiplicities of binders.
+bndrsTypeFVs :: [CoreBndr] -> FreeVarSet
+bndrsTypeFVs = foldr (unionDVarSet . runFVSelective isLocalVar . bndrTypeTyCoFVs) emptyDVarSet
+
+-- | Free variables in types used at the case. See Note [Floating coercions].
+caseTypeFVs :: Id -> Type -> FreeVarSet
+caseTypeFVs bndr result =
+  runFVSelective isLocalVar (bndrTypeTyCoFVs bndr)
+    `unionDVarSet` tyCoVarsOfTypeDSet result
 
 ------------------
 fiBind :: Platform
@@ -592,7 +670,8 @@ fiBind platform to_drop (AnnNonRec id ann_rhs@(rhs_fvs, rhs)) body_fvs
   where
     body_fvs2 = body_fvs `delDVarSet` id
 
-    rule_fvs = bndrRuleAndUnfoldingVarsDSet id        -- See Note [extra_fvs (2)]
+    rule_fvs = bndrRuleAndUnfoldingVarsDSet id `unionDVarSet` bndrsTypeFVs [id]
+               -- See Note [extra_fvs (2)] and dependent binder types
     extra_fvs | noFloatIntoRhs NonRecursive id rhs
               = rule_fvs `unionDVarSet` rhs_fvs
               | otherwise
@@ -621,7 +700,7 @@ fiBind platform to_drop (AnnRec bindings) body_fvs
     rhss_fvs = map freeVarsOf rhss
 
         -- See Note [extra_fvs (1)] and Note [extra_fvs (2)]
-    rule_fvs = mapUnionDVarSet bndrRuleAndUnfoldingVarsDSet ids
+    rule_fvs = mapUnionDVarSet bndrRuleAndUnfoldingVarsDSet ids `unionDVarSet` bndrsTypeFVs ids
     extra_fvs = rule_fvs `unionDVarSet`
                 unionDVarSets [ rhs_fvs | (bndr, (rhs_fvs, rhs)) <- bindings
                               , noFloatIntoRhs Recursive bndr rhs ]

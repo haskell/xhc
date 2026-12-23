@@ -1,0 +1,15 @@
+NativeTotalityImports.hs:15:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘usePred’ could not be verified as total: calls ‘predN’, which is not total (missing cases) at 15:13.
+
+NativeTotalityImports.hs:18:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useLoop’ could not be verified as total: calls ‘loopP’, which is not total (recursion does not decrease) at 18:13.
+
+NativeTotalityImports.hs:21:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘usePlain’ could not be verified as total: calls ‘plainId’ (module ‘NativeTotalityImportsPlain’ has no totality information) at 21:14.
+
+NativeTotalityImports.hs:24:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useBoot’ could not be verified as total: calls ‘bootId’ through a {-# SOURCE #-} import; recursion across modules is not checked at 24:13.
+
+NativeTotalityImports.hs:30:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘useDouble’ could not be verified as total: calls ‘double’, which is not total (a rewrite rule can replace its calls) at 30:15.
+

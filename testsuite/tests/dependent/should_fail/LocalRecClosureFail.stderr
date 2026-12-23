@@ -1,0 +1,89 @@
+LocalRecClosureFail.hs:12:25: error: [GHC-83865]
+    • Couldn't match type ‘go3 (S Z)’ with ‘k2’
+      Expected: go3 (S Z) :~: k2
+        Actual: go3 (S Z) :~: go3 (S Z)
+    • In the expression: Refl :: go (S Z) :~: k
+      In the expression: case (Refl :: go (S Z) :~: k) of Refl -> Proxy
+      In an equation for ‘nonDecCapture’:
+          nonDecCapture k
+            = case (Refl :: go (S Z) :~: k) of Refl -> Proxy
+            where
+                go :: Nat -> Nat
+                go Z = k
+                go (S m) = go (S m)
+
+LocalRecClosureFail.hs:21:24: error: [GHC-83865]
+    • Couldn't match type ‘z’ with ‘a1’
+      Expected: S z :~: S a1
+        Actual: S z :~: S z
+    • In the expression: Refl :: go (S Z) :~: S a
+      In the expression: case (Refl :: go (S Z) :~: S a) of Refl -> Proxy
+      In an equation for ‘swappedRec’:
+          swappedRec z a
+            = case (Refl :: go (S Z) :~: S a) of Refl -> Proxy
+            where
+                go :: Nat -> Nat
+                go Z = z
+                go (S m) = S (go m)
+
+LocalRecClosureFail.hs:30:23: error: [GHC-83865]
+    • Couldn't match type: go2 (S Z)
+                     with: S k1
+      Expected: go2 (S Z) :~: S k1
+        Actual: go2 (S Z) :~: go2 (S Z)
+    • In the expression: Refl :: go (S Z) :~: S k
+      In the expression: case (Refl :: go (S Z) :~: S k) of Refl -> Proxy
+      In an equation for ‘progCapture’:
+          progCapture k
+            = case (Refl :: go (S Z) :~: S k) of Refl -> Proxy
+            where
+                go :: Nat -> Nat
+                go Z = k
+                go (S m) = S (go m)
+
+LocalRecClosureFail.hs:39:30: error: [GHC-83865]
+    • Couldn't match type: go (S n0)
+                     with: go (S n)
+      Expected: go (S n) :~: S (go n)
+        Actual: go (S n0) :~: S (go n0)
+    • In the ambiguity check for an expression type signature
+      To defer the ambiguity check to use sites, enable AllowAmbiguousTypes
+      In an expression type signature: go (S n) :~: S (go n)
+      In the expression: Refl :: go (S n) :~: S (go n)
+
+LocalRecClosureFail.hs:48:23: error: [GHC-05617]
+    • Could not deduce ‘go1 (S Z) ~ S k’
+      from the context: a ~ Bool
+        bound by the type signature for:
+                   withGiven :: forall a.
+                                (a ~ Bool) =>
+                                foreach (k3 %L :: Nat) -> Proxy a -> Proxy (S k3)
+        at LocalRecClosureFail.hs:47:1-74
+      Expected: go1 (S Z) :~: S k
+        Actual: go1 (S Z) :~: go1 (S Z)
+    • In the expression: Refl :: go (S Z) :~: S k
+      In the expression: case (Refl :: go (S Z) :~: S k) of Refl -> Proxy
+      In an equation for ‘withGiven’:
+          withGiven k _
+            = case (Refl :: go (S Z) :~: S k) of Refl -> Proxy
+            where
+                go :: Nat -> Nat
+                go Z = k
+                go (S m) = S (go m)
+
+LocalRecClosureFail.hs:57:20: error: [GHC-83865]
+    • Couldn't match type: go (S Z)
+                     with: Maybe Int
+      Expected: go (S Z) :~: Maybe Int
+        Actual: go (S Z) :~: go (S Z)
+    • In the expression: Refl :: go (S Z) :~: Maybe Int
+      In the expression:
+        case (Refl :: go (S Z) :~: Maybe Int) of Refl -> 0
+      In an equation for ‘nonDecWrap’:
+          nonDecWrap
+            = case (Refl :: go (S Z) :~: Maybe Int) of Refl -> 0
+            where
+                go :: Nat -> Type
+                go Z = Int
+                go (S n) = Maybe (go (S n))
+

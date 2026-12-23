@@ -1,0 +1,73 @@
+NativeClosedFamilySumClientRejects.hs:9:22: error: [GHC-83865]
+    • Couldn't match type ‘True’ with ‘False’
+      Expected: Tagged False Char
+        Actual: Tagged True Char
+    • In the second argument of ‘Pair’, namely ‘(TrueTag 'x')’
+      In the expression: Pair False (TrueTag 'x')
+      In an equation for ‘badTag’: badTag = Pair False (TrueTag 'x')
+
+NativeClosedFamilySumClientRejects.hs:12:15: error: [GHC-83605]
+    • GHC cannot check this pattern of a retained constructor.
+      Retained fields require variables, wildcards, or constructor patterns for their index domain.
+      A retained variable or wildcard can be parenthesized or have a bang. Fields of an index constructor must be bare variables or wildcards.
+      Lazy patterns and pattern bindings are not supported yet.
+    • In the pattern: Pair tag _
+      In the pattern: ~(Pair tag _)
+      In an equation for ‘lazyPackage’: lazyPackage ~(Pair tag _) = tag
+
+NativeClosedFamilySumClientRejects.hs:15:15: error: [GHC-83605]
+    • GHC cannot check this pattern of a retained constructor.
+      Retained fields require variables, wildcards, or constructor patterns for their index domain.
+      A retained variable or wildcard can be parenthesized or have a bang. Fields of an index constructor must be bare variables or wildcards.
+      Lazy patterns and pattern bindings are not supported yet.
+    • In the pattern: Pair tag _
+      In an equation for ‘stuckPackage’: stuckPackage (Pair tag _) = tag
+
+NativeClosedFamilySumClientRejects.hs:20:17: error: [GHC-83605]
+    • GHC cannot check this pattern of a retained constructor.
+      Retained fields require variables, wildcards, or constructor patterns for their index domain.
+      A retained variable or wildcard can be parenthesized or have a bang. Fields of an index constructor must be bare variables or wildcards.
+      Lazy patterns and pattern bindings are not supported yet.
+    • In the pattern: Pair tag _
+      In an equation for ‘wrappedPackage’:
+          wrappedPackage (Pair tag _) = tag
+
+NativeClosedFamilySumClientRejects.hs:23:14: error: [GHC-40404]
+    • Reduction stack overflow; size = 9
+      When simplifying the following type: Loop [[[[[[[[[Char]]]]]]]]]
+    • In the pattern: Pair tag _
+      In an equation for ‘loopPackage’: loopPackage (Pair tag _) = tag
+    Suggested fix:
+      Use -freduction-depth=0 to disable this check
+      (any upper bound you could choose might fail unpredictably with
+       minor updates to GHC, so disabling the check is recommended if
+       you're sure that type checking should terminate)
+
+NativeClosedFamilySumClientRejects.hs:26:12: error: [GHC-83605]
+    • GHC cannot check this pattern of a retained constructor.
+      Retained fields require variables, wildcards, or constructor patterns for their index domain.
+      A retained variable or wildcard can be parenthesized or have a bang. Fields of an index constructor must be bare variables or wildcards.
+      Lazy patterns and pattern bindings are not supported yet.
+    • In the pattern: Pair tag _
+      In an equation for ‘stuckOpen’: stuckOpen (Pair tag _) = tag
+
+NativeClosedFamilySumClientRejects.hs:29:14: error: [GHC-83605]
+    • GHC cannot check this pattern of a retained constructor.
+      Retained fields require variables, wildcards, or constructor patterns for their index domain.
+      A retained variable or wildcard can be parenthesized or have a bang. Fields of an index constructor must be bare variables or wildcards.
+      Lazy patterns and pattern bindings are not supported yet.
+    • In the pattern: Pair tag _
+      In an equation for ‘wrappedOpen’: wrappedOpen (Pair tag _) = tag
+
+NativeClosedFamilySumClientRejects.hs:32:11: error: [GHC-40404]
+    • Reduction stack overflow; size = 9
+      When simplifying the following type:
+        OpenLoop [[[[[[[[[Char]]]]]]]]]
+    • In the pattern: Pair tag _
+      In an equation for ‘loopOpen’: loopOpen (Pair tag _) = tag
+    Suggested fix:
+      Use -freduction-depth=0 to disable this check
+      (any upper bound you could choose might fail unpredictably with
+       minor updates to GHC, so disabling the check is recommended if
+       you're sure that type checking should terminate)
+

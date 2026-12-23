@@ -30,16 +30,16 @@ import GHC.Data.FastString
 go, go2, x, d, n, y, z, scrutf, scruta :: Id
 [go, go2, x,d, n, y, z, scrutf, scruta, f] = mkTestIds
     (words "go go2 x d n y z scrutf scruta f")
-    [ mkVisFunTysMany [intTy, intTy] intTy
-    , mkVisFunTysMany [intTy, intTy] intTy
+    [ mkVisFunTysManyU [intTy, intTy] intTy
+    , mkVisFunTysManyU [intTy, intTy] intTy
     , intTy
-    , mkVisFunTysMany [intTy] intTy
-    , mkVisFunTysMany [intTy] intTy
+    , mkVisFunTysManyU [intTy] intTy
+    , mkVisFunTysManyU [intTy] intTy
     , intTy
     , intTy
-    , mkVisFunTysMany [boolTy] boolTy
+    , mkVisFunTysManyU [boolTy] boolTy
     , boolTy
-    , mkVisFunTysMany [intTy, intTy] intTy -- protoypical external function
+    , mkVisFunTysManyU [intTy, intTy] intTy -- protoypical external function
     ]
 
 exprs :: [(String, CoreExpr)]

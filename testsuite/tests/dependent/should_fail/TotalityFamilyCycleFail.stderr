@@ -1,0 +1,11 @@
+TotalityFamilyCycleFail.hs:18:1: error: [GHC-92844]
+    Binding ‘badOpen’ has a TOTAL pragma, but could not be verified as total: calls ‘w1’, which is not total (calls ‘unF’, which is not total (uses the non-positive type ‘F’)) at 18:11.
+
+TotalityFamilyCycleFail.hs:26:1: error: [GHC-92844]
+    Binding ‘badClosed’ has a TOTAL pragma, but could not be verified as total: calls ‘w2’, which is not total (calls ‘unClosed’, which is not total (uses the non-positive type ‘Closed’)) at 26:13.
+
+TotalityFamilyCycleFail.hs:34:1: error: [GHC-92844]
+    Binding ‘badArgument’ has a TOTAL pragma, but could not be verified as total: calls ‘w3’, which is not total (calls ‘fromFInt’, which is not total (uses the non-positive type ‘F’)) at 34:15.
+
+TotalityFamilyCycleFail.hs:42:1: error: [GHC-92844]
+    Binding ‘badLocal’ has a TOTAL pragma, but could not be verified as total: calls ‘w4’, which is not total (calls ‘unFAt’, which is not total (uses the non-positive type ‘F’)) at 42:12.

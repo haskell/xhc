@@ -1,0 +1,6 @@
+RetainedLargeElimFail.hs:23:9: error: [GHC-83865]
+    • Couldn't match type ‘S Z’ with ‘Z’
+      Expected: bigD (MkD Z VNil) :~: Vec (S Z) Bool
+        Actual: Vec (S Z) Bool :~: Vec (S Z) Bool
+    • In the expression: Refl
+      In an equation for ‘wrong’: wrong = Refl

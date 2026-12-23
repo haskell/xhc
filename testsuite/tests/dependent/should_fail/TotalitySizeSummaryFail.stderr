@@ -1,0 +1,10 @@
+Binding ‘badDivTerm’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badDivTrust’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badDivPart’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badDivBot’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badCoindStream’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badNewtypeSizeLoop’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badSplitFresh’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badAbsurdLoop’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badRefeed’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badSneakyLocal’ has a TOTAL pragma, but could not be verified as total

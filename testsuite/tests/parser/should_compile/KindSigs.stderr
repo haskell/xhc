@@ -30,6 +30,7 @@
    (EpVirtualBraces
     (EpaSpan { KindSigs.hs:8:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -791,12 +792,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { KindSigs.hs:22:5-6 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { KindSigs.hs:22:5-6 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn
@@ -1034,7 +1037,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { KindSigs.hs:23:5-7 })
@@ -1617,12 +1621,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { KindSigs.hs:34:6-7 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { KindSigs.hs:34:6-7 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn
@@ -1758,7 +1764,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })

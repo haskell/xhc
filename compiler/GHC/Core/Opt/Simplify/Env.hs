@@ -17,9 +17,9 @@ module GHC.Core.Opt.Simplify.Env (
         seDoEtaReduction, seEtaExpand, seFloatEnable, seInline, seNames,
         seOptCoercionOpts, sePhase, sePlatform, sePreInline,
         seRuleOpts, seRules, seUnfoldingOpts,
-        mkSimplEnv, extendIdSubst, extendCvIdSubst,
+        mkSimplEnv, extendIdSubst, extendRetainedIdSubst, extendCvIdSubst,
         extendTvSubst, extendCvSubst,
-        zapSubstEnv, setSubstEnv, bumpCaseDepth,
+        zapSubstEnv, zapAnnotationVars, setSubstEnv, bumpCaseDepth,
         getInScope, setInScopeFromE, setInScopeFromF,
         setInScopeSet, modifyInScope, addNewInScopeIds,
         getSimplRules, enterRecGroupRHSs,
@@ -32,7 +32,7 @@ module GHC.Core.Opt.Simplify.Env (
 
         -- * Simplifying 'Id' binders
         simplNonRecBndr, simplNonRecJoinBndr, simplRecBndrs, simplRecJoinBndrs,
-        simplBinder, simplBinders,
+        simplBinder, simplBinders, cloneRetainedAltBinders, cloneRetainedCaseBinder,
         substTy, substTyVar, getFullSubst, getTCvSubst,
         substCo, substCoVar,
 
@@ -52,6 +52,7 @@ module GHC.Core.Opt.Simplify.Env (
         wrapJoinFloats, wrapJoinFloatsX, unitJoinFloat, addJoinFlts
     ) where
 
+import GHC.Core.Opt.OccurAnal (SimplCoreMode(..))
 import GHC.Prelude
 
 import GHC.Core.Coercion.Opt ( OptCoercionOpts )
@@ -61,8 +62,10 @@ import GHC.Core.Opt.Simplify.Monad
 import GHC.Core.Rules.Config ( RuleOpts(..) )
 import GHC.Core
 import GHC.Core.Utils
-import GHC.Core.Subst( substExpr )
+import GHC.Core.Subst( cloneBndr, substExpr )
 import GHC.Core.Unfold
+import GHC.Core.TyCo.Compare (eqType)
+import GHC.Core.TyCo.Rep (Type(DepFunTy, TermVarTy))
 import GHC.Core.TyCo.Subst (emptyIdSubstEnv, mkSubst)
 import GHC.Core.Multiplicity( Scaled(..), mkMultMul )
 import GHC.Core.Make            ( mkWildValBinder, mkCoreLet )
@@ -78,7 +81,8 @@ import GHC.Types.Var.Set
 import GHC.Types.Id as Id
 import GHC.Types.InlinePragma ( ActivationGhc, CompilerPhase, isActiveInPhase )
 import GHC.Types.Basic
-import GHC.Types.Unique.FM      ( pprUniqFM )
+import GHC.Types.Unique.FM      ( mapMaybeUFM, pprUniqFM )
+import GHC.Types.Unique.Supply  ( getUniqueM )
 
 import GHC.Data.OrdList
 import GHC.Data.Graph.UnVar
@@ -186,6 +190,7 @@ data SimplEnv
       , seTvSubst   :: TvSubstEnv      -- InTyVar |--> OutType
       , seCvSubst   :: CvSubstEnv      -- InCoVar |--> OutCoercion
       , seIdSubst   :: SimplIdSubst    -- InId    |--> OutExpr
+      , seIndexSubst :: IdSubstEnv     -- Runtime binder renamings in annotations
 
         -- | Fast OutVarSet tracking which recursive RHSs we are analysing.
         -- See Note [Eta reduction in recursive RHSs] in GHC.Core.Opt.Arity.
@@ -200,6 +205,11 @@ data SimplEnv
       , seInScope   :: !InScopeSet       -- OutVars only
 
       , seCaseDepth   :: !Int  -- Depth of multi-branch case alternatives
+
+      , seAnnotationVars :: !(Maybe VarSet)
+        -- ^ Every variable that occurs in a Core annotation of the program
+        -- that the current InExpr comes from, or Nothing if unknown.
+        -- See Note [Annotation variables of the input program]
 
       , seInlineDepth :: !Int  -- 0 initially, 1 when we inline an already-simplified
                                -- unfolding, and simplify again; and so on
@@ -272,10 +282,12 @@ seUnfoldingOpts env = sm_uf_opts (seMode env)
 
 -- See Note [The environments of the Simplify pass]
 data SimplMode = SimplMode -- See comments in GHC.Core.Opt.Simplify.Monad
-  { sm_phase        :: !SimplPhase    -- ^ The phase of the simplifier
+  { sm_core_mode    :: !SimplCoreMode -- ^ Core forms the pass may encounter
+  , sm_phase        :: !SimplPhase    -- ^ The phase of the simplifier
   , sm_names        :: ![String]      -- ^ Name(s) of the phase
   , sm_rules        :: !Bool          -- ^ Whether RULES are enabled
   , sm_inline       :: !Bool          -- ^ Whether inlining is enabled
+  , sm_preserve_logical_results :: !Bool -- ^ Preserve checked logical calls
   , sm_eta_expand   :: !Bool          -- ^ Whether eta-expansion is enabled
   , sm_cast_swizzle :: !Bool          -- ^ Do we swizzle casts past lambdas?
   , sm_uf_opts      :: !UnfoldingOpts -- ^ Unfolding options
@@ -609,8 +621,10 @@ mkSimplEnv mode fam_envs
              , seTvSubst     = emptyVarEnv
              , seCvSubst     = emptyVarEnv
              , seIdSubst     = emptyVarEnv
+             , seIndexSubst  = emptyVarEnv
              , seRecIds      = emptyUnVarSet
              , seCaseDepth   = 0
+             , seAnnotationVars = Nothing
              , seInlineDepth = 0 }
         -- The top level "enclosing CC" is "SUBSUMED".
 
@@ -654,7 +668,19 @@ reSimplifying (SimplEnv { seInlineDepth = n }) = n>0
 extendIdSubst :: SimplEnv -> Id -> SimplClo -> SimplEnv
 extendIdSubst env@(SimplEnv {seIdSubst = subst}) var res
   = assertPpr (isId var && not (isCoVar var)) (ppr var) $
-    env { seIdSubst = extendVarEnv subst var res }
+    env { seIdSubst = extendVarEnv subst var res
+        , seIndexSubst = delVarEnv (seIndexSubst env) var }
+
+-- | Bind an 'Id' in both the value and runtime-index substitutions.
+extendRetainedIdSubst :: SimplEnv -> Id -> OutExpr -> SimplEnv
+extendRetainedIdSubst env@(SimplEnv {seIdSubst = subst, seIndexSubst = idx_subst}) var out_expr
+  = assertPpr (isId var && not (isCoVar var)) (ppr var) $
+    env { seIdSubst    = extendVarEnv subst var sr
+        , seIndexSubst = extendVarEnv idx_subst var out_expr }
+  where
+    sr = case out_expr of
+           Var v -> DoneId v
+           _     -> DoneEx out_expr NotJoinPoint
 
 extendTvSubst :: SimplEnv -> TyVar -> Type -> SimplEnv
 extendTvSubst env@(SimplEnv {seTvSubst = tsubst}) var res
@@ -692,7 +718,8 @@ addNewInScopeIds env@(SimplEnv { seInScope = in_scope, seIdSubst = id_subst }) v
         !id_subst1 = id_subst `delVarEnvList` vs
     in
     env { seInScope = in_scope1,
-          seIdSubst = id_subst1 }
+          seIdSubst = id_subst1
+        , seIndexSubst = seIndexSubst env `delVarEnvList` vs }
         -- Why delete?  Consider
         --      let x = a*b in (x, \x -> x+3)
         -- We add [x |-> a*b] to the substitution, but we must
@@ -744,10 +771,60 @@ zapSubstEnv :: SimplEnv -> SimplEnv
 -- simplify an already-simplified term
 zapSubstEnv env@(SimplEnv { seInlineDepth = n })
   = env { seTvSubst = emptyVarEnv, seCvSubst = emptyVarEnv, seIdSubst = emptyVarEnv
-        , seInlineDepth = n+1 }
+        , seIndexSubst = emptyVarEnv, seAnnotationVars = Nothing, seInlineDepth = n+1 }
+
+-- | Forget the annotation variables of the input program, because the next
+-- expression does not come from it.
+-- See Note [Annotation variables of the input program]
+zapAnnotationVars :: SimplEnv -> SimplEnv
+zapAnnotationVars env = env { seAnnotationVars = Nothing }
+
+{- Note [Annotation variables of the input program]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In RetainedCore mode the simplifier asks, for many binders, whether the
+binder occurs free in a Core annotation (a type, a coercion, a binder
+annotation, a stable unfolding, or a selected application operand) of its
+scope. See Note [Preserving retained annotation uses] in
+GHC.Core.Opt.Simplify.Iteration. Each question walks the whole scope. In a
+long chain of lets, every binder is a candidate, so the walks take time
+quadratic in the length of the chain.
+
+Thus 'simplTopBinds' computes one set, 'seAnnotationVars', at the start of
+each iteration. The set holds every variable that occurs in an annotation
+anywhere in the input program, also under its binder
+('bindsAnnotationVarsWith'). If a binder occurs free in an annotation of a
+sub-expression of the input program, then the binder is in the set. Thus a
+binder that is not in the set needs no walk.
+
+The set is valid only for InExprs of the current input tree. Hence:
+
+* 'zapSubstEnv' forgets the set. The simplifier calls it when it enters a
+  rebuilt expression, an unfolding, or a rule right-hand side that comes from
+  elsewhere (see Note [zapSubstEnv] in GHC.Core.Opt.Simplify.Iteration).
+* When entering an inlined unfolding, a beta-reduced 'OutExpr' lambda, or a
+  fired rule right-hand side, the simplifier sets 'seAnnotationVars' lazily
+  for that new expression ('exprAnnotationVarsWith'). Whenever 'subst_id_bndr'
+  or 'cloneRetainedCaseBinder' clones an 'InId' that is in 'seAnnotationVars',
+  it adds the cloned 'OutId' to 'seAnnotationVars' so depth-0 checks on
+  'OutId's remain sound. 'altKeepsRetainedIndex' also stays conservative
+  whenever 'reSimplifying' is True.
+* 'simplRules' forgets the set, because the walk does not read rules.
+* 'simplTopBinds' forgets the set when it returns.
+
+If the set is Nothing, the simplifier walks the scope as before.
+-}
 
 setSubstEnv :: SimplEnv -> TvSubstEnv -> CvSubstEnv -> SimplIdSubst -> SimplEnv
-setSubstEnv env tvs cvs ids = env { seTvSubst = tvs, seCvSubst = cvs, seIdSubst = ids }
+setSubstEnv env tvs cvs ids =
+    env { seTvSubst = tvs, seCvSubst = cvs, seIdSubst = ids
+        , seIndexSubst = getRenames ids }
+  where
+    getRenames
+      | sm_core_mode (seMode env) == RetainedCore = mapMaybeUFM rename
+      | otherwise = const emptyVarEnv
+    rename (DoneId v) = Just (Var v)
+    rename (DoneEx e _) | Just _ <- retainedArgIndex e = Just e
+    rename _ = Nothing
 
 {-
 ************************************************************************
@@ -824,6 +901,7 @@ doFloatFromRhs fe lvl rec strict_bind (SimplFloats { sfLetFloats = LetFloats fs 
       && not (isNilOL fs)
       && want_to_float
       && can_float
+      && not_escaping_runtime_index
   where
      want_to_float = isTopLevel lvl || exprIsExpandable rhs
                      -- See Note [Float when expandable]
@@ -832,6 +910,12 @@ doFloatFromRhs fe lvl rec strict_bind (SimplFloats { sfLetFloats = LetFloats fs 
                    FltLifted  -> True
                    FltOkSpec  -> isNotTopLevel lvl && isNonRec rec
                    FltCareful -> isNotTopLevel lvl && isNonRec rec && strict_bind
+
+     not_escaping_runtime_index
+       | isTopLevel lvl
+       = not (any (anyFreeVarsOfType isNonCoVarId . idType) (bindersOfBinds (fromOL fs)))
+       | otherwise
+       = True
 
      -- Whether any floating is allowed by flags.
      floatEnabled :: TopLevelFlag -> FloatEnable -> Bool
@@ -1121,6 +1205,32 @@ See also Note [Scaling join point arguments].
 simplBinders :: SimplEnv -> [InBndr] -> SimplM (SimplEnv, [OutBndr])
 simplBinders  !env bndrs = mapAccumLM simplBinder  env bndrs
 
+-- | Freshen a whole retained field telescope when copying an unfolding.
+-- See Note [Inlining retained constructor alternatives] in GHC.Core.Opt.Simplify.Iteration.
+cloneRetainedAltBinders :: SimplEnv -> [InBndr] -> SimplM (SimplEnv, [OutBndr])
+cloneRetainedAltBinders = mapAccumLM cloneRetainedCaseBinder
+
+-- | Freshen a case or field binder from a copied retained alternative.
+-- See Note [Inlining retained constructor alternatives] in GHC.Core.Opt.Simplify.Iteration.
+cloneRetainedCaseBinder :: SimplEnv -> InBndr -> SimplM (SimplEnv, OutBndr)
+cloneRetainedCaseBinder env old = do
+    unique <- getUniqueM
+    let (Subst scope indices tvs cvs, fresh) =
+            cloneBndr (getTCvSubst env) unique binder
+        ids | isNonCoVarId old = extendVarEnv (seIdSubst env) old (DoneId fresh)
+            | otherwise = seIdSubst env
+        ann_vars = case seAnnotationVars env of
+          Just vars | isNonCoVarId old, old `elemVarSet` vars
+                    -> Just (extendVarSet vars fresh)
+          other     -> other
+    return (env { seInScope = scope, seIndexSubst = indices, seTvSubst = tvs,
+                  seCvSubst = cvs, seIdSubst = ids, seAnnotationVars = ann_vars }, fresh)
+  where
+    -- An indexed GADT alternative starts with erased existential binders.
+    -- Clone them before the equality and fields that mention them.
+    binder | isTyVar old = old
+           | otherwise = zapFragileIdInfo old
+
 -------------
 simplBinder :: SimplEnv -> InBndr -> SimplM (SimplEnv, OutBndr)
 -- Used for lambda and case-bound variables
@@ -1194,7 +1304,9 @@ subst_id_bndr env@(SimplEnv { seInScope = in_scope, seIdSubst = id_subst })
               old_id adjust_type
   = assertPpr (not (isCoVar old_id)) (ppr old_id)
     (env { seInScope = new_in_scope,
-           seIdSubst = new_subst }, new_id)
+           seIdSubst = new_subst,
+           seIndexSubst = new_index_subst,
+           seAnnotationVars = new_ann_vars }, new_id)
     -- It's important that both seInScope and seIdSubst are updated with
     -- the new_id, /after/ applying adjust_type. That's why adjust_type
     -- is done here.  If we did adjust_type in simplJoinBndr (the only
@@ -1215,6 +1327,19 @@ subst_id_bndr env@(SimplEnv { seInScope = in_scope, seIdSubst = id_subst })
               = extendVarEnv id_subst old_id (DoneId new_id)
               | otherwise
               = delVarEnv id_subst old_id
+
+    new_ann_vars = case seAnnotationVars env of
+      Just vars | new_id /= old_id, old_id `elemVarSet` vars
+                -> Just (extendVarSet vars new_id)
+      other     -> other
+
+    new_index_subst
+      | sm_core_mode (seMode env) == RetainedCore
+      , new_id /= old_id
+        || not (idMult new_id `eqType` idMult old_id)
+        || not (idType new_id `eqType` idType old_id)
+      = extendVarEnv (seIndexSubst env) old_id (Var new_id)
+      | otherwise = delVarEnv (seIndexSubst env) old_id
 
     !new_in_scope = in_scope `extendInScopeSet` new_id
 
@@ -1323,20 +1448,28 @@ adjustJoinPointType mult new_res_ty join_id
       | n == 0
       = new_res_ty
 
-      | Just (arg_bndr, body_ty) <- splitPiTy_maybe ty
+      -- See Note [Retained arguments of join points] in GHC.Core.Type.
+      | DepFunTy vis index body_ty <- coreFullView ty
+      , let !index'   = scaleIdBy mult index
+            !body_ty' = replaceTermVarInType index (TermVarTy index') body_ty
+      = mkDepFunTyWithVis vis index' (go (n-1) body_ty')
+
+      | Just (ma, arg_bndr, body_ty) <- splitPiTy_maybe ty
       , let body_ty' = go (n-1) body_ty
       = case arg_bndr of
-          Named b                          -> mkForAllTy b body_ty'
-          Anon (Scaled arg_mult arg_ty) af -> mkFunTy af' arg_mult' arg_ty body_ty'
+          Named b                          -> mkTyCoForAllTy ma (binderVar b) (binderFlag b) body_ty'
+          Anon (Scaled arg_mult arg_ty) af -> mkFunTy af' ma arg_mult' arg_ty body_ty'
               where
                 -- Using "!": See Note [Bangs in the Simplifier]
                 -- mkMultMul: see Note [Scaling join point arguments]
                 !arg_mult' = arg_mult `mkMultMul` mult
 
-                -- the new_res_ty might be ConstraintLike while the original
-                -- one was TypeLike.  So we may need to adjust the FunTyFlag.
-                -- (see #23952)
-                !af' = mkFunTyFlag (funTyFlagArgTypeOrConstraint af) res_torc
+                -- Preserve the logical argument mode. Only rebuild the flag
+                -- if the continuation changes the result kind class
+                -- (see #23952).
+                !af'
+                  | funTyFlagResultTypeOrConstraint af == res_torc = af
+                  | otherwise = mkFunTyFlag (funTyFlagArgTypeOrConstraint af) res_torc
 
       | otherwise
       = pprPanic "adjustJoinPointType" (ppr join_arity <+> ppr orig_ty)
@@ -1375,8 +1508,9 @@ See also Note [Return type for join points] and Note [Join points and case-of-ca
 -}
 
 getTCvSubst :: SimplEnv -> Subst
-getTCvSubst (SimplEnv { seInScope = in_scope, seTvSubst = tv_env, seCvSubst = cv_env })
-  = mkSubst in_scope emptyVarEnv tv_env cv_env
+getTCvSubst (SimplEnv { seInScope = in_scope, seIndexSubst = indices
+                         , seTvSubst = tv_env, seCvSubst = cv_env })
+  = mkSubst in_scope indices tv_env cv_env
 
 getFullSubst :: InScopeSet -> SimplEnv -> Subst
 getFullSubst in_scope (SimplEnv { seIdSubst = id_env, seTvSubst = tv_env, seCvSubst = cv_env })
@@ -1419,7 +1553,9 @@ substCo env co = Coercion.substCo (getTCvSubst env) co
 
 ------------------
 substIdType :: SimplEnv -> Id -> Id
-substIdType (SimplEnv { seInScope = in_scope, seTvSubst = tv_env, seCvSubst = cv_env }) id
+substIdType env@(SimplEnv { seInScope = in_scope, seTvSubst = tv_env, seCvSubst = cv_env }) id
+  | sm_core_mode (seMode env) == RetainedCore
+  = Id.updateIdTypeAndMult (Type.substTyUnchecked (getTCvSubst env)) id
   | (isEmptyVarEnv tv_env && isEmptyVarEnv cv_env)
     || no_free_vars
   = id

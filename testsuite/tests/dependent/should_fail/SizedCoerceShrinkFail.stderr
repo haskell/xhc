@@ -1,0 +1,49 @@
+SizedCoerceShrinkFail.hs:16:13: error: [GHC-25897]
+    • Couldn't match type ‘i’ with ‘j’ arising from a use of ‘coerce’
+      ‘i’ is a rigid type variable bound by
+        the type signature for:
+          badCoerce :: forall (i :: Size) (j :: Size) a.
+                       SList i a -> SList j a
+        at SizedCoerceShrinkFail.hs:15:1-69
+      ‘j’ is a rigid type variable bound by
+        the type signature for:
+          badCoerce :: forall (i :: Size) (j :: Size) a.
+                       SList i a -> SList j a
+        at SizedCoerceShrinkFail.hs:15:1-69
+      • Note: The type constructor ‘SList’ has nominal role in its first argument.
+    • In the expression: coerce
+      In an equation for ‘badCoerce’: badCoerce = coerce
+    • Relevant bindings include
+        badCoerce :: SList i a -> SList j a
+          (bound at SizedCoerceShrinkFail.hs:16:1)
+
+SizedCoerceShrinkFail.hs:20:17: error: [GHC-05617]
+    • Could not deduce ‘SizeSub# (SList i a) (SList j a)’
+        arising from a use of ‘coerceSize’
+      from the context: j <=# i
+        bound by the type signature for:
+                   badShrinkList :: forall (i :: Size) (j :: Size) a.
+                                    (j <=# i) =>
+                                    SList i a -> SList j a
+        at SizedCoerceShrinkFail.hs:19:1-86
+    • In the expression: coerceSize
+      In an equation for ‘badShrinkList’: badShrinkList = coerceSize
+    • Relevant bindings include
+        badShrinkList :: SList i a -> SList j a
+          (bound at SizedCoerceShrinkFail.hs:20:1)
+
+SizedCoerceShrinkFail.hs:24:18: error: [GHC-05617]
+    • Could not deduce ‘SizeSub# (Stream i a) (Stream j a)’
+        arising from a use of ‘coerceSize’
+      from the context: i <=# j
+        bound by the type signature for:
+                   badWidenStream :: forall (i :: Size) (j :: Size) a.
+                                     (i <=# j) =>
+                                     Stream i a -> Stream j a
+        at SizedCoerceShrinkFail.hs:23:1-89
+    • In the expression: coerceSize
+      In an equation for ‘badWidenStream’: badWidenStream = coerceSize
+    • Relevant bindings include
+        badWidenStream :: Stream i a -> Stream j a
+          (bound at SizedCoerceShrinkFail.hs:24:1)
+

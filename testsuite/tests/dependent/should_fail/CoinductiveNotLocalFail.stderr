@@ -1,0 +1,3 @@
+CoinductiveNotLocalFail.hs:4:17: error: [GHC-92854]
+    Illegal COINDUCTIVE pragma for ‘Maybe’:
+      COINDUCTIVE pragmas apply only to algebraic data declarations defined in the current module.

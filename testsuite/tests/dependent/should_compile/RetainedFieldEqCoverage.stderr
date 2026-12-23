@@ -1,0 +1,7 @@
+RetainedFieldEqCoverage.hs:26:1: warning: [GHC-62161] [-Wincomplete-patterns (in -Wextra)]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘missing’:
+        Patterns of type ‘Cmp m n’ not matched:
+            LTNat _
+            GTNat _
+

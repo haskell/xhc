@@ -1,0 +1,121 @@
+LogicalBinderShapes.hs:20:21: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In the expression: \ (n :: Nat) -> depth n
+      In an equation for ‘lambdaSignature’:
+          lambdaSignature = \ (n :: Nat) -> depth n
+
+LogicalBinderShapes.hs:21:13: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘constructor’: constructor Zero = 0
+
+LogicalBinderShapes.hs:23:10: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘wildcard’: wildcard _ = 1
+
+LogicalBinderShapes.hs:24:6: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘lazy’: lazy ~n = depth n
+
+LogicalBinderShapes.hs:25:4: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘as’: as n@(Succ _) = depth n
+
+LogicalBinderShapes.hs:27:12: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘signature’: signature (n :: Nat) = depth n
+
+LogicalBinderShapes.hs:28:7: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘view’: view (same -> n) = depth n
+
+LogicalBinderShapes.hs:29:22: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In a \case alternative: Zero -> 0
+      In the expression:
+        \case
+          Zero -> 0
+          Succ _ -> 1
+      In an equation for ‘lambdaCase’:
+          lambdaCase
+            = \case
+                Zero -> 0
+                Succ _ -> 1
+
+LogicalBinderShapes.hs:30:9: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘synonym’: synonym One = 1
+
+LogicalBinderShapes.hs:34:24: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In a \cases alternative: Zero n -> depth n
+      In the expression:
+        \cases
+          Zero n -> depth n
+          _ n -> depth n
+      In an equation for ‘lambdaCases’:
+          lambdaCases
+            = \cases
+                Zero n -> depth n
+                _ n -> depth n
+
+LogicalBinderShapes.hs:37:8: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘record’: record Pair {right = b} = depth b
+
+LogicalBinderShapes.hs:38:9: error: [GHC-89317]
+    • A logical arrow requires a variable parameter.
+    • In an equation for ‘fields’: fields (Pair _ b) = depth b
+
+LogicalBinderShapes.hs:42:36: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth m
+      In an equation for ‘guardField’:
+          guardField n
+            | Succ m <- n = depth m
+            | otherwise = 0
+
+LogicalBinderShapes.hs:44:54: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth m
+      In a case alternative: Succ m -> depth m
+      In the expression:
+        case n of
+          Zero -> 0
+          Succ m -> depth m
+
+LogicalBinderShapes.hs:45:33: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth m
+      In the expression: let m = n in depth m
+      In an equation for ‘letAlias’: letAlias n = let m = n in depth m
+
+LogicalBinderShapes.hs:46:22: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth m
+      In an equation for ‘whereAlias’:
+          whereAlias n
+            = depth m
+            where
+                m = n
+
+LogicalBinderShapes.hs:47:28: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth One
+      In an equation for ‘synonymArgument’:
+          synonymArgument _n = depth One
+
+LogicalBinderShapes.hs:48:20: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth (same n)
+      In an equation for ‘ordinary’: ordinary n = depth (same n)
+
+LogicalBinderShapes.hs:51:23: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth (right p)
+      In an equation for ‘recordField’: recordField p = depth (right p)
+
+LogicalBinderShapes.hs:54:24: error: [GHC-89317]
+    • A logical argument must be a finite constructor tree of the expected type, a variable bound by a logical arrow, or a conditional with a logical guard and branches. The same rule applies to every constructor field.
+    • In the expression: depth n
+      In an equation for ‘programmatic’: programmatic n = depth n
+

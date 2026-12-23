@@ -1,5 +1,5 @@
 TYPE SIGNATURES
-  foo :: forall {a} {b}. (C a b, Num b) => a -> ()
+  foo :: forall {p} {b}. (C p b, Num b) => p -> ()
   op :: forall a b. C a b => a -> b -> ()
 TYPE CONSTRUCTORS
   class C{2} :: * -> * -> Constraint
@@ -18,13 +18,41 @@ Bug.$tc'C:C [InlPrag=[~]]
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepVar 0
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepVar 1
 $krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
-$krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
-$krep [InlPrag=[~]] = GHC.Internal.Types.KindRepFun $krep $krep
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepFun GHC.Internal.Types.krepStar $krep
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepFun
       GHC.Internal.Types.krepStar GHC.Internal.Types.krepConstraint
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tcFUN
+      ((:) @GHC.Internal.Types.KindRep
+         $krep
+         ((:) @GHC.Internal.Types.KindRep
+            $krep
+            ((:) @GHC.Internal.Types.KindRep
+               $krep
+               ((:) @GHC.Internal.Types.KindRep
+                  $krep
+                  ((:) @GHC.Internal.Types.KindRep
+                     $krep
+                     ((:) @GHC.Internal.Types.KindRep
+                        $krep [] @GHC.Internal.Types.KindRep))))))
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tcFUN
+      ((:) @GHC.Internal.Types.KindRep
+         $krep
+         ((:) @GHC.Internal.Types.KindRep
+            $krep
+            ((:) @GHC.Internal.Types.KindRep
+               $krep
+               ((:) @GHC.Internal.Types.KindRep
+                  $krep
+                  ((:) @GHC.Internal.Types.KindRep
+                     $krep
+                     ((:) @GHC.Internal.Types.KindRep
+                        $krep [] @GHC.Internal.Types.KindRep))))))
 $krep [InlPrag=[~]]
   = GHC.Internal.Types.KindRepTyConApp
       GHC.Internal.Tuple.$tcUnit [] @GHC.Internal.Types.KindRep
@@ -35,16 +63,30 @@ $krep [InlPrag=[~]]
          $krep
          ((:) @GHC.Internal.Types.KindRep
             $krep [] @GHC.Internal.Types.KindRep))
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Unmatchable [] @GHC.Internal.Types.KindRep
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Many [] @GHC.Internal.Types.KindRep
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'Lifted [] @GHC.Internal.Types.KindRep
+$krep [InlPrag=[~]]
+  = GHC.Internal.Types.KindRepTyConApp
+      GHC.Internal.Types.$tc'BoxedRep
+      ((:) @GHC.Internal.Types.KindRep
+         $krep [] @GHC.Internal.Types.KindRep)
 Bug.$trModule [InlPrag=[~]]
   = GHC.Internal.Types.Module
       (GHC.Internal.Types.TrNameS "main"#)
       (GHC.Internal.Types.TrNameS "Bug"#)
-AbsBinds [a, b] [$dC, $dNum]
+AbsBinds [p, b] [$dC, $dNum]
   {Exports: [foo <= foo
                wrap: <>]
-   Exported types: foo :: forall {a} {b}. (C a b, Num b) => a -> ()
+   Exported types: foo :: forall {p} {b}. (C p b, Num b) => p -> ()
                    [LclId]
-   Binds: foo x = op @a @b $dC x 3
+   Binds: foo x = op @p @b $dC x 3
    Evidence: [EvBinds{[W] $dC = $dC
                       [W] $dNum = $dNum}]}
 

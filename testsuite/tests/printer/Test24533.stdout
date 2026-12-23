@@ -36,6 +36,7 @@
    (EpVirtualBraces
     (EpaSpan { Test24533.hs:4:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -567,7 +568,8 @@
                   (EpTok
                    (EpaSpan { <no location info> }))
                   []
-                  []))
+                  []
+                  (Nothing)))
                 (L
                  (EpAnn
                   (EpaSpan { Test24533.hs:16:3-12 })
@@ -701,6 +703,7 @@
      []))
    (EpVirtualBraces
     (EpaSpan { Test24533.ppr.hs:3:1 }))
+   (Nothing)
    (Nothing)
    (Nothing))
   (Just
@@ -1160,7 +1163,8 @@
                   (EpTok
                    (EpaSpan { <no location info> }))
                   []
-                  []))
+                  []
+                  (Nothing)))
                 (L
                  (EpAnn
                   (EpaSpan { Test24533.ppr.hs:6:3-12 })

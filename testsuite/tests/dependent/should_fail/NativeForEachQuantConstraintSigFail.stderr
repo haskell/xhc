@@ -1,0 +1,5 @@
+NativeForEachQuantConstraintSigFail.hs:20:44: error: [GHC-83605]
+    • A forall within the scope of a retained binder is not supported yet.
+    • In the type signature:
+        badVisibleForall :: foreach (n :: Nat) ->
+                            (forall a -> NoInst a (Vec n a)) => Vec n Int -> Int

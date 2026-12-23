@@ -1,0 +1,7 @@
+NativeIdentityRuleImportedO1.hs:11:12: error: [GHC-83605]
+    • GHC cannot use the checked equation for ‘polyId’ with the current rewrite rules.
+      These rewrite rules can change its result: "polyId/zero"
+      Use -fno-enable-rewrite-rules in the module that needs this equation.
+    • In the expression: FZ
+      In an equation for ‘imported’: imported = FZ
+

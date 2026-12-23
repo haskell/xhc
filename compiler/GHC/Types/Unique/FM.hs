@@ -67,7 +67,6 @@ module GHC.Types.Unique.FM (
         strictIntersectUFM_C,
         disjointUFM,
         equalKeysUFM,
-        equalUFMBy,
         diffUFM,
         nonDetStrictFoldUFM, nonDetFoldUFM, nonDetStrictFoldUFM_DirectlyM,
         nonDetFoldWithKeyUFM,
@@ -595,11 +594,7 @@ unsafeCastUFMKey (UFM m) = UFM m
 
 -- Determines whether two 'UniqFM's contain the same keys.
 equalKeysUFM :: UniqFM key a -> UniqFM key b -> Bool
-equalKeysUFM = equalUFMBy (\_ _ -> True)
-
--- | Equality of 'UniqFM's, comparing values with the given function.
-equalUFMBy :: (a -> b -> Bool) -> UniqFM key a -> UniqFM key b -> Bool
-equalUFMBy eq (UFM m1) (UFM m2) = liftEq eq m1 m2
+equalKeysUFM (UFM m1) (UFM m2) = liftEq (\_ _ -> True) m1 m2
 
 -- | An edit on type @a@, relating an element of a container (like an entry in a
 -- map or a line in a file) before and after.

@@ -1,0 +1,52 @@
+10
+20
+21
+21
+100
+200
+201
+200
+10
+25
+26
+31
+32
+32
+31
+32
+301
+302
+402
+507
+507
+507
+602
+602
+10
+32
+31
+33
+10
+20
+32
+1
+4
+15
+10
+21
+32
+10
+21
+10
+21
+32
+42
+42
+42
+42
+bangIgnore: strict
+bangInnerIgnore: strict
+bangOuter: strict
+bangInner: strict
+caseBang: strict
+innerMatch: strict

@@ -46,6 +46,7 @@ import GHC.Unit.Env
 import GHC.Unit.Home.ModInfo
 import GHC.Utils.Error
 import Data.Maybe
+import qualified Data.Map as Map
 import GHC.CmmToLlvm.Mangler
 import GHC.SysTools
 import GHC.SysTools.Cpp
@@ -58,6 +59,7 @@ import GHC.Unit.State
 import GHC.Unit.Home
 import GHC.Data.Maybe
 import GHC.Iface.Make
+import GHC.Iface.Ext.Fields (ExtensibleFields(..), reusableDefinitionsField)
 import GHC.Driver.Config.Parser
 import GHC.Parser.Header
 import GHC.Data.StringBuffer
@@ -542,6 +544,7 @@ runHscBackendPhase pipe_env hsc_env mod_name src_flavour location result = do
       HscRecomp { hscs_guts = cgguts,
                   hscs_mod_location = mod_location,
                   hscs_partial_iface = partial_iface,
+                  hscs_definitions = definitions,
                   hscs_old_iface_hash = mb_old_iface_hash
                 }
         -> if not (backendGeneratesCode (backend dflags)) then
@@ -563,7 +566,17 @@ runHscBackendPhase pipe_env hsc_env mod_name src_flavour location result = do
               final_iface <- mkFullIface hsc_env partial_iface stg_infos cg_infos iface_stubs iface_files
 
               -- See Note [Writing interface files]
-              hscMaybeWriteIface logger dflags False final_iface mb_old_iface_hash mod_location
+              -- The cache can change without a change of the interface hash.
+              -- Write it only in the primary file. Keep the shared interface
+              -- and the second output of -dynamic-too free of private Core.
+              -- See Note [Stored definitions] in GHC.Tc.Reuse.File.
+              let (disk_iface, old_hash)
+                    | Just bytes <- definitions, not (dynamicNow dflags)
+                    = let ExtensibleFields fs = mi_ext_fields final_iface
+                          fields = ExtensibleFields (Map.insert reusableDefinitionsField bytes fs)
+                      in (set_mi_ext_fields fields final_iface, Nothing)
+                    | otherwise = (final_iface, mb_old_iface_hash)
+              hscMaybeWriteIface logger dflags False disk_iface old_hash mod_location
               mlinkable <-
                 if gopt Opt_ByteCodeAndObjectCode dflags
                   then do
@@ -991,18 +1004,13 @@ llvmOptions llvm_config llvm_version dflags =
             ++ [ "+fma"     | x86FmaEnabled feats ]
             ++ ( case avx512 of
                    Nothing -> []
-                   Just (Avx512Exts { avx512bw = bw, avx512cd = cd, avx512dq = dq
-                                    , avx512er = er, avx512pf = pf, avx512vl = vl }) ->
+                   Just exts ->
                         [ "+avx512f" ]
                      ++ [ "+evex512" | maybe False (>= LlvmVersion (18 NE.:| [])) llvm_version ]
                           -- +evex512 is recognized by LLVM 18 or newer and needed on macOS (#26410).
                           -- It may become deprecated in a future LLVM version, though.
-                     ++ [ "+avx512bw" | bw ]
-                     ++ [ "+avx512cd" | cd ]
-                     ++ [ "+avx512dq" | dq ]
-                     ++ [ "+avx512er" | er ]
-                     ++ [ "+avx512pf" | pf ]
-                     ++ [ "+avx512vl" | vl ] )
+                     ++ [ "+" ++ fst (cpuFeatureFlag f) | f <- avx512Features exts ] )
+            ++ [ "+vpclmulqdq" | x86Vpclmulqdq feats ]
             ++ [ "+bmi"     | bmi >= Just BMI1 ]
             ++ [ "+bmi2"    | bmi >= Just BMI2 ]
             ++ [ "+gfni"    | gfni ]

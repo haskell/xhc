@@ -1,4 +1,4 @@
-{-# LANGUAGE LambdaCase, CPP, RankNTypes, RecordWildCards, GADTs, ScopedTypeVariables, LinearTypes, TypeApplications #-}
+{-# LANGUAGE CPP, RankNTypes, RecordWildCards, GADTs, ScopedTypeVariables #-}
 module GHCi.Server
   ( MessageHook
   , CustomMessageHandler
@@ -10,14 +10,11 @@ module GHCi.Server
 where
 
 import Prelude
-import GHCi.RemoteTypes (localRef)
 import GHCi.Run
-import GHCi.Run.Breakpoints
 import GHCi.Signals
 import GHCi.TH
 import GHCi.Message
 import Data.ByteString (ByteString)
-import Data.IORef
 #if defined(wasm32_HOST_ARCH)
 import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Internal as B
@@ -33,19 +30,13 @@ import GHCi.Utils
 import Control.DeepSeq
 import Control.Exception
 import Control.Monad
+import Control.Concurrent (threadDelay)
 import Data.Binary
 
 import Text.Printf
 import System.Environment (getProgName, getArgs)
 import System.Exit
 import System.IO
-
-import Control.Concurrent
-#if !MIN_VERSION_base(4,23,0)
-import GHC.Conc (labelThread)
-#endif
-import GHCi.Message.Async (runWriteReply, (%>>=), WriteReply, ReplyResult(..), closingPipe)
-import GHCi.Server.Threads
 
 type MessageHook = Msg -> IO Msg
 
@@ -66,59 +57,32 @@ servWithCustom
   :: Bool
   -> MessageHook
   -> Pipe
-  -> (forall a. IO a -> IO a)
+  -> (forall a .IO a -> IO a)
   -> CustomMessageHandler
   -> IO ()
-servWithCustom verbose hook pipe restore customHandler = do
-  ref <- newIORef False
-  withThreadManager $ \mngr -> handle @PipeClosedException (const $ pure ()) $ do
-    loop ref mngr `finally` closePipe pipe
+servWithCustom verbose hook pipe restore customHandler = loop
  where
-  loop doneRef mngr = do
+  loop = do
     when verbose $ trace "reading pipe..."
+    Msg msg <- readPipe pipe getMessage >>= hook
 
-    handleRemoteCall pipe hook $ \wr setCancel (msg :: Message a) ->
+    discardCtrlC
 
-      discardCtrlC                                 %>>= \_ ->
-      when verbose (trace ("msg: " ++ (show msg))) %>>= \_ ->
+    when verbose $ trace ("msg: " ++ (show msg))
+    case msg of
+      CustomMessage tag payload -> handleCustom tag payload
+      Shutdown -> return ()
+      RunTH st q ty loc -> wrapRunTH $ runTH pipe st q ty loc
+      RunModFinalizers st qrefs -> wrapRunTH $ runModFinalizerRefs pipe st qrefs
+      -- Keep the protocol masked. Catch interrupts inside the action.
+      EvalString ref -> evalStringWith restore ref >>= reply
+      _other -> run msg >>= reply
 
-      case msg of
-        CustomMessage tag payload _ -> handleCustom tag payload %>>= writeReply wr
-        Shutdown                  -> writeIORef doneRef True >> closingPipe pipe >>
-                                     reply ()                %>>= \r ->
-                                     runWriteReply wr (Right r) ignorePipeClosedException
-        RunTH ii rst rq ty loc      -> localRef rst %>>= \ st -> localRef rq %>>= \ q ->
-                                     handleAsync wr
-                                     (restore $ wrapRunTH ii (runTH pipe ii st q ty loc))
-                                     (setCancel . killThreadAsync)
-        RunModFinalizers ii rst rqs -> localRef rst %>>= \ st -> mapM localRef rqs %>>= \ qs ->
-                                     handleAsync wr
-                                     (restore $ wrapRunTH ii (runModFinalizerRefs pipe ii st qs))
-                                     (setCancel . killThreadAsync)
-        _other                    -> run msg >>= reply        %>>= writeReply wr
-
-    isDone <- readIORef doneRef
-    if isDone then pure ()
-              else loop doneRef mngr
-    where
-      handleAsync :: WriteReply a %1 -> IO a -> (ThreadId -> IO ()) -> IO ()
-      handleAsync wr h cancel = spawnFinally mngr (\ r -> runWriteReply wr r ignorePipeClosedException) h cancel
-
-      -- ignores PipeClosedException when writing reply, to avoid uncaught
-      -- exception messages on Shutdown. If there's an actual error it's
-      -- reported as a different exception type.
-      ignorePipeClosedException = \case
-        ReplyWritingError e
-          | Just e' <- fromException @PipeClosedException e
-          , Nothing <- inner e'
-          -> pure ()
-          | otherwise
-          -> throwIO e
-        _ -> pure ()
-
-      killThreadAsync tid = do
-        k <- forkIO (killThread tid)
-        labelThread k "GHCi server canceller"
+  reply :: forall a. (Binary a, Show a) => a -> IO ()
+  reply r = do
+    when verbose $ trace ("writing pipe: " ++ show r)
+    writePipe pipe (put r)
+    loop
 
   handleCustom tag payload = do
     mresp <- customHandler tag payload
@@ -127,24 +91,17 @@ servWithCustom verbose hook pipe restore customHandler = do
       Nothing ->
         error $ "GHCi.Server: unhandled CustomMessage with tag " ++ show tag
 
-  reply :: forall a. Show a => a -> IO a
-  reply r = do
-    when verbose $ trace ("writing pipe: " ++ show r)
-    return r -- the result of the handler is passed to writeReply
-
   -- Run some TH code, which may interact with GHC by sending
   -- THMessage requests, and then finally send RunTHDone followed by a
   -- QResult.  For an overview of how TH works with Remote GHCi, see
   -- Note [Remote Template Haskell] in libraries/ghci/GHCi/TH.hs.
-  wrapRunTH :: forall a. (Binary a, Show a) => InboxId -> IO a -> IO (QResult a)
-  wrapRunTH ii io = do
-    -- See Note [Disable breakpoints in certain threads]
-    disableThreadBreakpoints =<< myThreadId
+  wrapRunTH :: forall a. (Binary a, Show a) => IO a -> IO ()
+  wrapRunTH io = do
     when verbose $ trace "wrapRunTH..."
     r <- try io
     when verbose $ trace "wrapRunTH done."
     when verbose $ trace "writing RunTHDone."
-    remoteTHCall pipe ii RunTHDone
+    writePipe pipe (putTHMessage RunTHDone)
     case r of
       Left e
         | Just (GHCiQException _ err) <- fromException e  -> do
@@ -204,8 +161,8 @@ defaultServerWithCustom customHandler = do
   (outh, inh, rest) <-
       case args of
         arg0:arg1:rest -> do
-            inh  <- readGhcHandle ReadMode arg1
-            outh <- readGhcHandle WriteMode arg0
+            inh  <- readGhcHandle arg1
+            outh <- readGhcHandle arg0
             return (outh, inh, rest)
         _ -> dieWithUsage
 #endif
@@ -224,7 +181,7 @@ defaultServerWithCustom customHandler = do
 #if defined(wasm32_HOST_ARCH)
   -- See Note [wasm ghci signal handlers] for details
   installSignalHandlers $ js_register_signal_handler cb_sig
-  pipe <- mkPipeFromContinuations (recv_buf cb_recv) (send_buf cb_send) (pure ()) (pure ())
+  pipe <- mkPipeFromContinuations (recv_buf cb_recv) (send_buf cb_send)
 #else
   when verbose $
     printf "GHC iserv starting (in: %s; out: %s)\n" (show inh) (show outh)

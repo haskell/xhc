@@ -40,6 +40,7 @@ main = defaultMainWithHooks ghcHooks
 primopIncls :: [(String,String)]
 primopIncls =
     [ ("primop-data-decl.hs-incl"         , "--data-decl")
+    , ("primop-simd.hs-incl"              , "--primop-simd")
     , ("primop-tag.hs-incl"               , "--primop-tag")
     , ("primop-list.hs-incl"              , "--primop-list")
     , ("primop-effects.hs-incl"           , "--primop-effects")

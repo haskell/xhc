@@ -1,0 +1,8 @@
+TotalityDependentMatchFail.hs:37:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘compThinAssocBad’ could not be verified as total: missing cases: TDrop _.
+
+TotalityDependentMatchFail.hs:46:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘triBoolBad’ could not be verified as total: missing cases: True.
+
+TotalityDependentMatchFail.hs:52:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘predBad’ could not be verified as total: missing cases: Zero.

@@ -1,0 +1,4 @@
+:set -XDependentTypes
+:load NativeScopedRigidHeaderProvider.hs
+:type direct @Bool @Int
+:type +d direct @Bool @Int

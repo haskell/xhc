@@ -1,0 +1,10 @@
+<interactive>:16:5: error: [GHC-83605]
+    This inferred retained type requires an explicit signature:
+    Vec Char _
+
+<interactive>:1:1: error: [GHC-83605]
+    The runtime index ‘count’ is out of scope here.
+
+<interactive>:22:5: error: [GHC-83605]
+    This inferred retained type requires an explicit signature:
+    Vec Char count

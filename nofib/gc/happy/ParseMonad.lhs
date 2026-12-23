@@ -22,10 +22,11 @@ The parser monad.
 >       fmap f m = P $ \s l -> fmap f (runP m s l)
 
 > instance Applicative P where
->       pure m = P $ \ _ _ -> OkP m
+>       pure = return
 >       (<*>) = ap
 
 > instance Monad P where
+>	return m = P $ \ _ _ -> OkP m
 >	m >>= k =  P $ \s l -> case runP m s l of
 >		OkP a -> runP (k a) s l
 >		FailP s -> FailP s

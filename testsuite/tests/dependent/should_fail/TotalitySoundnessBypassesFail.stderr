@@ -1,0 +1,3 @@
+Binding ‘boomList’ has a TOTAL pragma, but could not be verified as total
+Binding ‘boomAppDo’ has a TOTAL pragma, but could not be verified as total
+Binding ‘boomLine’ has a TOTAL pragma, but could not be verified as total

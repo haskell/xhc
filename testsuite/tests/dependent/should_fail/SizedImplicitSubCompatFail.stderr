@@ -1,0 +1,50 @@
+SizedImplicitSubCompatFail.hs:16:13: error: [GHC-25897]
+    • Could not deduce ‘j ~ i’ arising from a use of ‘coerce’
+      from the context: j <# i
+        bound by the type signature for:
+                   badCoerce :: forall (i :: Size) (j :: Size).
+                                (j <# i) =>
+                                SList j Int -> SList i Int
+        at SizedImplicitSubCompatFail.hs:15:1-83
+      ‘j’ is a rigid type variable bound by
+        the type signature for:
+          badCoerce :: forall (i :: Size) (j :: Size).
+                       (j <# i) =>
+                       SList j Int -> SList i Int
+        at SizedImplicitSubCompatFail.hs:15:1-83
+      ‘i’ is a rigid type variable bound by
+        the type signature for:
+          badCoerce :: forall (i :: Size) (j :: Size).
+                       (j <# i) =>
+                       SList j Int -> SList i Int
+        at SizedImplicitSubCompatFail.hs:15:1-83
+      • Note: The type constructor ‘SList’ has nominal role in its first argument.
+    • In the expression: coerce
+      In an equation for ‘badCoerce’: badCoerce = coerce
+    • Relevant bindings include
+        badCoerce :: SList j Int -> SList i Int
+          (bound at SizedImplicitSubCompatFail.hs:16:1)
+
+SizedImplicitSubCompatFail.hs:20:17: error: [GHC-83865]
+    • Couldn't match type ‘Int’ with ‘Bool’
+      Expected: SList i Bool
+        Actual: SList j Int
+    • In the expression: xs
+      In an equation for ‘badPayload’: badPayload xs = xs
+
+SizedImplicitSubCompatFail.hs:24:13: error: [GHC-25897]
+    • Couldn't match expected type ‘b’ with actual type ‘a’
+      ‘a’ is a rigid type variable bound by
+        the type signature for:
+          badPoly :: forall a b. a -> b
+        at SizedImplicitSubCompatFail.hs:23:1-17
+      ‘b’ is a rigid type variable bound by
+        the type signature for:
+          badPoly :: forall a b. a -> b
+        at SizedImplicitSubCompatFail.hs:23:1-17
+    • In the expression: x
+      In an equation for ‘badPoly’: badPoly x = x
+    • Relevant bindings include
+        x :: a (bound at SizedImplicitSubCompatFail.hs:24:9)
+        badPoly :: a -> b (bound at SizedImplicitSubCompatFail.hs:24:1)
+

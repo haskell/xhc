@@ -1,0 +1,5 @@
+ThReifyFamilyKindMismatch.hs:13:14: error: [GHC-83865]
+    • Couldn't match expected type ‘GHC.Internal.Types.Matchable’
+                  with actual type ‘GHC.Internal.Types.Unmatchable’
+    • In a standalone kind signature for ‘Copy’:
+        (FUN @'GHC.Internal.Types.Unmatchable 'Many Bool Type)

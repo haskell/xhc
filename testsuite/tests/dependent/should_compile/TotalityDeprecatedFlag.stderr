@@ -1,0 +1,5 @@
+on the commandline: warning: [GHC-53692] [-Wdeprecated-flags (in -Wdefault)]
+    -Wtotality is deprecated: it is renamed to -Wnon-total
+
+TotalityDeprecatedFlag.hs:9:1: warning: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total)]
+    Binding ‘loop’ could not be verified as total: recursion does not decrease: ‘loop’ -> ‘loop’ at 9:10.

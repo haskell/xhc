@@ -1,0 +1,3 @@
+NativeRetainedLinearBangAlias.hs:8:21: error: [GHC-47620]
+    A bang pattern cannot force this linear argument while its value is used as a retained index.
+    Use an exhaustive constructor case to force the argument and refine the index in each branch.

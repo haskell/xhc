@@ -2,7 +2,7 @@
     • Illegal generalised algebraic data declaration for ‘T’
     • In the data type declaration for ‘T’
     Suggested fix:
-      Perhaps you intended to use the ‘GADTs’ extension
+      Perhaps you intended to use the ‘GADTs’ extension (implied by ‘DependentTypes’)
       You may enable this language extension in GHCi with: :set -XGADTs
 
 <interactive>:4:16: error: [GHC-25709]
@@ -11,7 +11,7 @@
     • In the definition of data constructor ‘C’
       In the data type declaration for ‘T’
     Suggested fix:
-      Enable any of the following extensions: ‘ExistentialQuantification’ or ‘GADTs’
+      Enable any of the following extensions: ‘ExistentialQuantification’ or ‘GADTs’ (implied by ‘DependentTypes’)
       You may enable these language extensions in GHCi with:
         :set -XExistentialQuantification
         :set -XGADTs
@@ -22,7 +22,7 @@ ghci057.hs:4:3: error: [GHC-25709]
     • In the definition of data constructor ‘C’
       In the data type declaration for ‘T’
     Suggested fix:
-      Enable any of the following extensions: ‘ExistentialQuantification’ or ‘GADTs’
+      Enable any of the following extensions: ‘ExistentialQuantification’ or ‘GADTs’ (implied by ‘DependentTypes’)
       You may enable these language extensions in GHCi with:
         :set -XExistentialQuantification
         :set -XGADTs
@@ -33,7 +33,7 @@ ghci057.hs:4:3: error: [GHC-25709]
     • In the definition of data constructor ‘C’
       In the data type declaration for ‘T’
     Suggested fix:
-      Enable any of the following extensions: ‘ExistentialQuantification’ or ‘GADTs’
+      Enable any of the following extensions: ‘ExistentialQuantification’ or ‘GADTs’ (implied by ‘DependentTypes’)
       You may enable these language extensions in GHCi with:
         :set -XExistentialQuantification
         :set -XGADTs

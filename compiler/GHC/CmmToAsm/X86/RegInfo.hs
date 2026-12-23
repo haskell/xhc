@@ -26,7 +26,8 @@ mkVirtualReg u format
         FF32    -> VirtualRegD u
         -- On X86, we pass 32-bit floats in the same registers as 64-bit floats.
         FF64    -> VirtualRegD u
-        -- SIMD NCG TODO: add support for 256 and 512-wide vectors.
+        -- XMM, YMM and ZMM share the same register numbers. Each
+        -- instruction records the actual width in its Format.
         VecFormat {} -> VirtualRegV128 u
         _other  -> VirtualRegI u
 

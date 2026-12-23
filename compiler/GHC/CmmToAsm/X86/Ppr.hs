@@ -44,6 +44,7 @@ import GHC.Types.Unique ( pprUniqueAlways )
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 
+import Data.Char (toLower)
 import Data.List ( intersperse )
 import Data.Word
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
@@ -619,6 +620,8 @@ pprInstr platform i = case i of
 
    MOVD format1 format2 src dst
      -> pprMovdOpOp (text "mov") format1 format2 src dst
+   VMOVD format1 format2 src dst
+     -> pprMovdOpOp (text "vmov") format1 format2 (OpReg src) (OpReg dst)
 
    MOVZxL II32 src dst
       -> pprFormatOpOp (text "mov") II32 src dst
@@ -697,12 +700,17 @@ pprInstr platform i = case i of
    AND format src dst
       -> pprFormatOpOp (text "and") format src dst
 
+   -- See Note [Wide floating-point lanes] in GHC.CmmToAsm.X86.CodeGen.
+   VAND format src1 src2 dst | formatToWidth format == W512
+      -> pprIntLogic (text "vpand") format src1 src2 dst
    VAND format src1 src2 dst
       -> pprFormatOpRegReg (text "vand") format src1 src2 dst
 
    OR  format src dst
       -> pprFormatOpOp (text "or")  format src dst
 
+   VOR format src1 src2 dst | formatToWidth format == W512
+      -> pprIntLogic (text "vpor") format src1 src2 dst
    VOR format src1 src2 dst
       -> pprFormatOpRegReg (text "vor") format src1 src2 dst
 
@@ -718,6 +726,8 @@ pprInstr platform i = case i of
    XOR format src dst
       -> pprFormatOpOp (text "xor") format src dst
 
+   VXOR fmt src1 src2 dst | formatToWidth fmt == W512
+      -> pprIntLogic (text "vpxor") fmt src1 src2 dst
    VXOR fmt src1 src2 dst
       -> pprVXor fmt src1 src2 dst
 
@@ -867,10 +877,10 @@ pprInstr platform i = case i of
    JMP_TBL op _ _ _ _
       -> pprInstr platform (JMP op [])
 
-   CALL (Left imm) _
+   CALL (Left imm) _ _
       -> line $ text "\tcall " <> pprImm platform imm
 
-   CALL (Right reg) _
+   CALL (Right reg) _ _
       -> line $ text "\tcall *" <> pprReg platform (archWordFormat (target32Bit platform)) reg
 
    IDIV fmt op
@@ -965,6 +975,10 @@ pprInstr platform i = case i of
      -> pprFormatOpRegReg (text "vmul") format s1 s2 dst
    VDIV format s1 s2 dst
      -> pprFormatOpRegReg (text "vdiv") format s1 s2 dst
+   VPADD format s1 s2 dst
+     -> pprFormatOpRegReg (text "vpadd") format s1 s2 dst
+   VPSUB format s1 s2 dst
+     -> pprFormatOpRegReg (text "vpsub") format s1 s2 dst
    PADD format src dst
      -> pprFormatOpReg (text "padd") format src dst
    PSUB format src dst
@@ -973,10 +987,16 @@ pprInstr platform i = case i of
      -> pprFormatOpReg (text "pmull") format src dst
    VPMULL format s1 s2 dst
      -> pprFormatOpRegReg (text "vpmull") format s1 s2 dst
+   VPSRLV format counts src dst
+     -> pprFormatOpRegReg (text "vpsrlv") format counts src dst
+   VPSLLV format counts src dst
+     -> pprFormatOpRegReg (text "vpsllv") format counts src dst
+   VPOPCNT format src dst
+     -> pprFormatOpOp (text "vpopcnt") format src (OpReg dst)
    PMULUDQ format src dst
      -> pprOpReg (text "pmuludq") format src dst
    PABS format src dst -> pprFormatOpReg (text "pabs") format src dst
-   VPABS format src dst -> pprFormatOpReg (text "vpabs") format src dst
+   VPABS format src dst -> pprFormatOpOp (text "vpabs") format src (OpReg dst)
    VSQRT format src dst -> pprFormatOpReg (text "vsqrt") format src dst
    PCMPGT format src dst
      -> pprFormatOpReg (text "pcmpgt") format src dst
@@ -984,6 +1004,14 @@ pprInstr platform i = case i of
      -> pprBroadcast (text "vbroadcast") (scalarFormatFormat sFmt) format from to
    VBROADCAST format _ _
      -> pprPanic "VBROADCAST: expected vector format" (ppr format)
+   -- See Note [Wide floating-point lanes] in GHC.CmmToAsm.X86.CodeGen.
+   VSPLAT fmt@(VecFormat _ elemFmt) src dst
+     -> let xmm = VecFormat (128 `quot` widthInBits (scalarWidth elemFmt)) elemFmt
+            fill = pprInstr platform (VSHUF xmm (ImmInt 0) (OpReg src) src dst)
+        in if formatToWidth fmt == W256
+           then fill $$ pprInstr platform (VINSERTI32X4 xmm fmt (ImmInt 1) dst dst dst)
+           else fill
+   VSPLAT fmt _ _ -> pprPanic "VSPLAT: expected vector format" (ppr fmt)
    VPBROADCAST scalarFormat format from to
      -> pprBroadcast (text "vpbroadcast") scalarFormat format from to
    VMOVU format from to
@@ -1016,32 +1044,70 @@ pprInstr platform i = case i of
    PXOR format src dst
      -> pprPXor (text "pxor") format src dst
    VPXOR format s1 s2 dst
-     -> pprVXor format s1 s2 dst
+     -> pprIntLogic (text "vpxor") format s1 s2 dst
    PAND format src dst
      -> pprOpReg (text "pand") format src dst
    VPAND format s1 s2 dst
-     -> pprOpRegReg (text "vpand") format s1 s2 dst
+     -> pprIntLogic (text "vpand") format s1 s2 dst
    PANDN format src dst
      -> pprOpReg (text "pandn") format src dst
    POR format src dst
      -> pprOpReg (text "por") format src dst
    VPOR format s1 s2 dst
-     -> pprOpRegReg (text "vpor") format s1 s2 dst
+     -> pprIntLogic (text "vpor") format s1 s2 dst
    VEXTRACT format offset from to
      -> pprFormatImmRegOp (text "vextract") format offset from to
    INSERTPS format offset addr dst
      -> pprInsert (text "insertps") format offset addr dst
    VINSERTPS format offset src2 src1 dst
-     -> pprImmOpRegReg (text "vinsertps") format offset src2 src1 dst
+     -> pprImmOpRegReg (text "vinsertps") format format offset src2 src1 dst
+   -- See Note [Wide floating-point lanes] in GHC.CmmToAsm.X86.CodeGen.
+   VINSERTFP fmt@(VecFormat 4 FmtFloat) j val part dst
+     -> pprInstr platform (VINSERTPS fmt (ImmInt (j * 16)) (OpReg val) part dst)
+   VINSERTFP fmt@(VecFormat 2 FmtDouble) 0 val part dst
+     -> pprInstr platform (VSHUF fmt (ImmInt 2) (OpReg part) val dst)
+   VINSERTFP fmt@(VecFormat 2 FmtDouble) 1 val part dst
+     -> pprInstr platform (VSHUF fmt (ImmInt 0) (OpReg val) part dst)
+   VINSERTFP {} -> panic "VINSERTFP: invalid floating-point element"
    PINSR scalarFormat vectorFormat offset src dst
      -> pprPinsr (text "pinsr") scalarFormat vectorFormat offset src dst
    PEXTR scalarFormat vectorFormat offset src dst
-     -> pprPextr (text "pextr") scalarFormat vectorFormat offset src dst
+     -> pprImmRegOp (text "pextr" <> pprFormat vectorFormat) scalarFormat vectorFormat offset src dst
+   VPINSR sFmt vFmt offset val src dst
+     -> pprImmOpRegReg (text "vpinsr" <> pprFormat vFmt) sFmt vFmt offset (OpReg val) src dst
+   VPEXTR sFmt vFmt offset src dst
+     -> pprImmRegOp (text "vpextr" <> pprFormat vFmt) sFmt vFmt offset src (OpReg dst)
+   VINSERTI32X4 xFmt wide offset part src dst
+     -> pprImmOpRegReg name xFmt wide offset (OpReg part) src dst
+     where name | formatToWidth wide == W512 = text "vinserti32x4"
+                | isFloatOrFloatVecFormat wide = text "vinsertf128"
+                | otherwise = text "vinserti128"
+   VEXTRACTI32X4 xFmt wide offset src dst
+     -> pprImmRegOp name xFmt wide offset src (OpReg dst)
+     where name | formatToWidth wide == W512 = text "vextracti32x4"
+                | isFloatOrFloatVecFormat wide = text "vextractf128"
+                | otherwise = text "vextracti128"
 
    SHUF format offset src dst
      -> pprShuf (text "shuf" <> pprFormat format) format offset src dst
    VSHUF format offset src1 src2 dst
      -> pprVShuf (text "vshuf" <> pprFormat format) format offset src1 src2 dst
+   VPERMI2 format src2 src1 dst
+     -> pprFormatOpRegReg (text "vpermi2") format (OpReg src2) src1 dst
+   -- See Note [AVX-512 gather registers] in GHC.CmmToAsm.X86.CodeGen.
+   VECMEM op base idx val
+     -> line (text "\tkxnorw\t%k1,%k1,%k1")
+        $$ line (pprMnemonic_ (text (map toLower (show op))) <> operands <> text "{%k1}")
+     where
+       (ixTy, valTy) = vecMemTypes op
+       scale = widthInBytes (typeWidth (vecElemType valTy))
+       mem = parens (pprReg platform II64 base <> comma <>
+                     pprReg platform (cmmTypeFormat ixTy) idx <> comma <> int scale)
+       reg = pprReg platform (cmmTypeFormat valTy) val
+       operands | isVecScatter op = reg <> comma <> mem
+                | otherwise       = mem <> comma <> reg
+   VPRORV format counts src dst
+     -> pprFormatOpRegReg (text "vprorv") format counts src dst
    PSHUFB format mask dst
      -> pprOpReg (text "pshufb") format mask dst
    PSHUFLW format offset src dst
@@ -1059,6 +1125,10 @@ pprInstr platform i = case i of
    PBLENDW format mask src dst
      -> pprShuf (text "pblendw") format mask src dst
 
+   VPSLL format offset src dst
+     -> pprFormatOpRegReg (text "vpsll") format (OpImm offset) src dst
+   VPSRL format offset src dst
+     -> pprFormatOpRegReg (text "vpsrl") format (OpImm offset) src dst
    PSLL format offset dst
      -> pprFormatOpReg (text "psll") format offset dst
    PSLLDQ format offset dst
@@ -1112,7 +1182,47 @@ pprInstr platform i = case i of
    VMINMAX minMax ty fmt src1 src2 dst
      -> pprMinMax True minMax ty fmt [src1, OpReg src2, OpReg dst]
 
+   VSHUFI32X4 fmt imm src dst
+     -> pprVShuf (text "vshufi32x4") fmt imm (OpReg src) src dst
+   AVX512 op imm srcs dst
+     -> pprSimd (text (map toLower (show op))) imm srcs dst
+
   where
+   -- See Note [AVX-512 register operands] in GHC.CmmToAsm.X86.CodeGen.
+   pprSimd :: Line doc -> Maybe Word8 -> [RegWithFormat] -> RegWithFormat -> doc
+   pprSimd name imm srcs dst = case (srcs, dst) of
+     (RegWithFormat _ (VecFormat n _) : _, RegWithFormat r II64)
+       -> insn srcs (text "%k1") $$ moveMask n r False
+     (RegWithFormat r II64 : args, RegWithFormat _ (VecFormat n _))
+       -> moveMask n r True $$ insn args (reg dst <> text "{%k1}" <> zero)
+       where zero = case args of
+               [_] -> text "{z}"  -- compress or expand
+               _   -> empty       -- blend takes two explicit alternatives
+     ([_, x, y], _) -> insn [x,y] (reg dst)  -- first source is tied to dst
+     _              -> insn srcs (reg dst)
+     where
+       reg :: RegWithFormat -> Line doc
+       reg (RegWithFormat r fmt) = pprReg platform fmt r
+
+       insn :: [RegWithFormat] -> Line doc -> doc
+       insn args result =
+         let prefix = [char '$' <> int (fromIntegral i) | Just i <- [imm]]
+             operands = prefix ++ map reg (reverse args) ++ [result]
+         in line $ pprMnemonic_ name <> hcat (intersperse comma operands)
+
+       -- KMOVW needs only AVX-512F. Its 32-bit GPR write clears the
+       -- high bits, including for masks with only eight active lanes.
+       moveMask :: Length -> Reg -> Bool -> doc
+       moveMask n r toMask =
+         let (mnemonic, fmt) | n == 64   = ("kmovq", II64)
+                             | n == 32   = ("kmovd", II32)
+                             | otherwise = ("kmovw", II32)
+             mask = text "%k1"
+             gpr = pprReg platform fmt r
+             args | toMask    = [gpr, mask]
+                  | otherwise = [mask, gpr]
+         in line $ pprMnemonic_ (text mnemonic) <> hcat (intersperse comma args)
+
    gtab :: Line doc
    gtab  = char '\t'
 
@@ -1275,15 +1385,16 @@ pprInstr platform i = case i of
            pprReg platform (archWordFormat (target32Bit platform)) reg
        ]
 
-   pprOpRegReg :: Line doc -> Format -> Operand -> Reg -> Reg -> doc
-   pprOpRegReg name format op1 reg2 reg3
-     = line $ hcat [
-           pprMnemonic_ name,
-           pprOperand platform format op1,
+   -- EVEX has only D and Q forms. With no mask, both operate on all bits.
+   pprIntLogic :: Line doc -> Format -> Operand -> Reg -> Reg -> doc
+   pprIntLogic name format s1 s2 dst =
+      line $ hcat [
+           pprMnemonic_ (if formatToWidth format == W512 then name <> text "d" else name),
+           pprOperand platform format s1,
            comma,
-           pprReg platform (archWordFormat (target32Bit platform)) reg2,
+           pprReg platform format s2,
            comma,
-           pprReg platform (archWordFormat (target32Bit platform)) reg3
+           pprReg platform format dst
        ]
 
    pprFormatOpReg :: Line doc -> Format -> Operand -> Reg -> doc
@@ -1408,7 +1519,6 @@ pprInstr platform i = case i of
         FF64 -> text "vxorpd"
         VecFormat _ FmtFloat -> text "vxorps"
         VecFormat _ FmtDouble -> text "vxorpd"
-        VecFormat _ _ints -> text "vpxor"
         _ -> pprPanic "GHC.CmmToAsm.X86.Ppr.pprVXor: unexpected format"
               (ppr fmt)
 
@@ -1434,15 +1544,15 @@ pprInstr platform i = case i of
            pprReg platform vectorFormat dst
        ]
 
-   pprPextr :: Line doc -> Format -> Format -> Imm -> Reg -> Operand -> doc
-   pprPextr name scalarFormat vectorFormat imm src dst
+   pprImmRegOp :: Line doc -> Format -> Format -> Imm -> Reg -> Operand -> doc
+   pprImmRegOp name dstFormat srcFormat imm src dst
      = line $ hcat [
-           pprMnemonic name vectorFormat,
+           pprMnemonic_ name,
            pprDollImm imm,
            comma,
-           pprReg platform vectorFormat src,
+           pprReg platform srcFormat src,
            comma,
-           pprOperand platform scalarFormat dst
+           pprOperand platform dstFormat dst
        ]
 
    pprShuf :: Line doc -> Format -> Imm -> Operand -> Reg -> doc
@@ -1500,13 +1610,13 @@ pprInstr platform i = case i of
            pprReg platform format reg3
        ]
 
-   pprImmOpRegReg :: Line doc -> Format -> Imm -> Operand -> Reg -> Reg -> doc
-   pprImmOpRegReg name format imm1 op2 reg3 reg4
+   pprImmOpRegReg :: Line doc -> Format -> Format -> Imm -> Operand -> Reg -> Reg -> doc
+   pprImmOpRegReg name srcFormat format imm1 op2 reg3 reg4
      = line $ hcat [
            pprGenMnemonic name format,
            pprDollImm imm1,
            comma,
-           pprOperand platform format op2,
+           pprOperand platform srcFormat op2,
            comma,
            pprReg platform format reg3,
            comma,

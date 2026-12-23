@@ -1,0 +1,2 @@
+RetainedOpenWrapperWrongFamily.hs:18:9: [GHC-83865]
+Couldn't match type

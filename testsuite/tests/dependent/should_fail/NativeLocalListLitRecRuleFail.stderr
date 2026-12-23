@@ -1,0 +1,4 @@
+NativeLocalListLitRecRuleFail.hs:24:23: error: [GHC-83605]
+    • A rewrite rule can change the result of ‘insertBy’, which GHC uses to check a dependent type.
+    • In the expression: Refl
+      In an equation for ‘ltCase’: ltCase _ _ _ _ Refl = Refl

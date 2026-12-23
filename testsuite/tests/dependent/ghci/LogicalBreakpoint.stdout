@@ -1,0 +1,7 @@
+(True,False)
+Breakpoint 0 activated at LogicalBreakpoint.hs:13:13-18
+Stopped in LogicalBreakpoint.choose, LogicalBreakpoint.hs:13:13-18
+_result :: Maybe Bool = _
+b :: Bool = True
+True
+True

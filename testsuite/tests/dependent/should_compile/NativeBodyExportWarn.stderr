@@ -1,0 +1,15 @@
+NativeBodyExportWarn.hs:14:1: warning: [GHC-52961] [-Wexported-body-uses-withheld (in -Wdefault)]
+    The body of ‘twice’ is exported, but it uses ‘step’, whose body is not exported.
+    Importers cannot reduce a call of ‘twice’ past ‘step’.
+    Export ‘step (..)’ from ‘NativeBodyExportWarn’ to export its body.
+
+NativeBodyExportWarn.hs:17:1: warning: [GHC-52961] [-Wexported-body-uses-withheld (in -Wdefault)]
+    The body of ‘both’ is exported, but it uses ‘dec’, whose body is not exported.
+    Importers cannot reduce a call of ‘both’ past ‘dec’.
+    Export ‘dec (..)’ from ‘NativeBodyExportWarnProv’ to export its body.
+
+NativeBodyExportWarn.hs:22:10: warning: [GHC-52961] [-Wexported-body-uses-withheld (in -Wdefault)]
+    The body of ‘next’ is exported, but it uses ‘step’, whose body is not exported.
+    Importers cannot reduce a call of ‘next’ past ‘step’.
+    Export ‘step (..)’ from ‘NativeBodyExportWarn’ to export its body.
+

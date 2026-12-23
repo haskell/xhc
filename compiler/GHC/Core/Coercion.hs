@@ -10,9 +10,10 @@ module GHC.Core.Coercion (
         -- * Main data type
         Coercion, CoercionN, CoercionR, CoercionP,
         MCoercion(..), MCoercionN, MCoercionR,
-        CoSel(..), FunSel(..),
+        CoSel(..), FunSel(..), ForAllSel(..),
         UnivCoProvenance, CoercionHole(..),
-        coHoleCoVar, setCoHoleCoVar,
+        coHoleName, coHoleRole, coHoleLhs, coHoleRhs,
+        coHoleKind, coHoleTypesRole, setCoHoleTypes,
         LeftOrRight(..),
         Var, CoVar, TyCoVar,
         Role(..), ltRole,
@@ -32,12 +33,15 @@ module GHC.Core.Coercion (
         mkAxInstLHS, mkUnbranchedAxInstLHS,
         mkPiCo, mkPiCos, mkCoCast,
         mkSymCo, mkTransCo,
-        mkSelCo, mkSelCoResRole, getNthFun, selectFromType, mkLRCo,
+        mkSelCo, mkSelCoResRole, getNthFun, selectFromType, mkLRCo, matchableAppProjectionRule, ordinaryAppProjection_maybe,
         mkInstCo, mkAppCo, mkAppCos, mkTyConAppCo,
         mkFunCo, mkFunCo2, mkFunCoNoFTF, mkFunResCo,
         mkNakedFunCo,
-        mkNakedForAllCo, mkForAllCo, mkForAllVisCos,
-        mkHomoForAllCo, mkHomoForAllCos,
+        mkNakedForAllCo, mkForAllCo, mkForAllVisCos, existsCoRule, isExistsCoRule,
+        existsCoScope, mkExistsCo,
+        classAppCongRule, mkClassAppCongCo,
+        mkHomoForAllCo, mkHomoForAllCos, mkDepFunCo, mkDepFunCoWithDomain, mkDepFunCoWithVis, mkTermAppCo,
+        nativeIndexCastCo_maybe, mapNativeIndexCastCo, mapNativeIndexCastCoM,
         mkPhantomCo, mkAxiomCo,
         mkHoleCo, mkUnivCo, mkUnivCoFromDeps, mkUnivCoAddTypeDeps,
         checkUnivCoDepsInv,
@@ -96,13 +100,18 @@ module GHC.Core.Coercion (
         -- ** Lifting
         liftCoSubst, liftCoSubstTyVar, liftCoSubstWith, liftCoSubstWithEx,
         emptyLiftingContext, extendLiftingContext, extendLiftingContextAndInScope,
+        extendLiftingContextEx,
         liftCoSubstVarBndrUsing, isMappedByLC, extendLiftingContextCvSubst,
         updateLCSubst,
 
-        mkSubstLiftingContext, liftingContextSubst, zapLiftingContext,
+        mkLiftingContext, mkSubstLiftingContext, liftingContextSubst, zapLiftingContext,
         lcLookupCoVar, lcInScopeSet,
 
-        LiftCoEnv, LiftingContext(..), liftEnvSubstLeft, liftEnvSubstRight,
+        LiftCoEnv, NativeLiftEnv, LiftingContext(..), liftEnvSubstLeft, liftEnvSubstRight,
+        extendLiftingContextNative, liftCoSubstNative, liftCoSubstNativeBndrUsing,
+        prepareNativeLiftingContext, retainedReflDomain_maybe,
+        lcSubstLeftRefl, lcOpaqueTypeRefl_maybe,
+        abstractNativeIndices,
         substRightCo, substLeftCo, swapLiftCoEnv, lcSubstLeft, lcSubstRight,
 
         -- ** Comparison
@@ -121,17 +130,18 @@ module GHC.Core.Coercion (
         tidyCo, tidyCos,
 
         -- * Other
-        promoteCoercion, buildCoercion,
+        promoteCoercion, buildCoercion, buildCoercion_maybe,
 
         multToCo, mkRuntimeRepCo,
 
-        hasCoercionHole,
-        setCoHoleType
+        hasCoercionHole
        ) where
 
 import {-# SOURCE #-} GHC.CoreToIface (toIfaceTyCon, tidyToIfaceTcArgs)
 
 import GHC.Prelude
+
+import {-# SOURCE #-} GHC.Core (varToCoreExpr, mapNativeIndex)
 
 import GHC.Iface.Type
 import GHC.Core.TyCo.Rep
@@ -158,6 +168,7 @@ import GHC.Types.SrcLoc
 
 import GHC.Types.Unique.FM
 
+import {-# SOURCE #-} GHC.Builtin.WiredIn.Types (matchabilityTy, unmatchableDataConTy)
 import GHC.Builtin.WiredIn.Prim
 
 import GHC.Data.FastString
@@ -172,7 +183,6 @@ import GHC.Utils.Outputable
 import GHC.Utils.Panic
 
 import Control.Monad (foldM, zipWithM)
-import Data.Function ( on )
 import Data.Char( isDigit )
 import qualified Data.Monoid as Monoid
 import Data.List.NonEmpty ( NonEmpty (..) )
@@ -324,13 +334,13 @@ checkReflexiveMCo MRefl                       = MRefl
 checkReflexiveMCo (MCo co) | isReflexiveCo co = MRefl
                            | otherwise        = MCo co
 
-mkPiMCos :: [Var] -> MCoercion -> MCoercion
+mkPiMCos :: [(Matchability, Var)] -> MCoercion -> MCoercion
 mkPiMCos _ MRefl = MRefl
 mkPiMCos vs (MCo co) = MCo (mkPiCos Representational vs co)
 
-mkFunResMCo :: Id -> MCoercionR -> MCoercionR
-mkFunResMCo _      MRefl    = MRefl
-mkFunResMCo arg_id (MCo co) = MCo (mkFunResCo Representational arg_id co)
+mkFunResMCo :: Matchability -> Id -> MCoercionR -> MCoercionR
+mkFunResMCo _ _ MRefl    = MRefl
+mkFunResMCo ma arg_id (MCo co) = MCo (mkFunResCo Representational ma arg_id co)
 
 
 {-
@@ -354,19 +364,20 @@ decomposeCo arity co rs
 
 decomposeFunCo :: HasDebugCallStack
                => Coercion  -- Input coercion
-               -> (CoercionN, Coercion, Coercion)
+               -> (Coercion, Coercion, Coercion, Coercion)
 -- Expects co :: (s1 %m1-> t1) ~ (s2 %m2-> t2)
--- Returns (cow :: m1 ~N m2, co1 :: s1~s2, co2 :: t1~t2)
--- actually cow will be a Phantom coercion if the input is a Phantom coercion
+-- Returns matchability, multiplicity, argument and result evidence.
+-- The metadata children are phantom when the input coercion is phantom.
 
-decomposeFunCo (FunCo { fco_mult = w, fco_arg = co1, fco_res = co2 })
-  = (w, co1, co2)
+decomposeFunCo (FunCo { fco_ma = ma, fco_mult = w, fco_arg = co1, fco_res = co2 })
+  = (ma, w, co1, co2)
    -- Fast path that short-circuits the calls to mkSelCo,
    -- even though they would give the exact same answers
 
 decomposeFunCo co
   = assertPpr all_ok (ppr co) $
-    ( mkSelCo (SelFun SelMult) co
+    ( mkSelCo (SelFun SelMatch) co
+    , mkSelCo (SelFun SelMult) co
     , mkSelCo (SelFun SelArg) co
     , mkSelCo (SelFun SelRes) co )
   where
@@ -426,8 +437,8 @@ decomposePiCosK orig_co (Pair orig_k1 orig_k2) orig_args
     -- Invariant:  co :: subst1(k1) ~ subst2(k2)
 
     go acc_arg_cos (subst1,k1) co (subst2,k2) (ty:tys)
-      | Just (a, t1) <- splitForAllTyCoVar_maybe k1
-      , Just (b, t2) <- splitForAllTyCoVar_maybe k2
+      | Just (_ma1, a, t1) <- splitForAllTyCoVar_maybe k1
+      , Just (_ma2, b, t2) <- splitForAllTyCoVar_maybe k2
         -- know     co :: (forall a:s1.t1) ~ (forall b:s2.t2)
         --    function :: forall a:s1.t1   (the function is not passed to decomposePiCos)
         --           a :: s1
@@ -435,24 +446,26 @@ decomposePiCosK orig_co (Pair orig_k1 orig_k2) orig_args
         --          ty :: s2
         -- need arg_co :: s2 ~ s1
         --      res_co :: t1[ty |> arg_co / a] ~ t2[ty / b]
-      = let arg_co  = mkSelCo SelForAll (mkSymCo co)
+      = let arg_co  = mkSelCo (SelForAll SelKind) (mkSymCo co)
             res_co  = mkInstCo co (mkGReflLeftCo Nominal ty arg_co)
-            subst1' = extendTCvSubst subst1 a (ty `CastTy` arg_co)
+            -- 'a' can be a coercion binder; see (EQ5) in
+            -- Note [Respecting definitional equality] in GHC.Core.TyCo.Rep.
+            subst1' = extendTCvSubst subst1 a (ty `mkCastTy` arg_co)
             subst2' = extendTCvSubst subst2 b ty
         in
         go (arg_co : acc_arg_cos) (subst1', t1) res_co (subst2', t2) tys
 
-      | Just (af1, _w1, _s1, t1) <- splitFunTy_maybe k1
-      , Just (af2, _w1, _s2, t2) <- splitFunTy_maybe k2
+      | Just (af1, _ma1, _w1, _s1, t1) <- splitFunTy_maybe k1
+      , Just (af2, _ma2, _w2, _s2, t2) <- splitFunTy_maybe k2
       , af1 == af2  -- Same sort of arrow
         -- know     co :: (s1 -> t1) ~ (s2 -> t2)
         --    function :: s1 -> t1
         --          ty :: s2
         -- need arg_co :: s2 ~ s1
         --      res_co :: t1 ~ t2
-      = let (_, sym_arg_co, res_co) = decomposeFunCo co
-            -- It should be fine to ignore the multiplicity bit
-            -- of the coercion for a Nominal coercion.
+      = let (_, _, sym_arg_co, res_co) = decomposeFunCo co
+            -- Application consumes the arrow. Its matchability and multiplicity
+            -- proofs do not affect the argument or result transport.
             arg_co = mkSymCo sym_arg_co
         in
         go (arg_co : acc_arg_cos) (subst1,t1) res_co (subst2,t2) tys
@@ -506,32 +519,32 @@ splitFunCo_maybe (FunCo { fco_arg = arg, fco_res = res }) = Just (arg, res)
 splitFunCo_maybe _ = Nothing
 
 splitForAllCo_maybe :: Coercion
-                    -> Maybe (TyCoVar, ForAllTyFlag, ForAllTyFlag, KindCoercion, Coercion)
+                    -> Maybe (TyCoVar, ForAllTyFlag, ForAllTyFlag, CoercionN, KindCoercion, Coercion)
 -- You might think that this function should return KindMCoercion (rather
 -- than a KindCoercion), but in fact most of the clients want a KindCoercion.
 splitForAllCo_maybe (ForAllCo { fco_tcv = tv, fco_visL = vL, fco_visR = vR
-                              , fco_kind = k_mco, fco_body = co })
-  = Just (tv, vL, vR, forAllCoKindCo tv k_mco, co)
+                              , fco_ma = ma_co, fco_kind = k_mco, fco_body = co })
+  = Just (tv, vL, vR, ma_co, forAllCoKindCo tv k_mco, co)
 splitForAllCo_maybe co
   | Just (ty, r)        <- isReflCo_maybe co
-  , Just (Bndr tcv vis, body_ty) <- splitForAllForAllTyBinder_maybe ty
-  = Just (tcv, vis, vis, mkNomReflCo (varType tcv), mkReflCo r body_ty)
+  , Just (ma, Bndr tcv vis, body_ty) <- splitForAllForAllTyBinder_maybe ty
+  = Just (tcv, vis, vis, mkNomReflCo ma, mkNomReflCo (varType tcv), mkReflCo r body_ty)
 splitForAllCo_maybe _ = Nothing
 
 -- | Like 'splitForAllCo_maybe', but only returns Just for tyvar binder
 splitForAllCo_ty_maybe :: Coercion
-                       -> Maybe (TyVar, ForAllTyFlag, ForAllTyFlag, KindCoercion, Coercion)
+                       -> Maybe (TyVar, ForAllTyFlag, ForAllTyFlag, CoercionN, KindCoercion, Coercion)
 splitForAllCo_ty_maybe co
-  | Just stuff@(tv, _, _, _, _) <- splitForAllCo_maybe co
+  | Just stuff@(tv, _, _, _, _, _) <- splitForAllCo_maybe co
   , isTyVar tv
   = Just stuff
 splitForAllCo_ty_maybe _ = Nothing
 
 -- | Like 'splitForAllCo_maybe', but only returns Just for covar binder
 splitForAllCo_co_maybe :: Coercion
-                       -> Maybe (CoVar, ForAllTyFlag, ForAllTyFlag, KindCoercion, Coercion)
+                       -> Maybe (CoVar, ForAllTyFlag, ForAllTyFlag, CoercionN, KindCoercion, Coercion)
 splitForAllCo_co_maybe co
-  | Just stuff@(cv, _, _, _, _) <- splitForAllCo_maybe co
+  | Just stuff@(cv, _, _, _, _, _) <- splitForAllCo_maybe co
   , isCoVar cv
   = Just stuff
 splitForAllCo_co_maybe _ = Nothing
@@ -548,7 +561,7 @@ coVarTypes cv | (ty1, ty2, _) <- coVarTypesRole cv = Pair ty1 ty2
 
 coVarTypesRole :: HasDebugCallStack => CoVar -> (Type,Type,Role)
 coVarTypesRole cv
- | Just (tc, [_,_,ty1,ty2]) <- splitTyConApp_maybe (varType cv)
+ | Just (tc, [_,ty1,ty2]) <- splitTyConApp_maybe (varType cv)
  = (ty1, ty2, eqTyConRole tc)
  | otherwise
  = pprPanic "coVarTypesRole, non coercion variable"
@@ -712,10 +725,10 @@ mkTyConAppCo r tc cos
 
   | otherwise = TyConAppCo r tc cos
 
-mkFunCoNoFTF :: HasDebugCallStack => Role -> CoercionN -> Coercion -> Coercion -> Coercion
+mkFunCoNoFTF :: HasDebugCallStack => Role -> Coercion -> Coercion -> Coercion -> Coercion -> Coercion
 -- This version of mkFunCo takes no FunTyFlags; it works them out
-mkFunCoNoFTF r w arg_co res_co
-  = mkFunCo2 r afl afr w arg_co res_co
+mkFunCoNoFTF r ma w arg_co res_co
+  = mkFunCo2 r afl afr ma w arg_co res_co
   where
     afl = chooseFunTyFlag argl_ty resl_ty
     afr = chooseFunTyFlag argr_ty resr_ty
@@ -725,6 +738,8 @@ mkFunCoNoFTF r w arg_co res_co
 -- | Apply a 'Coercion' to another 'Coercion'.
 -- The second coercion must be Nominal, unless the first is Phantom.
 -- If the first is Phantom, then the second can be either Phantom or Nominal.
+-- Keep a nonreflexive head proof when the result has native call endpoints.
+-- See Note [Native function-value application] in GHC.Core.TyCo.Make.
 mkAppCo :: Coercion     -- ^ :: t1 ~r t2
         -> Coercion     -- ^ :: s1 ~N s2, where s1 :: k1, s2 :: k2
         -> Coercion     -- ^ :: t1 s1 ~r t2 s2
@@ -733,9 +748,13 @@ mkAppCo co arg
   , Just (ty2, _) <- isReflCo_maybe arg
   = mkReflCo r (mkAppTy ty1 ty2)
 
+  | Just (TermVarTy f, r) <- isReflCo_maybe co
+  , isNativeIndexFunctionId f || isNativeDepFunctionId f
+  = downgradeRole r Nominal (mkTermAppCo f arg)
+
   | Just (ty1, r) <- isReflCo_maybe co
   , Just (tc, tys) <- splitTyConApp_maybe ty1
-    -- Expand type synonyms; a TyConAppCo can't have a type synonym (#9102)
+    -- Expand the synonym once the arguments reach its arity (#9102).
   = mkTyConAppCo r tc (zip_roles (tyConRolesX r tc) tys)
   where
     zip_roles (Inf r1 _)  []            = [downgradeRole r1 Nominal arg]
@@ -762,20 +781,30 @@ mkAppCos co1 cos = foldl' mkAppCo co1 cos
 
 assertGoodForAllCo :: HasDebugCallStack
                    => TyCoVar -> ForAllTyFlag -> ForAllTyFlag
-                   -> KindMCoercion -> Coercion -> a -> a
+                   -> CoercionN -> KindMCoercion -> Coercion -> a -> a
 -- Check ForAllCo invariants; see Note [ForAllCo] in GHC.Core.TyCo.Rep
-assertGoodForAllCo tcv visL visR kind_co co
+assertGoodForAllCo tcv visL visR ma_co kind_co co
   | isTyVar tcv
-  = assertPpr tcv_kind_co_agree doc
+  = assertPpr same_mode doc
+  . assertPpr ma_co_ok doc
+  . assertPpr tcv_kind_co_agree doc
 
   | otherwise
-  = assertPpr tcv_kind_co_agree doc
+  = assertPpr same_mode doc
+  . assertPpr (forAllTermMode visL == ProgrammaticMode) doc
+  . assertPpr ma_co_ok doc
+  . assertPpr tcv_kind_co_agree doc
         -- The kind of the tycovar should be the left-hand kind of the kind coercion.
   . assertPpr (almostDevoidCoVarOfCo tcv co) doc
         -- See (FC6) in Note [ForAllCo] in GHC.Core.TyCo.Rep
   . assertPpr (isCoreTyLamForAllTyFlag visL && isCoreTyLamForAllTyFlag visR) doc
         -- See (FC7) in Note [ForAllCo] in GHC.Core.TyCo.Rep
   where
+    same_mode = forAllTermMode visL == forAllTermMode visR
+    Pair ma1 ma2 = coercionKind ma_co
+    ma_co_ok = coercionRole ma_co == Nominal
+            && typeKind ma1 `eqType` matchabilityTy
+            && typeKind ma2 `eqType` matchabilityTy
     tcv_type      = varType tcv
     tcv_kind_co_agree = case kind_co of
                           MRefl  -> True
@@ -783,6 +812,7 @@ assertGoodForAllCo tcv visL visR kind_co co
 
     doc = vcat [ text "Var:" <+> ppr tcv <+> dcolon <+> ppr tcv_type
                , text "Vis:" <+> ppr visL <+> ppr visR
+               , text "ma_co:" <+> ppr ma_co
                , text "kind_co:" <+> pp_kind_co
                , text "body_co" <+> ppr co ]
     pp_kind_co = case kind_co of
@@ -834,10 +864,12 @@ mkUnbranchedAxInstLHS ax = mkAxInstLHS ax 0
 {- Note [mkSelCo precondition]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 To satisfy the Purely Kinded Type Invariant (PKTI), we require that
-  in any call (mkSelCo cs co)
+  whenever (mkSelCo cs co) leaves a residual SelCo
   * selectFromType cs (coercionLKind co) works
   * selectFromType cs (coercionRKind co) works
   * and hence coercionKind (SelCo cs co) works (PKTI)
+Structural ForAllCo children can simplify before these shape checks. Its
+endpoints can lose an unused U CoVar binder during reconstruction.
 -}
 
 mkSelCo :: HasDebugCallStack
@@ -845,7 +877,12 @@ mkSelCo :: HasDebugCallStack
         -> Coercion
         -> Coercion
 -- See Note [mkSelCo precondition]
-mkSelCo n co = mkSelCo_maybe n co `orElse` SelCo n co
+-- See Note [Phantom forall selectors] in GHC.Core.TyCo.Rep.
+mkSelCo n co
+  = mkSelCo_maybe n co `orElse`
+    assertPpr (case n of { SelForAll _ -> coercionRole co /= Phantom; _ -> True })
+      (text "mkSelCo: residual phantom forall selector" $$ ppr co)
+      (SelCo n co)
 
 mkSelCo_maybe :: HasDebugCallStack
         => CoSel
@@ -853,19 +890,21 @@ mkSelCo_maybe :: HasDebugCallStack
         -> Maybe Coercion
 -- Note [mkSelCo precondition]
 mkSelCo_maybe cs co
-  = assertPpr (good_call cs) bad_call_msg $
-    go cs co
+  = go cs co
   where
 
-    go SelForAll (ForAllCo { fco_tcv = tcv, fco_kind = kind_co })
+    go (SelForAll SelFAMatch) (ForAllCo { fco_ma = ma_co })
+      = Just ma_co
+
+    go (SelForAll SelKind) (ForAllCo { fco_tcv = tcv, fco_kind = kind_co })
       = Just (forAllCoKindCo tcv kind_co)
       -- If co :: (forall a1:k1. t1) ~ (forall a2:k2. t2)
       -- then (nth SelForAll co :: k1 ~N k2)
       -- If co :: (forall a1:t1 ~ t2. t1) ~ (forall a2:t3 ~ t4. t2)
       -- then (nth SelForAll co :: (t1 ~ t2) ~N (t3 ~ t4))
 
-    go (SelFun fs) (FunCo _ _ _ w arg res)
-      = Just (getNthFun fs w arg res)
+    go (SelFun fs) (FunCo _ _ _ ma w arg res)
+      = Just (getNthFun fs ma w arg res)
 
     go (SelTyCon i r) (TyConAppCo r0 tc arg_cos)
       = assertPpr (r == tyConRole r0 tc i)
@@ -875,7 +914,21 @@ mkSelCo_maybe cs co
     go cs (SymCo co)  -- Recurse, hoping to get to a TyConAppCo or FunCo
       = do { co' <- go cs co; return (mkSymCo co') }
 
+    go cs (SubCo inner)
+      = assertPpr (good_call cs) bad_call_msg $
+        do { co' <- mkSelCo_maybe cs_nom inner
+           ; return (downgradeRole (mkSelCoResRole cs Representational)
+                                   (mkSelCoResRole cs_nom Nominal)
+                                   co') }
+      where
+        cs_nom = case cs of
+          SelTyCon i _ -> SelTyCon i Nominal
+          _            -> cs
+
     go cs co
+      = assertPpr (good_call cs) bad_call_msg $ go_other cs co
+
+    go_other cs co
       | Just (ty, co_role) <- isReflCo_maybe co
       = Just (mkReflCo (mkSelCoResRole cs co_role) (selectFromType cs ty))
         -- mkSelCoreResRole: The role of the result may not be
@@ -905,11 +958,13 @@ mkSelCo_maybe cs co
                         , text "cs =" <+> ppr cs
                         , text "coercion role =" <+> ppr (coercionRole co) ]
 
-    -- good_call checks the typing rules given in Note [SelCo]
-    good_call SelForAll
-      | Just (_tv1, _) <- splitForAllTyCoVar_maybe ty1
-      , Just (_tv2, _) <- splitForAllTyCoVar_maybe ty2
-      =  True
+    -- Check endpoint shapes after extracting structural children. mkSelCo
+    -- checks the residual forall selector's role after simplification.
+    -- See Note [Phantom forall selectors] in GHC.Core.TyCo.Rep.
+    good_call (SelForAll _)
+      | Just (_, tv1, _) <- splitForAllTyCoVar_maybe ty1
+      , Just (_, tv2, _) <- splitForAllTyCoVar_maybe ty2
+      = isTyVar tv1 == isTyVar tv2
 
     good_call (SelFun {})
        = isFunTy ty1 && isFunTy ty2
@@ -930,33 +985,39 @@ mkSelCoResRole :: CoSel -> Role -> Role
 -- What is the role of (SelCo cs co), if co has role 'r'?
 -- It is not just 'r'!
 -- c.f. the SelCo case of coercionRole
-mkSelCoResRole SelForAll       _ = Nominal
+mkSelCoResRole (SelForAll _)   _ = Nominal
 mkSelCoResRole (SelTyCon _ r') _ = r'
 mkSelCoResRole (SelFun fs)     r = funRole r fs
 
 -- | Extract the nth field of a FunCo
 getNthFun :: FunSel
+          -> a    -- ^ matchability
           -> a    -- ^ multiplicity
           -> a    -- ^ argument
           -> a    -- ^ result
-          -> a    -- ^ One of the above three
-getNthFun SelMult mult _   _   = mult
-getNthFun SelArg _     arg _   = arg
-getNthFun SelRes _     _   res = res
+          -> a    -- ^ One of the above four
+getNthFun SelMatch ma _    _   _   = ma
+getNthFun SelMult  _  mult _   _   = mult
+getNthFun SelArg   _  _    arg _   = arg
+getNthFun SelRes   _  _    _   res = res
 
 selectFromType :: HasDebugCallStack => CoSel -> Type -> Type
 selectFromType (SelFun fs) ty
-  | Just (_af, mult, arg, res) <- splitFunTy_maybe ty
-  = getNthFun fs mult arg res
+  | Just (_af, ma, mult, arg, res) <- splitFunTy_maybe ty
+  = getNthFun fs ma mult arg res
 
 selectFromType (SelTyCon n _) ty
   | Just args <- tyConAppArgs_maybe ty
   = assertPpr (args `lengthExceeds` n) (ppr n $$ ppr ty) $
     args `getNth` n
 
-selectFromType SelForAll ty       -- Works for both tyvar and covar
-  | Just (tv,_) <- splitForAllTyCoVar_maybe ty
-  = tyVarKind tv
+selectFromType (SelForAll SelFAMatch) ty
+  | Just (ma, _, _) <- splitForAllTyCoVar_maybe ty
+  = ma
+
+selectFromType (SelForAll SelKind) ty  -- Works for both tyvar and covar
+  | Just (_, tv, _) <- splitForAllTyCoVar_maybe ty
+  = varType tv
 
 selectFromType cs ty
   = pprPanic "selectFromType" (ppr cs $$ ppr ty)
@@ -966,14 +1027,91 @@ mkLRCo :: LeftOrRight -> Coercion -> Coercion
 mkLRCo lr co
   | Just (ty, eq) <- isReflCo_maybe co
   = mkReflCo eq (pickLR lr (splitAppTy ty))
+  | Pair lhs rhs <- coercionKind co
+  , Just (f, x) <- splitAppTy_maybe lhs
+  , Just (g, y) <- splitAppTy_maybe rhs
+  , not (fixed_head f && fixed_head g)
+  , isMatchableFunTy (typeKind f), isMatchableFunTy (typeKind g)
+  = AxiomCo (snd (matchableAppProjectionRule lr))
+            (co : map mkNomReflCo [f, x, g, y])
   | otherwise
   = LRCo lr co
+  where
+    fixed_head ty = case splitTyConApp_maybe ty of
+      Just (tc, _) -> isGenerativeTyCon tc Nominal
+      Nothing -> False
+
+-- | Check inverse application at two matchable heads after substitution.
+-- See Note [Matchability in application projection evidence].
+matchableAppProjectionRule :: LeftOrRight -> (FastString, CoAxiomRule)
+matchableAppProjectionRule lr = (name, BuiltInRule name Nominal (replicate 5 Nominal) proves)
+  where
+    name = matchableProjectionName lr
+    proves [Pair lhs rhs, Pair f _, Pair x _, Pair _ g, Pair _ y] =
+      Pair <$> projectMatchableApp lr lhs f x <*> projectMatchableApp lr rhs g y
+    proves _ = Nothing
+
+-- | Check the head and argument saved for one side of the application.
+projectMatchableApp :: LeftOrRight -> Type -> Type -> Type -> Maybe Type
+projectMatchableApp lr app fun arg
+  | Just (_, binder, _) <- splitPiTy_maybe fun_kind
+  , isMatchableFunTy fun_kind
+  , piTyBinderType binder `eqType` typeKind arg
+  , mkAppTy fun arg `eqType` app
+  = Just (pickLR lr (fun, arg))
+  | otherwise = Nothing
+  where
+    fun_kind = typeKind fun
+
+-- | Recover an ordinary projection when the equality alone proves its head kinds.
+-- See Note [Matchability in application projection evidence].
+ordinaryAppProjection_maybe :: CoAxiomRule -> [Coercion] -> Maybe (LeftOrRight, Coercion)
+ordinaryAppProjection_maybe (BuiltInRule name Nominal _ _) [co, cf, cx, cg, cy]
+  | Just lr <- matchableProjectionDirection name
+  , Pair lhs rhs <- coercionKind co
+  , Just (f, x) <- splitAppTy_maybe lhs
+  , Just (g, y) <- splitAppTy_maybe rhs
+  , isMatchableFunTy (typeKind f), isMatchableFunTy (typeKind g)
+  , same f (coercionLKind cf), same x (coercionLKind cx)
+  , same g (coercionRKind cg), same y (coercionRKind cy)
+  = Just (lr, co)
+  where
+    same a b = typeKind a `eqType` typeKind b && a `eqType` b
+ordinaryAppProjection_maybe _ _ = Nothing
+
+{- Note [Matchability in application projection evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Suppose a GADT match gives m ~ M for f :: Type %m -> Type. A call can
+use f cast to a matchable kind. Inlining that call substitutes the cast
+for a universally quantified matchable head. Application pushes the cast
+through the argument and result. If only matchability changes, the type
+of the equality premise can then show f x with its original kind.
+
+Retain the original heads and arguments as nominal premises when a head
+can be substituted. Each head must still be matchable after substitution.
+Check the kind of its argument and reconstruct its side of the original
+equality before projecting either component. The head premise retains the
+scoped proof m ~ M even when application has erased that cast.
+
+When the plain equality still supplies both matchable heads and the
+same arguments, write the ordinary LRCo interface form. Read that form
+through mkLRCo so later substitution can retain its original heads.
+A projection that needs the scoped proof must keep the checked rule in
+the interface. Its header records that requirement.
+
+The four component premises record the type at each endpoint. Read the
+requested component directly in coercion_lr_kind. Rechecking the parent
+projection there repeatedly traverses the same proof. Core Lint checks
+every premise and both applications. The interface reader also checks
+the full rule before it admits stored evidence.
+See Note [coercionKind performance].
+-}
 
 -- | Instantiates a 'Coercion'.
 -- Works for both tyvar and covar
 mkInstCo :: Coercion -> CoercionN -> Coercion
 mkInstCo co_fun co_arg
-  | Just (tcv, _, _, kind_co, body_co) <- splitForAllCo_maybe co_fun
+  | Just (tcv, _, _, _ma_co, kind_co, body_co) <- splitForAllCo_maybe co_fun
   , Just (arg, _) <- isReflCo_maybe co_arg
   , let in_scope = mkInScopeSet $
                    tyCoVarsOfType arg `unionVarSet` tyCoVarsOfCo body_co
@@ -990,6 +1128,81 @@ mkInstCo co arg = InstCo co arg
    Roles
 %*                                                                      *
 %************************************************************************
+-}
+
+-- | Recover nominal evidence for a retained value cast.
+-- See Note [Nominal native index casts] in GHC.Core.
+nativeIndexCastCo_maybe :: CoercionR -> Maybe CoercionN
+nativeIndexCastCo_maybe co
+  | coercionRole co == Representational
+  , Just delta <- setNominalRole_maybe Representational co
+  , coercionRole delta == Nominal
+  , not (isReflCo delta)
+  , nativeIndexCastEndpoints (coercionLKind delta) (coercionRKind delta)
+  = Just delta
+  | otherwise = Nothing
+
+-- | Check value casts and casts between eligible callback arrows.
+-- See Note [Function-valued retained binders] in GHC.Core.Type.
+nativeIndexCastEndpoints :: Type -> Type -> Bool
+nativeIndexCastEndpoints source target
+  | Just _ <- nativeIndexFunctionTypeTys_maybe source
+  , Just _ <- nativeIndexFunctionTypeTys_maybe target
+  = True
+  | otherwise = isNativeIndexDomainConversion source target
+
+-- | Rewrite a value cast while retaining its recoverable nominal evidence.
+-- The callback preserves the role of its input. Ordinary casts use it directly.
+-- See Note [Nominal native index casts] in GHC.Core.
+mapNativeIndexCastCo :: (Coercion -> Coercion) -> CoercionR -> CoercionR
+mapNativeIndexCastCo rewrite co
+  | Just delta <- nativeIndexCastCo_maybe co
+  = let delta' = rewrite delta
+    in if isReflCo delta' then mkSubCo delta' else SubCo delta'
+  | otherwise = rewrite co
+
+-- | Rewrite a value cast before checking its scalar domains. The callback
+-- preserves roles and resolves the types needed by 'isNativeIndexDomainConversion'.
+-- See Note [Zonking nominal native index casts].
+mapNativeIndexCastCoM :: Applicative m
+                     => (Coercion -> m Coercion)
+                     -> CoercionR -> m CoercionR
+mapNativeIndexCastCoM rewrite co
+  | coercionRole co == Representational
+  , Just delta <- setNominalRole_maybe Representational co
+  , coercionRole delta == Nominal
+  = preserve <$> rewrite delta
+  | otherwise
+  = rewrite co
+  where
+    preserve delta
+      | not (isReflCo delta)
+      , nativeIndexCastEndpoints (coercionLKind delta) (coercionRKind delta)
+      = SubCo delta
+      | otherwise
+      = mkSubCo delta
+
+{- Note [Zonking nominal native index casts]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A source wrapper can carry a nominal proof of a scalar domain conversion.
+For example, Token (F Bool) ~N Token Bool can use a family axiom even when
+Token has a phantom parameter. mkSubCo discards that nominal argument proof.
+The native index of the value cast needs the original nominal proof.
+See Note [Nominal native index casts] in GHC.Core.
+
+mkWpCastN therefore retains a raw SubCo until final zonking. At that point,
+mapNativeIndexCastCoM recovers the nominal proof before the generic zonker
+can rebuild SubCo with mkSubCo. It zonks the proof at Nominal, then checks
+the endpoints. It retains raw SubCo for a non-reflexive admitted value
+conversion or callback cast, and simplifies reflexive proofs with mkSubCo.
+See Note [Function-valued retained binders] in GHC.Core.Type. R-only evidence
+follows the ordinary zonking path.
+
+The domain check must follow zonking. An assigned type metavariable can
+still occur syntactically in an endpoint before zonking. Checking that
+endpoint first could discard a proof needed by the resolved scalar domain.
+Unlike mapNativeIndexCastCo, this helper requires a callback that resolves
+these types before the domain check. It is not a generic coercion mapper.
 -}
 
 -- | Converts a coercion to be nominal, if possible.
@@ -1018,6 +1231,11 @@ setNominalRole_maybe r co
       = TransCo <$> setNominalRole_maybe_helper co1 <*> setNominalRole_maybe_helper co2
     setNominalRole_maybe_helper (AppCo co1 co2)
       = AppCo <$> setNominalRole_maybe_helper co1 <*> pure co2
+    setNominalRole_maybe_helper co@(TermAppCo {}) = Just co
+    setNominalRole_maybe_helper (DepFunCo visL visR b domain co)
+      -- See Note [Retained function visibility coercions] in GHC.Core.TyCo.Make.
+      | visL `eqDepFunVis` visR
+      = mkDepFunCoWithVis visL visR b domain <$> setNominalRole_maybe_helper co
     setNominalRole_maybe_helper co@(ForAllCo { fco_visL = visL, fco_visR = visR, fco_body = body_co })
       | visL `eqForAllVis` visR -- See (FC3) in Note [ForAllCo] in GHC.Core.TyCo.Rep
       = do { body_co' <- setNominalRole_maybe_helper body_co
@@ -1033,7 +1251,7 @@ setNominalRole_maybe r co
           SelCo (SelTyCon n Nominal) <$> setNominalRole_maybe (coercionRole co) co
         SelFun fs ->
           SelCo (SelFun fs) <$> setNominalRole_maybe (coercionRole co) co
-        SelForAll ->
+        SelForAll _ ->
           pprPanic "setNominalRole_maybe: the coercion should already be nominal" (ppr co)
     setNominalRole_maybe_helper (InstCo co arg)
       = InstCo <$> setNominalRole_maybe_helper co <*> pure arg
@@ -1137,6 +1355,9 @@ mkKindCo :: Coercion -> Coercion
 mkKindCo (Refl ty)              = Refl (typeKind ty)
 mkKindCo (GRefl _ ty MRefl)     = Refl (typeKind ty)
 mkKindCo (GRefl _ _ (MCo co))   = co
+mkKindCo (TermAppCo f _)
+  | Just (_, result) <- nativeIndexFunctionTys_maybe f
+  = mkNomReflCo result
 mkKindCo co
   | let Pair ty1 ty2 = coercionKind co
         k1 = typeKind ty1
@@ -1198,6 +1419,9 @@ promoteCoercion co = case co of
             -- So the result is Refl, and that should have been caught by
             -- the first equation above.  Hence `assert False`
          mkNomReflCo liftedTypeKind
+
+    TermAppCo {} -> mkKindCo co
+    DepFunCo {} -> mkNomReflCo liftedTypeKind
 
     FunCo {} -> mkKindCo co
        -- We can get Type~Constraint or Constraint~Type
@@ -1331,31 +1555,43 @@ castCoercionKind g h1 h2
   where
     (Pair t1 t2, r) = coercionKindRole g
 
-mkPiCos :: Role -> [Var] -> Coercion -> Coercion
-mkPiCos r vs co = foldr (mkPiCo r) co vs
+mkPiCos :: Role -> [(Matchability, Var)] -> Coercion -> Coercion
+mkPiCos r vs co = foldr (uncurry (mkPiCo r)) co vs
 
--- | Make a forall 'Coercion', where both types related by the coercion
--- are quantified over the same variable.
-mkPiCo  :: Role -> Var -> Coercion -> Coercion
-mkPiCo r v co | isTyVar v = mkHomoForAllCo v co
-              | isCoVar v = assert (not (v `elemVarSet` tyCoVarsOfCo co)) $
-                  -- We didn't call mkForAllCo here because if v does not appear
-                  -- in co, the argument coercion will be nominal. But here we
-                  -- want it to be r. It is only called in 'mkPiCos', which is
-                  -- only used in GHC.Core.Opt.Simplify.Utils, where we are sure for
-                  -- now (Aug 2018) v won't occur in co.
-                            mkFunResCo r v co
-              | otherwise = mkFunResCo r v co
+-- | Quantify both endpoints over a binder with explicit matchability.
+mkPiCo :: Role -> Matchability -> Var -> Coercion -> Coercion
+mkPiCo r ma v co
+  | isTyVar v = mkHomoForAllCo (mkNomReflCo ma) v co
+  | isCoVar v
+  , not (v `elemVarSet` tyCoVarsOfCo co)
+  , ma `eqType` unmatchableDataConTy
+  = mkFunResCo r ma v co
+  | isCoVar v
+  = mkForAllCo v coreTyLamForAllTyFlag coreTyLamForAllTyFlag
+               (mkNomReflCo ma) MRefl co
+  | otherwise = mkFunResCo r ma v co
 
-mkFunResCo :: Role -> Id -> Coercion -> Coercion
--- Given res_co :: res1 ~ res2,
---   mkFunResCo r m arg res_co :: (arg -> res1) ~r (arg -> res2)
--- Reflexive in the multiplicity argument
-mkFunResCo role id res_co
-  = mkFunCoNoFTF role mult arg_co res_co
+-- | Extend a result coercion with an argument and its matchability.
+mkFunResCo :: Role -> Matchability -> Id -> Coercion -> Coercion
+mkFunResCo role ma id res_co
+  | isNonCoVarId id
+  , id `elemVarSet` tyCoVarsOfCo res_co
+  = if isNativeOpaqueValueId id && ma `eqType` unmatchableDataConTy
+    then mkDepFunCo id res_co
+    else if isNativeClassDictionaryId id
+         && ma `eqType` unmatchableDataConTy
+         && isReflexiveCo res_co
+         && typeKind (coercionLKind res_co) `eqType` liftedTypeKind
+         then mkReflCo role (DepDictTy id (coercionLKind res_co))
+         else pprPanic "mkFunResCo: unsupported dependent runtime binder" (ppr id)
+  | varTermMode id == LogicalMode
+  = mkFunCo role FTF_Logical match_co mult arg_co res_co
+  | otherwise
+  = mkFunCoNoFTF role match_co mult arg_co res_co
   where
+    match_co = mkReflCo (funRole role SelMatch) ma
     arg_co = mkReflCo role (varType id)
-    mult   = multToCo (idMult id)
+    mult   = mkReflCo (funRole role SelMult) (idMult id)
 
 -- mkCoCast (c :: s1 ~?r t1) (g :: (s1 ~?r t1) ~#R (s2 ~?r t2)) :: s2 ~?r t2
 -- The first coercion might be lifted or unlifted; thus the ~? above
@@ -1530,13 +1766,31 @@ topNormaliseNewType_maybe ty
 %************************************************************************
 -}
 
--- | Syntactic equality of coercions
+-- | Syntactic equality of coercions. Compare role, endpoint kinds, and
+-- endpoints directly so heterogeneous internal coercions do not call
+-- 'coercionType'.
 eqCoercion :: Coercion -> Coercion -> Bool
-eqCoercion = eqType `on` coercionType
+eqCoercion co1 co2
+  = r1 == r2
+    && eqType (typeKind t1l) (typeKind t2l)
+    && eqType (typeKind t1r) (typeKind t2r)
+    && eqType t1l t2l
+    && eqType t1r t2r
+  where
+    (Pair t1l t1r, r1) = coercionKindRole co1
+    (Pair t2l t2r, r2) = coercionKindRole co2
 
--- | Compare two 'Coercion's, with respect to an RnEnv2
+-- | Compare two 'Coercion's, with respect to an RnEnv2.
 eqCoercionX :: RnEnv2 -> Coercion -> Coercion -> Bool
-eqCoercionX env = eqTypeX env `on` coercionType
+eqCoercionX env co1 co2
+  = r1 == r2
+    && eqTypeX env (typeKind t1l) (typeKind t2l)
+    && eqTypeX env (typeKind t1r) (typeKind t2r)
+    && eqTypeX env t1l t2l
+    && eqTypeX env t1r t2r
+  where
+    (Pair t1l t1r, r1) = coercionKindRole co1
+    (Pair t2l t2r, r2) = coercionKindRole co2
 
 {-
 %************************************************************************
@@ -1612,13 +1866,21 @@ This follows the lifting context extension definition in the
 -- See Note [Lifting coercions over types: liftCoSubst]
 -- ----------------------------------------------------
 
-data LiftingContext = LC Subst LiftCoEnv
+-- | A source runtime binder and its target representative in the common prefix.
+-- See Note [Lifting runtime binder domains].
+data NativeBndrLift = NativeBndrLift Id Id MCoercionN
+
+-- | Runtime source provenance is separate from the TyVar/CoVar lifting map.
+type NativeLiftEnv = IdEnv NativeBndrLift
+
+data LiftingContext = LC Subst LiftCoEnv NativeLiftEnv
   -- in optCoercion, we need to lift when optimizing InstCo.
   -- See Note [Optimising InstCo] in GHC.Core.Coercion.Opt
   -- We thus propagate the substitution from GHC.Core.Coercion.Opt here.
 
 instance Outputable LiftingContext where
-  ppr (LC _ env) = hang (text "LiftingContext:") 2 (ppr env)
+  ppr (LC _ env native) = hang (text "LiftingContext:") 2
+    (ppr env $$ text "Runtime binders:" <+> ppr (nonDetKeysUFM native))
 
 type LiftCoEnv = VarEnv Coercion
      -- Maps *type variables* to *coercions*.
@@ -1639,7 +1901,8 @@ liftCoSubstWithEx univs omegas exs rhos
 
 liftCoSubstWith :: Role -> [TyCoVar] -> [Coercion] -> Type -> Coercion
 liftCoSubstWith r tvs cos ty
-  = liftCoSubst r (mkLiftingContext $ zipEqual tvs cos) ty
+  = let lc = prepareNativeLiftingContext (mkLiftingContext $ zipEqual tvs cos) ty
+    in liftCoSubst r lc ty
 
 -- | @liftCoSubst role lc ty@ produces a coercion (at role @role@)
 -- that coerces between @lc_left(ty)@ and @lc_right(ty)@, where
@@ -1648,23 +1911,23 @@ liftCoSubstWith r tvs cos ty
 liftCoSubst :: HasDebugCallStack => Role -> LiftingContext -> Type -> Coercion
 {-# INLINE liftCoSubst #-}
 -- Inlining this function is worth 2% of allocation in T9872d,
-liftCoSubst r lc@(LC subst env) ty
-  | isEmptyVarEnv env = mkReflCo r (substTy subst ty)
+liftCoSubst r lc@(LC subst env native) ty
+  | isEmptyVarEnv env && isEmptyVarEnv native = mkReflCo r (substTy subst ty)
   | otherwise         = ty_co_subst lc r ty
 
 emptyLiftingContext :: InScopeSet -> LiftingContext
-emptyLiftingContext in_scope = LC (mkEmptySubst in_scope) emptyVarEnv
+emptyLiftingContext in_scope = LC (mkEmptySubst in_scope) emptyVarEnv emptyVarEnv
 
 mkLiftingContext :: [(TyCoVar,Coercion)] -> LiftingContext
 mkLiftingContext pairs
   = LC (mkEmptySubst $ mkInScopeSet $ tyCoVarsOfCos (map snd pairs))
-       (mkVarEnv pairs)
+       (mkVarEnv pairs) emptyVarEnv
 
 mkSubstLiftingContext :: Subst -> LiftingContext
-mkSubstLiftingContext subst = LC subst emptyVarEnv
+mkSubstLiftingContext subst = LC subst emptyVarEnv emptyVarEnv
 
 liftingContextSubst :: LiftingContext -> Subst
-liftingContextSubst (LC subst _) = subst
+liftingContextSubst (LC subst _ _) = subst
 
 -- | Extend a lifting context with a new mapping.
 extendLiftingContext :: LiftingContext  -- ^ original LC
@@ -1672,11 +1935,11 @@ extendLiftingContext :: LiftingContext  -- ^ original LC
                      -> Coercion        -- ^ ...to this lifted version
                      -> LiftingContext
     -- mappings to reflexive coercions are just substitutions
-extendLiftingContext (LC subst env) tv arg
+extendLiftingContext (LC subst env native) tv arg
   | Just (ty, _) <- isReflCo_maybe arg
-  = LC (extendTCvSubst subst tv ty) env
+  = LC (extendTCvSubst subst tv ty) env native
   | otherwise
-  = LC subst (extendVarEnv env tv arg)
+  = LC subst (extendVarEnv env tv arg) native
 
 -- | Extend the substitution component of a lifting context with
 -- a new binding for a coercion variable. Used during coercion optimisation.
@@ -1684,16 +1947,16 @@ extendLiftingContextCvSubst :: LiftingContext
                             -> CoVar
                             -> Coercion
                             -> LiftingContext
-extendLiftingContextCvSubst (LC subst env) cv co
-  = LC (extendCvSubst subst cv co) env
+extendLiftingContextCvSubst (LC subst env native) cv co
+  = LC (extendCvSubst subst cv co) env native
 
 -- | Extend a lifting context with a new mapping, and extend the in-scope set
 extendLiftingContextAndInScope :: LiftingContext  -- ^ Original LC
                                -> TyCoVar         -- ^ new variable to map...
                                -> Coercion        -- ^ to this coercion
                                -> LiftingContext
-extendLiftingContextAndInScope (LC subst env) tv co
-  = extendLiftingContext (LC (extendSubstInScopeSet subst (tyCoVarsOfCo co)) env) tv co
+extendLiftingContextAndInScope (LC subst env native) tv co
+  = extendLiftingContext (LC (extendSubstInScopeSet subst (tyCoVarsOfCo co)) env native) tv co
 
 -- | Extend a lifting context with existential-variable bindings.
 -- See Note [extendLiftingContextEx]
@@ -1704,7 +1967,7 @@ extendLiftingContextEx :: LiftingContext    -- ^ original lifting context
 -- takes a coercion to extend with, so it's assumed that the caller has taken
 -- into account any of the kind-changing stuff worried about here.
 extendLiftingContextEx lc [] = lc
-extendLiftingContextEx lc@(LC subst env) ((v,ty):rest)
+extendLiftingContextEx lc@(LC subst env native) ((v,ty):rest)
 -- This function adds bindings for *Nominal* coercions. Why? Because it
 -- works with existentially bound variables, which are considered to have
 -- nominal roles.
@@ -1713,7 +1976,7 @@ extendLiftingContextEx lc@(LC subst env) ((v,ty):rest)
                  (extendVarEnv env v $
                   mkGReflRightCo Nominal
                                  ty
-                                 (ty_co_subst lc Nominal (tyVarKind v)))
+                                 (ty_co_subst lc Nominal (tyVarKind v))) native
     in extendLiftingContextEx lc' rest
   | CoercionTy co <- ty
   = -- co      :: s1 ~r s2
@@ -1725,24 +1988,123 @@ extendLiftingContextEx lc@(LC subst env) ((v,ty):rest)
         lift_s1 = ty_co_subst lc r s1
         lift_s2 = ty_co_subst lc r s2
         kco     = mkTyConAppCo Nominal (equalityTyCon r)
-                               [ mkKindCo lift_s1, mkKindCo lift_s2
-                               , lift_s1         , lift_s2          ]
+                               [ mkKindCo lift_s1, lift_s1, lift_s2 ]
         lc'     = LC (subst `extendSubstInScopeSet` tyCoVarsOfCo co)
                      (extendVarEnv env v
                         (mkProofIrrelCo Nominal kco co $
-                          (mkSymCo lift_s1) `mkTransCo` co `mkTransCo` lift_s2))
+                          (mkSymCo lift_s1) `mkTransCo` co `mkTransCo` lift_s2)) native
     in extendLiftingContextEx lc' rest
   | otherwise
   = pprPanic "extendLiftingContextEx" (ppr v <+> text "|->" <+> ppr ty)
 
 
+{- Note [Lifting under an erased existential]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Proposal #473 calls the forward congruence for an existential ExistsCo.
+For filterVec, expanding the synonym Hidden a must lift the substitution
+for a under the hidden length binder. The witness remains erased.
+
+Use the existing forall coercion to bind the witness in the payload proof.
+It freshens the binder and transports its kind and occurrences on the right.
+The built-in rule changes the two forall endpoints into existentials. It
+checks the binder shape and requires lifted payloads. A nominal conclusion
+needs a nominal premise. A representational conclusion needs a
+representational premise. Phantom lifting uses mkPhantomCo as usual.
+
+An InstCo on the forall premise can relate the two payloads at any admissible
+witness. The existential uses that same witness on each side and has the
+representation of its payload. This gives only forward congruence. The rule
+cannot recover the witness of an existential package. Using the existing
+coercion binder also gives substitution, Core Lint and interface readback the
+same account of its scope.
+-}
+-- | Return the wire name and checked rule for existential congruence.
+existsCoRule :: ExistsTyFlag -> Role -> (FastString, CoAxiomRule)
+existsCoRule flag role = (name, BuiltInRule name role [role] proves)
+  where
+    name = existsCoRuleName flag role
+    proves [Pair lhs rhs] = Pair <$> package lhs <*> package rhs
+    proves _ = Nothing
+    package (ForAllTy ma (Bndr tv vis) body)
+      | isTyVar tv
+      , isCoreTyLamForAllTyFlag vis
+      , ma `eqType` unmatchableDataConTy
+      , typeKind (varType tv) `eqType` liftedTypeKind
+      , typeKind body `eqType` liftedTypeKind
+      = Just (ExistsTy flag tv body)
+    package _ = Nothing
+
+-- | Detect existential congruence even when its premise contains only foralls.
+isExistsCoRule :: CoAxiomRule -> Bool
+isExistsCoRule rule@(BuiltInRule _ role [_] _)
+  | role /= Phantom =
+      rule == snd (existsCoRule ExplicitExists role)
+      || rule == snd (existsCoRule ImplicitExists role)
+isExistsCoRule _ = False
+
+-- | Bind the common witness in the premise of existential congruence.
+existsCoScope :: TyVar -> Type -> Type
+existsCoScope v = mkForAllTy unmatchableDataConTy (Bndr v coreTyLamForAllTyFlag)
+
+-- | Lift a scoped payload equality at the role of its premise.
+-- See Note [Lifting under an erased existential].
+mkExistsCo :: ExistsTyFlag -> Role -> Coercion -> Coercion
+mkExistsCo flag role scoped = AxiomCo (snd (existsCoRule flag role)) [scoped]
+
+{- Note [Congruence for scoped class applications]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A scoped class application @ClassAppTy sel inst (TermVarTy dict) op kind@
+keeps its selector, instance type, dictionary variable, and result kind fixed
+while allowing its value operand to rewrite.
+
+@ClassAppCong@ takes two nominal premises:
+  1. a nominal equality whose left and right sides are @ClassAppTy@ with the
+     same selector, instance type, dictionary variable, and result kind
+     (initially @Refl (ClassAppTy sel inst (TermVarTy dict) op1 kind)@);
+  2. a nominal equality @op1 ~N# op2@ whose kinds agree with the operand
+     domains on the left and right sides of premise 1.
+
+Keeping both endpoints of premise 1 with identical @(sel, inst, dict, kind)@
+keeps the rule sound (it can never equate distinct dictionaries) and closed
+under coercion lifting.
+-}
+
+classAppCongRuleName :: FastString
+classAppCongRuleName = fsLit "ClassAppCong"
+
+-- | Return the wire name and checked rule for operand congruence of 'ClassAppTy'.
+-- See Note [Congruence for scoped class applications].
+classAppCongRule :: (FastString, CoAxiomRule)
+classAppCongRule = (classAppCongRuleName, BuiltInRule classAppCongRuleName Nominal [Nominal, Nominal] proves)
+  where
+    proves [Pair lhs0 rhs0, Pair op1 op2]
+      | ClassAppTy sel1 insts1 (TermVarTy dict1) arg1 kind1 <- lhs0
+      , ClassAppTy sel2 insts2 (TermVarTy dict2) arg2 kind2 <- rhs0
+      , sel1 == sel2
+      , eqTypes insts1 insts2
+      , dict1 == dict2
+      , kind1 `eqType` kind2
+      , arg1 `eqType` op1
+      , typeKind op2 `eqType` typeKind arg2
+      = Just (Pair lhs0 (ClassAppTy sel2 insts2 (TermVarTy dict2) op2 kind2))
+    proves _ = Nothing
+
+-- | Build nominal operand congruence for a 'ClassAppTy' node.
+-- See Note [Congruence for scoped class applications].
+mkClassAppCongCo :: Id -> [Type] -> Id -> CoercionN -> Type -> CoercionN
+mkClassAppCongCo sel insts dict op_co kind
+  | isReflCo op_co = mkNomReflCo lhs
+  | otherwise      = AxiomCo (snd classAppCongRule) [mkNomReflCo lhs, op_co]
+  where
+    lhs = ClassAppTy sel insts (TermVarTy dict) (coercionLKind op_co) kind
+
 -- | Erase the environments in a lifting context
 zapLiftingContext :: LiftingContext -> LiftingContext
-zapLiftingContext (LC subst _) = LC (zapSubst subst) emptyVarEnv
+zapLiftingContext (LC subst _ _) = LC (zapSubst subst) emptyVarEnv emptyVarEnv
 
 updateLCSubst :: LiftingContext -> (Subst -> (Subst, a)) -> (LiftingContext, a)
 -- Lift a Subst-update function over LiftingContext
-updateLCSubst (LC subst lc_env) upd = (LC subst' lc_env, res)
+updateLCSubst (LC subst lc_env native) upd = (LC subst' lc_env native, res)
   where
     (subst', res) = upd subst
 
@@ -1764,10 +2126,42 @@ ty_co_subst !lc role ty
     go Phantom ty           = lift_phantom ty
     go r (TyVarTy tv)       = expectJust $
                               liftCoSubstTyVar lc r tv
+    go r ty@(TermAppTy f arg)
+      = case (substTy (lcSubstLeft lc) ty, substTy (lcSubstRight lc) ty) of
+          (TermAppTy f' _, TermAppTy g' _) | f' == g'
+            -> downgradeRole r Nominal (mkTermAppCo f' (go Nominal arg))
+          _ -> downgradeRole r Nominal (mkAppCo (liftCoSubstNative lc Nominal f) (go Nominal arg))
+    go r (TermVarTy v) = liftCoSubstNative lc r v
+    -- See Note [Lifting under an erased existential].
+    go r ty@(ExistsTy flag v body)
+      | isReflCo scoped = mkReflCo r (substTy (lcSubstLeft lc) ty)
+      | otherwise = mkExistsCo flag r scoped
+      where
+        scoped = go r (existsCoScope v body)
+    go r (DepFunTy vis b body)
+      | isNativeOpaqueValueId b
+      = let (lc', b', delta) = liftCoSubstNativeBndrUsing id
+                                 (\ctx -> ty_co_subst ctx Nominal) lc b
+        in mkDepFunCoWithVis vis vis b' (coToMCo delta) (ty_co_subst lc' r body)
+      | otherwise
+      = pprPanic "ty_co_subst: invalid retained binder" (ppr b)
+    go r ty@(DepDictTy {})
+      | Just left <- lcOpaqueTypeRefl_maybe lc ty = mkReflCo r left
+      | otherwise = pprPanic "ty_co_subst: dependent dictionary changed" (ppr ty)
+    go r ty@(ClassAppTy sel insts (TermVarTy dict) op kind)
+      | Just insts_l <- traverse (lcOpaqueTypeRefl_maybe lc) insts
+      , Just (TermVarTy dict_l) <- lcOpaqueTypeRefl_maybe lc (TermVarTy dict)
+      , Just kind_l <- lcOpaqueTypeRefl_maybe lc kind
+      = downgradeRole r Nominal (mkClassAppCongCo sel insts_l dict_l (go Nominal op) kind_l)
+      | Just left <- lcOpaqueTypeRefl_maybe lc ty = mkReflCo r left
+      | otherwise = pprPanic "ty_co_subst: class application changed" (ppr ty)
+    go r ty@(ClassAppTy {})
+      | Just left <- lcOpaqueTypeRefl_maybe lc ty = mkReflCo r left
+      | otherwise = pprPanic "ty_co_subst: class application changed" (ppr ty)
     go r (AppTy ty1 ty2)    = mkAppCo (go r ty1) (go Nominal ty2)
     go r (TyConApp tc tys)  = mkTyConAppCo r tc (zipWith go (tyConRoleListX r tc) tys)
-    go r (FunTy af w t1 t2) = mkFunCo r af (go Nominal w) (go r t1) (go r t2)
-    go r t@(ForAllTy (Bndr v vis) ty)
+    go r (FunTy af ma w t1 t2) = mkFunCo r af (go (funRole r SelMatch) ma) (go (funRole r SelMult) w) (go r t1) (go r t2)
+    go r t@(ForAllTy ma (Bndr v vis) ty)
        = let (lc', v', k_co) = liftCoSubstVarBndr lc v
              body_co = ty_co_subst lc' r ty
              k_mco = kindCoToMKindCo k_co
@@ -1778,7 +2172,7 @@ ty_co_subst !lc role ty
             -- We specifically check for this and panic because we know that
            -- there's a hole in the type system here (see (FC6), and we'd rather
            -- panic than fall into it.
-         then mkForAllCo v' vis vis k_mco body_co
+         then mkForAllCo v' vis vis (go Nominal ma) k_mco body_co
          else pprPanic "ty_co_subst: covar is not almost devoid" (ppr t)
     go r ty@(LitTy {})     = assert (r == Nominal) $
                              mkNomReflCo ty
@@ -1805,9 +2199,308 @@ failing is fine. matchAxiom is trying to find a set of coercions
 that match, but it may fail, and this is healthy behavior.
 -}
 
+{- Note [Lifting runtime binder domains]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Keep runtime source Ids in a separate map. LiftCoEnv has Unique keys and
+classifies its ranges as type or coercion substitutions. A TermVarTy range
+can belong to an ordinary TyVar, so its shape does not identify a runtime key.
+
+For source binder b, lift its domain in the earlier prefix to delta : A ~N B.
+Bind bL : A and record b |-> GRefl N bL delta in the common body context.
+The endpoint Id ranges are bL and bL |> delta. They are completed targets;
+return them once. DepFunCo later binds bR : B on its right and substitutes
+bL := bR |> sym delta. No runtime case or eta expansion is needed.
+
+The domain proof is outside its own binder. Preserve deep proof/range free
+variables when freshening, including an ambient Id with the source Unique.
+The original Id is stored explicitly to retain source metadata provenance.
+At an owned template boundary, prepareNativeLiftingContext seeds free source
+prototypes without changing their runtime Unique. Existing completed entries
+must match source type and multiplicity metadata exactly. Body binder extension
+masks the source's ordinary Id range; native endpoint ranges are authoritative
+over that range. Earlier completed targets are not substituted a second time.
+No runtime key enters extendTCvSubst, including the reflexive case.
+-}
+
+-- | Extend a source runtime binder's relation in the common body prefix.
+extendLiftingContextNative :: LiftingContext -> Id -> Id -> MCoercionN
+                          -> LiftingContext
+extendLiftingContextNative (LC subst env native) source target delta
+  = assertPpr valid (ppr source $$ ppr target) $
+    LC (extendSubstInScopeSet subst free) env
+       (extendVarEnv native source (NativeBndrLift source target delta))
+  where
+    proof = mkGReflRightMCo Nominal (TermVarTy target) delta
+    free = extendVarSet (tyCoVarsOfCo proof) target
+    valid = isNativeOpaqueValueId source && isNativeOpaqueValueId target
+         && case delta of
+              MRefl -> True
+              MCo co -> coercionRole co == Nominal
+                     && varType target `eqType` coercionLKind co
+                     && isNativeIndexDomainConversion (coercionLKind co) (coercionRKind co)
+
+-- | Prepare free runtime source prototypes in an owned lifting template.
+-- Input metadata belongs to the source context. Existing entries are completed
+-- target relations and are returned once. Do not use this to refresh arbitrary
+-- free Ids inserted in an in-scope set for capture avoidance.
+prepareNativeLiftingContext :: LiftingContext -> Type -> LiftingContext
+prepareNativeLiftingContext initial template = foldl' prepare initial (runtime_vars template)
+  where
+    runtime_vars = filter (\v -> isId v && not (isCoVar v))
+                 . nonDetVarSetElems . tyCoVarsOfType
+    prepare lc@(LC subst _ native) source
+      | Just (NativeBndrLift original _ _) <- lookupVarEnv native source
+      = assertPpr (varType original `eqType` varType source
+                     && idMult original `eqType` idMult source)
+                  (ppr original $$ ppr source) lc
+      | Just {} <- lookupVarEnv (getIdSubstEnv subst) source
+      = pprPanic "prepareNativeLiftingContext: completed Id range" (ppr source)
+      | otherwise =
+          let prefix = foldl' prepare lc (runtime_vars (varType source) ++ runtime_vars (idMult source))
+              delta = liftCoSubst Nominal prefix (varType source)
+              left_mult = substTy (lcSubstLeft prefix) (idMult source)
+              right_mult = substTy (lcSubstRight prefix) (idMult source)
+              target = assertPpr (left_mult `eqType` right_mult)
+                                 (ppr source $$ ppr left_mult $$ ppr right_mult) $
+                       setIdMult (setVarType source (coercionLKind delta)) left_mult
+          in extendLiftingContextNative prefix source target (coToMCo delta)
+
+-- | Lift one runtime source occurrence without inferring its variable sort.
+liftCoSubstNative :: LiftingContext -> Role -> Id -> Coercion
+liftCoSubstNative lc@(LC _ _ native) role source
+  | isNativeNamedOpaqueFunctionId source || isNativeNamedOpaqueValueId source
+  = mkReflCo role (TermVarTy source)
+  | not (isNativeOpaqueValueId source)
+  = pprPanic "liftCoSubstNative: invalid source Id" (ppr source)
+  | Just (NativeBndrLift original target delta) <- lookupVarEnv native source
+  = assertPpr (varType original `eqType` varType source && idMult original `eqType` idMult source)
+      (ppr original $$ ppr source) $
+    downgradeRole role Nominal (mkGReflRightMCo Nominal (TermVarTy target) delta)
+  | left `eqType` right, typeKind left `eqType` typeKind right
+  = mkReflCo role left
+  | otherwise
+  = pprPanic "liftCoSubstNative: missing source relation" (ppr source $$ ppr left $$ ppr right)
+  where
+    left = substTy (lcSubstLeft lc) (TermVarTy source)
+    right = substTy (lcSubstRight lc) (TermVarTy source)
+
+-- | Apply the left-hand substitution of a 'LiftingContext' without allocating
+-- when the lifting context is empty.
+lcSubstLeftRefl :: LiftingContext -> Type -> Type
+lcSubstLeftRefl lc@(LC (Subst _ ids tvs cvs) env native) ty
+  | isEmptyVarEnv ids && isEmptyVarEnv tvs && isEmptyVarEnv cvs
+    && isEmptyVarEnv env && isEmptyVarEnv native
+  = ty
+  | otherwise
+  = substTy (lcSubstLeft lc) ty
+
+-- | Return the left-substituted type when no free variable in the type has a
+-- non-reflexive coercion in the lifting context. Avoids constructing a
+-- right-hand substitution when an enclosing retained binder domain was
+-- rewritten outside 'LiftCoEnv'.
+lcOpaqueTypeRefl_maybe :: LiftingContext -> Type -> Maybe Type
+lcOpaqueTypeRefl_maybe lc@(LC _ env native) ty
+  | isEmptyVarEnv env && isEmptyVarEnv native
+  = Just (lcSubstLeftRefl lc ty)
+  | nonDetStrictFoldVarSet (\v acc -> acc || changed v) False (tyCoVarsOfType ty)
+  = Nothing
+  | otherwise
+  = Just (lcSubstLeftRefl lc ty)
+  where
+    changed v
+      | isId v, not (isCoVar v)
+      = case lookupVarEnv native v of
+          Just (NativeBndrLift _ _ (MCo co)) ->
+            not (coercionLKind co `eqType` coercionRKind co)
+          _ -> False
+      | otherwise
+      = case lookupVarEnv env v of
+          Just co -> not (coercionLKind co `eqType` coercionRKind co)
+          Nothing -> False
+
+-- | Keep a closed domain or a fixed callback type in its enclosing scope.
+-- See Note [Closed retained domains] in GHC.Core.FamInstEnv.
+retainedReflDomain_maybe :: LiftingContext -> Type -> Maybe Type
+retainedReflDomain_maybe lc ty
+  | noFreeVarsOfType ty = Just ty
+  | Just {} <- nativeIndexFunctionTypeTys_maybe ty
+  = lcOpaqueTypeRefl_maybe lc ty
+  | otherwise = Nothing
+
+-- | Lift a runtime domain before introducing its binder.
+liftCoSubstNativeBndrUsing :: (a -> CoercionN)
+                          -> (LiftingContext -> Type -> a)
+                          -> LiftingContext -> Id -> (LiftingContext, Id, a)
+liftCoSubstNativeBndrUsing view fun lc@(LC subst env native) source
+  = (extendLiftingContextNative (LC subst' env (delVarEnv native source))
+         source target (coToMCo delta), target, stuff)
+  where
+    stuff = fun lc (varType source)
+    delta = view stuff
+    left = coercionLKind delta
+    right = coercionRKind delta
+    left_mult = substTy (lcSubstLeft lc) (idMult source)
+    right_mult = substTy (lcSubstRight lc) (idMult source)
+    free = tyCoVarsOfCo delta `unionVarSet` tyCoVarsOfType left_mult
+    scope = substInScopeSet subst `extendInScopeSetSet` free
+    target = assertPpr (coercionRole delta == Nominal
+                         && left_mult `eqType` right_mult
+                         && isNativeIndexDomainConversion left right)
+                       (ppr source $$ ppr delta $$ ppr left_mult $$ ppr right_mult) $
+             uniqAway scope (setIdMult (setVarType source left) left_mult)
+    subst' = case extendSubstInScope subst target of
+      Subst scope ids tvs cvs -> Subst scope (delVarEnv ids source) tvs cvs
+
+-- | Abstract checked native indices in a source type and its Id metadata.
+-- Replacements are completed target TyVars or CoVars. Return them once.
+-- See Note [Scoped native index abstraction].
+abstractNativeIndices :: [(Type, TyCoVar)] -> Type -> Maybe Type
+abstractNativeIndices pairs ty = go emptyVarEnv initial_scope pairs ty
+  where
+    initial_scope = mkInScopeSet $
+      extendVarSetList
+        (tyCoVarsOfType ty `unionVarSet` tyCoVarsOfTypes (map (varType . snd) pairs))
+        (map snd pairs)
+
+    go renamed scope replacements original
+      | Just target <- lookup_index replacements original
+      = Just (if isCoVar target then CoercionTy (mkCoVarCo target) else mkTyVarTy target)
+      | otherwise = case original of
+          TermVarTy v
+            | Just (_, target) <- lookupVarEnv renamed v -> Just (TermVarTy target)
+            | otherwise -> do
+                domain <- go renamed scope replacements (varType v)
+                mult <- go renamed scope replacements (idMult v)
+                return (TermVarTy (setIdMult (setVarType v domain) mult))
+          TermAppTy f arg -> do
+            fty <- go renamed scope replacements (varType f)
+            -- A callable head retains its fixed domain.
+            if fty `eqType` varType f then pure () else Nothing
+            let f' = maybe f snd (lookupVarEnv renamed f)
+            TermAppTy f' <$> go renamed scope replacements arg
+          ClassAppTy sel insts (TermVarTy dict) op kind
+            -- ClassAppCong lifts operand changes only; the class arguments,
+            -- dictionary receiver, and result kind must stay free of
+            -- replacement markers.
+            | independent replacements
+                (tyCoVarsOfTypes insts
+                   `unionVarSet` tyCoVarsOfType (TermVarTy dict)
+                   `unionVarSet` tyCoVarsOfType kind) -> do
+                insts' <- traverse (go renamed scope replacements) insts
+                dict'  <- go renamed scope replacements (TermVarTy dict)
+                op'    <- go renamed scope replacements op
+                kind'  <- go renamed scope replacements kind
+                return (ClassAppTy sel insts' dict' op' kind')
+          ClassAppTy sel insts dict op kind
+            | independent replacements (tyCoVarsOfType original) -> do
+                insts' <- traverse (go renamed scope replacements) insts
+                dict'  <- go renamed scope replacements dict
+                op'    <- go renamed scope replacements op
+                kind'  <- go renamed scope replacements kind
+                return (ClassAppTy sel insts' dict' op' kind')
+          DepFunTy vis binder body -> do
+            domain <- go renamed scope replacements (varType binder)
+            mult <- go renamed scope replacements (idMult binder)
+            let target = uniqAway scope (setIdMult (setVarType binder domain) mult)
+            body' <- go (extendVarEnv renamed binder (binder, target))
+                        (extendInScopeSet scope target) (mask binder replacements) body
+            return (mkDepFunTyWithVis vis target body')
+          ForAllTy ma (Bndr binder vis) body -> do
+            ma' <- go renamed scope replacements ma
+            kind <- go renamed scope replacements (varType binder)
+            let target = uniqAway scope (setVarType binder kind)
+            body' <- go (extendVarEnv renamed binder (binder, target))
+                        (extendInScopeSet scope target) (mask binder replacements) body
+            return (mkTyCoForAllTy ma' target vis body')
+          TyVarTy v
+            | Just (_, target) <- lookupVarEnv renamed v -> Just (mkTyVarTy target)
+            | otherwise -> mkTyVarTy . setVarType v <$> go renamed scope replacements (varType v)
+          TyConApp tc args -> mkTyConApp tc <$> traverse (go renamed scope replacements) args
+          AppTy fun arg -> mkAppTy <$> go renamed scope replacements fun
+                                    <*> go renamed scope replacements arg
+          FunTy af ma mult arg res ->
+            FunTy af <$> go renamed scope replacements ma
+                     <*> go renamed scope replacements mult
+                     <*> go renamed scope replacements arg
+                     <*> go renamed scope replacements res
+          LitTy {} -> Just original
+          CastTy body co
+            | let co' = rename_co renamed scope replacements co
+            , independent replacements (tyCoVarsOfCo co') ->
+                mkCastTy <$> go renamed scope replacements body <*> pure co'
+          CoercionTy co
+            | let co' = rename_co renamed scope replacements co
+            , independent replacements (tyCoVarsOfCo co') ->
+                Just (CoercionTy co')
+          _ -> Nothing
+
+    lookup_index [] _ = Nothing
+    lookup_index ((source, target):rest) index
+      | source `eqType` index = Just target
+      | otherwise = lookup_index rest index
+
+    mask binder = filter (not . elemVarSet binder . tyCoVarsOfType . fst)
+    independent replacements vars = all independent_of replacements
+      where
+        independent_of (TermVarTy v, _) = not (v `elemVarSet` vars)
+        independent_of (TyVarTy tv, _) = not (tv `elemVarSet` vars)
+        independent_of (CoercionTy (CoVarCo cv), _) = not (cv `elemVarSet` vars)
+        independent_of (index, _) = disjointVarSet vars (tyCoVarsOfType index)
+
+    rename_co renamed scope replacements co = substCo (Subst scope ids tvs cvs) co
+      where
+        entries = map snd (nonDetUFMToList renamed)
+        ids = mkVarEnv [(source, varToCoreExpr target) | (source,target) <- entries
+                      , isId source, not (isCoVar source)]
+        tvs = mkVarEnv $ [(source, mkTyVarTy target)
+                        | (source,target) <- entries, isTyVar source]
+                      ++ [(source, mkTyVarTy target)
+                        | (TyVarTy source, target) <- replacements, isTyVar target]
+        cvs = mkVarEnv $ [(source, mkCoVarCo target)
+                        | (source,target) <- entries, isCoVar source]
+                      ++ [(source, mkCoVarCo target)
+                        | (CoercionTy (CoVarCo source), target) <- replacements, isCoVar target]
+
+{- Note [Scoped native index abstraction]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The input is a source type. Free runtime Ids have source metadata. A bound
+source Id maps explicitly to its target prototype; no in-scope lookup decides
+whether metadata needs another substitution. Map a binder's domain before its
+body, and return stored targets and replacement TyCoVars once. Preserve forall
+metadata outside its own group. Do not inspect recursive IdInfo.
+
+The temporary TyVars and CoVars are local lifting templates. They do not become
+checked runtime indices. Input casts and coercion types substitute TyVar and
+CoVar markers and otherwise retain independent evidence; abstracting selected
+runtime Ids directly inside such evidence remains unsupported.
+When abstracting one runtime variable, check whether the renamed coercion still
+mentions any marker. Its type can share parameters with the coercion. For
+example, a prefix of type Vec a (S k) and a GADT branch proof about k share k,
+but the branch proof is independent of the prefix. The free variables of a
+coercion include the types of its CoVars. This also catches an occurrence
+of the prefix in a CoVar endpoint.
+The later lifting step constructs new domain evidence explicitly.
+-}
+
+-- | Add completed runtime ranges to an endpoint substitution.
+nativeLiftSubst :: LeftOrRight -> NativeLiftEnv -> Subst -> Subst
+nativeLiftSubst side native subst@(Subst scope ids tvs cvs)
+  | isEmptyVarEnv native = subst
+  | otherwise = Subst scope' (ids `plusVarEnv` ranges) tvs cvs
+  where
+    entries = map snd (nonDetUFMToList native)
+    ranges = mkVarEnv [ (source, mapNativeIndex (const index) (varToCoreExpr source))
+                      | NativeBndrLift source target delta <- entries
+                      , let index = case side of
+                              CLeft -> TermVarTy target
+                              CRight -> mkCastTyMCo (TermVarTy target) delta ]
+    scope' = scope `extendInScopeSetSet`
+      tyCoVarsOfCos [mkGReflRightMCo Nominal (TermVarTy target) delta
+                   | NativeBndrLift _ target delta <- entries]
+
 -- See Note [liftCoSubstTyVar]
 liftCoSubstTyVar :: LiftingContext -> Role -> TyVar -> Maybe Coercion
-liftCoSubstTyVar (LC subst env) r v
+liftCoSubstTyVar (LC subst env _) r v
   | Just co_arg <- lookupVarEnv env v
   = downgradeRole_maybe r (coercionRole co_arg) co_arg
 
@@ -1877,17 +2570,19 @@ liftCoSubstVarBndrUsing :: (r -> CoercionN)              -- ^ coercion getter
 liftCoSubstVarBndrUsing view_co fun lc old_var
   | isTyVar old_var
   = liftCoSubstTyVarBndrUsing view_co fun lc old_var
-  | otherwise
+  | isCoVar old_var
   = liftCoSubstCoVarBndrUsing view_co fun lc old_var
+  | otherwise
+  = pprPanic "liftCoSubstVarBndrUsing: native dependent binder not implemented" (ppr old_var)
 
 -- Works for tyvar binder
 liftCoSubstTyVarBndrUsing :: (r -> CoercionN)              -- ^ coercion getter
                           -> (LiftingContext -> Type -> r) -- ^ callback
                           -> LiftingContext -> TyVar
                           -> (LiftingContext, TyVar, r)
-liftCoSubstTyVarBndrUsing view_co fun lc@(LC subst cenv) old_var
+liftCoSubstTyVarBndrUsing view_co fun lc@(LC subst cenv native) old_var
   = assert (isTyVar old_var) $
-    ( LC (subst `extendSubstInScope` new_var) new_cenv
+    ( LC (subst `extendSubstInScope` new_var) new_cenv native
     , new_var, stuff )
   where
     old_kind = tyVarKind old_var
@@ -1905,9 +2600,9 @@ liftCoSubstCoVarBndrUsing :: (r -> CoercionN)              -- ^ coercion getter
                           -> (LiftingContext -> Type -> r) -- ^ callback
                           -> LiftingContext -> CoVar
                           -> (LiftingContext, CoVar, r)
-liftCoSubstCoVarBndrUsing view_co fun lc@(LC subst cenv) old_var
+liftCoSubstCoVarBndrUsing view_co fun lc@(LC subst cenv native) old_var
   = assert (isCoVar old_var) $
-    ( LC (subst `extendSubstInScope` new_var) new_cenv
+    ( LC (subst `extendSubstInScope` new_var) new_cenv native
     , new_var, stuff )
   where
     old_kind = coVarKind old_var
@@ -1926,8 +2621,8 @@ liftCoSubstCoVarBndrUsing view_co fun lc@(LC subst cenv) old_var
 
     role   = coVarRole old_var
     eta'   = downgradeRole role Nominal eta
-    eta1   = mkSelCo (SelTyCon 2 role) eta'
-    eta2   = mkSelCo (SelTyCon 3 role) eta'
+    eta1   = mkSelCo (SelTyCon 1 role) eta'
+    eta2   = mkSelCo (SelTyCon 2 role) eta'
 
     co1     = mkCoVarCo new_var
     co2     = mkSymCo eta1 `mkTransCo` co1 `mkTransCo` eta2
@@ -1937,7 +2632,7 @@ liftCoSubstCoVarBndrUsing view_co fun lc@(LC subst cenv) old_var
 
 -- | Is a var in the domain of a lifting context?
 isMappedByLC :: TyCoVar -> LiftingContext -> Bool
-isMappedByLC tv (LC _ env) = tv `elemVarEnv` env
+isMappedByLC tv (LC _ env _) = tv `elemVarEnv` env
 
 -- If [a |-> g] is in the substitution and g :: t1 ~ t2, substitute a for t1
 -- If [a |-> (g1, g2)] is in the substitution, substitute a for g1
@@ -1955,10 +2650,10 @@ swapLiftCoEnv :: LiftCoEnv -> LiftCoEnv
 swapLiftCoEnv = mapVarEnv mkSymCo
 
 lcSubstLeft :: LiftingContext -> Subst
-lcSubstLeft (LC subst lc_env) = liftEnvSubstLeft subst lc_env
+lcSubstLeft (LC subst lc_env native) = nativeLiftSubst CLeft native (liftEnvSubstLeft subst lc_env)
 
 lcSubstRight :: LiftingContext -> Subst
-lcSubstRight (LC subst lc_env) = liftEnvSubstRight subst lc_env
+lcSubstRight (LC subst lc_env native) = nativeLiftSubst CRight native (liftEnvSubstRight subst lc_env)
 
 liftEnvSubstLeft :: Subst -> LiftCoEnv -> Subst
 liftEnvSubstLeft = liftEnvSubst pFst
@@ -1994,11 +2689,11 @@ liftEnvSubst selector subst lc_env
 
 -- | Lookup a 'CoVar' in the substitution in a 'LiftingContext'
 lcLookupCoVar :: LiftingContext -> CoVar -> Maybe Coercion
-lcLookupCoVar (LC subst _) cv = lookupCoVar subst cv
+lcLookupCoVar (LC subst _ _) cv = lookupCoVar subst cv
 
 -- | Get the 'InScopeSet' from a 'LiftingContext'
 lcInScopeSet :: LiftingContext -> InScopeSet
-lcInScopeSet (LC subst _) = substInScopeSet subst
+lcInScopeSet (LC subst _ _) = substInScopeSet subst
 
 
 {-
@@ -2065,8 +2760,24 @@ coercion_lr_kind which orig_co
     go (GRefl _ ty (MCo co1)) = pickLR which (ty, mkCastTy ty co1)
     go (TyConAppCo _ tc cos)  = mkTyConApp tc (map go cos)
     go (AppCo co1 co2)        = mkAppTy (go co1) (go co2)
+      -- See Note [Native function-value application] in GHC.Core.TyCo.Make.
+    go (TermAppCo f co)       = TermAppTy f (go co)
+    go (DepFunCo visL visR b MRefl co)
+      = mkDepFunTyWithVis (pickLR which (visL, visR)) b (go co)
+    go (DepFunCo visL visR b (MCo delta) co)
+      | CLeft <- which = mkDepFunTyWithVis visL b (go co)
+      | otherwise
+      = let body = go co
+            free = tyCoVarsOfCo delta `unionVarSet` (tyCoVarsOfType body `delVarSet` b)
+            target = uniqAway (mkInScopeSet free) (setVarType b (coercionRKind delta))
+            argument = mapNativeIndex (\index -> mkCastTy index (mkSymCo delta))
+                                     (varToCoreExpr target)
+            scope = mkInScopeSet (extendVarSet
+                      (tyCoVarsOfType body `unionVarSet` tyCoVarsOfCo delta) target)
+            subst = mkIdSubst scope (unitVarEnv b argument)
+        in mkDepFunTyWithVis visR target (substTy subst body)
     go (CoVarCo cv)           = go_covar cv
-    go (HoleCo h)             = go_covar (coHoleCoVar h)
+    go (HoleCo h)             = pickLR which (coHoleLhs h, coHoleRhs h)
     go (SymCo co)             = pickLR which (coercionRKind co, coercionLKind co)
     go (TransCo co1 co2)      = pickLR which (go co1,           go co2)
     go (LRCo lr co)           = pickLR lr (splitAppTy (go co))
@@ -2078,18 +2789,18 @@ coercion_lr_kind which orig_co
 
     go (UnivCo { uco_lty = lty, uco_rty = rty})
       = pickLR which (lty, rty)
-    go (FunCo { fco_afl = afl, fco_afr = afr, fco_mult = mult
+    go (FunCo { fco_afl = afl, fco_afr = afr, fco_ma = ma, fco_mult = mult
               , fco_arg = arg, fco_res = res})
       = -- See Note [FunCo]
-        FunTy { ft_af = pickLR which (afl, afr), ft_mult = go mult
+        FunTy { ft_af = pickLR which (afl, afr), ft_ma = go ma, ft_mult = go mult
               , ft_arg = go arg, ft_res = go res }
 
     go co@(ForAllCo { fco_tcv = tv1, fco_visL = visL, fco_visR = visR
-                    , fco_kind = k_co, fco_body = co1 })
+                    , fco_ma = ma_co, fco_kind = k_co, fco_body = co1 })
       = case which of
-          CLeft  -> mkTyCoForAllTy tv1 visL (go co1)
+          CLeft  -> mkTyCoForAllTy (coercionLKind ma_co) tv1 visL (go co1)
           CRight | isReflKindMCo k_co
-                 -> mkTyCoForAllTy tv1 visR (go co1)
+                 -> mkTyCoForAllTy (coercionRKind ma_co) tv1 visR (go co1)
                  | otherwise
                  -> go_forall_right empty_subst co
       where
@@ -2109,6 +2820,11 @@ coercion_lr_kind which orig_co
     go_ax axr@(BuiltInFamRew  bif) cos  = check_bif_res axr (bifrw_proves  bif (map coercionKind cos))
     go_ax axr@(BuiltInFamInj bif) [co]  = check_bif_res axr (bifinj_proves bif (coercionKind co))
     go_ax axr@(BuiltInFamInj {})  _     = crash axr
+    go_ax (BuiltInRule name Nominal _ _) [_, cf, cx, cg, cy]
+      | Just lr <- matchableProjectionDirection name
+      = go (pickLR lr (pickLR which ((cf, cx), (cg, cy))))
+    go_ax axr@(BuiltInRule _ _ _ proves) cos =
+      check_bif_res axr (proves (map coercionKind cos))
     go_ax     (UnbranchedAxiom ax) cos  = go_branch ax (coAxiomSingleBranch ax) cos
     go_ax     (BranchedAxiom ax i) cos  = go_branch ax (coAxiomNthBranch ax i)  cos
 
@@ -2143,14 +2859,14 @@ coercion_lr_kind which orig_co
 
     -------------
     go_forall_right subst (ForAllCo { fco_tcv = tv1, fco_visR = visR
-                                    , fco_kind = k_mco, fco_body = co })
+                                    , fco_ma = ma_co, fco_kind = k_mco, fco_body = co })
       -- See Note [Nested ForAllCos]
       | isTyVar tv1
       = case k_mco of
-          MRefl -> mkForAllTy (Bndr tv1 visR) (go_forall_right subst' co)
+          MRefl -> mkForAllTy (substTy subst (coercionRKind ma_co)) (Bndr tv1 visR) (go_forall_right subst' co)
                 where
                    subst' = extendSubstInScope subst tv1
-          MCo k_co -> mkForAllTy (Bndr tv2 visR) (go_forall_right subst' co)
+          MCo k_co -> mkForAllTy (substTy subst (coercionRKind ma_co)) (Bndr tv2 visR) (go_forall_right subst' co)
             where
               k2  = coercionRKind k_co
               tv2 = setTyVarKind tv1 (substTy subst k2)
@@ -2158,19 +2874,19 @@ coercion_lr_kind which orig_co
                        TyVarTy tv2 `mkCastTy` mkSymCo k_co
 
     go_forall_right subst (ForAllCo { fco_tcv = cv1, fco_visR = visR
-                                    , fco_kind = k_mco, fco_body = co })
+                                    , fco_ma = ma_co, fco_kind = k_mco, fco_body = co })
       | isCoVar cv1
       = case k_mco of
-           MRefl -> mkTyCoForAllTy cv1 visR (go_forall_right subst' co)
+           MRefl -> mkTyCoForAllTy (substTy subst (coercionRKind ma_co)) cv1 visR (go_forall_right subst' co)
              where
                subst' = extendSubstInScope subst cv1
-           MCo k_co -> mkTyCoForAllTy cv2 visR (go_forall_right subst' co)
+           MCo k_co -> mkTyCoForAllTy (substTy subst (coercionRKind ma_co)) cv2 visR (go_forall_right subst' co)
              where
                k2    = coercionRKind k_co
                r     = coVarRole cv1
                k_co' = downgradeRole r Nominal k_co
-               eta1  = mkSelCo (SelTyCon 2 r) k_co'
-               eta2  = mkSelCo (SelTyCon 3 r) k_co'
+               eta1  = mkSelCo (SelTyCon 1 r) k_co'
+               eta2  = mkSelCo (SelTyCon 2 r) k_co'
 
                -- k_co :: (t1 ~r t2) ~N (s1 ~r s2)
                -- k1    = t1 ~r t2
@@ -2224,10 +2940,12 @@ coercionRole = go
     go (GRefl r _ _)                = r
     go (TyConAppCo r _ _)           = r
     go (AppCo co1 _)                = go co1
+    go (TermAppCo {})               = Nominal
+    go (DepFunCo _ _ _ _ co)        = go co
     go (ForAllCo { fco_body = co }) = go co
     go (FunCo { fco_role = r })     = r
     go (CoVarCo cv)                 = coVarRole cv
-    go (HoleCo h)                   = coVarRole (coHoleCoVar h)
+    go (HoleCo h)                   = coHoleRole h
     go (UnivCo { uco_role = r })    = r
     go (SymCo co)                   = go co
     go (TransCo co1 _co2)           = go co1
@@ -2246,106 +2964,127 @@ mkCoercionType Representational = mkReprEqPred
 mkCoercionType Phantom          = \ty1 ty2 ->
   let ki1 = typeKind ty1
       ki2 = typeKind ty2
-  in
-  TyConApp eqPhantPrimTyCon [ki1, ki2, ty1, ty2]
+  in assertPpr (ki1 `eqType` ki2)
+       (text "mkCoercionType Phantom: mixed kinds" $$ ppr ty1 <+> dcolon <+> ppr ki1
+                                                   $$ ppr ty2 <+> dcolon <+> ppr ki2) $
+     TyConApp eqPhantPrimTyCon [ki1, ty1, ty2]
 
--- | Assuming that two types are the same, ignoring coercions, find
--- a nominal coercion between the types. This is useful when optimizing
--- transitivity over coercion applications, where splitting two
--- AppCos might yield different kinds. See Note [EtaAppCo] in
--- "GHC.Core.Coercion.Opt".
+-- | Build nominal evidence, assuming that the types agree up to kind casts
+-- and that the required coercion can be constructed.
 buildCoercion :: HasDebugCallStack => Type -> Type -> CoercionN
-buildCoercion orig_ty1 orig_ty2 = go orig_ty1 orig_ty2
+buildCoercion ty1 ty2
+  | Just co <- buildCoercion_maybe ty1 ty2 = co
+  | otherwise = pprPanic "buildKindCoercion" (ppr ty1 $$ ppr ty2)
+
+-- | Try to build nominal evidence for two types that agree up to kind casts.
+-- See Note [EtaAppCo] in GHC.Core.Coercion.Opt.
+buildCoercion_maybe :: HasDebugCallStack => Type -> Type -> Maybe CoercionN
+buildCoercion_maybe = go
   where
     go ty1 ty2 | Just ty1' <- coreView ty1 = go ty1' ty2
                | Just ty2' <- coreView ty2 = go ty1 ty2'
 
-    go (CastTy ty1 co) ty2
-      = let co' = go ty1 ty2
-            r = coercionRole co'
-        in  mkCoherenceLeftCo r ty1 co co'
+    go (CastTy ty1 co) ty2 = mkCoherenceLeftCo Nominal ty1 co <$> go ty1 ty2
+    go ty1 (CastTy ty2 co) = mkCoherenceRightCo Nominal ty2 co <$> go ty1 ty2
 
-    go ty1 (CastTy ty2 co)
-      = let co' = go ty1 ty2
-            r = coercionRole co'
-        in  mkCoherenceRightCo r ty2 co co'
+    go ty1@(TyVarTy tv1) (TyVarTy tv2)
+      | tv1 == tv2 = Just (mkNomReflCo ty1)
 
-    go ty1@(TyVarTy tv1) _tyvarty
-      = assert (case _tyvarty of
-                  { TyVarTy tv2 -> tv1 == tv2
-                  ; _           -> False      }) $
-        mkNomReflCo ty1
+    go (TermAppTy f arg1) (TermAppTy g arg2)
+      | f == g = mkTermAppCo f <$> go arg1 arg2
 
-    go (FunTy { ft_af = af1, ft_mult = w1, ft_arg = arg1, ft_res = res1 })
-       (FunTy { ft_af = af2, ft_mult = w2, ft_arg = arg2, ft_res = res2 })
-      = assert (af1 == af2) $
-        mkFunCo Nominal af1 (go w1 w2) (go arg1 arg2) (go res1 res2)
+    go ty1@(TermVarTy {}) ty2
+      | ty1 `eqType` ty2 = Just (mkNomReflCo ty1)
+
+    go ty1@(ExistsTy flag1 tv1 body1) (ExistsTy flag2 tv2 body2)
+      | flag1 == flag2
+      = do { scoped <- go (existsCoScope tv1 body1) (existsCoScope tv2 body2)
+           ; pure $ if isReflCo scoped then mkNomReflCo ty1
+                    else mkExistsCo flag1 Nominal scoped }
+
+    go ty1@(ClassAppTy sel1 insts1 (TermVarTy dict1) op1 kind1)
+       (ClassAppTy sel2 insts2 (TermVarTy dict2) op2 kind2)
+      | sel1 == sel2
+      , dict1 == dict2
+      , all2 eqType insts1 insts2
+      , kind1 `eqType` kind2
+      = do { op_co <- go op1 op2
+           ; pure $ if isReflCo op_co then mkNomReflCo ty1
+                    else mkClassAppCongCo sel1 insts1 dict1 op_co kind1 }
+
+    go ty1@(ClassAppTy {}) ty2
+      | ty1 `eqType` ty2 = Just (mkNomReflCo ty1)
+
+    go ty1@(DepDictTy {}) ty2
+      | ty1 `eqType` ty2 = Just (mkNomReflCo ty1)
+
+    go ty1@(DepFunTy vis1 b1 body1) ty2@(DepFunTy vis2 b2 body2)
+      | vis1 `eqDepFunVis` vis2
+      , idMult b1 `eqType` idMult b2
+      , Just dom_co <- go (varType b1) (varType b2)
+      , isReflCo dom_co || isNativeIndexDomainConversion (varType b1) (varType b2)
+      = let argument
+              | isReflCo dom_co = varToCoreExpr b1
+              | otherwise       = mapNativeIndex (\index -> mkCastTy index dom_co)
+                                    (varToCoreExpr b1)
+            scope = mkInScopeSet $
+                      extendVarSet (tyCoVarsOfType body2 `unionVarSet` tyCoVarsOfCo dom_co) b1
+            body2' = substTy (mkIdSubst scope (unitVarEnv b2 argument)) body2
+        in mkDepFunCoWithVis vis1 vis2 b1 (coToMCo dom_co) <$> go body1 body2'
+      | ty1 `eqType` ty2 = Just (mkNomReflCo ty1)
+
+    go (FunTy { ft_af = af1, ft_ma = ma1, ft_mult = w1, ft_arg = arg1, ft_res = res1 })
+       (FunTy { ft_af = af2, ft_ma = ma2, ft_mult = w2, ft_arg = arg2, ft_res = res2 })
+      | af1 == af2
+      = mkFunCo Nominal af1 <$> go ma1 ma2 <*> go w1 w2 <*> go arg1 arg2 <*> go res1 res2
 
     go (TyConApp tc1 args1) (TyConApp tc2 args2)
-      = assertPpr (tc1 == tc2) (vcat [ ppr tc1 <+> ppr tc2
-                                     , text "orig_ty1:" <+> ppr orig_ty1
-                                     , text "orig_ty2:" <+> ppr orig_ty2
-                                     ]) $
-        mkTyConAppCo Nominal tc1 (zipWith go args1 args2)
+      | tc1 == tc2 = mkTyConAppCo Nominal tc1 <$> go_args args1 args2
 
     go (AppTy ty1a ty1b) ty2
       | Just (ty2a, ty2b) <- splitAppTyNoView_maybe ty2
-      = mkAppCo (go ty1a ty2a) (go ty1b ty2b)
+      = mkAppCo <$> go ty1a ty2a <*> go ty1b ty2b
 
     go ty1 (AppTy ty2a ty2b)
       | Just (ty1a, ty1b) <- splitAppTyNoView_maybe ty1
-      = mkAppCo (go ty1a ty2a) (go ty1b ty2b)
+      = mkAppCo <$> go ty1a ty2a <*> go ty1b ty2b
 
-    go (ForAllTy (Bndr tv1 flag1) ty1) (ForAllTy (Bndr tv2 flag2) ty2)
-      | isTyVar tv1
-      = assert (isTyVar tv2) $
-        mkForAllCo tv1 flag1 flag2 (kindCoToMKindCo kind_co) (go ty1 ty2')
-      where kind_co  = go (tyVarKind tv1) (tyVarKind tv2)
-            in_scope = mkInScopeSet $ tyCoVarsOfType ty2 `unionVarSet` tyCoVarsOfCo kind_co
-            ty2'     = substTyWithInScope in_scope [tv2]
-                         [mkTyVarTy tv1 `mkCastTy` kind_co]
-                         ty2
+    go (ForAllTy ma1 (Bndr tv1 flag1) ty1) (ForAllTy ma2 (Bndr tv2 flag2) ty2)
+      | isTyVar tv1, isTyVar tv2, flag1 `eqForAllVis` flag2
+      = do { kind_co <- go (tyVarKind tv1) (tyVarKind tv2)
+           ; let in_scope = mkInScopeSet $ tyCoVarsOfType ty2 `unionVarSet` tyCoVarsOfCo kind_co
+                 ty2' = substTyWithInScope in_scope [tv2] [mkTyVarTy tv1 `mkCastTy` kind_co] ty2
+           ; ma_co <- go ma1 ma2
+           ; mkForAllCo tv1 flag1 flag2 ma_co (kindCoToMKindCo kind_co) <$> go ty1 ty2' }
 
-    go (ForAllTy (Bndr cv1 flag1) ty1) (ForAllTy (Bndr cv2 flag2) ty2)
-      = assert (isCoVar cv1 && isCoVar cv2) $
-        mkForAllCo cv1 flag1 flag2 (kindCoToMKindCo kind_co) (go ty1 ty2')
-      where s1 = varType cv1
-            s2 = varType cv2
-            kind_co = go s1 s2
+    go (ForAllTy ma1 (Bndr cv1 flag1) ty1) (ForAllTy ma2 (Bndr cv2 flag2) ty2)
+      | isCoVar cv1, isCoVar cv2, flag1 `eqForAllVis` flag2
+      = do { kind_co <- go (varType cv1) (varType cv2)
+           ; let -- kind_co :: (t1 ~r t2) ~N (t3 ~r t4)
+                 -- eta1 :: t1 ~r t3, eta2 :: t2 ~r t4
+                 r = coVarRole cv1
+                 kind_co' = downgradeRole r Nominal kind_co
+                 eta1 = mkSelCo (SelTyCon 1 r) kind_co'
+                 eta2 = mkSelCo (SelTyCon 2 r) kind_co'
+                 subst = mkEmptySubst $ mkInScopeSet $
+                           tyCoVarsOfType ty2 `unionVarSet` tyCoVarsOfCo kind_co
+                 -- Transport the left CoVar to the kind of the right binder.
+                 cv2_co = mkSymCo eta1 `mkTransCo` mkCoVarCo cv1 `mkTransCo` eta2
+                 ty2' = substTy (extendCvSubst subst cv2 cv2_co) ty2
+           ; ma_co <- go ma1 ma2
+           ; mkForAllCo cv1 flag1 flag2 ma_co (kindCoToMKindCo kind_co) <$> go ty1 ty2' }
 
-            -- s1 = t1 ~r t2
-            -- s2 = t3 ~r t4
-            -- kind_co :: (t1 ~r t2) ~N (t3 ~r t4)
-            -- eta1 :: t1 ~r t3
-            -- eta2 :: t2 ~r t4
-
-            r    = coVarRole cv1
-            kind_co' = downgradeRole r Nominal kind_co
-            eta1 = mkSelCo (SelTyCon 2 r) kind_co'
-            eta2 = mkSelCo (SelTyCon 3 r) kind_co'
-
-            subst = mkEmptySubst $ mkInScopeSet $
-                    tyCoVarsOfType ty2 `unionVarSet` tyCoVarsOfCo kind_co
-            ty2'  = substTy (extendCvSubst subst cv2 $ mkSymCo eta1 `mkTransCo`
-                                                       mkCoVarCo cv1 `mkTransCo`
-                                                       eta2)
-                            ty2
-
-    go ty1@(LitTy lit1) _lit2
-      = assert (case _lit2 of
-                  { LitTy lit2 -> lit1 == lit2
-                  ; _          -> False        }) $
-        mkNomReflCo ty1
+    go ty1@(LitTy lit1) (LitTy lit2)
+      | lit1 == lit2 = Just (mkNomReflCo ty1)
 
     go (CoercionTy co1) (CoercionTy co2)
-      = mkProofIrrelCo Nominal kind_co co1 co2
-      where
-        kind_co = go (coercionType co1) (coercionType co2)
+      = (\kind_co -> mkProofIrrelCo Nominal kind_co co1 co2) <$> go (coercionType co1) (coercionType co2)
 
-    go ty1 ty2
-      = pprPanic "buildKindCoercion" (vcat [ ppr orig_ty1, ppr orig_ty2
-                                           , ppr ty1, ppr ty2 ])
+    go _ _ = Nothing
 
+    go_args [] [] = Just []
+    go_args (ty1:ts1) (ty2:ts2) = (:) <$> go ty1 ty2 <*> go_args ts1 ts2
+    go_args _ _ = Nothing
 
 {-
 %************************************************************************
@@ -2362,6 +3101,8 @@ has_co_hole_ty :: Type -> Monoid.Any
     folder :: TyCoFolder Monoid.Any
     folder = TyCoFolder { tcf_view  = noView
                         , tcf_tyvar = const (Monoid.Any False)
+                        , tcf_termvar = has_co_hole_ty . varType
+                        , tcf_termbinder = \ _ x -> x
                         , tcf_covar = const (Monoid.Any False)
                         , tcf_hole  = const (Monoid.Any True)
                         , tcf_lit   = const (Monoid.Any False)
@@ -2372,8 +3113,4 @@ has_co_hole_ty :: Type -> Monoid.Any
 -- See wrinkle (DE6) of Note [Defaulting equalities] in GHC.Tc.Solver.Default
 hasCoercionHole :: Type -> Bool
 hasCoercionHole = Monoid.getAny . has_co_hole_ty
-
--- | Set the type of a 'CoercionHole'
-setCoHoleType :: CoercionHole -> Type -> CoercionHole
-setCoHoleType h t = setCoHoleCoVar h (setVarType (coHoleCoVar h) t)
 

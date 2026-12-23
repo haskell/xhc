@@ -1,0 +1,2 @@
+GAcoDTsImportedMixedOwner.hs:13:1: [GHC-67213]
+Copatterns for a producer must use observations of the same codata type.

@@ -10,5 +10,6 @@ setTestOpts(extra_run_opts('"' + config.libdir + '"'))
 
 test('LintEtaExpand', normal, compile_and_run, [''])
 test('T27374', normal, compile_and_run, [''])
+test('CoreLintDependentBinders', [req_host_target_ghc, only_ways(['normal'])], compile_and_run, [''])
 ## These tests use the GHC API.
 ## Test cases which don't use the GHC API should be added nearer the top.

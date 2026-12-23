@@ -117,7 +117,7 @@ Library
     Build-Depends: base       >= 4.11 && < 4.24,
                    deepseq    >= 1.4 && < 1.6,
                    directory  >= 1   && < 1.4,
-                   process    >= 1.6.20 && < 1.7,
+                   process    >= 1   && < 1.7,
                    bytestring >= 0.11 && < 0.13,
                    binary     == 0.8.*,
                    text       >= 2.0 && < 2.2,
@@ -198,6 +198,7 @@ Library
     Exposed-Modules:
         GHC
         GHC.Builtin
+        GHC.Builtin.CoercionRules
         GHC.Builtin.KnownKeys
         GHC.Builtin.KnownOccs
         GHC.Builtin.Modules
@@ -207,6 +208,7 @@ Library
         GHC.Builtin.TH
         GHC.Builtin.WiredIn.Types
         GHC.Builtin.WiredIn.Types.Box
+        GHC.Builtin.WiredIn.Size
         GHC.Builtin.WiredIn.TypeLits
         GHC.Builtin.WiredIn.Prim
         GHC.Builtin.WiredIn.Ids
@@ -353,17 +355,21 @@ Library
         GHC.Cmm.Reducibility
         GHC.Cmm.Type
         GHC.Cmm.Utils
+        GHC.Cmm.Vectorise
         GHC.Core
+        GHC.Core.CharCase
         GHC.Core.Class
         GHC.Core.Coercion
         GHC.Core.Coercion.Axiom
         GHC.Core.Coercion.Opt
         GHC.Core.ConLike
         GHC.Core.DataCon
+        GHC.Core.Dependent
         GHC.Core.FamInstEnv
         GHC.Core.FVs
         GHC.Core.InstEnv
         GHC.Core.Lint
+        GHC.Core.Lint.Induction
         GHC.Core.Lint.Interactive
         GHC.Core.Lint.SubstTypeLets
         GHC.Core.LateCC
@@ -377,6 +383,7 @@ Library
         GHC.Core.Map.Expr
         GHC.Core.Map.Type
         GHC.Core.Multiplicity
+        GHC.Core.OpenWhnf
         GHC.Core.Opt.Arity
         GHC.Core.Opt.CallArity
         GHC.Core.Opt.CallerCC
@@ -408,16 +415,20 @@ Library
         GHC.Core.Opt.WorkWrap
         GHC.Core.Opt.WorkWrap.Utils
         GHC.Core.PatSyn
+        GHC.Core.Positivity
         GHC.Core.Ppr
         GHC.Types.TyThing.Ppr
         GHC.Core.Predicate
         GHC.Core.Reduction
         GHC.Core.Rules
         GHC.Core.Rules.Config
+        GHC.Core.Rules.Trust
         GHC.Core.Seq
         GHC.Core.SimpleOpt
+        GHC.Core.Size
         GHC.Core.Stats
         GHC.Core.Subst
+        GHC.Core.Termination
         GHC.Core.Tidy
         GHC.CoreToIface
         GHC.CoreToStg
@@ -541,6 +552,7 @@ Library
         GHC.Driver.MakeSem
         GHC.Driver.Main
         GHC.Driver.Main.Compile
+        GHC.Driver.NativeNatTransport
         GHC.Driver.Main.Hsc
         GHC.Driver.Main.Interactive
         GHC.Driver.Main.Passes
@@ -610,6 +622,7 @@ Library
         GHC.HsToCore.Pmc.Types
         GHC.HsToCore.Pmc.Utils
         GHC.HsToCore.Quote
+        GHC.HsToCore.Reuse
         GHC.HsToCore.Ticks
         GHC.HsToCore.Types
         GHC.HsToCore.Usage
@@ -619,6 +632,7 @@ Library
         GHC.Iface.Binary
         GHC.Iface.Decl
         GHC.Iface.Env
+        GHC.Iface.DefinitionStamp
         GHC.Iface.Errors
         GHC.Iface.Errors.Types
         GHC.Iface.Errors.Ppr
@@ -633,8 +647,11 @@ Library
         GHC.Iface.Recomp
         GHC.Iface.Recomp.Binary
         GHC.Iface.Recomp.Flags
+        GHC.Iface.Recomp.Tables
         GHC.Iface.Recomp.Types
         GHC.Iface.Rename
+        GHC.Iface.RuleScope
+        GHC.Iface.StoredProof
         GHC.Iface.Syntax
         GHC.Iface.Flags
         GHC.Iface.Tidy
@@ -712,6 +729,7 @@ Library
         GHC.Prelude
         GHC.Prelude.Basic
         GHC.Rename.Bind
+        GHC.Rename.Codata
         GHC.Rename.Doc
         GHC.Rename.Env
         GHC.Rename.Expr
@@ -850,6 +868,7 @@ Library
         GHC.Tc.Gen.App
         GHC.Tc.Gen.Arrow
         GHC.Tc.Gen.Bind
+        GHC.Tc.Gen.ClosedEval
         GHC.Tc.Gen.Default
         GHC.Tc.Gen.Do
         GHC.Tc.Gen.Expand
@@ -859,15 +878,35 @@ Library
         GHC.Tc.Gen.Head
         GHC.Tc.Gen.HsType
         GHC.Tc.Gen.Match
+        GHC.Tc.Gen.OpenTypeEval
         GHC.Tc.Gen.Pat
         GHC.Tc.Gen.Sig
+        GHC.Tc.Gen.ImportedTable
+        GHC.Tc.Gen.SizeChange
+        GHC.Tc.Gen.SourceClosure
+        GHC.Tc.Gen.SourceTable
         GHC.Tc.Gen.Splice
+        GHC.Tc.Gen.Totality
+        GHC.Tc.Gen.Totality.Dict
+        GHC.Tc.Gen.Totality.PrimOps
+        GHC.Tc.Gen.Totality.Scan
+        GHC.Tc.Gen.Totality.SizeSummary
+        GHC.Tc.Gen.Totality.Subterm
+        GHC.Tc.Gen.Totality.Types
+        GHC.Tc.Gen.Totality.Walk
         GHC.Tc.Instance.Class
         GHC.Tc.Instance.Family
         GHC.Tc.Instance.FunDeps
         GHC.Tc.Instance.Typeable
         GHC.Tc.Module
         GHC.Tc.Plugin
+        GHC.Tc.Reuse.File
+        GHC.Tc.Reuse.Group
+        GHC.Tc.Reuse.GroupHash
+        GHC.Tc.Reuse.Key
+        GHC.Tc.Reuse.Load
+        GHC.Tc.Reuse.State
+        GHC.Tc.Reuse.Store
         GHC.Tc.Solver
         GHC.Tc.Solver.Default
         GHC.Tc.Solver.Rewrite
@@ -961,6 +1000,7 @@ Library
         GHC.Types.SrcLoc
         GHC.Types.Target
         GHC.Types.Tickish
+        GHC.Types.Totality
         GHC.Types.TypeEnv
         GHC.Types.TyThing
         GHC.Types.Unique
@@ -1077,6 +1117,10 @@ Library
         Language.Haskell.Syntax.Specificity
         Language.Haskell.Syntax.Text
         Language.Haskell.Syntax.Type
+
+    Other-Modules:
+        GHC.Driver.NativeNatTransport.Proof
+        GHC.Driver.NativeNatTransport.Source
 
     autogen-modules: GHC.Platform.Constants
                      GHC.Settings.Config

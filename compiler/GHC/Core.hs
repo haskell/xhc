@@ -33,7 +33,35 @@ module GHC.Core (
         mkDoubleLit,
 
         mkConApp, mkConApp2, mkTyBind, mkCoBind,
-        varToCoreExpr, varsToCoreExprs,
+        varToCoreExpr, varsToCoreExprs, exprToBoolIndex,
+        exprToNativeIndex, normaliseNativeIndexExpr, mapNativeIndex, mapNativeIndexWithNatural,
+        nativeSourceCallIndex, nativeComputedIndex, retainedArgIndex, nativeDeferredArgIndex,
+        isTransparentNativeTick,
+        exprToNativeCaseIndex, exprToPreparedNativeCaseIndex,
+        isNativeIndexedCaseScrutinee,
+        termVar_maybe, nativeIndexFunctionVar_maybe, nativeIndexFunctionArgIndex,
+        nativeLocalFunctionArgIndex, nativeIndexArgKinds,
+        nativeClassSelectorBinders, nativeClassSelectorTys, nativeClassSelectorIndex,
+        ScopedDictResolution(..), projectUniqueClassDict, reachableClassPredArgs,
+        nativeIndexedConArgs,
+        nativeIndexedOperandSignature_maybe,
+        splitNativeIndexedConApp, splitNativeRetainedConApp, splitNativeNewtypeConApp,
+        splitTrailingForwardNewtypeCo, peelNewtypeUnwrapCast,
+        hasRetainedNominalCastPrefix, mapRetainedCastCo, mapRetainedCastCoM,
+        wrapPromotedNewtypes, liftPromotedNewtypeCo, peelCancelledNewtypeEq,
+        isNativeConstructedGadtIndex,
+        nativeFamilyConHead_maybe, nativeFamilyPromotedCon_maybe, isDataFamInstCoercion,
+        containsIndexedConOperand, containsGeneralIndexedConOperand, containsRetainedCharLiteral,
+        containsRetainedDataFamilyConOperand,
+        containsRetainedNaturalLiteral, isBoxedBigNaturalLiteral, isBoxedBigIntegerLiteral,
+        isBoxedLiteralIndex,
+        isNativeIndexAlt, isNativeIndexDataAlt, isNativeIndexAliasAlt, isNativeIndexAliasBinder,
+        isStrictRetainedRecordDataAlt, isValidRetainedRecordWitnessFamily,
+        isNativeIndexedDataAlt, splitNativeIndexedDataAlt, isNativeIndexedGadtCon,
+        isNativeIndexedGadtFieldDomain, isNativeRetainedGadtFieldType,
+        isNativeIndexedOrdinaryCon, isNativeOpaqueOrdinaryCon, isNativeIndexedRetainedCon,
+        isNativeIndexedDiagonalCon,
+        splitNativeIndexedPatternEvidence, nativeIndexedCon_maybe,
 
         mkBinds,
 
@@ -66,6 +94,7 @@ module GHC.Core (
         isValueUnfolding, isEvaldUnfolding, isCheapUnfolding,
         isExpandableUnfolding, isConLikeUnfolding, isCompulsoryUnfolding,
         isStableUnfolding, isStableUserUnfolding, isStableSystemUnfolding,
+        isRetainedUserUnfolding,
         isInlineUnfolding, isBootUnfolding, isBetterUnfoldingThan,
         hasCoreUnfolding, hasSomeUnfolding,
         canUnfold, neverUnfoldGuidance, isStableSource,
@@ -101,21 +130,44 @@ import GHC.Prelude
 import GHC.Platform
 
 import GHC.Core.Type
+import GHC.Core.TyCo.Compare ( eqType, eqTypes )
+import GHC.Core.TyCo.Rep ( Type(TermVarTy, ClassAppTy, TyConApp, CastTy, LitTy, DepFunTy), TyLit(IntPrimTyLit, WordPrimTyLit, BigNatPrimTyLit, FloatPrimTyLit, DoublePrimTyLit), Coercion(SubCo, SymCo, TransCo, AppCo, AxiomCo), Scaled(..) )
+import qualified GHC.Core.TyCo.Subst as TyCoSubst
+import GHC.Builtin.KnownKeys ( boolTyConKey, charDataConKey, doubleDataConKey, floatDataConKey, intDataConKey, integerISDataConKey, integerIPDataConKey, integerINDataConKey, wordDataConKey, naturalNSDataConKey, naturalNBDataConKey )
+import {-# SOURCE #-} GHC.Builtin.WiredIn.Types (unmatchableDataConTy)
 import GHC.Core.Coercion
+import GHC.Core.Coercion.Axiom (CoAxiom, Unbranched, CoAxiomRule(UnbranchedAxiom),
+                                coAxiomArity, coAxiomTyCon, coAxiomBranches, fromBranches,
+                                coAxBranchTyVars, coAxBranchCoVars, coAxBranchLHS, coAxBranchRHS)
 import GHC.Core.Rules.Config ( RuleOpts )
+import GHC.Core.Class (Class, classMethods, classSCSelIds, classSCTheta, classTyVars)
+import GHC.Core.Predicate (classOpPredicateArgs, getClassPredTys_maybe)
 import GHC.Core.DataCon
+import GHC.Core.TyCon ( TyCon, isPromotedDataCon_maybe, isVanillaAlgTyCon,
+                        isDataFamInstTyCon, tyConDataFamInstSig_maybe,
+                        closedFamilyTyConCoAxiom_maybe, tyConArity,
+                        tyConTyVars, tyConResKind, tyConKind, tyConDataCons, tyConSingleDataCon_maybe,
+                        isBoxedDataTyCon, isNewTyCon, isLiftedAlgTyCon, isTypeDataTyCon,
+                        newTyConCo_maybe, tyConDataFamCoercion_maybe )
 import GHC.Unit.Module
 
 import GHC.Types.InlinePragma
 import GHC.Types.Name
 import GHC.Types.Name.Set
-import GHC.Types.Var.Env( InScopeSet )
+import GHC.Types.Var.Env( InScopeSet, IdEnv, emptyVarEnv, lookupVarEnv, extendVarEnv, mapVarEnv, mkInScopeSet )
+import GHC.Types.Var.Set ( unionVarSet )
 import GHC.Types.Var
+import {-# SOURCE #-} GHC.Types.Id ( isDataConWorkId_maybe, isDataConWrapId_maybe, idName, recordSelectorTypeAtMany, sourceTableId_maybe, uninterpTableId_maybe )
 import GHC.Types.Literal
+import GHC.Types.Literal.Floating
+  ( doubleToLitFloating, floatToLitFloating
+  , litFloatingToHostDouble, litFloatingToHostFloat )
+import GHC.Float ( castDoubleToWord64, castFloatToWord32, castWord32ToFloat, castWord64ToDouble )
 import GHC.Types.Tickish
 import GHC.Types.Basic
 import GHC.Types.Unique
 import GHC.Types.Unique.Set
+import GHC.Types.Unique.FM ( nonDetEltsUFM )
 
 import GHC.Utils.Binary
 import GHC.Utils.Misc
@@ -124,13 +176,17 @@ import GHC.Utils.Panic
 
 import GHC.Data.OrdList
 
+import Control.Applicative ( (<|>) )
 import Data.Data hiding (TyCon)
 import Data.Int
+import Data.List (elemIndex, unsnoc)
 import Data.List.NonEmpty (nonEmpty)
 import qualified Data.List.NonEmpty as NE
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word
 
 import Control.DeepSeq
+import Control.Monad ( foldM, guard )
 
 infixl 4 `mkApps`, `mkTyApps`, `mkVarApps`, `App`, `mkCoApps`
 -- Left associative, so that we can say (f `mkTyApps` xs `mkVarApps` ys)
@@ -339,7 +395,32 @@ data Expr b
   -- Coercion arguments are morally values and should be treated as such (e.g.,
   -- somewhat close to tokens of type `()`) until they are erased in STG.
 
+  | Pack Type Type (Expr b)
+  -- ^ Existential type, erased witness type, and unchanged runtime payload.
+  -- See Note [Lexical erased existential expressions].
+
+  | Unpack b b (Expr b) (Expr b)
+  -- ^ Type witness and payload binders scope over the body only.
+  -- See Note [Lexical erased existential expressions].
+
   deriving Data
+
+{- Note [Lexical erased existential expressions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Pack annotates the payload with ExistsTy flag a body and supplies a type witness
+w of kind Type. The payload has type body[w/a]. Pack has precisely the
+payload's representation and demand.
+
+Unpack p opens an existential by binding a fresh type variable and a lazy
+payload Id. The body is checked under both binders. Neither binder may occur
+in its result type. The first binder has no runtime value. The second binder
+aliases the payload and does not demand the package. Check usage through the
+alias as for a non-recursive let (see Note [Multiplicity of let binders] in
+GHC.Types.Var). The payload Id carries the source pattern's multiplicity so
+it can also serve as a case binder. Its multiplicity is in scope outside the
+opening.
+This is draft proposal #473's alternative lexical Core.
+-}
 
 -- | Type synonym for expressions that occur in function argument positions.
 -- Only 'Arg' should contain a 'Type' at top level, general 'Expr' should not
@@ -347,7 +428,9 @@ type Arg b = Expr b
 
 -- | A case split alternative. Consists of the constructor leading to the alternative,
 -- the variables bound from the constructor, and the expression to be executed given that binding.
--- The default alternative is @(DEFAULT, [], rhs)@
+-- The ordinary default alternative is @(DEFAULT, [], rhs)@. A checked native
+-- index alias binds one virtual CoVar. See Note [Native index alias evidence]
+-- in GHC.Core.Lint.
 
 -- If you edit this type, you may need to update the GHC formalism
 -- See Note [GHC Formalism] in GHC.Core.Lint
@@ -786,6 +869,11 @@ Note [Case expression invariants]
 Case expressions are one of the more complicated elements of the Core
 language, and come with a number of invariants.  All of them should be
 checked by Core Lint.
+
+Native algebraic alternatives can bind one virtual coercion variable after
+their ordinary fields. They require checked coverage and branch evidence. The
+retained pipeline simplifies them; the ordinary optimizer does not. See
+Note [Native algebraic branch evidence] in GHC.Core.Lint.
 
 1. The list of alternatives may be empty;
    See Note [Empty case alternatives]
@@ -2236,6 +2324,9 @@ expandUnfolding_maybe :: Unfolding -> Maybe CoreExpr
 -- Expand an expandable unfolding; this is used in rule matching
 --   See Note [Expanding variables] in GHC.Core.Rules
 -- The key point here is that CONLIKE things can be expanded
+-- Only mode-aware optimizer paths can unfold optional retained templates.
+-- See Note [Retained user unfoldings across modules] in GHC.Iface.Tidy.
+expandUnfolding_maybe CoreUnfolding { uf_src = RetainedUserSrc } = Nothing
 expandUnfolding_maybe (CoreUnfolding { uf_cache = cache, uf_tmpl = rhs })
   | uf_expandable cache
     = Just rhs
@@ -2243,6 +2334,7 @@ expandUnfolding_maybe _ = Nothing
 
 -- Expand an unfolding, ignoring if it is expandable or not
 expandUnfolding_always :: Unfolding -> Maybe CoreExpr
+expandUnfolding_always CoreUnfolding { uf_src = RetainedUserSrc } = Nothing
 expandUnfolding_always (CoreUnfolding { uf_tmpl = rhs }) = Just rhs
 expandUnfolding_always _ = Nothing
 
@@ -2261,6 +2353,11 @@ isStableUserUnfolding :: Unfolding -> Bool
 -- True of unfoldings that arise from an INLINE or INLINEABLE pragma
 isStableUserUnfolding (CoreUnfolding { uf_src = src }) = isStableUserSource src
 isStableUserUnfolding _                                = False
+
+-- | Does the optional template require the retained optimizer?
+isRetainedUserUnfolding :: Unfolding -> Bool
+isRetainedUserUnfolding CoreUnfolding { uf_src = RetainedUserSrc } = True
+isRetainedUserUnfolding _ = False
 
 isStableSystemUnfolding :: Unfolding -> Bool
 -- True of unfoldings that arise from an INLINE or INLINEABLE pragma
@@ -2571,6 +2668,9 @@ deTagExpr (Let bind body)           = Let (deTagBind bind) (deTagExpr body)
 deTagExpr (Case e (TB b _) ty alts) = Case (deTagExpr e) b ty (map deTagAlt alts)
 deTagExpr (Tick t e)                = Tick t (deTagExpr e)
 deTagExpr (Cast e co)               = Cast (deTagExpr e) co
+deTagExpr (Pack schema witness e)   = Pack schema witness (deTagExpr e)
+deTagExpr (Unpack (TB w _) (TB p _) e body)
+                                    = Unpack w p (deTagExpr e) (deTagExpr body)
 
 deTagBind :: TaggedBind t -> CoreBind
 deTagBind (NonRec (TB b _) rhs) = NonRec b (deTagExpr rhs)
@@ -2710,7 +2810,2238 @@ mkTyBind tv ty      = NonRec tv (Type ty)
 mkCoBind :: CoVar -> Coercion -> CoreBind
 mkCoBind cv co      = NonRec cv (Coercion co)
 
--- | Convert a binder into either a 'Var' or 'Type' 'Expr' appropriately
+-- | Convert a supported expression to its checked native index normal form.
+-- See Note [Checked native index beta exposure].
+exprToNativeIndex :: CoreExpr -> Maybe Type
+exprToNativeIndex expr = snd <$> normaliseNativeIndexExpr expr
+
+-- | Check whether a tick preserves value denotation and binds no Core
+-- variables, so retained index recovery can look through it.
+-- See Note [Source calls in retained arguments].
+isTransparentNativeTick :: CoreTickish -> Bool
+isTransparentNativeTick HpcTick{}    = True
+isTransparentNativeTick ProfNote{}   = True
+isTransparentNativeTick SourceNote{} = True
+isTransparentNativeTick Breakpoint{} = False
+
+stripTransparentNativeTicks :: CoreExpr -> CoreExpr
+stripTransparentNativeTicks (Tick tick body)
+  | isTransparentNativeTick tick = stripTransparentNativeTicks body
+stripTransparentNativeTicks expr = expr
+
+hasTransparentNativeTick :: CoreExpr -> Bool
+hasTransparentNativeTick (Tick tick body) =
+  isTransparentNativeTick tick || hasTransparentNativeTick body
+hasTransparentNativeTick (Cast body _) = hasTransparentNativeTick body
+hasTransparentNativeTick (App fun arg) =
+  hasTransparentNativeTick fun || hasTransparentNativeTick arg
+hasTransparentNativeTick _ = False
+
+-- | Compute the index of a saturated certified call at the expression root.
+-- See Note [Source calls in retained arguments].
+nativeSourceCallIndex :: CoreExpr -> Maybe Type
+nativeSourceCallIndex expr
+  | (Var fun, _ : _, _) <- collectArgsTicks isTransparentNativeTick (strip_casts_and_ticks expr)
+  , Just _ <- sourceTableId_maybe fun
+  = snd <$> computedIndexExpr expr
+  | otherwise = Nothing
+  where
+    strip_casts_and_ticks (Cast body _) = strip_casts_and_ticks body
+    strip_casts_and_ticks (Tick tick body)
+      | isTransparentNativeTick tick = strip_casts_and_ticks body
+    strip_casts_and_ticks body = body
+
+-- | Compute a checked source call, retained constructor tree, or lexical call index.
+-- See Note [Source calls in retained arguments].
+nativeComputedIndex :: CoreExpr -> Maybe Type
+nativeComputedIndex expr
+  | hasComputedIndexSyntax expr = snd <$> computedIndexExpr expr
+  | hasTransparentNativeTick expr
+  , Just (_, index) <- computedIndexExpr expr = Just index
+  | otherwise = lexicalCallCaseIndex expr
+
+hasComputedIndexSyntax :: CoreExpr -> Bool
+hasComputedIndexSyntax (Tick tick body)
+  | isTransparentNativeTick tick = hasComputedIndexSyntax body
+hasComputedIndexSyntax (Cast body _) = hasComputedIndexSyntax body
+hasComputedIndexSyntax (App (Lam v (Cast (Var v') _)) arg)
+  | v == v' = hasComputedIndexSyntax arg
+hasComputedIndexSyntax expr = case collectArgsTicks isTransparentNativeTick expr of
+  (Var fun, args@(_ : _), _) ->
+    isJust (sourceTableId_maybe fun)
+    || isJust (uninterpTableId_maybe fun)
+    || any hasComputedIndexSyntax args
+  _ -> False
+
+lexicalCallCaseIndex :: CoreExpr -> Maybe Type
+lexicalCallCaseIndex expr
+  | App hd _ <- stripTransparentNativeTicks expr
+  , Var _ <- stripTransparentNativeTicks hd
+  , Just index <- exprToNativeCaseIndex expr
+  , Just{} <- nativeCallSpine_maybe index
+  = Just index
+  | otherwise = Nothing
+
+-- | Recover the index of an operand whose tree can stay intact until STG erasure.
+-- See Note [Naming computed retained arguments at erasure] in GHC.CoreToStg.Prep.
+nativeDeferredArgIndex :: CoreExpr -> Maybe Type
+nativeDeferredArgIndex e
+  | hasComputedIndexSyntax e
+  = case computedIndexExpr e of
+      Just (_, index) -> Just index
+      Nothing         -> deferred_fallback
+  | hasTransparentNativeTick e
+  , Just (_, index) <- computedIndexExpr e
+  = Just index
+  | containsIndexedOperand (\con -> isJust (nativeIndexedOperandSignature_maybe con)
+                                 || isNativeDataFamilyCon con) e
+  , Just (_, index) <- computedIndexExpr e
+  = Just index
+  | Just index <- lexicalCallCaseIndex e = Just index
+  | otherwise = deferred_fallback
+  where
+    deferred_fallback
+      | (_, args, _) <- collectArgsTicks isTransparentNativeTick e
+      , any isValArg args
+      , Just index <- nativeSourceFunctionArgIndex e = Just index
+      | Just index <- nativeClassSelectorIndex e = Just index
+      | hasTransparentNativeTick e
+      , Just index <- nativeIndexFunctionArgIndex e = Just index
+      | otherwise = Nothing
+
+-- | Reuse structural constructor checks with checked nominal casts, without beta conversion.
+computedIndexExpr :: CoreExpr -> Maybe (CoreExpr, Type)
+computedIndexExpr = nativeIndexExprWith False extra
+  where
+    extra (Tick tick body)
+      | isTransparentNativeTick tick = do
+      (body', index) <- computedIndexExpr body
+      return (Tick tick body', index)
+    extra (Cast body co)
+      | isReflCo co
+      , let ty = coercionLKind co
+      , isNothing (nativeIndexFunctionTypeTys_maybe ty)
+      = do { (body', index) <- computedIndexExpr body
+           ; guard (sameNativeIndexDomain ty (typeKind index))
+           ; return (Cast body' co, index) }
+      | Just (mb_prefix, delta) <- splitTrailingNominalCastCo co
+      , Just (source, _) <- nativeIndexCastDomains delta
+      = do { let inner = maybe body (Cast body) mb_prefix
+           ; (body', index) <- computedIndexExpr inner
+           ; guard (sameNativeIndexDomain source (typeKind index))
+           ; return (Cast body' (SubCo delta), mkCastTy index delta) }
+    -- Strip transparent source-note or profiling ticks from the application
+    -- spine so polymorphic constructor heads and certified calls recover their
+    -- index under -g and -fprof-auto.
+    extra expr
+      | (fun, args@(_ : _), ticks@(_ : _)) <- collectArgsTicks isTransparentNativeTick expr
+      = do { (expr', index) <- computedIndexExpr (mkApps fun args)
+           ; return (foldr Tick expr' ticks, index) }
+    extra expr
+      | (Var fun, args@(_:_)) <- collectArgs expr
+      , Just family <- sourceTableId_maybe fun <|> uninterpTableId_maybe fun
+      , let (type_args, values) = span isTypeArg args
+      , Just (tys, body, family_subst, binders) <- sourceIndexHead fun family type_args
+      , values `equalLength` binders
+      = do { (result, final_subst, rev_indices) <- go_args body family_subst binders values []
+           ; if result `sameNativeIndexDomain` TyCoSubst.substTy final_subst (tyConResKind family)
+             then Just (expr, mkTyConApp family (tys ++ reverse rev_indices))
+             else Nothing }
+      | otherwise = Nothing
+
+    go_args body fam_subst [] [] acc = Just (body, fam_subst, acc)
+    go_args body fam_subst (binder : binders) (val : vals) acc
+      | Just (af, _, mult, domain, rest) <- splitFunTy_maybe body
+      , isVisibleFunArg af = do
+          idx <- operand (Scaled mult domain) val
+          guard (has_domain fam_subst (Scaled mult domain) binder idx)
+          go_args rest (TyCoSubst.extendTvSubst fam_subst binder idx) binders vals (idx : acc)
+      | DepFunTy _ dep_bndr rest <- coreFullView body = do
+          let domain = varType dep_bndr
+              mult   = idMult dep_bndr
+          idx <- operand (Scaled mult domain) val
+          guard (has_domain fam_subst (Scaled mult domain) binder idx)
+          let rest' = replaceTermVarInType dep_bndr idx rest
+          go_args rest' (TyCoSubst.extendTvSubst fam_subst binder idx) binders vals (idx : acc)
+    go_args _ _ _ _ _ = Nothing
+
+    operand (Scaled _ domain) value
+      | Just _ <- nativeIndexFunctionTypeTys_maybe domain
+      , Just index <- nativeIndexFunctionArgIndex value
+      = Just index
+      | otherwise = snd <$> computedIndexExpr value
+
+    has_domain subst (Scaled mult domain) binder index =
+      isManyTy mult && sameNativeIndexDomain domain (TyCoSubst.substTy subst (tyVarKind binder))
+                    && sameNativeIndexDomain domain (typeKind index)
+
+-- | Match the erased arguments to both the term and its checked family.
+-- See Note [Source calls in retained arguments].
+sourceIndexHead :: Id -> TyCon -> [CoreExpr]
+                -> Maybe ([Type], Type, TyCoSubst.Subst, [TyVar])
+sourceIndexHead fun family term_args = do
+  -- See Note [Record selector multiplicity in source types] in GHC.Types.Id.
+  let (fun_ty, mb_mult) = recordSelectorTypeAtMany fun
+  args <- case mb_mult of
+    Nothing -> pure term_args
+    Just _ -> do
+      (params, Type mult) <- unsnoc term_args
+      guard (isManyTy mult)
+      pure params
+  let (erased, body) = splitForAllInvisTyBinders fun_ty
+      tvs = map (binderVar . snd) erased
+      (family_tvs, binders) = splitAt (length tvs) (tyConTyVars family)
+  guard (args `equalLength` tvs && family_tvs `equalLength` tvs)
+  tys <- traverse type_arg args
+  let subst = TyCoSubst.zipTvSubst tvs tys
+      family_subst = TyCoSubst.zipTvSubst family_tvs tys
+  guard (and (zipWith (has_kind subst) tvs tys) &&
+         and (zipWith (has_kind family_subst) family_tvs tys))
+  return (tys, TyCoSubst.substTy subst body, family_subst, binders)
+  where
+    type_arg (Type ty) = Just ty
+    type_arg _ = Nothing
+
+    has_kind subst binder ty =
+      TyCoSubst.substTy subst (tyVarKind binder) `eqType` typeKind ty
+
+-- | Interpret a checked argument at a retained application.
+retainedArgIndex :: CoreExpr -> Maybe Type
+retainedArgIndex expr = case exprToNativeIndex expr of
+  Just index -> Just index
+  Nothing -> case nativeComputedIndex expr of
+    Just index -> Just index
+    Nothing -> nativeClassSelectorIndex expr
+
+-- | Get the class binders, method binders, predicate, and value arrows.
+-- See Note [Curried scoped class applications] in GHC.Core.TyCo.Rep.
+nativeClassSelectorBinders :: Id -> Maybe ([TyVarBinder], [TyVarBinder], Type, Type)
+nativeClassSelectorBinders selector = do
+  let (class_foralls, body) = splitForAllForAllTyBinders (varType selector)
+  (FTF_C_T, _, dict_mult, predicate, method) <- splitFunTy_maybe body
+  (dict_class, params) <- getClassPredTys_maybe predicate
+  let (method_foralls, value_arrows) = splitForAllForAllTyBinders method
+      class_bndrs = map snd class_foralls
+      method_bndrs = map snd method_foralls
+  guard (isGlobalId selector
+         && isManyTy dict_mult
+         && not (null class_bndrs)
+         && equalLength class_bndrs params
+         && all (isTyVar . binderVar) (class_bndrs ++ method_bndrs)
+         && eqTypes params (classOpPredicateArgs dict_class selector (mkTyVarTys (map binderVar class_bndrs)))
+         && any (\m -> m == selector && varType m `eqType` varType selector) (classMethods dict_class))
+  return (class_bndrs, method_bndrs, predicate, value_arrows)
+
+-- | Get the instantiated predicate, first domain, and result of a class selector.
+nativeClassSelectorTys :: Id -> [Type] -> Maybe (Type, Type, Type)
+nativeClassSelectorTys selector insts = do
+  (class_bndrs, method_bndrs, predicate, method) <- nativeClassSelectorBinders selector
+  let tvs = map binderVar (class_bndrs ++ method_bndrs)
+  guard (equalLength tvs insts)
+  let subst = TyCoSubst.zipTvSubst tvs insts
+  guard (and (zipWith (\tv ty -> TyCoSubst.substTy subst (tyVarKind tv) `eqType` typeKind ty) tvs insts))
+  (FTF_T_T, ma, mult, domain, result) <- splitFunTy_maybe method
+  guard (isManyTy mult && ma `eqType` unmatchableDataConTy)
+  return (TyCoSubst.substTy subst predicate, TyCoSubst.substTy subst domain, TyCoSubst.substTy subst result)
+
+-- | Recover an opaque application to an explicit local Given (or unique
+-- superclass projection from a local Given).
+-- See Note [Superclass projection for scoped class selectors].
+nativeClassSelectorIndex :: CoreExpr -> Maybe Type
+nativeClassSelectorIndex expr
+  | (Var selector, all_args, _) <- collectArgsTicks isTransparentNativeTick expr
+  , (class_args@(_ : _), dict_arg : method_call) <- span isTypeArg all_args
+  , (method_args, arg_expr : rest) <- span isTypeArg method_call
+  , Just (class_bndrs, _, _, _) <- nativeClassSelectorBinders selector
+  , equalLength class_args class_bndrs
+  , Just insts <- traverse (\case { Type ty -> Just ty; _ -> Nothing }) (class_args ++ method_args)
+  , Just (predicate, domain, result) <- nativeClassSelectorTys selector insts
+  , Just arg_idx <- retainedArgIndex arg_expr
+  , typeKind arg_idx `eqType` domain
+  , Just dict <- selector_dict predicate dict_arg
+  = foldM apply (ClassAppTy selector insts (TermVarTy dict) arg_idx result) rest
+  | otherwise = Nothing
+  where
+    -- See Note [Curried scoped class applications] in GHC.Core.TyCo.Rep.
+    apply fun arg = do
+      index <- retainedArgIndex arg
+      (domain, _) <- nativeTypeCallStep_maybe (typeKind fun) index
+      guard (typeKind index `eqType` domain)
+      return (mkAppTy fun index)
+
+    selector_dict predicate (Var dict)
+      | isNativeClassDictionaryId dict
+      = case projectUniqueClassDict predicate [dict] of
+          ScopedDirectDict d       -> Just d
+          ScopedSuperclassDict d _ -> Just d
+          _                        -> Nothing
+    selector_dict predicate dict_expr
+      | Just dict <- dict_root_maybe dict_expr
+      , isNativeClassDictionaryId dict
+      , ScopedSuperclassDict d sc_expr <- projectUniqueClassDict predicate [dict]
+      , d == dict
+      , same_sc_expr dict_expr sc_expr
+      = Just dict
+    selector_dict _ _ = Nothing
+
+    dict_root_maybe (Tick tick e)
+      | isTransparentNativeTick tick = dict_root_maybe e
+    dict_root_maybe (Var d) = Just d
+    dict_root_maybe e
+      | (Var sc_sel, args, _) <- collectArgsTicks isTransparentNativeTick e
+      , isGlobalId sc_sel
+      , (_, [inner]) <- span isTypeArg args
+      = dict_root_maybe inner
+      | otherwise = Nothing
+
+    same_sc_expr (Tick t e1) e2
+      | isTransparentNativeTick t        = same_sc_expr e1 e2
+    same_sc_expr e1 (Tick t e2)
+      | isTransparentNativeTick t        = same_sc_expr e1 e2
+    same_sc_expr (Var d1) (Var d2)       = d1 == d2
+    same_sc_expr (Type t1) (Type t2)     = t1 `eqType` t2
+    same_sc_expr (App f1 a1) (App f2 a2) = same_sc_expr f1 f2 && same_sc_expr a1 a2
+    same_sc_expr _ _                     = False
+
+-- | Result of resolving a scoped class predicate from lexical Givens.
+-- See Note [Superclass projection for scoped class selectors].
+data ScopedDictResolution
+  = ScopedDirectDict Id
+  | ScopedSuperclassDict Id CoreExpr
+  | ScopedNoDict
+  | ScopedAmbiguousDict
+
+-- | Resolve a target class predicate from lexical Givens, preferring a unique
+-- direct dictionary and falling back to a unique superclass projection path.
+-- See Note [Superclass projection for scoped class selectors].
+projectUniqueClassDict :: Type -> [Id] -> ScopedDictResolution
+projectUniqueClassDict target_pred givens
+  = case direct of
+      [dict]    -> ScopedDirectDict dict
+      _ : _ : _ -> ScopedAmbiguousDict
+      []        -> case sc_paths of
+        [(dict, sc_expr)] -> ScopedSuperclassDict dict sc_expr
+        _ : _ : _         -> ScopedAmbiguousDict
+        []                -> ScopedNoDict
+  where
+    eligible = filter isNativeClassDictionaryId givens
+    direct   = filter (\d -> varType d `eqType` target_pred) eligible
+    sc_paths =
+      [ (d, sc_expr)
+      | d <- eligible
+      , sc_expr <- super_paths [varType d] (Var d) (varType d) ]
+
+    super_paths :: [Type] -> CoreExpr -> Type -> [CoreExpr]
+    super_paths visited dict_expr pred_ty
+      | Just (cls, tys) <- getClassPredTys_maybe pred_ty
+      , let sc_preds = map (TyCoSubst.substTyWith (classTyVars cls) tys) (classSCTheta cls)
+      = concat
+          [ let sc_expr = mkApps (Var sc_sel) (map Type tys ++ [dict_expr])
+                here    = [sc_expr | sc_pred `eqType` target_pred]
+                deeper  = super_paths (sc_pred : visited) sc_expr sc_pred
+            in here ++ deeper
+          | (sc_pred, sc_sel) <- zip sc_preds (classSCSelIds cls)
+          , isJust (getClassPredTys_maybe sc_pred)
+          , not (any (eqType sc_pred) visited) ]
+      | otherwise = []
+
+-- | All class-argument lists for @target_cls@ reachable from @givens@ directly
+-- or via transitive superclass projection.
+reachableClassPredArgs :: Class -> [Id] -> [[Type]]
+reachableClassPredArgs target_cls givens
+  = [ tys
+    | d <- filter isNativeClassDictionaryId givens
+    , pred_ty <- varType d : super_preds [varType d] (varType d)
+    , Just (cls, tys) <- [getClassPredTys_maybe pred_ty]
+    , cls == target_cls ]
+  where
+    super_preds visited pred_ty
+      | Just (cls, tys) <- getClassPredTys_maybe pred_ty
+      , let sc_preds = map (TyCoSubst.substTyWith (classTyVars cls) tys) (classSCTheta cls)
+      = concat
+          [ sc_pred : super_preds (sc_pred : visited) sc_pred
+          | sc_pred <- sc_preds
+          , isJust (getClassPredTys_maybe sc_pred)
+          , not (any (eqType sc_pred) visited) ]
+      | otherwise = []
+
+{- Note [Superclass projection for scoped class selectors]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A scoped class selector index (for example `Tagged (choose x)` or `tagBool (choose x)`)
+needs one deterministic dictionary witness for the class predicate `Choose a`.
+
+1. A unique direct lexical Given `d :: Choose a` takes precedence (`ScopedDirectDict`).
+   Multiple direct Givens of `Choose a` report `ScopedAmbiguousDict`.
+2. When no direct Given has type `Choose a`, `projectUniqueClassDict` traverses
+   immediate and transitive class superclasses (`classSCTheta` and `classSCSelIds`)
+   of all eligible lexical Givens (for example `d_sub :: SubChoose a` where
+   `class Choose a => SubChoose a`). If one superclass selector chain produces
+   `Choose a`, `ScopedSuperclassDict` returns both `d_sub` and the projected Core
+   dictionary expression; multiple paths report `ScopedAmbiguousDict`.
+3. `GHC.Tc.Gen.HsType.tc_app_ty`, `GHC.Core.nativeClassSelectorIndex`, and
+   `GHC.Core.Lint.checkScopedSelectorShape` store the lexical dictionary variable
+   `d_sub` in `ClassAppTy` while `scopedSelectorExpr` and `tcScopedClassOperand`
+   apply the projected superclass dictionary expression in Core terms.
+4. Callers in `GHC.Tc.Gen.App` that instantiate `DepDictTy` via a superclass bind a
+   local `NOINLINE` dictionary `EvVar` so the Core argument to `DepDictTy` remains a
+   dictionary variable `Id` across `SimpleOpt`, `Simplifier`, and Core Lint.
+-}
+
+{- Note [Source calls in retained arguments]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In build (plus n m), the index of the argument is T:plus n m. Use the
+closed family recorded by the checked term Id. Check its arity and kinds
+against the actual call before substituting it into the result. Two
+functions of the same type can select different families. The compiler
+does not need to reduce either equation or read the function's unfolding.
+
+A certified function can have leading erased parameters. For sourceLength
+@a xs, split the Type arguments from the runtime arguments. Check their kinds
+against both the function's binders and the family's binders. Instantiate the
+function domains and the family domains with these same arguments before
+checking xs. Keep a in the family application, T:sourceLength a xs. Dropping
+it loses the element type and can identify calls at different domains.
+The original Core expression keeps the same erased arguments for lowering.
+
+An operand is a local variable, a saturated certified source call, or a
+saturated ordinary constructor whose fields are themselves operands. Check
+every call's actual Id, arity and domains. Keep beta conversion disabled in
+this recursive grammar. A checked nominal domain cast can wrap an operand or
+the call result; recover its nominal proof with nativeIndexCastCo_maybe and
+build the casted index with mkCastTy. See Note [Nominal native index casts].
+The root can be a constructor over a call. Coverage ticks can also wrap a
+checked operand. They do not change its index. Keep their runtime placement.
+Require a source call or coverage tick so the structural normalizer keeps its
+own policy and precedence. CorePrep substitutes variables and casts in the
+checked tree without evaluating or duplicating a field.
+
+For proof (f x), the function f can be lexical. The case index reader can
+identify the same call without inspecting the function. Require a unary
+application at the root and a native call index. Keep the application as a
+deferred operand. The proof can ignore its argument, so lowering must keep
+the call lazy.
+
+The original Core application supplies the runtime head. A family
+application on its own is insufficient to reconstruct that Id. Keep
+the expression when composing substitutions. Keep the structural
+normalizer separate: beta substitution of a nontrivial call could
+duplicate a shared thunk, and a strict alias case could evaluate it.
+Core-to-STG can name this lifted argument after erasing its index.
+-}
+
+-- | Recognize a checked local function head without inspecting its unfolding.
+-- See Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+-- | Recognize an exact Core variable occurrence without looking through wrappers.
+termVar_maybe :: CoreExpr -> Maybe Id
+termVar_maybe (Var v) = Just v
+termVar_maybe _ = Nothing
+
+nativeIndexFunctionVar_maybe :: CoreExpr -> Maybe Id
+nativeIndexFunctionVar_maybe (Var f)
+  | isLocalId f, isNativeIndexFunctionId f = Just f
+nativeIndexFunctionVar_maybe _ = Nothing
+
+-- | Reify a lexical callback and its checked nominal casts.
+-- See Note [Function-valued retained binders] in GHC.Core.Type.
+nativeLocalFunctionArgIndex :: CoreExpr -> Maybe Type
+nativeLocalFunctionArgIndex = nativeFunctionArgIndex $ \arg -> do
+  fun <- nativeIndexFunctionVar_maybe arg
+  -- The optimizer cannot substitute a checked source family for a call
+  -- head in existing strict case evidence. See Note [Named retained
+  -- callbacks] in GHC.Tc.Gen.App.
+  guard (isNothing (nativeSourceFunctionArgIndex arg))
+  pure fun
+
+nativeFunctionArgIndex :: (CoreExpr -> Maybe Id) -> CoreExpr -> Maybe Type
+nativeFunctionArgIndex read_var (Tick tick body)
+  | isTransparentNativeTick tick = nativeFunctionArgIndex read_var body
+nativeFunctionArgIndex read_var (Cast body co) = do
+  delta <- nativeIndexCastCo_maybe co
+  let source = coercionLKind delta
+      target = coercionRKind delta
+  guard (not (source `eqType` target))
+  _ <- nativeIndexFunctionTypeTys_maybe target
+  index <- nativeFunctionArgIndex read_var body
+  guard (typeKind index `eqType` source)
+  return (mkCastTy index delta)
+nativeFunctionArgIndex read_var arg = TermVarTy <$> read_var arg
+
+-- | Reify the argument of a checked retained function application.
+-- See Note [Named retained callbacks] in GHC.Tc.Gen.App.
+nativeIndexFunctionArgIndex :: CoreExpr -> Maybe Type
+nativeIndexFunctionArgIndex (Tick tick body)
+  | isTransparentNativeTick tick = nativeIndexFunctionArgIndex body
+nativeIndexFunctionArgIndex (Cast body co) = do
+  delta <- nativeIndexCastCo_maybe co
+  let source = coercionLKind delta
+      target = coercionRKind delta
+  guard (not (source `eqType` target))
+  _ <- nativeIndexFunctionTypeTys_maybe target
+  index <- nativeIndexFunctionArgIndex body
+  guard (typeKind index `eqType` source)
+  return (mkCastTy index delta)
+nativeIndexFunctionArgIndex arg
+  | Just index <- nativeSourceFunctionArgIndex arg = Just index
+  | Just fun <- nativeIndexFunctionVar_maybe arg = Just (TermVarTy fun)
+  | Var fun <- arg
+  , isNativeNamedOpaqueFunctionId fun
+  = Just (TermVarTy fun)
+  | otherwise = Nothing
+
+-- | Reify a checked source function at its remaining ordinary arrow type.
+-- See Note [Named retained callbacks] in GHC.Tc.Gen.App.
+nativeSourceFunctionArgIndex :: CoreExpr -> Maybe Type
+nativeSourceFunctionArgIndex arg
+  -- The defining module still represents a checked source owner as a
+  -- LocalId here. Use the same index before and after interface loading.
+  | (Var fun, args, _) <- collectArgsTicks isTransparentNativeTick arg
+  , isExternalName (idName fun)
+  , Just family <- sourceTableId_maybe fun
+  , let (type_args, values) = span isTypeArg args
+  , Just (tys, body, family_subst, binders) <- sourceIndexHead fun family type_args
+  , let (used, remaining) = splitAt (length values) binders
+  , not (null remaining)
+  , Just (indices, arrow) <- foldM (apply family_subst) ([], body) (zip used values)
+  , Just _ <- nativeIndexFunctionTypeTys_maybe arrow
+  , let index = mkTyConApp family (tys ++ reverse indices)
+  , typeKind index `eqType` arrow
+  = Just index
+  | otherwise = Nothing
+  where
+    apply subst (indices, ty) (binder, value) = do
+      (FTF_T_T, _, mult, domain, result) <- splitFunTy_maybe ty
+      index <- case nativeIndexFunctionTypeTys_maybe domain of
+        Just _  -> nativeIndexFunctionArgIndex value
+        Nothing -> retainedArgIndex value
+      guard (isManyTy mult && typeKind index `eqType` domain
+             && domain `eqType` TyCoSubst.substTy subst (tyVarKind binder))
+      pure (index : indices, result)
+
+-- | Recover an index for an existing strict case, including an opaque call.
+-- Admission as a retained argument is checked by nativeComputedIndex.
+-- See Note [Opaque native call indices] in GHC.Core.TyCo.Rep.
+exprToNativeCaseIndex :: CoreExpr -> Maybe Type
+exprToNativeCaseIndex expr
+  -- A call of a function with a source table has the index of its checked
+  -- family, as in a retained argument. See Note [Source opaque call
+  -- refinement] in GHC.Tc.Gen.Match.
+  | Just index <- nativeSourceCallIndex expr = Just index
+  | otherwise
+  = exprToNativeCaseIndexWith (nativeFunctionArgIndex nativeIndexFunctionVar_maybe) expr
+
+-- | Recover the right endpoint of a prepared native alias. See Note [Named
+-- heads in prepared native cases].
+exprToPreparedNativeCaseIndex :: Maybe Type -> CoreExpr -> Maybe Type
+exprToPreparedNativeCaseIndex expected expr
+  | Just rhs <- expected
+  , (Var fun, _, _) <- collectArgsTicks isTransparentNativeTick (strip_casts_and_ticks expr)
+  , isNativeNamedOpaqueFunctionId fun || isJust (sourceTableId_maybe fun)
+  , Just index <- nativeSourceCallIndex expr
+  , index `eqType` rhs
+  = Just index
+  | otherwise = exprToNativeCaseIndexWith (nativeFunctionArgIndex read_var) expr
+  where
+    read_var (Var f) | isNativeIndexFunctionId f = Just f
+    read_var _ = Nothing
+    strip_casts_and_ticks (Cast body _) = strip_casts_and_ticks body
+    strip_casts_and_ticks (Tick tick body)
+      | isTransparentNativeTick tick = strip_casts_and_ticks body
+    strip_casts_and_ticks body = body
+
+{- Note [Named heads in prepared native cases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A strict case can carry nominal evidence for a call to a lexical callback.
+CorePrep can replace a local top-level Id with its global Id. The prepared
+alias can refer to the exact named call. For a certified source function,
+substitution can instead give that alias the checked family application.
+Reconstruct the family application from the actual Id and operands before
+accepting it as the right endpoint. Lint still checks the entire nominal
+equality. Other uses of the strict-case reader keep their lexical policy.
+-}
+
+exprToNativeCaseIndexWith :: (CoreExpr -> Maybe Type) -> CoreExpr -> Maybe Type
+exprToNativeCaseIndexWith read_head (Tick tick body)
+  | isTransparentNativeTick tick
+  = exprToNativeCaseIndexWith read_head body
+exprToNativeCaseIndexWith read_head expr@App{}
+  | Just call <- read_call expr
+  , Just{} <- nativeCallSpine_maybe call
+  = Just call
+  where
+    -- See Note [Cases on a cast callback result] in GHC.Tc.Gen.Expr.
+    read_call (Tick tick body)
+      | isTransparentNativeTick tick = read_call body
+    read_call (App prefix arg) = do
+      fun <- read_call prefix
+      (domain, _) <- nativeIndexFunctionTypeTys_maybe (typeKind fun)
+      index <- case exprToNativeIndex arg of
+        Just idx -> Just idx
+        Nothing  -> snd <$> computedIndexExpr arg
+      mkAppTy fun index <$ guard (typeKind index `eqType` domain)
+    read_call (Cast prefix@App{} co) = do
+      fun <- read_call prefix
+      guard (coercionRole co == Representational)
+      delta <- setNominalRole_maybe Representational co
+      guard (coercionRole delta == Nominal && typeKind fun `eqType` coercionLKind delta)
+      mkCastTy fun delta <$ nativeIndexFunctionTypeTys_maybe (coercionRKind delta)
+    read_call head_expr = read_head head_expr
+exprToNativeCaseIndexWith _ (Var v)
+  | isNativeOpaqueIndexVar v
+  = Just (TermVarTy v)
+exprToNativeCaseIndexWith read_head (Cast inner fam_co)
+  | coercionRole fam_co == Representational
+  , Just (fam_ax, rep_args) <- unbranched_axiom fam_co
+  , Just (rep, _) <- splitTyConApp_maybe (coercionRKind fam_co)
+  , isDataFamInstTyCon rep && isBoxedDataTyCon rep && not (isTypeDataTyCon rep)
+  , Just fam_ax == tyConDataFamCoercion_maybe rep
+  , let expected_co = mkUnbranchedAxInstCo Representational fam_ax rep_args []
+  , coercionLKind fam_co `eqType` coercionLKind expected_co
+  , coercionRKind fam_co `eqType` coercionRKind expected_co
+  , Just index <- exprToNativeCaseIndexWith read_head inner
+  , typeKind index `eqType` coercionLKind fam_co
+  = Just index
+exprToNativeCaseIndexWith read_head expr
+  | Just (con, tys, _, field) <- splitNativeNewtypeConApp expr
+  , Just field_idx <- nativeSourceCallIndex field <|> exprToNativeCaseIndexWith read_head field
+  , nativeIndexArgKinds con tys [field_idx]
+  = Just (mkPromotedDataConApp con (tys ++ [field_idx]))
+  | Just index <- exprToNativeIndex expr
+                  <|> (guard (hasTransparentNativeTick expr) >> (snd <$> computedIndexExpr expr))
+  , isNativeIndexType (typeKind index) || isNativeCaseValueIndex index
+    || isBoxedLiteralIndex index || isNativeNewtypeDomain (typeKind index)
+  = Just index
+  | Just index <- uncast_datafam_con_index expr
+  = Just index
+  | otherwise = Nothing
+  where
+    -- After simplification cancels sym fam_co ; fam_co, a case scrutinee on a
+    -- known data-family constructor can be an uncast representation worker app.
+    uncast_datafam_con_index e = do
+      (Var worker, args, _) <- Just (collectArgsTicks isTransparentNativeTick e)
+      con <- isDataConWorkId_maybe worker
+      let rep = dataConTyCon con
+      guard (isDataFamInstTyCon rep && isBoxedDataTyCon rep && not (isTypeDataTyCon rep))
+      let univs = dataConUnivTyVars con
+          (type_args, _) = splitAt (length univs) args
+      worker_tys <- traverse family_type_arg type_args
+      guard (worker_tys `equalLength` univs)
+      tys <- traverse (`lookup` zip univs worker_tys) (dataConUserTyVars con)
+      (prefix, domains, _, _) <- nativeFamilyConArgs con tys
+      let (actual, fields) = splitAt (length prefix) args
+      guard (actual `equalLength` prefix && and (zipWith sameNativeConPrefixArg actual prefix))
+      guard (fields `equalLength` domains)
+      field_indices <- traverse exprToNativeIndex fields
+      nativeFamilyPromotedCon_maybe con tys field_indices
+
+-- | Recognize a local opaque value or a non-constructor global opaque value.
+isNativeOpaqueIndexVar :: Id -> Bool
+isNativeOpaqueIndexVar v
+  = isNativeOpaqueValueId v
+    || (isNativeNamedOpaqueValueId v
+        && isNothing (isDataConWorkId_maybe v)
+        && isNothing (isDataConWrapId_maybe v))
+
+-- | Recognize a local or global opaque value, or a checked indexed
+-- constructor, in a strict case.
+-- See Note [Native indexed branch evidence].
+isNativeCaseValueIndex :: Type -> Bool
+isNativeCaseValueIndex (TermVarTy v) = isNativeOpaqueIndexVar v
+isNativeCaseValueIndex (CastTy ty _) = isNativeCaseValueIndex ty
+isNativeCaseValueIndex index
+  = isNativeConstructedGadtIndex index || isNativeConstructedDataFamilyIndex index
+
+-- | Recognize a validated promoted data-family constructor application.
+isNativeConstructedDataFamilyIndex :: Type -> Bool
+isNativeConstructedDataFamilyIndex (TyConApp tc args)
+  | Just con <- isPromotedDataCon_maybe tc
+  , isDataFamInstTyCon (dataConTyCon con)
+  , Just rest_args <- stripPromotedDataConMatchabilityArgs con args
+  , let (tys, fields) = splitAt (length (dataConUserTyVars con)) rest_args
+  = isJust (nativeFamilyPromotedCon_maybe con tys fields)
+isNativeConstructedDataFamilyIndex _ = False
+
+-- | Check the index of the actual scrutinee of a GADT alternative.
+isNativeIndexedCaseScrutinee :: DataCon -> Type -> Bool
+isNativeIndexedCaseScrutinee con index
+  = isNativeCaseValueIndex index
+    || (isNativeOpaqueOrdinaryCon con && isNativeIndexType (typeKind index))
+
+-- | Return a supported runtime normal form together with its native index.
+-- The caller must check the original expression's typing and scope with Lint.
+-- See Note [Checked native index beta exposure].
+normaliseNativeIndexExpr :: CoreExpr -> Maybe (CoreExpr, Type)
+normaliseNativeIndexExpr = nativeIndexExpr True
+
+-- | Check variables and constructor trees, optionally exposing casts and beta redexes.
+nativeIndexExpr :: Bool -> CoreExpr -> Maybe (CoreExpr, Type)
+nativeIndexExpr allow_conversions = nativeIndexExprWith allow_conversions (const Nothing)
+
+-- | Extend the structural grammar at unsupported leaves and application heads.
+-- A computed call uses this extension only with conversions disabled.
+nativeIndexExprWith :: Bool -> (CoreExpr -> Maybe (CoreExpr, Type))
+                    -> CoreExpr -> Maybe (CoreExpr, Type)
+nativeIndexExprWith allow_conversions extra = go emptyVarEnv
+  where
+    go :: IdEnv (CoreExpr, Type) -> CoreExpr -> Maybe (CoreExpr, Type)
+    go env expr
+      -- See Note [Boxed character literal indices].
+      | Just c <- boxedCharLiteral_maybe expr
+      = Just (expr, mkCharLitTy c)
+      -- See Note [Boxed natural literal indices].
+      | Just n <- boxedNaturalLiteral_maybe expr
+      = Just (expr, mkNumLitTy n)
+      -- See Note [Boxed Int literal indices].
+      | Just (con, n) <- boxedIntLiteral_maybe expr
+      = Just (expr, mkPromotedDataConApp con [LitTy (IntPrimTyLit n)])
+      | Just (con, w) <- boxedWordLiteral_maybe expr
+      = Just (expr, mkPromotedDataConApp con [LitTy (WordPrimTyLit w)])
+      | Just (con, n) <- boxedBigIntegerLiteral_maybe expr
+      = Just (expr, mkPromotedDataConApp con [LitTy (BigNatPrimTyLit n)])
+      | Just (con, w) <- boxedFloatLiteral_maybe expr
+      = Just (expr, mkPromotedDataConApp con [LitTy (FloatPrimTyLit w)])
+      | Just (con, w) <- boxedDoubleLiteral_maybe expr
+      = Just (expr, mkPromotedDataConApp con [LitTy (DoublePrimTyLit w)])
+      | Var v <- expr
+      , isNativeOpaqueIndexVar v
+      = case lookupVarEnv env v of
+          Just result@(_, index)
+            | sameNativeIndexDomain (varType v) (typeKind index) -> Just result
+            | otherwise -> Nothing
+          Nothing -> Just (expr, TermVarTy v)
+      | allow_conversions, Cast body co <- expr
+      , isReflCo co
+      , let ty = coercionLKind co
+      , isNothing (nativeIndexFunctionTypeTys_maybe ty)
+      = do { (body', index) <- go env body
+           ; if sameNativeIndexDomain ty (typeKind index)
+             then Just (Cast body' co, index)
+             else Nothing }
+      | allow_conversions, Cast body co <- expr
+      , Just (mb_prefix, delta) <- splitTrailingNominalCastCo co
+      = do { let delta' = subst_cast env delta
+                 inner  = maybe body (Cast body) mb_prefix
+           ; (source, _) <- nativeIndexCastDomains delta'
+           ; (body', index) <- go env inner
+           ; if sameNativeIndexDomain source (typeKind index)
+             then Just (Cast body' (SubCo delta'), CastTy index delta')
+             else Nothing }
+      | allow_conversions, App (Lam binder body) arg <- expr
+      , isNativeOpaqueValueId binder
+      = do { arg_result@(arg', arg_index) <- go env arg
+           ; if native_atom arg'
+                && sameNativeIndexDomain (varType binder) (typeKind arg_index)
+             then do { body_result@(_, body_index)
+                           <- go (extendVarEnv env binder arg_result) body
+                       ; if isNativeOpaqueValueType (typeKind body_index)
+                         then Just body_result
+                         else Nothing }
+             else Nothing }
+      | Just (con, tys, build, fields) <- splitNativeFamilyConApp expr
+      = do { (fields', indices) <- unzip <$> traverse (go env) fields
+           ; index <- nativeFamilyPromotedCon_maybe con tys indices
+           ; return (build fields', index) }
+      | Just (con, tys, build, field) <- splitNativeNewtypeConApp expr
+      = do { (field', index) <- go env field
+           ; if nativeIndexArgKinds con tys [index]
+             then Just (build field', mkPromotedDataConApp con (tys ++ [index]))
+             else Nothing }
+      | Just (con, user_tys, body_args, mb_worker) <- splitNativeRetainedConApp expr
+      = do { (body_args', prom_body, field_indices) <- norm_retained_body env body_args
+           ; index <- nativeIndexedPromotedCon_maybe con user_tys prom_body
+           ; normal <- rebuild_retained_con env con user_tys body_args' field_indices mb_worker
+           ; return (normal, index) }
+      | Just (con, tys, fields) <- splitNativeIndexedConApp expr
+      , (builder, args) <- collectArgs expr
+      = do { (fields', indices) <- unzip <$> traverse (go env) fields
+           ; index <- nativeIndexedPromotedCon_maybe con tys indices
+           ; return (mkApps builder (takeWhile isTyCoArg args ++ fields'), index) }
+      | (Var worker, args) <- collectArgs expr
+      , Just con <- isDataConWorkId_maybe worker
+      , let (type_args, fields) = splitAt (length (dataConUnivTyVars con)) args
+      , Just tys <- traverse type_arg type_args
+      , Just _ <- nativeIndexDataConTyArgs (mkTyConApp (dataConTyCon con) tys) con
+      , fields `lengthIs` dataConSourceArity con
+      = do { results <- traverse (go env) fields
+           ; let (fields', indices) = unzip results
+           ; if nativeIndexArgKinds con tys indices
+             then Just (mkApps (Var worker) (type_args ++ fields'),
+                        mkPromotedDataConApp con (tys ++ indices))
+             else Nothing }
+      | otherwise = extra expr
+
+    type_arg (Type ty) = Just ty
+    type_arg _ = Nothing
+
+    native_atom (Cast body _) = native_atom body
+    native_atom expr = case collectArgs expr of
+      (Var {}, args) -> all isTypeArg args
+      _ -> False
+
+    subst_cast env delta
+      = TyCoSubst.substCo subst delta
+      where
+        range_fvs = tyCoVarsOfTypes (map snd (nonDetEltsUFM env))
+        in_scope = mkInScopeSet (tyCoVarsOfCo delta `unionVarSet` range_fvs)
+        subst = TyCoSubst.mkSubst in_scope (mapVarEnv fst env) emptyVarEnv emptyVarEnv
+
+    norm_retained_body _ [] = Just ([], [], [])
+    norm_retained_body env (Left co : rest) = do
+      let co' = subst_cast env co
+      guard (coercionRole co' == Nominal)
+      (bs, ps, fs) <- norm_retained_body env rest
+      return (Left co' : bs, mkCoercionTy co' : ps, fs)
+    norm_retained_body env (Right field : rest) = do
+      (field', idx) <- go env field
+      (bs, ps, fs) <- norm_retained_body env rest
+      return (Right field' : bs, idx : ps, idx : fs)
+
+    rebuild_retained_con env con user_tys body_args' field_indices mb_worker =
+      let runtime_args = map (either Coercion id) body_args'
+      in case mb_worker of
+           Nothing ->
+             let builder = fromMaybe (dataConWorkId con) (dataConWrapId_maybe con)
+             in Just (mkApps (Var builder) (map Type user_tys ++ runtime_args))
+           Just (univ_tys, eq_cos) -> do
+             let (_, _, specs, _, _, _) = dataConFullSig con
+                 field_pairs = [ (b, idx)
+                               | (Just b, idx) <- zip (dataConRepArgBinders con) field_indices ]
+                 inst_ty = instRetainedFieldType field_pairs
+                         . substTyWith (dataConUserTyVars con) user_tys
+                 expected_univs = map inst_ty (dataConResRepTyArgs con)
+                 eq_cos' = map (subst_cast env) eq_cos
+             guard (univ_tys `equalLength` expected_univs
+                    && and (zipWith eqType univ_tys expected_univs))
+             guard (specs `equalLength` eq_cos'
+                    && and (zipWith (\spec co -> coercionRole co == Nominal && isReflCo co
+                                                 && coercionLKind co `eqType` inst_ty (eqSpecType spec))
+                                    specs eq_cos'))
+             return (mkConApp con (map Type univ_tys ++ runtime_args ++ map Coercion eq_cos'))
+
+{- Note [Checked native index beta exposure]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A native index normal form is an opaque local runtime variable or a saturated
+ordinary constructor tree. See Note [Opaque runtime index values] in
+GHC.Core.Type. Keep erased universal arguments before runtime fields in
+both the expression and promoted index. Instantiate field domains at those
+arguments. See Note [Algebraic runtime index domains] in GHC.Core.Type.
+Also accept an immediate (\b -> body) arg when b is an
+eligible local Many index binder. The argument must normalize to an atom:
+an eligible variable or a nullary constructor worker with erased applications.
+Require the argument and binder to have the same supported structural
+domain A. The body can have an independently supported structural domain B.
+In particular, a checked nominal cast can change the result domain. This is
+typed beta exposure, not equality between the argument and result domains.
+Every constructor field must have its declared domain.
+
+The environment contains only normalized atom/index pairs. Return a stored
+range directly; do not substitute through it again. Thus an inner binder does
+not capture a free variable in an outer range. Repeated uses of b retain the
+same actual variable. Reject a constructed argument with fields, rather than
+duplicate its allocation when b occurs more than once. This finite syntax walk
+does not inspect an Id unfolding, force a runtime value, or admit residual
+applications, lets, cases, ticks, or eta conversion. A checked nominal domain
+cast can wrap an atom. See Note [Nominal native index casts].
+
+Return both the normalized expression and its index. CorePrep must use that
+expression before naming constructor arguments. A result variable must remain
+that variable; an alias case could force it. mapNativeIndex and type recovery
+use this same conversion. The caller must still Lint the original expression
+to check all actual scopes, types, and metadata. This helper checks only the
+supported grammar, binder restrictions, and domains.
+
+DC's An-Beta and An-AppAbs rules require a typed primitive reduction. Agda's
+application checking substitutes an actual argument in the dependent result.
+See Weirich et al. (ICFP 2017, §§4-5) on System DC and Schmidt-Schauß, Sabel
+and Machkasova (LMCS 2015) on call-by-need sharing.
+No general evaluator, nominal proof from Coercible, or new coercion is added.
+-}
+
+{- Note [Nominal native index casts]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+CastTy index delta changes the value index domain from A to B, where delta
+is nominal evidence A ~ B. Its runtime expression uses Cast expr (SubCo delta).
+Keep the raw SubCo: mkSubCo can simplify away the nominal proof structure.
+Recover nominal evidence only through setNominalRole_maybe, and check its role,
+both lifted endpoint types and its source against the original index kind.
+Opaque fields can change domain with nominal evidence. A fixed eligible native
+function type must remain the same complete type. See
+Note [Opaque runtime index values] in GHC.Core.Type.
+An arbitrary representational coercion does not justify a converted index.
+
+Core expression substitution, SimpleOpt and CorePrep preserve this evidence
+with mapNativeIndexCastCo. Rewrite the nominal child and then restore raw SubCo.
+Rewriting the representational coercion directly with mkSubCo can erase the
+nominal child of a phantom parameter. Endpoint equality does not recover that
+proof. This preservation changes proof syntax, not runtime demand.
+
+Reconstruction preserves the same nominal proof and its direction. Converted
+atoms can enter the existing beta environment. Substitute that environment
+into cast evidence as well as its body: the proof can mention a beta binder
+even when both domain endpoints are closed. Use capture-safe coercion
+substitution with the deep proof and range free variables in scope. Return a
+stored range once; do not substitute through its index or conversion proof a
+second time.
+Function-head domains keep their separate fixed-domain policy. See
+Note [Retained dependent function coercions] in GHC.Core.TyCo.Rep.
+-}
+
+-- | Check nominal evidence for a structural or opaque value-domain conversion.
+nativeIndexCastDomains :: CoercionN -> Maybe (Type, Type)
+nativeIndexCastDomains delta
+  | coercionRole delta == Nominal
+  , let source = coercionLKind delta
+        target = coercionRKind delta
+  , isNativeIndexDomainConversion source target
+  = Just (source, target)
+  | otherwise = Nothing
+
+-- | Compare complete lifted value types after expanding type synonyms.
+sameNativeIndexDomain :: Type -> Type -> Bool
+sameNativeIndexDomain left right
+  | isNativeOpaqueValueType left, isNativeOpaqueValueType right
+  = left `eqType` right
+  | otherwise = False
+
+-- | Check the domains of a saturated promoted constructor's field indices.
+-- Validate its parent with 'nativeIndexDataConTyArgs' before calling this.
+nativeIndexArgKinds :: DataCon -> [Type] -> [Type] -> Bool
+nativeIndexArgKinds con tys indices
+  | dataConHasPromotedRetained con || dataConInStrictRetainedRecord con
+  = check (piResultTys (tyConKind (promoteDataCon con)) (promotedDataConMatchabilityArgs con ++ tys)) indices
+  | otherwise = indices `equalLength` fields && and (zipWith same_domain indices fields)
+  where
+    check kind [] = kind `eqType` mkTyConApp (dataConTyCon con) tys
+    check kind (index : rest)
+      | Just (_, binder, _) <- splitPiTy_maybe kind
+      , sameNativeIndexDomain (typeKind index) (piTyBinderType binder)
+      = check (piResultTy kind index) rest
+      | otherwise = False
+
+    fields = dataConInstOrigArgTys con tys
+    same_domain index (Scaled _ ty)
+      = sameNativeIndexDomain (typeKind index) ty
+
+-- | Instantiate the worker of a lazy GADT constructor from its source arguments.
+-- See Note [Indexed GADT constructor operands].
+nativeIndexedConArgs :: DataCon -> [Type] -> Maybe ([CoreExpr], [Type])
+nativeIndexedConArgs con params
+  | not (dataConHasLateEvidence con)
+  , Just (exs, eqs, fields) <- nativeIndexedOperandSignature_maybe con
+  , params `equalLength` user_tvs
+  , and [typeKind ty `eqType` inst (tyVarKind tv) | (tv, ty) <- zip user_tvs params]
+  , Just ex_args <- traverse (`lookup` zip user_tvs params) exs
+  , let domains = [inst ty | Scaled _ ty <- fields]
+  , all isNativeOpaqueValueType domains
+  = Just (map Type (map inst (dataConResRepTyArgs con) ++ ex_args) ++
+          [Coercion (mkNomReflCo (inst (eqSpecType spec))) | spec <- eqs], domains)
+  | otherwise = Nothing
+  where
+    user_tvs = dataConUserTyVars con
+    inst = substTyWith user_tvs params
+
+-- | Check the representation shared by both indexed operand capabilities.
+nativeIndexedOperandSignature_maybe :: DataCon
+                                    -> Maybe ([TyCoVar], [EqSpec], [Scaled Type])
+nativeIndexedOperandSignature_maybe con
+  | (_, exs, eqs, [], fields, _) <- dataConFullSig con
+  , let tc = dataConTyCon con
+        tele = dataConTeleBndrs con
+  , not (null eqs) || not (null exs)
+    || ((any (not . tcIsLiftedTypeKind . tyVarKind) (tyConTyVars tc)
+         || any (\dc -> case dataConFullSig dc of
+                          (_, d_exs, d_eqs, _, _, _) -> not (null d_eqs) || not (null d_exs))
+                (tyConDataCons tc))
+        && not (isNativeIndexGenericTyCon tc))
+    || isNativeOpaqueOrdinaryCon con
+    || (isNativeIndexedRetainedCon con && dataConHasLateEvidence con)
+  , null (dataConStupidTheta con)
+  , isVanillaAlgTyCon tc, isBoxedDataTyCon tc
+  , not (isTypeDataCon con)
+  , null (dataConRepArgBinders con)
+    || isNativeOpaqueOrdinaryCon con
+    || (isNativeIndexedRetainedCon con && dataConHasLateEvidence con)
+  , all (\(Scaled mult ty) -> (isOneTy mult || isManyTy mult) && isNativeOpaqueValueType ty) fields
+  , not (any isBanged (dataConImplBangs con))
+  , dataConRepArity con == length eqs + length tele + length fields
+  , all isTyVar exs
+  , all (isCoVar . ctb_var) tele
+  = Just (exs, eqs, fields)
+  | otherwise = Nothing
+
+-- | Recognize the validated promoted endpoint of an indexed constructor application.
+isNativeConstructedGadtIndex :: Type -> Bool
+isNativeConstructedGadtIndex (TyConApp tc args)
+  | Just con <- isPromotedDataCon_maybe tc
+  , Just rest_args <- stripPromotedDataConMatchabilityArgs con args
+  , let (params, fields) = splitAt (length (dataConUserTyVars con)) rest_args
+  = isJust (nativeIndexedPromotedCon_maybe con params fields)
+isNativeConstructedGadtIndex _ = False
+
+-- | Substitute in a supported runtime index without evaluating its value.
+-- Leave expressions outside the supported index language unchanged.
+mapNativeIndex :: (Type -> Type) -> CoreExpr -> CoreExpr
+mapNativeIndex = mapNativeIndexWithNatural (const Nothing)
+
+-- | Substitute in a retained operand using the target's Natural representation.
+-- CorePrep supplies the target-specific builder. The platform-independent
+-- coercion paths use 'mapNativeIndex' only for variable and cast ranges.
+mapNativeIndexWithNatural :: (Integer -> Maybe CoreExpr) -> (Type -> Type) -> CoreExpr -> CoreExpr
+mapNativeIndexWithNatural mk_natural subst expr
+  | Just (_, index) <- normaliseNativeIndexExpr expr
+  = let index' = subst index
+    in case from_index index' of
+         Just expr' -> expr'
+         Nothing -> pprPanic "mapNativeIndex: unsupported substituted index" (ppr index')
+  | otherwise = expr
+  where
+    from_index ty
+      | Just c <- isCharLitTy ty
+      , TyConApp tc [] <- typeKind ty
+      , Just con <- tyConSingleDataCon_maybe tc
+      = Just (mkConApp con [mkCharLit c])
+    from_index ty | Just n <- isNumLitTy ty, n >= 0 = mk_natural n
+    from_index ty
+      | Just (con, n) <- intLiteralIndex_maybe ty
+      = Just (mkConApp con [Lit (mkLitIntUnchecked n)])
+    from_index ty
+      | Just (con, w) <- wordLiteralIndex_maybe ty
+      = Just (mkConApp con [Lit (mkLitWordUnchecked w)])
+    from_index ty
+      | Just (con, n) <- bigIntegerLiteralIndex_maybe ty
+      = Just (mkConApp con [Lit (mkLitBigNat n)])
+    from_index ty
+      | Just (con, w) <- floatLiteralIndex_maybe ty
+      = Just (mkConApp con [Lit (LitFloating LitFloat (floatToLitFloating (castWord32ToFloat w)))])
+    from_index ty
+      | Just (con, w) <- doubleLiteralIndex_maybe ty
+      = Just (mkConApp con [Lit (LitFloating LitDouble (doubleToLitFloating (castWord64ToDouble w)))])
+    from_index (TermVarTy v)
+      | isNativeOpaqueIndexVar v = Just (Var v)
+    from_index (CastTy index delta)
+      | Just (source, _) <- nativeIndexCastDomains delta
+      , sameNativeIndexDomain source (typeKind index)
+      = do { expr <- from_index index
+           ; return (Cast expr (SubCo delta)) }
+    from_index (TyConApp tc args)
+      | Just con <- isPromotedDataCon_maybe tc
+      , Just rest_args <- stripPromotedDataConMatchabilityArgs con args
+      , let (tys, fields) = splitAt (length (dataConUserTyVars con)) rest_args
+      , Just (prefix, _, _, cast) <- nativeFamilyConArgs con tys
+      , Just _ <- nativeFamilyPromotedCon_maybe con tys fields
+      = do { values <- traverse from_index fields
+           ; pure (Cast (mkConApp con (prefix ++ values)) cast) }
+      | Just con <- isPromotedDataCon_maybe tc
+      , isNativeIndexedRetainedCon con, dataConHasLateEvidence con
+      , Just rest_args <- stripPromotedDataConMatchabilityArgs con args
+      , let (params, body_args) = splitAt (length (dataConUserTyVars con)) rest_args
+      , Just _ <- nativeIndexedPromotedCon_maybe con params body_args
+      = do { let rebuild_arg ty
+                   | Just co <- isCoercionTy_maybe ty = Just (Coercion co)
+                   | otherwise                        = from_index ty
+           ; values <- traverse rebuild_arg body_args
+           ; let (_, _, specs, _, _, _) = dataConFullSig con
+                 field_indices = [ty | ty <- body_args, not (isCoercionTy ty)]
+                 field_pairs = [ (b, idx)
+                               | (Just b, idx) <- zip (dataConRepArgBinders con) field_indices ]
+                 inst_ty = instRetainedFieldType field_pairs
+                         . substTyWith (dataConUserTyVars con) params
+                 univ_tys = map inst_ty (dataConResRepTyArgs con)
+                 eq_cos = [Coercion (mkNomReflCo (inst_ty (eqSpecType spec))) | spec <- specs]
+           ; return (mkConApp con (map Type univ_tys ++ values ++ eq_cos)) }
+      | Just con <- isPromotedDataCon_maybe tc
+      , Just rest_args <- stripPromotedDataConMatchabilityArgs con args
+      , let (params, fields) = splitAt (length (dataConUserTyVars con)) rest_args
+      , Just (prefix, _) <- nativeIndexedConArgs con params
+      , Just _ <- nativeIndexedPromotedCon_maybe con params fields
+      = do { values <- traverse from_index fields
+           ; return (mkConApp con (prefix ++ values)) }
+      | Just con <- isPromotedDataCon_maybe tc
+      , Just rest_args <- stripPromotedDataConMatchabilityArgs con args
+      , let (tys, fields) = splitAt (length (dataConUnivTyVars con)) rest_args
+      , Just _ <- nativeIndexDataConTyArgs (mkTyConApp (dataConTyCon con) tys) con
+                  <|> nativeNewtypeConTyArgs (mkTyConApp (dataConTyCon con) tys) con
+      , fields `lengthIs` dataConSourceArity con
+      , nativeIndexArgKinds con tys fields
+      = do { values <- traverse from_index fields
+           ; case (newTyConCo_maybe (dataConTyCon con), values) of
+               (Just nt_ax, [val]) | isNewTyCon (dataConTyCon con) ->
+                 return (Cast val (mkSymCo (mkUnbranchedAxInstCo Representational nt_ax tys [])))
+               _ -> return (mkConApp con (map Type tys ++ values)) }
+    from_index _ = Nothing
+
+-- | Peel a trailing nominal cast coercion from a possibly merged 'TransCo'.
+splitTrailingNominalCastCo :: Coercion -> Maybe (Maybe Coercion, CoercionN)
+splitTrailingNominalCastCo co
+  | Just delta <- nativeIndexCastCo_maybe co
+  , coercionRole delta == Nominal
+  = Just (Nothing, delta)
+  | TransCo co1 co2 <- co
+  = do (mb_mid, delta) <- splitTrailingNominalCastCo co2
+       let prefix = maybe co1 (mkTransCo co1) mb_mid
+       return (Just prefix, delta)
+  | otherwise = Nothing
+
+-- | Peel a trailing symmetric unbranched newtype axiom from a possibly merged
+-- 'TransCo' chain (such as nested newtypes or cast fields).
+splitTrailingSymNewtypeCo :: Coercion
+                          -> Maybe (Maybe Coercion, CoAxiom Unbranched, [Type], Coercion)
+splitTrailingSymNewtypeCo co
+  | Just (nt_ax, tys) <- sym_unbranched_axiom co
+  = Just (Nothing, nt_ax, tys, co)
+  | SymCo (SymCo inner) <- co
+  = splitTrailingSymNewtypeCo inner
+  | SymCo (TransCo co1 co2) <- co
+  = splitTrailingSymNewtypeCo (mkTransCo (mkSymCo co2) (mkSymCo co1))
+  | TransCo co1 co2 <- co
+  = do (mb_mid, nt_ax, tys, tail_co) <- splitTrailingSymNewtypeCo co2
+       let prefix = maybe co1 (mkTransCo co1) mb_mid
+       return (Just prefix, nt_ax, tys, tail_co)
+  | otherwise = Nothing
+
+-- | Recognise a lifted vanilla newtype constructor application or representation cast.
+-- See Note [Newtype domains for retained binders].
+splitNativeNewtypeConApp :: CoreExpr
+                         -> Maybe (DataCon, [Type], CoreExpr -> CoreExpr, CoreExpr)
+splitNativeNewtypeConApp (Cast body co) = do
+  (mb_prefix, nt_ax, tys, sym_nt_co) <- splitTrailingSymNewtypeCo co
+  let tc = coAxiomTyCon nt_ax
+  guard (Just nt_ax == newTyConCo_maybe tc)
+  con <- tyConSingleDataCon_maybe tc
+  _ <- nativeNewtypeConTyArgs (mkTyConApp tc tys) con
+  [Scaled _ dom] <- pure (dataConInstOrigArgTys con tys)
+  guard (coercionRole sym_nt_co == Representational
+         && coercionLKind sym_nt_co `eqType` dom
+         && coercionRKind sym_nt_co `eqType` mkTyConApp tc tys)
+  let field = maybe body (Cast body) mb_prefix
+  return (con, tys, (`Cast` sym_nt_co), field)
+splitNativeNewtypeConApp (App (Lam v (Cast (Var v') sym_nt_co)) field)
+  | v == v'
+  = splitNativeNewtypeConApp (Cast field sym_nt_co)
+splitNativeNewtypeConApp expr = do
+  (Var fn, args) <- Just (collectArgs expr)
+  con <- case isDataConWrapId_maybe fn of
+           Just c  -> Just c
+           Nothing -> isDataConWorkId_maybe fn
+  let tc = dataConTyCon con
+  nt_ax <- newTyConCo_maybe tc
+  let (type_args, rest) = splitAt (length (dataConUnivTyVars con)) args
+  [field] <- pure rest
+  tys <- traverse family_type_arg type_args
+  _ <- nativeNewtypeConTyArgs (mkTyConApp tc tys) con
+  [Scaled _ dom] <- pure (dataConInstOrigArgTys con tys)
+  let sym_nt_co = mkSymCo (mkUnbranchedAxInstCo Representational nt_ax tys [])
+  guard (coercionLKind sym_nt_co `eqType` dom
+         && coercionRKind sym_nt_co `eqType` mkTyConApp tc tys)
+  return (con, tys, (`Cast` sym_nt_co), field)
+
+-- | Peel a trailing forward unbranched newtype axiom from a possibly merged
+-- 'TransCo' chain. Rejects symmetric axioms, 'UnivCo', and non-newtypes.
+-- See Note [Newtype domains for retained binders].
+splitTrailingForwardNewtypeCo
+  :: Coercion -> Maybe (Maybe Coercion, DataCon, [Type], Coercion)
+splitTrailingForwardNewtypeCo co
+  | Just (nt_ax, tys) <- unbranched_axiom co
+  = do let tc = coAxiomTyCon nt_ax
+       guard (Just nt_ax == newTyConCo_maybe tc)
+       con <- tyConSingleDataCon_maybe tc
+       _ <- nativeNewtypeConTyArgs (mkTyConApp tc tys) con
+       [Scaled _ dom] <- pure (dataConInstOrigArgTys con tys)
+       guard (coercionRole co == Representational
+              && coercionLKind co `eqType` mkTyConApp tc tys
+              && coercionRKind co `eqType` dom)
+       return (Nothing, con, tys, co)
+  | SymCo (SymCo inner) <- co
+  = splitTrailingForwardNewtypeCo inner
+  | SymCo (TransCo co1 co2) <- co
+  = splitTrailingForwardNewtypeCo (mkTransCo (mkSymCo co2) (mkSymCo co1))
+  | TransCo co1 co2 <- co
+  = do (mb_mid, con, tys, tail_co) <- splitTrailingForwardNewtypeCo co2
+       let prefix = maybe co1 (mkTransCo co1) mb_mid
+       return (Just prefix, con, tys, tail_co)
+  | otherwise = Nothing
+
+-- | Peel a chain of forward lifted vanilla newtype unwrap casts from a case
+-- scrutinee. Returns @(wrappers, inner)@ with @wrappers@ ordered outermost
+-- first, so @wrapPromotedNewtypes wrappers inner_idx@ has the kind of @inner@.
+-- See Note [Newtype domains for retained binders].
+peelNewtypeUnwrapCast :: CoreExpr -> ([(DataCon, [Type])], CoreExpr)
+peelNewtypeUnwrapCast = go []
+  where
+    go acc (Cast body co)
+      | Just (mb_prefix, con, tys, _) <- splitTrailingForwardNewtypeCo co
+      = let next = maybe body (Cast body) mb_prefix
+        in go ((con, tys) : acc) next
+    go acc expr = (acc, expr)
+
+-- | Check whether a cast coercion is a nominal native index cast, or a chain
+-- of trailing forward lifted newtype unwrap casts preceded by one.
+-- See Note [Newtype domains for retained binders].
+hasRetainedNominalCastPrefix :: CoercionR -> Bool
+hasRetainedNominalCastPrefix co
+  | isJust (nativeIndexCastCo_maybe co) = True
+  | Just (Just prefix, _, _, _) <- splitTrailingForwardNewtypeCo co
+  = hasRetainedNominalCastPrefix prefix
+  | otherwise = False
+
+-- | Rewrite a retained cast coercion while preserving nominal index casts
+-- ('SubCo') and keeping them separate from trailing forward lifted newtype
+-- unwrap casts so coercion optimisation does not fuse them into a
+-- representational newtype axiom application.
+-- See Note [Newtype domains for retained binders].
+mapRetainedCastCo :: (Coercion -> Coercion) -> CoercionR -> CoercionR
+mapRetainedCastCo rewrite co
+  | Just (Just prefix, _, _, tail_nt) <- splitTrailingForwardNewtypeCo co
+  , hasRetainedNominalCastPrefix prefix
+  = let prefix'  = mapRetainedCastCo rewrite prefix
+        tail_nt' = rewrite tail_nt
+    in if isReflCo prefix' then tail_nt' else mkTransCo prefix' tail_nt'
+  | otherwise
+  = mapNativeIndexCastCo rewrite co
+
+-- | Monadic version of 'mapRetainedCastCo'.
+-- See Note [Newtype domains for retained binders].
+mapRetainedCastCoM :: Monad m
+                   => (Coercion -> m Coercion)
+                   -> CoercionR -> m CoercionR
+mapRetainedCastCoM rewrite co
+  | Just (Just prefix, _, _, tail_nt) <- splitTrailingForwardNewtypeCo co
+  , hasRetainedNominalCastPrefix prefix
+  = do { prefix'  <- mapRetainedCastCoM rewrite prefix
+       ; tail_nt' <- rewrite tail_nt
+       ; pure (if isReflCo prefix' then tail_nt' else mkTransCo prefix' tail_nt') }
+  | otherwise
+  = mapNativeIndexCastCoM rewrite co
+
+-- | Wrap a promoted index in a sequence of promoted newtype constructors
+-- (outermost first).
+wrapPromotedNewtypes :: [(DataCon, [Type])] -> Type -> Type
+wrapPromotedNewtypes wrappers inner
+  = foldr (\(con, tys) acc -> mkPromotedDataConApp con (tys ++ [acc])) inner wrappers
+
+-- | Lift a nominal equality coercion through a sequence of promoted newtype
+-- constructors (outermost first).
+liftPromotedNewtypeCo :: [(DataCon, [Type])] -> CoercionN -> CoercionN
+liftPromotedNewtypeCo wrappers co
+  = foldr lift_one co wrappers
+  where
+    lift_one (con, tys) acc =
+      let ma_cos = replicate (promotedDataConMatchabilityArity con)
+                             (mkNomReflCo unmatchableDataConTy)
+      in mkTyConAppCo Nominal (promoteDataCon con)
+           (ma_cos ++ map mkNomReflCo tys ++ [acc])
+
+-- | Peel matching outer promoted newtype constructors from both sides of a
+-- nominal branch equality until it matches the expected endpoints.
+-- Used when the simplifier cancels @Sym NTCo ; NTCo@ on a proof-bearing case.
+peelCancelledNewtypeEq :: Type -> Type -> Type -> Type -> Maybe [(DataCon, [Type])]
+peelCancelledNewtypeEq expected_l expected_r = go []
+  where
+    go acc l r
+      | l `eqType` expected_l && r `eqType` expected_r
+      = Just (reverse acc)
+      | TyConApp tc_l args_l <- coreFullView l
+      , TyConApp tc_r args_r <- coreFullView r
+      , tc_l == tc_r
+      , Just con <- isPromotedDataCon_maybe tc_l
+      , isNewTyCon (dataConTyCon con)
+      , Just rest_l <- stripPromotedDataConMatchabilityArgs con args_l
+      , Just rest_r <- stripPromotedDataConMatchabilityArgs con args_r
+      , let n_univ = length (dataConUnivTyVars con)
+      , (tys_l, [inner_l]) <- splitAt n_univ rest_l
+      , (tys_r, [inner_r]) <- splitAt n_univ rest_r
+      , eqTypes tys_l tys_r
+      , isJust (nativeNewtypeConTyArgs (mkTyConApp (dataConTyCon con) tys_l) con)
+      = go ((con, tys_l) : acc) inner_l inner_r
+      | otherwise = Nothing
+
+-- | Read the public wrapper of an ordinary lazy data family constructor.
+nativeFamilyConHead_maybe :: DataCon -> [Type] -> Maybe CoreExpr
+nativeFamilyConHead_maybe con tys = do
+  (_, _, _, _) <- nativeFamilyConArgs con tys
+  wrapper <- dataConWrapId_maybe con
+  return (mkTyApps (Var wrapper) tys)
+
+-- | Return the worker's erased arguments and the instance's runtime cast.
+-- See Note [Retained data family constructor operands].
+nativeFamilyConArgs :: DataCon -> [Type] -> Maybe ([CoreExpr], [Type], Type, CoercionR)
+nativeFamilyConArgs con tys = do
+  axiom <- tyConDataFamCoercion_maybe rep
+  guard ((isBoxedDataTyCon rep || (isNewTyCon rep && isLiftedAlgTyCon rep))
+         && not (isTypeDataTyCon rep))
+  guard (null exs && null theta && null (dataConStupidTheta con))
+  guard (null (dataConRepArgBinders con) && not (any isBanged (dataConImplBangs con)))
+  guard (tys `equalLength` user_tvs &&
+         and [typeKind ty `eqType` inst (tyVarKind tv) | (tv, ty) <- zip user_tvs tys])
+  let worker_tys = map inst (dataConResRepTyArgs con)
+      proofs = [Coercion (mkNomReflCo (inst (eqSpecType eq))) | eq <- eqs]
+      fields = [inst field | Scaled _ field <- source_fields]
+      result = inst result_ty
+  guard (dataConRepArity con == length eqs + length fields &&
+         length worker_tys >= coAxiomArity axiom 0)
+  let cast = mkSymCo (mkUnbranchedAxInstCo Representational axiom worker_tys [])
+  guard (all isNativeOpaqueValueType fields &&
+         sameNativeIndexDomain (coercionLKind cast) (mkTyConApp rep worker_tys) &&
+         sameNativeIndexDomain (coercionRKind cast) result)
+  return (map Type worker_tys ++ proofs, fields, result, cast)
+  where
+    rep = dataConTyCon con
+    user_tvs = dataConUserTyVars con
+    inst = substTyWith user_tvs tys
+    (_, exs, eqs, theta, source_fields, result_ty) = dataConFullSig con
+
+-- | Recover the promoted constructor at its original public family kind.
+nativeFamilyPromotedCon_maybe :: DataCon -> [Type] -> [Type] -> Maybe Type
+nativeFamilyPromotedCon_maybe con tys fields = do
+  (_, domains, result, _) <- nativeFamilyConArgs con tys
+  guard (fields `equalLength` domains && and (zipWith sameNativeIndexDomain (map typeKind fields) domains))
+  let index = mkPromotedDataConApp con (tys ++ fields)
+  guard (sameNativeIndexDomain (typeKind index) result)
+  return index
+
+-- | Accept the exact wrapper or its worker cast by the same family axiom.
+splitNativeFamilyConApp :: CoreExpr
+                        -> Maybe (DataCon, [Type], [CoreExpr] -> CoreExpr, [CoreExpr])
+splitNativeFamilyConApp (Cast expr cast)
+  | Just result <- split_worker_cast
+  = Just result
+  | Just result <- split_newtype_cast
+  = Just result
+  where
+    split_worker_cast = do
+      (Var worker, args) <- Just (collectArgs expr)
+      con <- isDataConWorkId_maybe worker
+      let univs = dataConUnivTyVars con
+          (type_args, _) = splitAt (length univs) args
+      worker_tys <- traverse family_type_arg type_args
+      guard (worker_tys `equalLength` univs)
+      tys <- traverse (`lookup` zip univs worker_tys) (dataConUserTyVars con)
+      (prefix, domains, _, expected_cast) <- nativeFamilyConArgs con tys
+      let (actual, fields) = splitAt (length prefix) args
+      guard (actual `equalLength` prefix && and (zipWith sameNativeConPrefixArg actual prefix))
+      guard (fields `equalLength` domains)
+      guard (coercionRole cast == Representational &&
+             coercionLKind cast `eqType` coercionLKind expected_cast &&
+             coercionRKind cast `eqType` coercionRKind expected_cast)
+      axiom <- tyConDataFamCoercion_maybe (dataConTyCon con)
+      guard (uses_axiom (UnbranchedAxiom axiom) cast)
+      return (con, tys, \xs -> Cast (mkApps (Var worker) (actual ++ xs)) cast, fields)
+
+    split_newtype_cast = do
+      TransCo nt_co fam_co <- Just cast
+      (nt_ax, worker_tys) <- sym_unbranched_axiom nt_co
+      let rep = coAxiomTyCon nt_ax
+      guard (isNewTyCon rep && isLiftedAlgTyCon rep)
+      guard (Just nt_ax == newTyConCo_maybe rep)
+      con <- tyConSingleDataCon_maybe rep
+      fam_ax <- tyConDataFamCoercion_maybe rep
+      guard (uses_axiom (UnbranchedAxiom fam_ax) fam_co)
+      let univs = dataConUnivTyVars con
+      guard (worker_tys `equalLength` univs)
+      tys <- traverse (`lookup` zip univs worker_tys) (dataConUserTyVars con)
+      (_, [domain], _, expected_cast) <- nativeFamilyConArgs con tys
+      guard (coercionRole cast == Representational &&
+             coercionLKind cast `eqType` domain &&
+             coercionRKind cast `eqType` coercionRKind expected_cast)
+      return (con, tys, \case { [x] -> Cast x cast; _ -> Cast expr cast }, [expr])
+splitNativeFamilyConApp expr
+  | (Cast (Lam v (Cast (Var v') nt_co)) fun_fam_co, [arg]) <- collectArgs expr
+  , v == v'
+  , Just (nt_ax, worker_tys) <- sym_unbranched_axiom nt_co
+  , let rep = coAxiomTyCon nt_ax
+  , isNewTyCon rep && isLiftedAlgTyCon rep
+  , Just nt_ax == newTyConCo_maybe rep
+  , Just con <- tyConSingleDataCon_maybe rep
+  , Just fam_ax <- tyConDataFamCoercion_maybe rep
+  , isFunTy (coercionLKind fun_fam_co)
+  , isFunTy (coercionRKind fun_fam_co)
+  , let (_, _, arg_co, res_co) = decomposeFunCo fun_fam_co
+  , isReflCo arg_co
+  , uses_axiom (UnbranchedAxiom fam_ax) res_co
+  , let univs = dataConUnivTyVars con
+  , worker_tys `equalLength` univs
+  , Just tys <- traverse (`lookup` zip univs worker_tys) (dataConUserTyVars con)
+  , Just (_, [domain], _, expected_cast) <- nativeFamilyConArgs con tys
+  , coercionRole nt_co == Representational
+  , coercionRole fun_fam_co == Representational
+  , coercionLKind nt_co `eqType` domain
+  , coercionRKind res_co `eqType` coercionRKind expected_cast
+  = Just ( con
+         , tys
+         , \case { [x] -> App (Cast (Lam v (Cast (Var v') nt_co)) fun_fam_co) x; _ -> expr }
+         , [arg] )
+splitNativeFamilyConApp expr = do
+  (Var wrapper, args) <- Just (collectArgs expr)
+  con <- isDataConWrapId_maybe wrapper
+  let (type_args, fields) = splitAt (length (dataConUserTyVars con)) args
+  tys <- traverse family_type_arg type_args
+  (_, domains, _, _) <- nativeFamilyConArgs con tys
+  guard (fields `equalLength` domains)
+  return (con, tys, mkApps (mkApps (Var wrapper) type_args), fields)
+
+unbranched_axiom :: Coercion -> Maybe (CoAxiom Unbranched, [Type])
+unbranched_axiom (AxiomCo (UnbranchedAxiom ax) cos)
+  | all isReflCo cos
+  = Just (ax, map coercionLKind cos)
+unbranched_axiom _ = Nothing
+
+-- | Test whether a coercion is the exact representational data-family instance
+-- axiom for @rep_tc@.
+isDataFamInstCoercion :: TyCon -> Coercion -> Bool
+isDataFamInstCoercion rep_tc co
+  | isDataFamInstTyCon rep_tc
+  , Just fam_ax <- tyConDataFamCoercion_maybe rep_tc
+  , coercionRole co == Representational
+  , Just (ax, _) <- unbranched_axiom co
+  = ax == fam_ax
+  | otherwise = False
+
+sym_unbranched_axiom :: Coercion -> Maybe (CoAxiom Unbranched, [Type])
+sym_unbranched_axiom (SymCo (AxiomCo (UnbranchedAxiom ax) cos))
+  | all isReflCo cos
+  = Just (ax, map coercionLKind cos)
+sym_unbranched_axiom _ = Nothing
+
+uses_axiom :: CoAxiomRule -> Coercion -> Bool
+uses_axiom ax (AxiomCo actual cos) = actual == ax && all isReflCo cos
+uses_axiom ax (AppCo co arg) = uses_axiom ax co && isReflCo arg
+uses_axiom ax (SymCo co) = uses_axiom ax co
+uses_axiom _ _ = False
+
+family_type_arg :: CoreExpr -> Maybe Type
+family_type_arg (Type ty) = Just ty
+family_type_arg _ = Nothing
+
+{- Note [Retained data family constructor operands]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The wrapper constructs a value in the representation type, then applies
+the data family instance axiom at representational role. The promoted
+constructor has the original public result kind. Recognize the exact
+wrapper or its worker with that same runtime cast. Check both endpoints,
+the axiom identity and its reflexive arguments. Recover the promoted
+constructor directly at its public kind. Never put the representational
+coercion in a type cast or derive nominal equality from it.
+
+An equality refinement changes the worker's universal instantiation.
+The wrapper supplies a separate nominal reflexive proof for each EqSpec.
+Check those arguments and rebuild them independently of the family cast.
+Keep the operand inside the retained-argument thunk until STG erases the
+index.
+-}
+
+-- | Recognise the ordinary boxed representation of a character literal.
+boxedCharLiteral_maybe :: CoreExpr -> Maybe Char
+boxedCharLiteral_maybe (App (Var worker) (Lit (LitChar c)))
+  | Just con <- isDataConWorkId_maybe worker
+  , con `hasKey` charDataConKey = Just c
+boxedCharLiteral_maybe _ = Nothing
+
+-- | Recognise a boxed Int literal I# n# or small Integer literal IS n#.
+-- See Note [Boxed Int literal indices].
+boxedIntLiteral_maybe :: CoreExpr -> Maybe (DataCon, Integer)
+boxedIntLiteral_maybe (App (Var worker) (Lit (LitNumber LitNumInt n)))
+  | Just con <- isDataConWorkId_maybe worker
+  , con `hasKey` intDataConKey || con `hasKey` integerISDataConKey
+  = Just (con, n)
+boxedIntLiteral_maybe _ = Nothing
+
+-- | Recognise a boxed Word literal W# w## and return its constructor.
+-- See Note [Boxed Int literal indices].
+boxedWordLiteral_maybe :: CoreExpr -> Maybe (DataCon, Integer)
+boxedWordLiteral_maybe (App (Var worker) (Lit (LitNumber LitNumWord w)))
+  | Just con <- isDataConWorkId_maybe worker
+  , con `hasKey` wordDataConKey = Just (con, w)
+boxedWordLiteral_maybe _ = Nothing
+
+-- | Recognise a boxed large Integer literal IP bn or IN bn.
+boxedBigIntegerLiteral_maybe :: CoreExpr -> Maybe (DataCon, Integer)
+boxedBigIntegerLiteral_maybe (App (Var worker) (Lit (LitNumber LitNumBigNat n)))
+  | Just con <- isDataConWorkId_maybe worker
+  , n >= 0
+  , con `hasKey` integerIPDataConKey || con `hasKey` integerINDataConKey
+  = Just (con, n)
+boxedBigIntegerLiteral_maybe _ = Nothing
+
+-- | Test for the boxed large Integer form that CorePrep must lower to bytes.
+isBoxedBigIntegerLiteral :: CoreExpr -> Bool
+isBoxedBigIntegerLiteral expr@(App _ (Lit (LitNumber LitNumBigNat _)))
+  = isJust (boxedBigIntegerLiteral_maybe expr)
+isBoxedBigIntegerLiteral _ = False
+
+-- | Recognise a boxed Float literal F# f# and return its IEEE-754 bit pattern.
+boxedFloatLiteral_maybe :: CoreExpr -> Maybe (DataCon, Word32)
+boxedFloatLiteral_maybe (App (Var worker) (Lit (LitFloating LitFloat lf)))
+  | Just con <- isDataConWorkId_maybe worker
+  , con `hasKey` floatDataConKey
+  = Just (con, castFloatToWord32 (litFloatingToHostFloat lf))
+boxedFloatLiteral_maybe _ = Nothing
+
+-- | Recognise a boxed Double literal D# d## and return its IEEE-754 bit pattern.
+boxedDoubleLiteral_maybe :: CoreExpr -> Maybe (DataCon, Word64)
+boxedDoubleLiteral_maybe (App (Var worker) (Lit (LitFloating LitDouble lf)))
+  | Just con <- isDataConWorkId_maybe worker
+  , con `hasKey` doubleDataConKey
+  = Just (con, castDoubleToWord64 (litFloatingToHostDouble lf))
+boxedDoubleLiteral_maybe _ = Nothing
+
+-- | Recognise the index 'I# n# or 'IS n# of a boxed Int or small Integer literal.
+-- See Note [Boxed Int literal indices].
+intLiteralIndex_maybe :: Type -> Maybe (DataCon, Integer)
+intLiteralIndex_maybe ty
+  | TyConApp tc args <- coreFullView ty
+  , Just con <- isPromotedDataCon_maybe tc
+  , con `hasKey` intDataConKey || con `hasKey` integerISDataConKey
+  , Just [LitTy (IntPrimTyLit n)] <- stripPromotedDataConMatchabilityArgs con args
+  = Just (con, n)
+  | otherwise = Nothing
+
+-- | Recognise the index 'W# w## of a boxed Word literal.
+-- See Note [Boxed Int literal indices].
+wordLiteralIndex_maybe :: Type -> Maybe (DataCon, Integer)
+wordLiteralIndex_maybe ty
+  | TyConApp tc args <- coreFullView ty
+  , Just con <- isPromotedDataCon_maybe tc
+  , con `hasKey` wordDataConKey
+  , Just [LitTy (WordPrimTyLit w)] <- stripPromotedDataConMatchabilityArgs con args
+  = Just (con, w)
+  | otherwise = Nothing
+
+-- | Recognise the index 'IP bn or 'IN bn of a boxed large Integer literal.
+bigIntegerLiteralIndex_maybe :: Type -> Maybe (DataCon, Integer)
+bigIntegerLiteralIndex_maybe ty
+  | TyConApp tc args <- coreFullView ty
+  , Just con <- isPromotedDataCon_maybe tc
+  , con `hasKey` integerIPDataConKey || con `hasKey` integerINDataConKey
+  , Just [LitTy (BigNatPrimTyLit n)] <- stripPromotedDataConMatchabilityArgs con args
+  = Just (con, n)
+  | otherwise = Nothing
+
+-- | Recognise the index 'F# f# of a boxed Float literal.
+floatLiteralIndex_maybe :: Type -> Maybe (DataCon, Word32)
+floatLiteralIndex_maybe ty
+  | TyConApp tc args <- coreFullView ty
+  , Just con <- isPromotedDataCon_maybe tc
+  , con `hasKey` floatDataConKey
+  , Just [LitTy (FloatPrimTyLit w)] <- stripPromotedDataConMatchabilityArgs con args
+  = Just (con, w)
+  | otherwise = Nothing
+
+-- | Recognise the index 'D# d## of a boxed Double literal.
+doubleLiteralIndex_maybe :: Type -> Maybe (DataCon, Word64)
+doubleLiteralIndex_maybe ty
+  | TyConApp tc args <- coreFullView ty
+  , Just con <- isPromotedDataCon_maybe tc
+  , con `hasKey` doubleDataConKey
+  , Just [LitTy (DoublePrimTyLit w)] <- stripPromotedDataConMatchabilityArgs con args
+  = Just (con, w)
+  | otherwise = Nothing
+
+-- | Test for the index of a boxed Char, Natural, Int, Word, Integer, Float, or Double literal.
+isBoxedLiteralIndex :: Type -> Bool
+isBoxedLiteralIndex index
+  = isJust (isCharLitTy index) || isJust (isNumLitTy index)
+    || isJust (intLiteralIndex_maybe index)
+    || isJust (wordLiteralIndex_maybe index)
+    || isJust (bigIntegerLiteralIndex_maybe index)
+    || isJust (floatLiteralIndex_maybe index)
+    || isJust (doubleLiteralIndex_maybe index)
+
+{- Note [Boxed Int literal indices]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained Int literal has the ordinary runtime form I# (LitNumber LitNumInt n),
+a retained small Integer literal has IS (LitNumber LitNumInt n), and a retained
+Word literal has W# (LitNumber LitNumWord w). Their indices are the promoted
+constructor applications 'I# n#, 'IS n#, and 'W# w##, using the existing Int#
+and Word# type literals (IntPrimTyLit and WordPrimTyLit). This reuses the
+promotion of primitive literals: no new literal sort and no new interface tag.
+Two such indices are equal exactly when their constructors and literals are
+equal, and two different literals are apart. Rebuild each literal from its index
+with the same constructor. See Note [Int literals in types] in GHC.Tc.Gen.HsType.
+-}
+
+-- | Recognise a literal formed by the existing boxed Natural constructors.
+boxedNaturalLiteral_maybe :: CoreExpr -> Maybe Integer
+boxedNaturalLiteral_maybe (App (Var worker) (Lit (LitNumber tag n)))
+  | Just con <- isDataConWorkId_maybe worker
+  , n >= 0
+  , case tag of
+      LitNumWord -> con `hasKey` naturalNSDataConKey
+      LitNumBigNat -> con `hasKey` naturalNBDataConKey
+      _ -> False
+  = Just n
+boxedNaturalLiteral_maybe _ = Nothing
+
+-- | Test for the boxed Natural form that CorePrep must lower to bytes.
+isBoxedBigNaturalLiteral :: CoreExpr -> Bool
+isBoxedBigNaturalLiteral expr@(App _ (Lit (LitNumber LitNumBigNat _)))
+  = isJust (boxedNaturalLiteral_maybe expr)
+isBoxedBigNaturalLiteral _ = False
+
+{- Note [Boxed natural literal indices]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+mkNaturalExpr selects either the NS constructor with a Word# literal or
+the NB constructor with a BigNat# literal. Recover the same NumTyLit at
+kind Natural from either form. As usual for the internal Natural
+constructors, well-formed values use NB only above the target's Word range.
+Neither bare primitive literal forms a retained index.
+-}
+
+-- | Detect a boxed character literal in the runtime part of a retained operand.
+containsRetainedCharLiteral :: CoreExpr -> Bool
+containsRetainedCharLiteral = containsRetainedLiteral boxedCharLiteral_maybe
+
+-- | Detect a boxed natural literal in the runtime part of a retained operand.
+containsRetainedNaturalLiteral :: CoreExpr -> Bool
+containsRetainedNaturalLiteral = containsRetainedLiteral boxedNaturalLiteral_maybe
+
+containsRetainedLiteral :: (CoreExpr -> Maybe a) -> CoreExpr -> Bool
+containsRetainedLiteral literal = go
+  where
+    go expr | Just _ <- literal expr = True
+    go (App fun arg) = go fun || go arg
+    go (Lam _ body)  = go body
+    go (Tick _ body) = go body
+    go (Cast body _) = go body
+    go _             = False
+
+{- Note [Boxed character literal indices]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained character literal has the ordinary runtime form C# (LitChar c).
+Recover the existing DataKinds CharTyLit from that exact wired-in worker
+application. Keep LitChar at its existing Char# field type. The index
+belongs to the boxed Char. To rebuild the literal, get the single
+constructor of the literal's kind, which is the wired-in Char type.
+
+The same boxed form can be a leaf of a retained constructor tree. Use the
+inverse mapping when substituting an index. CorePrep can name the boxed
+literal with ordinary alias evidence because the boxed value is already
+in weak head normal form. The alias case leaves other constructor fields
+lazy.
+-}
+
+-- | Read a saturated indexed GADT application in wrapper or worker form.
+-- The worker must use reflexive nominal evidence from the wrapper.
+splitNativeIndexedConApp :: CoreExpr -> Maybe (DataCon, [Type], [CoreExpr])
+splitNativeIndexedConApp expr = case collectArgs expr of
+  (Var builder, args)
+    | Just con <- isDataConWrapId_maybe builder
+    , let (type_args, fields) = splitAt (length (dataConUserTyVars con)) args
+    -> do { tys <- traverse type_arg type_args
+          ; (_, domains) <- nativeIndexedConArgs con tys
+          ; guard (fields `equalLength` domains)
+          ; return (con, tys, fields) }
+    | Just con <- isDataConWorkId_maybe builder
+    , Just (exs, _, _) <- nativeIndexedOperandSignature_maybe con
+    -> do { let binders = dataConUnivTyVars con ++ exs
+                (type_args, _) = splitAt (length binders) args
+          ; tys <- traverse type_arg type_args
+          ; guard (binders `equalLength` tys)
+          ; let choices = zip binders tys
+          ; user_tys <- traverse (`lookup` choices) (dataConUserTyVars con)
+          ; (prefix, domains) <- nativeIndexedConArgs con user_tys
+          ; let (actual, fields) = splitAt (length prefix) args
+          ; guard (actual `equalLength` prefix && and (zipWith sameNativeConPrefixArg actual prefix))
+          ; guard (fields `equalLength` domains)
+          ; return (con, user_tys, fields) }
+  _ -> Nothing
+  where
+    type_arg (Type ty) = Just ty
+    type_arg _ = Nothing
+
+-- | Compare a worker argument with the checked wrapper's erased prefix.
+sameNativeConPrefixArg :: CoreExpr -> CoreExpr -> Bool
+sameNativeConPrefixArg (Type a) (Type b) = a `eqType` b
+sameNativeConPrefixArg (Coercion co) (Coercion expected)
+  = coercionRole co == Nominal && isReflCo co &&
+    coercionLKind co `eqType` coercionLKind expected &&
+    coercionRKind co `eqType` coercionRKind expected
+sameNativeConPrefixArg _ _ = False
+
+-- | Read a saturated retained late-evidence constructor application in wrapper
+-- or worker form, preserving interleaved post-field equality coercions and
+-- trailing EqSpec coercions.
+splitNativeRetainedConApp
+  :: CoreExpr
+  -> Maybe (DataCon, [Type], [Either Coercion CoreExpr], Maybe ([Type], [Coercion]))
+splitNativeRetainedConApp expr = case collectArgs expr of
+  (Var builder, args)
+    | Just con <- isDataConWrapId_maybe builder
+    , isNativeIndexedRetainedCon con, dataConHasLateEvidence con
+    , let user_tvs = dataConUserTyVars con
+          (type_args, rest) = splitAt (length user_tvs) args
+    -> do { user_tys <- traverse type_arg type_args
+          ; guard (user_tys `equalLength` user_tvs)
+          ; guard (and [typeKind ty `eqType` substTyWith user_tvs user_tys (tyVarKind tv)
+                       | (tv, ty) <- zip user_tvs user_tys])
+          ; body_args <- split_body con rest
+          ; return (con, user_tys, body_args, Nothing) }
+    | Just con <- isDataConWorkId_maybe builder
+    , isNativeIndexedRetainedCon con, dataConHasLateEvidence con
+    , let (univs, _, specs, _, fields, _) = dataConFullSig con
+          tele = dataConTeleBndrs con
+          (type_args, rest) = splitAt (length univs) args
+          (body_raw, eq_raw) = splitAt (length fields + length tele) rest
+    -> do { univ_tys <- traverse type_arg type_args
+          ; guard (univ_tys `equalLength` univs)
+          ; let user_tvs = dataConUserTyVars con
+          ; user_tys <- traverse (`lookup` zip univs univ_tys) user_tvs
+          ; guard (and [typeKind ty `eqType` substTyWith user_tvs user_tys (tyVarKind tv)
+                       | (tv, ty) <- zip user_tvs user_tys])
+          ; body_args <- split_body con body_raw
+          ; eq_cos <- traverse co_arg eq_raw
+          ; guard (eq_cos `equalLength` specs)
+          ; return (con, user_tys, body_args, Just (univ_tys, eq_cos)) }
+  _ -> Nothing
+  where
+    type_arg (Type ty) = Just ty
+    type_arg _         = Nothing
+
+    co_arg (Coercion co) = Just co
+    co_arg _             = Nothing
+
+    split_body con = go 0 (dataConTeleBndrs con) (dataConOrigArgTys con)
+      where
+        go pos (ConTeleBndr after _ _ : tl) fs (Coercion co : rest)
+          | after <= pos = (Left co :) <$> go pos tl fs rest
+        go pos tl (_ : fs) (arg : rest)
+          | not (isTyCoArg arg) = (Right arg :) <$> go (pos + 1) tl fs rest
+        go _ [] [] [] = Just []
+        go _ _  _  _  = Nothing
+
+-- | Check the erased arguments and value indices in the promoted telescope.
+nativeIndexedPromotedCon_maybe :: DataCon -> [Type] -> [Type] -> Maybe Type
+nativeIndexedPromotedCon_maybe con tys fields
+  | isNativeIndexedRetainedCon con, dataConHasLateEvidence con = do
+      let user_vars = dataConUserTyVars con
+      guard (tys `equalLength` user_vars)
+      guard (and [typeKind ty `eqType` substTyWith user_vars tys (tyVarKind tv)
+                 | (tv, ty) <- zip user_vars tys])
+      field_indices <- check_retained_body 0 (dataConTeleBndrs con) (dataConOrigArgTys con) fields
+      let field_pairs = [ (b, idx)
+                        | (Just b, idx) <- zip (dataConRepArgBinders con) field_indices ]
+          promoted = promoteDataCon con
+          all_args = promotedDataConMatchabilityArgs con ++ tys ++ fields
+      result <- foldM apply (tyConKind promoted) all_args
+      let expected_res = instRetainedFieldType field_pairs
+                           (substTyWith user_vars tys (dataConOrigResTy con))
+      guard (sameNativeIndexDomain result expected_res)
+      return (mkTyConApp promoted all_args)
+  | otherwise = do
+      (_, domains) <- nativeIndexedConArgs con tys
+      guard (fields `equalLength` domains)
+      guard (all (isNativeOpaqueValueType . typeKind) fields)
+      guard (not (null (dataConRepArgBinders con))
+             || and (zipWith sameNativeIndexDomain (map typeKind fields) domains))
+      let promoted = promoteDataCon con
+          user_vars = dataConUserTyVars con
+          all_args = promotedDataConMatchabilityArgs con ++ tys ++ fields
+      result <- foldM apply (tyConKind promoted) all_args
+      guard (sameNativeIndexDomain result (substTyWith user_vars tys (dataConOrigResTy con)))
+      return (mkTyConApp promoted all_args)
+  where
+    apply kind arg = do
+      (_, binder, _) <- splitPiTy_maybe kind
+      guard (typeKind arg `eqType` piTyBinderType binder)
+      return (piResultTy kind arg)
+
+    check_retained_body pos (ConTeleBndr after _ _ : tl) fs (arg : rest)
+      | after <= pos
+      , Just co <- isCoercionTy_maybe arg
+      , coercionRole co == Nominal
+      = check_retained_body pos tl fs rest
+    check_retained_body pos tl (_ : fs) (arg : rest)
+      | not (isCoercionTy arg)
+      , isNativeOpaqueValueType (typeKind arg)
+      = (arg :) <$> check_retained_body (pos + 1) tl fs rest
+    check_retained_body _ [] [] [] = Just []
+    check_retained_body _ _  _  _  = Nothing
+
+-- | Check the indexed GADT shapes that can be reified as retained operands.
+nativeIndexedOperandSpec_maybe :: DataCon -> Maybe EqSpec
+nativeIndexedOperandSpec_maybe con = do
+  guard (not (isNativeIndexedDiagonalCon con))
+  [spec] <- nativeIndexedGadtSpecs_maybe con
+  case (dataConExTyCoVars con, dataConOrigArgTys con) of
+    ([], []) -> Just spec
+    ([predecessor], fields)
+      | fields `lengthIs` 1 || fields `lengthIs` 2
+      , TyConApp successor [arg] <- coreFullView (eqSpecType spec)
+      , Just _ <- isPromotedDataCon_maybe successor
+      , getTyVar_maybe arg == Just predecessor
+      -> Just spec
+    _ -> Nothing
+
+-- | Detect indexed operands that use the published interface capability.
+containsIndexedConOperand :: CoreExpr -> Bool
+containsIndexedConOperand = containsIndexedOperand (isJust . nativeIndexedOperandSpec_maybe)
+
+-- | Detect additional indexed operands that require the general interface capability.
+containsGeneralIndexedConOperand :: CoreExpr -> Bool
+containsGeneralIndexedConOperand = containsIndexedOperand general
+  where
+    general con = isJust (nativeIndexedOperandSignature_maybe con) &&
+                  not (isJust (nativeIndexedOperandSpec_maybe con))
+
+-- | Detect data family constructors in a retained operand for interface encoding.
+containsRetainedDataFamilyConOperand :: CoreExpr -> Bool
+containsRetainedDataFamilyConOperand = containsIndexedOperand isNativeDataFamilyCon
+
+-- | Test the origin of a constructor before checking its operand shape.
+isNativeDataFamilyCon :: DataCon -> Bool
+isNativeDataFamilyCon = isJust . tyConDataFamCoercion_maybe . dataConTyCon
+
+-- | Find a constructor head in the runtime part of an operand tree.
+containsIndexedOperand :: (DataCon -> Bool) -> CoreExpr -> Bool
+containsIndexedOperand accepts = go
+  where
+    go e
+      | Just (con, _, _, fields) <- splitNativeFamilyConApp e
+      = accepts con || any go fields
+    go (Var v)
+      | Just con <- isDataConWorkId_maybe v = accepts con
+      | Just con <- isDataConWrapId_maybe v = accepts con
+    go (App fun arg) = go fun || go arg
+    go (Lam _ body)  = go body
+    go (Tick _ body) = go body
+    go (Cast body _) = go body
+    go _             = False
+
+{- Note [Indexed GADT constructor operands]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained application must substitute the actual operand into its result
+type. For a GADT constructor, use the source wrapper's erased arguments
+and the promoted telescope. The ordinary result can determine the erased
+arguments. For example, Vec a (S n) determines a and n for VCons. Only the
+promoted successor in that exact result permits this step.
+
+The simplifier can expose the wrapper's worker. Read its erased universals,
+existentials and nominal EqSpec operands in their Core order. Require the
+reflexive proofs generated by the ordinary wrapper. Recover the promoted
+arguments in the user order. The checked decoder preserves the original
+builder and evidence when substituting into fields. The inverse promotion
+path can rebuild the worker from those source arguments. A vanilla
+constructor has no EqSpec. Rebuild its worker from the universal type
+arguments and the fields. A GADT operand can contain either kind of
+constructor, so apply the same distinction recursively to every field.
+Check each field's kind in the promoted telescope. Casts around the constructor use the
+separate nominal index conversion rule. This adds neither an inverse for
+families nor equality between independent operands of the same width.
+
+An indexed operand can stay in the application until STG erases its index.
+Inside a strict case, CorePrep may still need to name a constructor field
+with the same checked DEFAULT alias as for a structural constructor.
+Core Lint and the interface reader admit the opaque binder for a checked
+GADT application. That application has a known WHNF. The alias case
+does not force its fields.
+
+The published operand shape has a single EqSpec. Only that shape has
+domain-driven argument inference. The general worker representation
+supports multiple EqSpecs and a different order of source binders.
+Use the separate interface capability when an operand needs this
+representation.
+
+Inlining a retained argument can also replace the scrutinee of an indexed
+case. Recompute the left endpoint from the checked expression. The actual
+ordinary alternative still determines the right endpoint.
+-}
+
+-- | Detect extra proof slots on ordinary algebraic alternatives.
+-- Core Lint checks their instantiated domain, count, scope and nominal type.
+isNativeIndexAlt :: Alt b -> Bool
+isNativeIndexAlt (Alt (DataAlt con) args _) =
+  isNativeIndexDataAlt con args
+  || isNativeIndexedDataAlt con args
+  || isStrictRetainedRecordDataAlt con args
+isNativeIndexAlt _ = False
+
+-- | Recognize the trailing witness-projection proof slots on an alternative of
+-- a strict or unpacked retained record constructor.
+-- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+isStrictRetainedRecordDataAlt :: DataCon -> [b] -> Bool
+isStrictRetainedRecordDataAlt con args
+  | dataConInStrictRetainedRecord con
+  , let n_witnesses = count isJust (dataConRepArgBinders con)
+  , n_witnesses > 0
+  , length args == dataConRepArity con + n_witnesses
+  = True
+  | otherwise = False
+
+-- | Validate that @fam@ is a closed witness-projection family for witness
+-- field @witness_lbl@ of @tc@: every constructor @con@ of @tc@ has a branch
+-- mapping @fam ty_args ('con ty_args f_0 ... f_{m-1}) = f_idx@ where @idx@ is
+-- the source field position of @witness_lbl@ in @con@.
+-- See Note [Unpacked ordinary fields in retained constructors] in GHC.Core.DataCon.
+isValidRetainedRecordWitnessFamily :: TyCon -> TyCon -> FieldLabelString -> Bool
+isValidRetainedRecordWitnessFamily fam tc witness_lbl
+  | isStrictRetainedRecordTyCon tc
+  , Just ax <- closedFamilyTyConCoAxiom_maybe fam
+  , let branches = fromBranches (coAxiomBranches ax)
+        cons = tyConDataCons tc
+        univ_arity = tyConArity tc
+  , branches `equalLength` cons
+  , Just matched <- traverse (check_branch univ_arity) branches
+  = mkUniqSet matched == mkUniqSet cons
+  | otherwise = False
+  where
+    check_branch univ_arity branch
+      | null (coAxBranchCoVars branch)
+      , let tvs = coAxBranchTyVars branch
+            lhs = coAxBranchLHS branch
+            rhs = coAxBranchRHS branch
+      , length lhs == univ_arity + 1
+      , (lhs_params, [pat_ty]) <- splitAt univ_arity lhs
+      , (param_tvs, field_tvs) <- splitAt univ_arity tvs
+      , eqTypes lhs_params (mkTyVarTys param_tvs)
+      , TyConApp prom_tc prom_args <- pat_ty
+      , Just con <- isPromotedDataCon_maybe prom_tc
+      , dataConTyCon con == tc
+      , Just rest_args <- stripPromotedDataConMatchabilityArgs con prom_args
+      , (con_params, field_pats) <- splitAt univ_arity rest_args
+      , eqTypes con_params (mkTyVarTys param_tvs)
+      , eqTypes field_pats (mkTyVarTys field_tvs)
+      , length field_tvs == dataConSourceArity con
+      , Just src_idx <- elemIndex witness_lbl (map flLabel (dataConFieldLabels con))
+      , Just w_tv <- listToMaybe (drop src_idx field_tvs)
+      , rhs `eqType` mkTyVarTy w_tv
+      = Just con
+      | otherwise = Nothing
+
+-- | Recognize the proof slot from a constructor and its serialized binder names.
+isNativeIndexDataAlt :: DataCon -> [b] -> Bool
+isNativeIndexDataAlt con args
+  | length args > dataConRepArity con
+  , isVanillaAlgTyCon (dataConTyCon con)
+  , isBoxedDataTyCon (dataConTyCon con)
+  , null (dataConRepArgBinders con) || dataConHasPromotedRetained con
+  , not (dataConInStrictRetainedRecord con)
+  , (_, [], [], [], _, _) <- dataConFullSig con
+  , not (isNativeIndexedGadtCon con)
+  = True
+  | otherwise = False
+
+-- | Detect the extra proof after the ordinary GADT alternative binders.
+isNativeIndexedDataAlt :: DataCon -> [b] -> Bool
+isNativeIndexedDataAlt con = isJust . splitNativeIndexedDataAlt con
+
+-- | Split the last proof binder from the ordinary GADT alternative binders.
+splitNativeIndexedDataAlt :: DataCon -> [b] -> Maybe ([b], b)
+splitNativeIndexedDataAlt con args
+  | let arity = length (dataConExTyCoVars con) + dataConRepArity con
+  , (ordinary, [proof]) <- splitAt arity args
+  , isNativeIndexedGadtCon con
+  = Just (ordinary, proof)
+  | otherwise = Nothing
+
+-- | Check the ordinary GADT constructor shape supported by indexed evidence.
+isNativeIndexedGadtCon :: DataCon -> Bool
+isNativeIndexedGadtCon = isJust . nativeIndexedGadtSpecs_maybe
+
+-- | Test whether a type is an indexed GADT domain whose constructors
+-- all satisfy 'isNativeIndexedGadtCon'. A domain with a retained constructor
+-- does not qualify. See Note [Opaque evidence for retained constructors] in
+-- GHC.Core.DataCon.
+isNativeIndexedGadtFieldDomain :: Type -> Bool
+isNativeIndexedGadtFieldDomain ty
+  | isNativeIndexedFieldDomain ty
+  , TyConApp tc _ <- coreFullView ty
+  , let cons = tyConDataCons tc
+  = all (null . dataConRepArgBinders) cons && all isNativeIndexedGadtCon cons
+  | otherwise = False
+
+-- | Check the domain of a retained constructor field, enforcing
+-- 'isNativeIndexedGadtCon' for indexed GADT domains.
+-- See Note [Newtype domains for retained binders].
+isNativeRetainedGadtFieldType :: Type -> Bool
+isNativeRetainedGadtFieldType ty
+  = isNativeRetainedFieldType ty
+    && (not (isNativeIndexedFieldDomain ty)
+        || isNativeIndexType ty
+        || isNativeIndexedGadtFieldDomain ty)
+
+{- Note [Newtype domains for retained binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A retained binder or retained constructor field can have a lifted vanilla
+newtype domain:
+
+  newtype Wrap = MkWrap Nat
+  data Box where
+    MkBox :: foreach (w :: Wrap) -> Proxy w -> Box
+  f :: foreach (w :: Wrap) -> Proxy w -> Int
+
+Key invariants preserve soundness and laziness:
+
+* Representation and CorePrep: at runtime a newtype constructor application
+  @MkWrap x@ is a representation cast @Cast x (Sym NTCo:Wrap)@. A cast around
+  a variable is trivial ('exprIsTrivial'), so 'nameNativeIndexArg' names only
+  the inner field and wraps the resulting atom in the same cast without
+  inserting an extra strict case.
+
+* Representational coercion isolation: 'CastTy', 'DepFunCo', and
+  'nativeIndexCastCo_maybe' accept only nominal coercions. Forward newtype
+  unwrapping (@NTCo@) and cross-newtype @coerce@ are rejected by
+  'splitNativeNewtypeConApp' and by source retained-argument checking.
+
+* Laziness and strict pattern refinement: a Haskell newtype pattern @MkWrap n@
+  is irrefutable and does not evaluate the scrutinee. Unbanged @MkWrap n@
+  therefore does not introduce a nominal equality @w ~# 'MkWrap n@. Two strict
+  pattern forms refine the index while preserving Haskell evaluation order:
+  1. Matching an inner algebraic constructor under one or more newtypes, such
+     as @MkWrap Zero@ or @MkWrap (Succ k)@. The proof attaches to the inner
+     @DataAlt@ inside @Case (Cast scrut NTCo)@, giving @w ~# 'MkWrap ('Succ k)@.
+  2. Matching a single variable under an explicit bang or @-XStrict@, such as
+     @!(MkWrap n)@ or @MkWrap !n@. 'matchNewtypeCon' emits a strict
+     @Case (Cast scrut NTCo) n [Alt DEFAULT [cv] rhs]@ with
+     @cv :: 'MkWrap n ~# w@.
+  Core Lint and interface loading reconstruct both proof forms by peeling the
+  forward @NTCo@ chain with 'peelNewtypeUnwrapCast', requiring no @.hi@ format
+  changes. 'mapRetainedCastCo' and 'mapRetainedCastCoM' keep a preceding nominal
+  index cast ('SubCo') separate from trailing forward @NTCo@ casts during
+  coercion optimisation so @optCoercion@ does not fuse @SubCo ; NTCo@ into a
+  representational newtype axiom application. When simplification cancels
+  @Sym NTCo ; NTCo@ on a proof-bearing case scrutinee, 'peelCancelledNewtypeEq'
+  and 'liftPromotedNewtypeCo' rewrite the branch proof to the unwrapped
+  scrutinee.
+
+* Structural index separation: 'isNativeClosedIndexType' stays restricted to
+  boxed data types so logical induction (%L) and proof generation keep their
+  'DataAlt' invariant. Non-root acyclic lifted newtype fields are admitted in
+  structural mode ('nativeIndexTypeWith' with @structural_fields = True@) so
+  datatypes such as @data Pair = MkPair Wrap Nat@ support nested refinement.
+  Root newtypes use 'isNativeNewtypeDomain', 'isNativeClosedNewtypeDomain',
+  and 'nativeNewtypeConTyArgs'.
+-}
+
+-- | Identify the ordinary siblings that need the indexed proof representation.
+isNativeIndexedOrdinaryCon :: DataCon -> Bool
+isNativeIndexedOrdinaryCon con
+  | (_, [], [], [], _, _) <- dataConFullSig con = isNativeIndexedGadtCon con
+  | otherwise = False
+
+-- | Separate the ordinary GADT equalities (and any post-field equality
+-- coercions of a retained constructor) from the virtual branch proof.
+-- Reject empty evidence lists and lists whose shape or CoVar binders cannot
+-- hold the trailing proof before inspecting the constructor family.
+-- See Note [Native indexed branch evidence].
+splitNativeIndexedPatternEvidence :: DataCon -> [Var] -> Maybe ([Var], Var)
+splitNativeIndexedPatternEvidence _ [] = Nothing
+splitNativeIndexedPatternEvidence con dicts
+  | (_, _, specs, [], _, _) <- dataConFullSig con
+  , let tele = dataConTeleBndrs con
+  , all (isCoVar . ctb_var) tele
+  , (eqs, [proof]) <- splitAt (length tele + length specs) dicts
+  , isCoVar proof
+  , all isCoVar eqs
+  , isJust (nativeIndexedGadtSpecs_maybe con)
+  = Just (eqs, proof)
+  | otherwise = Nothing
+
+-- | Reconstruct the promoted constructor from the ordinary alternative binders.
+-- See Note [Native indexed branch evidence] and
+-- Note [Opaque evidence for retained constructors] in GHC.Core.DataCon.
+nativeIndexedCon_maybe :: Type -> DataCon -> [Var] -> Maybe Type
+nativeIndexedCon_maybe domain con binders
+  | TyConApp tc args <- coreFullView domain
+  , tc == dataConTyCon con
+  , (univs, exs, specs, [], orig_args, _) <- dataConFullSig con
+  , let tele = dataConTeleBndrs con
+        (existentials, remaining) = splitAtList exs binders
+  , univs `equalLength` args, exs `equalLength` existentials
+  , all isTyVar existentials
+  , isJust (nativeIndexedGadtSpecs_maybe con)
+  , isNativeOpaqueValueType domain
+  , Just (equalities, fields, body_args) <-
+      if dataConHasLateEvidence con
+      then do
+        let (interleaved, eqs) = splitAt (length orig_args + length tele) remaining
+        (fs, bargs) <- uninterleave 0 tele interleaved
+        return (eqs, fs, bargs)
+      else do
+        let (eqs, fs) = splitAtList specs remaining
+        guard (all isNativeOpaqueValueId fs)
+        return (eqs, fs, map TermVarTy fs)
+  , specs `equalLength` equalities
+  , fields `equalLength` orig_args
+  , all isCoVar equalities
+  , let params = zip univs args
+        substitution = params ++ zip exs (mkTyVarTys existentials)
+        field_pairs = [ (template, TermVarTy actual)
+                      | (Just template, actual) <- zip (dataConRepArgBinders con) fields ]
+        instantiate ty = instRetainedFieldType field_pairs $
+                         substTyWith (map fst substitution) (map snd substitution) ty
+  , all (\tv -> all (not . anyFreeVarsOfType (== tv) . varType) (univs ++ exs))
+        (map eqSpecTyVar specs)
+  , and (zipWith (\tv actual -> instantiate (varType tv) `eqType` varType actual) exs existentials)
+  , Just con_args <- traverse (`lookup` substitution) (dataConUserTyVars con)
+  , Just refinements <- traverse (check_equality params instantiate) (zip specs equalities)
+    -- Walk the binders of the promoted constructor. Each field binder takes
+    -- the actual field (and each telescope CoVar takes its CoercionTy), so a
+    -- later binder sees the actual earlier fields and equalities.
+    -- See Note [Opaque evidence for retained constructors] in GHC.Core.DataCon.
+  , let promoted = promoteDataCon con
+        promoted_args = promotedDataConMatchabilityArgs con ++ con_args ++ body_args
+  , Just con_kind <- foldM apply_binder (tyConKind promoted) promoted_args
+  , let constructor = mkTyConApp promoted promoted_args
+        param_cos = [fromMaybe (mkNomReflCo ty) (lookup tv refinements) | (tv, ty) <- params]
+  , Just (expected_dom, kind_co) <- case tyConDataFamInstSig_maybe tc of
+      Just (fam_tc, fam_pats, fam_ax)
+        | let rep_tvs = tyConTyVars tc
+        , rep_tvs `equalLength` param_cos ->
+          let fam_ty = coercionLKind (mkUnbranchedAxInstCo Representational fam_ax args [])
+              co = liftCoSubstWith Nominal rep_tvs param_cos (mkTyConApp fam_tc fam_pats)
+          in Just (fam_ty, co)
+        | otherwise -> Nothing
+      Nothing -> Just (domain, mkTyConAppCo Nominal tc param_cos)
+  , coercionLKind kind_co `eqType` expected_dom
+  , coercionRKind kind_co `eqType` con_kind
+  = Just (mkCastTy constructor (mkSymCo kind_co))
+  | otherwise = Nothing
+  where
+    uninterleave pos (ConTeleBndr after _ _ : tl) (b : bs)
+      | after == pos = do
+          guard (isCoVar b)
+          (fs, args) <- uninterleave pos tl bs
+          return (fs, mkCoercionTy (mkCoVarCo b) : args)
+    uninterleave pos tl (b : bs) = do
+      guard (isNativeOpaqueValueId b)
+      (fs, args) <- uninterleave (pos + 1) tl bs
+      return (b : fs, TermVarTy b : args)
+    uninterleave _ [] [] = Just ([], [])
+    uninterleave _ _  _  = Nothing
+
+    apply_binder kind arg = do
+      (_, binder, _) <- splitPiTy_maybe kind
+      guard (typeKind arg `eqType` piTyBinderType binder)
+      return (piResultTy kind arg)
+
+    check_equality params instantiate (spec, equality)
+      | let refined = eqSpecTyVar spec
+      , Just actual <- lookup refined params
+      , isCoVar equality
+      , let co = mkCoVarCo equality
+      , coercionRole co == Nominal
+      , coercionLKind co `eqType` actual
+      , coercionRKind co `eqType` instantiate (eqSpecType spec)
+      = Just (refined, co)
+      | otherwise = Nothing
+
+nativeIndexedGadtSpecs_maybe :: DataCon -> Maybe [EqSpec]
+nativeIndexedGadtSpecs_maybe = dataConNativeIndexedGadtSpecs
+
+{- Note [Native indexed branch evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A VCons alternative binds the existential m, the nominal co :: n ~# S m,
+and the actual head and tail fields. Use the constructor's user argument
+order to form the promoted constructor at Vec a (S m). Lift co through
+Vec and cast the constructor back to the scrutinee kind Vec a n. A final
+CoVar proves that the actual scrutinee is that constructor.
+
+A constructor can also refine two or more universal indices at once, such as
+TNil :: Thin Zero Zero or TKeep :: Thin m n -> Thin (Succ m) (Succ n). Each
+EqSpec must be homogeneous, and no refined universal can occur in the kind of
+any universal or existential binder. Lift every bound nominal EqSpec coercion
+through the type constructor to build the single kind cast back to the
+scrutinee domain.
+
+Scope the ordinary binders before the virtual proof. Core Lint derives
+both endpoints from the strict case and the exact ordinary binders.
+Only lifted fields with their original boxed representation enter the
+proof. The scrutinee is unrestricted. A field with multiplicity One in
+the constructor becomes Many at that case multiplicity. CoreToStg removes the last proof binder. The case still
+forces the scrutinee. It does not force the fields.
+
+GHC.Tc.Gen.Pat keeps the ordinary equality in the GADT implication.
+GHC.Tc.Gen.Match transports the expected result through the virtual
+proof and casts the branch result back. Coverage uses the ordinary
+GADT evidence. It does not treat the virtual proof as a constraint
+on which constructors can match.
+
+An indexed branch can bind erased arguments without binding any fields.
+For FZ :: Fin (S n), the ordinary alternative binds n and the nominal
+equality with S n. Form the promoted FZ at that n. The proof identifies
+the matched value at the scrutinee kind and adds no runtime argument.
+
+A nullary constructor can also refine one universal to another.
+Refl refines the right endpoint to the left endpoint. Use the nominal
+equality from the actual alternative to cast the promoted constructor
+to the scrutinee kind. The case forces the equality proof itself.
+Use a distinct interface feature for such alternatives. An older
+reader cannot reconstruct the dependent case proof. Keep diagonal branches
+out of the older simple indexed operand test. The general indexed operand
+form already supports a constructed diagonal value, and a diagonal sibling
+such as CHole :: UCtx n n also makes ordinary siblings such as
+CLam :: UCtx m (Succ n) -> UCtx m n eligible for ordinary branch evidence
+and promoted retained field indices.
+
+An ordinary constructor can be a sibling of an eligible GADT constructor.
+For example, Mu :: Term (Ext g a) a -> Term g a has no EqSpec or
+existential arguments. Its branch still identifies the retained scrutinee
+with Mu applied to the actual field. The kind conversion is reflexive.
+Use the indexed representation for these mixed alternatives. Keep this
+case disjoint from isNativeIndexDataAlt, which serves structural domains.
+
+A datatype with a nonuniform recursive field can lack a structural
+schema even when every constructor has an ordinary result. For example,
+ULam :: UTerm (S n) -> UTerm n changes the field's parameter. Use the
+indexed representation with an empty equality telescope. Instantiate the
+field types at the scrutinee's parameters and check the exact field Ids.
+The kind conversion is reflexive. Select this representation from the
+declaration at its abstract parameters. A concrete instance can still
+have a structural schema, as in Swap Bool Bool for a field Swap b a.
+Accept an older structural proof tag at such an instance only after
+checking the instantiated schema. Restrict the new path to ordinary
+constructors without wrappers. Their
+fields have the boxed representation of the declared field types.
+
+Agda's indexed constructor split refines the indices and binds the
+constructor fields in the branch context; see Weirich et al. (ICFP 2017) and
+Cockx and Abel (ICFP 2018). The GHC case keeps Haskell's demand on the scrutinee.
+
+Inlining can replace the scrutinee with a package payload cast from its
+generated family type to Vec a n. exprToNativeIndex checks the nominal
+coercion and returns the casted index. Use that whole index on the left
+of the branch equality. The cast's endpoints alone do not identify the
+value. See Note [Nominal native index casts].
+
+For App :: Term g (TArr a b) -> Term g a -> Term g b, the alternative
+binds the existential a and the two fields. Its result has the original
+scrutinee kind, so no EqSpec or kind transport is necessary. Recover the
+constructor index from the same existential and actual fields. The
+existential distinguishes this shape from an ordinary structural case.
+
+Inlining can also expose a checked indexed constructor as the scrutinee.
+For example, the proof in a VNil alternative has the promoted VNil on the
+left when the case scrutinizes the VNil worker. Check the original index
+and reconstruct the right endpoint from the alternative binders in Lint
+and when reading an interface.
+-}
+
+-- | Detect proof binders on a DEFAULT alternative, including malformed proofs.
+-- Core Lint checks their count, scope, and exact nominal equality type.
+isNativeIndexAliasAlt :: CoreAlt -> Bool
+isNativeIndexAliasAlt (Alt DEFAULT args _) = any isCoVar args
+isNativeIndexAliasAlt _ = False
+
+-- | Check the binder of an alias for a supported runtime index.
+-- See Notes [Indexed GADT constructor operands] and [Boxed character literal indices].
+isNativeIndexAliasBinder :: CoreExpr -> Id -> Bool
+isNativeIndexAliasBinder expr binder =
+  isManyTy (idMult binder)
+    && (isNativeIndexId binder
+        || isNativeNewtypeId binder
+        || (isNativeOpaqueValueId binder
+            && (isJust (exprToNativeCaseIndex expr)
+                || let (wrappers, inner) = peelNewtypeUnwrapCast expr
+                   in not (null wrappers) && isJust (exprToNativeCaseIndex inner))))
+
+-- | Convert a Boolean argument through the restricted frontend index language.
+exprToBoolIndex :: CoreExpr -> Maybe Type
+exprToBoolIndex expr
+  | Just index <- exprToNativeIndex expr
+  , TyConApp tc [] <- coreFullView (typeKind index)
+  , tc `hasKey` boolTyConKey
+  = Just index
+  | otherwise = Nothing
+
+-- | Convert a binder into its variable, type, or coercion expression.
 varToCoreExpr :: CoreBndr -> Expr b
 varToCoreExpr v | isTyVar v = Type (mkTyVarTy v)
                 | isCoVar v = Coercion (mkCoVarCo v)
@@ -2987,6 +5318,8 @@ data AnnExpr' bndr annot
   | AnnTick     CoreTickish (AnnExpr bndr annot)
   | AnnType     Type
   | AnnCoercion Coercion
+  | AnnPack     Type Type (AnnExpr bndr annot)
+  | AnnUnpack   bndr bndr (AnnExpr bndr annot) (AnnExpr bndr annot)
   deriving Data
 
 -- | A clone of the 'Alt' type but allowing annotation at every tree node
@@ -3031,6 +5364,10 @@ deAnnotate' (AnnApp  fun arg)     = App (deAnnotate fun) (deAnnotate arg)
 deAnnotate' (AnnCast e (_,co))    = Cast (deAnnotate e) co
 deAnnotate' (AnnTick tick body)   = Tick tick (deAnnotate body)
 
+deAnnotate' (AnnPack schema witness payload)
+  = Pack schema witness (deAnnotate payload)
+deAnnotate' (AnnUnpack witness payload package body)
+  = Unpack witness payload (deAnnotate package) (deAnnotate body)
 deAnnotate' (AnnLet bind body)
   = Let (deAnnBind bind) (deAnnotate body)
 deAnnotate' (AnnCase scrut v t alts)

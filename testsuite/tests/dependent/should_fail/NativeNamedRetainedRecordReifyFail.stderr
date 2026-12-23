@@ -1,0 +1,6 @@
+NativeNamedRetainedRecordReifyFail.hs:7:2: error: [GHC-76037]
+    Not in scope: type variable ‘storedLength’
+
+NativeNamedRetainedRecordReifyFail.hs:7:2: error: [GHC-76037]
+    Not in scope: type variable ‘storedLength’
+

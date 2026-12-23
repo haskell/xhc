@@ -12,10 +12,12 @@ module GHC.Tc.Zonk.Type (
         -- * Zonking
         -- | For a description of "zonking", see Note [What is zonking?].
         ZonkTcM,
-        zonkTopDecls, zonkTopExpr, zonkTopLExpr,
+        withReadOnlyFinalZonk,
+        zonkTopDecls, zonkTopExpr, zonkTopGhciExpr, zonkTopLExpr,
         zonkTopBndrs,
         zonkTyVarBindersX, zonkTyVarBinderX,
         zonkTyBndrX, zonkTyBndrsX,
+        zonkEvBndrX, zonkEvBndrsX,
         zonkTcTypeToType,  zonkTcTypeToTypeX,
         zonkTcTypesToTypesX, zonkScaledTcTypesToTypesX,
         zonkTyVarOcc,
@@ -39,12 +41,13 @@ import GHC.Builtin.WiredIn.Types
 import GHC.Hs
 
 import {-# SOURCE #-} GHC.Tc.Gen.Splice (runTopSplice)
-import GHC.Tc.Types ( TcM )
+import GHC.Tc.Reuse.State ( isCheckedAlone )
+import GHC.Tc.Types ( TcM, TcGblEnv(tcg_reuse, tcg_zany_n), TcLclEnv(tcl_read_only_final_zonk) )
 import GHC.Tc.Types.TcRef
 import GHC.Tc.TyCl.Build ( TcMethInfo, MethInfo )
 import GHC.Tc.Utils.Env ( tcLookupGlobalOnly )
 import GHC.Tc.Utils.TcType
-import GHC.Tc.Utils.Monad ( newUnusedType, setSrcSpanA, liftZonkM, traceTc, addErr )
+import GHC.Tc.Utils.Monad ( newUnusedType, setSrcSpanA, liftZonkM, traceTc, addErr, getGblEnv, getLclEnv, updLclEnv )
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Errors.Types
 import GHC.Tc.Zonk.Env
@@ -53,16 +56,16 @@ import GHC.Tc.Zonk.Env
 import GHC.Tc.Zonk.TcType
     ( tcInitTidyEnv, tcInitOpenTidyEnv
     , writeMetaTyVarRef
-    , checkCoercionHole
-    , zonkCoVar )
+    , checkCoercionHole )
 
 import GHC.Core.Coercion
 import GHC.Core.ConLike
+import GHC.Core.DataCon ( dataConHasLateEvidence, dataConHasTrailingContext )
 import GHC.Core.PatSyn (PatSyn(..))
 import GHC.Core.TyCo.Ppr ( pprTyVar )
 import GHC.Core.Type
 import GHC.Core.TyCon
-import GHC.Core.TyCo.Rep( CoercionPlusHoles(..) )
+import GHC.Core.TyCo.Rep( CoercionPlusHoles(..), Type(TermVarTy) )
 
 import GHC.Utils.Outputable
 import GHC.Utils.Misc
@@ -71,13 +74,16 @@ import GHC.Utils.Panic
 
 import GHC.Core.Multiplicity
 import GHC.Core
+import GHC.Core.Make ( mkImpossibleExpr )
 import GHC.Core.Predicate
 
 import GHC.Types.Name
 import GHC.Types.Name.Env
 import GHC.Types.Var
 import GHC.Types.Var.Env
+import GHC.Types.Var.Set (elemVarSet)
 import GHC.Types.Id
+import GHC.Types.Id.Info (IdDetails(UninterpTableId, VanillaId))
 import GHC.Types.TypeEnv
 import GHC.Types.Basic
 import GHC.Types.SrcLoc
@@ -353,7 +359,7 @@ zonkTyBndrX tv
   = assertPpr (isImmutableTyVar tv) (ppr tv <+> dcolon <+> ppr (tyVarKind tv)) $
     do { ki <- noBinders $ zonkTcTypeToTypeX (tyVarKind tv)
                -- Internal names tidy up better, for iface files.
-       ; let tv' = mkTyVar (tyVarName tv) ki
+       ; let tv' = setVarTermMode (varTermMode tv) (mkTyVar (tyVarName tv) ki)
        ; extendTyZonkEnv tv'
        ; return tv' }
 {-# INLINE zonkTyBndrX #-} -- See Note [Inlining ZonkBndrT computations]
@@ -387,9 +393,11 @@ zonkTyVarOcc tv
 
              zonk_meta ref Flexi
                = do { kind <- zonkTcTypeToTypeX (tyVarKind tv)
-                    ; ty <- lift $ commitFlexi zonk_flexi tv kind
-
-                    ; lift $ liftZonkM $ writeMetaTyVarRef tv ref ty  -- Belt and braces
+                    ; ro <- lift isReadOnlyFinalZonk
+                    ; ty <- lift $ commitFlexi ro zonk_flexi tv kind
+                    -- See Note [Read-only final zonking during constraint solving].
+                    ; unless ro $
+                        lift $ liftZonkM $ writeMetaTyVarRef tv ref ty  -- Belt and braces
                     ; finish_meta ty }
 
              zonk_meta _ (Indirect ty)
@@ -435,24 +443,53 @@ lookupTyVarX tv
                       Nothing -> pprPanic "lookupTyVarOcc" (ppr tv $$ ppr tv_env)
        ; return res }
 
-commitFlexi :: ZonkFlexi -> TcTyVar -> Kind -> TcM Type
-commitFlexi NoFlexi tv zonked_kind
+{- Note [Read-only final zonking during constraint solving]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Typechecker plugins and intermediate source-table checks can call 'zonkTopDecls'
+on 'tcg_binds' before 'simplifyTop' finishes solving all nested implications in
+the module. At that point, sibling bindings in 'tcg_binds' can still contain
+live unfilled 'MetaTv' unification variables and 'HoleExprRef' references.
+
+Writing defaulted types ('UnusedType', 'Many', or 'LiftedRep') back into those
+'MetaTv' references would clobber active unification variables before the
+constraint solver reaches their implications. 'withReadOnlyFinalZonk' sets
+'tcl_read_only_final_zonk' on 'TcLclEnv'. When that flag is active:
+1. 'zonkTyVarOcc' records the defaulted 'Type' in 'ze_meta_tv_env' without
+   calling 'writeMetaTyVarRef'. Every occurrence within the 'ZonkEnv' receives
+   the same 'Type', and live solver 'MetaTv' references remain 'Flexi'.
+2. 'commitFlexi' suppresses premature 'ZonkerCannotDefaultConcrete' diagnostics.
+3. 'zonkExpr' replaces each 'HoleExprRef' with a fresh placeholder reference
+   without forcing the live unfilled cell.
+-}
+
+isReadOnlyFinalZonk :: TcM Bool
+isReadOnlyFinalZonk = tcl_read_only_final_zonk <$> getLclEnv
+
+-- | Run a final-zonking action without mutating live 'MetaTv' or 'HoleExprRef'
+-- cells or emitting concrete-defaulting errors.
+-- See Note [Read-only final zonking during constraint solving].
+withReadOnlyFinalZonk :: TcM a -> TcM a
+withReadOnlyFinalZonk = updLclEnv (\env -> env { tcl_read_only_final_zonk = True })
+
+commitFlexi :: Bool -> ZonkFlexi -> TcTyVar -> Kind -> TcM Type
+commitFlexi _ NoFlexi tv zonked_kind
   = pprPanic "NoFlexi" (ppr tv <+> dcolon <+> ppr zonked_kind)
 
-commitFlexi (SkolemiseFlexi tvs_ref) tv zonked_kind
-  = do { let skol_tv = mkTyVar (tyVarName tv) zonked_kind
+commitFlexi _ (SkolemiseFlexi tvs_ref) tv zonked_kind
+  = do { let skol_tv = setVarTermMode (varTermMode tv) (mkTyVar (tyVarName tv) zonked_kind)
        ; updTcRef tvs_ref (skol_tv :)
        ; return (mkTyVarTy skol_tv) }
 
-commitFlexi RuntimeUnkFlexi tv zonked_kind
+commitFlexi _ RuntimeUnkFlexi tv zonked_kind
   = do { traceTc "Defaulting flexi tyvar to RuntimeUnk:" (pprTyVar tv)
-       ; return (mkTyVarTy (mkTcTyVar (tyVarName tv) zonked_kind RuntimeUnk)) }
+       ; let runtime_tv = mkTcTyVar (tyVarName tv) zonked_kind RuntimeUnk
+       ; return (mkTyVarTy (setVarTermMode (varTermMode tv) runtime_tv)) }
             -- This is where RuntimeUnks are born:
             -- otherwise-unconstrained unification variables are
             -- turned into RuntimeUnks as they leave the
             -- typechecker's monad
 
-commitFlexi DefaultFlexi tv zonked_kind
+commitFlexi ro DefaultFlexi tv zonked_kind
   -- Normally, RuntimeRep variables are defaulted in GHC.Tc.Utils.TcMType.defaultTyVar
   -- But that sees only type variables that appear in, say, an inferred type.
   -- Defaulting here, in the zonker, is needed to catch e.g.
@@ -470,7 +507,8 @@ commitFlexi DefaultFlexi tv zonked_kind
   = do { traceTc "Defaulting flexi tyvar to Many:" (pprTyVar tv)
        ; return manyDataConTy }
   | Just (ConcreteFRR origin) <- isConcreteTyVar_maybe tv
-  = do { addErr $ TcRnZonkerMessage (ZonkerCannotDefaultConcrete origin)
+  = do { unless ro $
+           addErr $ TcRnZonkerMessage (ZonkerCannotDefaultConcrete origin)
        ; newUnusedType tv.varName zonked_kind }
   | otherwise
   = do { traceTc "Defaulting flexi tyvar to UnusedType:" (pprTyVar tv)
@@ -480,31 +518,48 @@ commitFlexi DefaultFlexi tv zonked_kind
 zonkCoVarOcc :: CoVar -> ZonkTcM Coercion
 zonkCoVarOcc cv
   = do { ZonkEnv { ze_tv_env = tyco_env } <- getZonkEnv
-         -- don't look in the knot-tied env
+         -- Do not look in the knot-tied ze_id_env, which holds EvBind binders.
+         -- Fall back to zonkEvBndr so the occurrence stays in ZonkTcM
+         -- (applying ze_tv_env, ze_meta_tv_env, and commitFlexi) and matches
+         -- its zonkEvBind binder without leaking raw TcTyVars into Core.
        ; case lookupVarEnv tyco_env cv of
           Just cv' -> return $ mkCoVarCo cv'
-          _        -> mkCoVarCo <$> (lift $ liftZonkM $ zonkCoVar cv) }
+          _        -> mkCoVarCo <$> zonkEvBndr cv }
 
 zonkCoHole :: CoercionHole -> ZonkTcM Coercion
-zonkCoHole hole@(CH { ch_ref = ref, ch_co_var = cv })
+zonkCoHole hole@(CH { ch_ref = ref, ch_name = nm, ch_role = role, ch_lhs = lhs, ch_rhs = rhs })
   = do { contents <- readTcRef ref
        ; case contents of
            Just (CPH { cph_co = co })
                    -> do { co' <- zonkCoToCo co
-                         ; lift $ liftZonkM $ checkCoercionHole cv co' }
+                         ; lift $ liftZonkM $ checkCoercionHole hole co' }
 
               -- This next case should happen only in the presence of
               -- (undeferred) type errors. Originally, I put in a panic
               -- here, but that caused too many uses of `failIfErrsM`.
            Nothing -> do { lift $ traceTc "Zonking unfilled coercion hole" (ppr hole)
-                         ; cv' <- lift $ liftZonkM $ zonkCoVar cv
-                         ; return $ mkCoVarCo cv' } }
+                         ; lhs' <- zonkTcTypeToTypeX lhs
+                         ; rhs' <- zonkTcTypeToTypeX rhs
+                         ; let build_co r l t
+                                 | l_kind `eqType` r_kind
+                                 = mkCoVarCo (mkCoVar nm (mkEqPredRole r l t))
+                                 | otherwise
+                                 = let kind_co = build_co Nominal r_kind l_kind
+                                       val_cv  = mkCoVar nm (mkEqPredRole r l (mkCastTy t kind_co))
+                                   in mkCoVarCo val_cv `mkTransCo` mkGReflLeftCo r t kind_co
+                                 where
+                                   l_kind = typeKind l
+                                   r_kind = typeKind t
+                         ; return (build_co role lhs' rhs') } }
                              -- This will be an out-of-scope variable, but keeping
                              -- this as a coercion hole led to #15787
 
 zonk_tycomapper :: TyCoMapper ZonkTcM
 zonk_tycomapper = TyCoMapper
     { tcm_tyvar      = zonkTyVarOcc
+    , tcm_termvar    = fmap TermVarTy . zonkIdBndr
+    , tcm_termbinder = \v k -> runZonkBndrT (zonkIdBndrX v) k
+        -- See Note [Zonking runtime index metadata] in GHC.Tc.Zonk.TcType
     , tcm_covar      = zonkCoVarOcc
     , tcm_hole       = zonkCoHole
     , tcm_tycobinder = \ tcv _vis k -> runZonkBndrT (zonkTyBndrX tcv) k
@@ -562,16 +617,41 @@ zonkIdOcc :: TcId -> ZonkTcM Id
 -- carries around.  Instead it'll be in the tcg_gbl_env, already fully
 -- zonked.  There's no point in looking it up there (except for error
 -- checking), and it's not conveniently to hand; hence the simple
--- 'orElse' case in the LocalVar branch.
+-- fallback to the original Id if the local map has no entry.
 --
 -- Even without template splices, in module Main, the checking of
 -- 'main' is done as a separate chunk.
 zonkIdOcc id
   | isLocalVar id =
     do { ZonkEnv { ze_id_env = id_env } <- getZonkEnv
-       ; return $ lookupVarEnv id_env id `orElse` id }
+       ; return $ case lookupVarEnv id_env id of
+           -- See Note [Zonking a retained call before installing its owner].
+           Just bound
+             | details@(UninterpTableId owner _ _) <- idDetails id
+             , idName id == owner
+             , VanillaId <- idDetails bound
+             , idName bound == owner
+             -> setIdDetails bound details
+             | otherwise -> bound
+           Nothing -> id }
   | otherwise
   = return id
+
+{- Note [Zonking a retained call before installing its owner]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When a retained operand is a saturated source call without a certified
+table, the type checker gives its exact head occurrence an UninterpTableId.
+That occurrence contributes the opaque U:f index to the result type. The
+binding can still be a VanillaId when localOpenDefinitions zonks an early
+declaration group. The upgrade in installForgetMTyCons needs the owner in
+the global type environment, which can happen after this partial zonk.
+
+The occurrence keeps the checked opaque family, and the binder supplies
+the zonked type, multiplicity and IdInfo. Check the occurrence first. For
+ordinary occurrences, this leaves the knot-tied binder as lazy as before.
+The table has no equations. Core still checks the operand's index, domain
+and binding.
+-}
 
 zonkIdOccs :: [TcId] -> ZonkTcM [Id]
 zonkIdOccs ids = traverse zonkIdOcc ids
@@ -643,6 +723,14 @@ zonkTopExpr e = initZonkEnv DefaultFlexi $ zonkExpr e
 zonkTopLExpr :: LHsExpr GhcTc -> TcM (LHsExpr GhcTc)
 zonkTopLExpr e = initZonkEnv DefaultFlexi $ zonkLExpr e
 
+-- | Zonk the prompt aliases as binders over the checked expression.
+zonkTopGhciExpr :: [(Id, Id)] -> LHsExpr GhcTc -> TcM ([(Id, Id)], LHsExpr GhcTc)
+zonkTopGhciExpr aliases expr =
+  initZonkEnv DefaultFlexi $
+    runZonkBndrT (traverse zonkIdBndrX (map fst aliases)) $ \aliases' -> do
+      expr' <- zonkLExpr expr
+      return (zip aliases' (map snd aliases), expr')
+
 zonkTopDecls :: Bag EvBind
              -> LHsBinds GhcTc
              -> [LRuleDecl GhcTc] -> [LTcSpecPrag]
@@ -658,7 +746,7 @@ zonkTopDecls :: Bag EvBind
 zonkTopDecls ev_binds binds rules imp_specs fords pat_syns
   = initZonkEnv DefaultFlexi $
     runZonkBndrT (zonkEvBinds ev_binds)   $ \ ev_binds' ->
-    runZonkBndrT (zonkRecMonoBinds binds) $ \ binds'    ->
+    runZonkBndrT (zonkRecBindsWith zonk_top binds) $ \ binds' ->
      -- Top level is implicitly recursive
   do  { rules'    <- zonkRules rules
       ; specs'    <- zonkLTcSpecPrags imp_specs
@@ -666,6 +754,28 @@ zonkTopDecls ev_binds binds rules imp_specs fords pat_syns
       ; pat_syns' <- traverse zonkPatSyn pat_syns
       ; ty_env    <- zonkEnvIds <$> getZonkEnv
       ; return (ty_env, ev_binds', binds', fords', specs', rules', pat_syns') }
+  where
+    zonk_top bind = numberUnusedTypesAlone (collectHsBindBinders CollNoDictBinders (unLoc bind)) (zonk_lbind bind)
+
+-- | Number the 'UnusedType's of a function from 0, if -freuse-definitions checked it
+-- alone. The number must not depend on other functions, because GHC does not zonk a
+-- function that it reuses, and an unfolding can have the number. A function that GHC
+-- checked alone shares no type variable with another binding, so no two variables get the
+-- same number in it. All other bindings use the numbers of the module.
+-- See Note [The types Any and UnusedType] in GHC.Builtin.WiredIn.Types, wrinkle (Any6).
+numberUnusedTypesAlone :: [Id] -> ZonkTcM a -> ZonkTcM a
+numberUnusedTypesAlone binders zonk
+  = do { env <- lift getGblEnv
+       ; alone <- case tcg_reuse env of
+           Nothing -> return False
+           Just st -> liftIO (allM (isCheckedAlone st . idName) binders)
+       ; if not alone then zonk else
+    do { let next = tcg_zany_n env
+       ; of_module <- readTcRef next
+       ; writeTcRef next 0
+       ; result <- zonk
+       ; writeTcRef next of_module
+       ; return result } }
 
 ---------------------------------------------
 zonkLocalBinds :: LHsLocalBinds GhcTc
@@ -673,12 +783,12 @@ zonkLocalBinds :: LHsLocalBinds GhcTc
 zonkLocalBinds (L l (EmptyLocalBinds x))
   = return (L l (EmptyLocalBinds x))
 
-zonkLocalBinds (L _ (HsValBinds _ (L _ ValBinds {})))
+zonkLocalBinds (L _ (HsValBinds _ (ValBinds {})))
   = panic "zonkLocalBinds" -- Not in typechecker output
 
-zonkLocalBinds (L l (HsValBinds x (L lb (XValBindsLR (HsVBG binds sigs)))))
+zonkLocalBinds (L l (HsValBinds x (XValBindsLR (HsVBG binds sigs))))
   = do  { new_binds <- mapM go binds
-        ; return (L l (HsValBinds x (L lb (XValBindsLR (HsVBG new_binds sigs))))) }
+        ; return (L l (HsValBinds x (XValBindsLR (HsVBG new_binds sigs)))) }
   where
     go (r,b) = do { b' <- zonkRecMonoBinds b; return (r,b') }
 
@@ -695,15 +805,15 @@ zonkLocalBinds (L l (HsIPBinds x (IPBinds dict_binds binds ))) = do
 
 ---------------------------------------------
 zonkRecMonoBinds :: LHsBinds GhcTc -> ZonkBndrTcM (LHsBinds GhcTc)
-zonkRecMonoBinds binds
+zonkRecMonoBinds = zonkRecBindsWith zonk_lbind
+
+zonkRecBindsWith :: (LHsBind GhcTc -> ZonkTcM (LHsBind GhcTc)) -> LHsBinds GhcTc -> ZonkBndrTcM (LHsBinds GhcTc)
+zonkRecBindsWith zonk binds
   = mfix $ \ new_binds ->
   do { extendIdZonkEnvRec (collectHsBindsBinders CollNoDictBinders new_binds)
-     ; noBinders $ zonkMonoBinds binds }
+     ; noBinders $ mapM zonk binds }
 
 ---------------------------------------------
-zonkMonoBinds :: LHsBinds GhcTc -> ZonkTcM (LHsBinds GhcTc)
-zonkMonoBinds binds = mapM zonk_lbind binds
-
 zonk_lbind :: LHsBind GhcTc -> ZonkTcM (LHsBind GhcTc)
 zonk_lbind = wrapLocZonkMA zonk_bind
 
@@ -931,9 +1041,13 @@ zonkExpr (HsHole (h, her))
   where
     zonk_her :: HoleExprRef -> ZonkTcM HoleExprRef
     zonk_her (HER ref ty u)
-      = do updTcRefM ref zonkEvTerm
-           ty'  <- zonkTcTypeToTypeX ty
-           return (HER ref ty' u)
+      = do ro  <- lift isReadOnlyFinalZonk
+           ty' <- zonkTcTypeToTypeX ty
+           -- See Note [Read-only final zonking during constraint solving].
+           ref' <- if ro
+                   then lift $ newTcRef (EvExpr (mkImpossibleExpr ty' "unfilled expression hole"))
+                   else do { updTcRefM ref zonkEvTerm; return ref }
+           return (HER ref' ty' u)
 
 zonkExpr (HsIPVar x _) = dataConCantHappen x
 
@@ -1089,7 +1203,80 @@ zonkExpr (XExpr (ExpandedThingTc (HSE thing e)))
   = do e' <- zonkLExpr e
        return $ XExpr (ExpandedThingTc (HSE thing e'))
 
+-- See Note [Checked opaque case alias] in GHC.Hs.Expr.
+zonkExpr (XExpr (NativeExistsPack schema witness payload))
+  = do { schema' <- zonkTcTypeToTypeX schema
+       ; witness' <- zonkTcTypeToTypeX witness
+       ; payload' <- zonkLExpr payload
+       ; return (XExpr (NativeExistsPack schema' witness' payload')) }
+
+zonkExpr (XExpr (RetainedAppTc vis ty fun arg))
+  = do { new_ty <- zonkTcTypeToTypeX ty
+       ; new_fun <- zonkLExpr fun
+       ; new_arg <- zonkLExpr arg
+       ; return (XExpr (RetainedAppTc vis new_ty new_fun new_arg)) }
+
+zonkExpr (XExpr (NativeExistsUnpack witness payload result_ty package body))
+  = do { result_ty' <- zonkTcTypeToTypeX result_ty
+       ; package' <- zonkLExpr package
+       ; runZonkBndrT (do { witness' <- zonkTyBndrX witness
+                          ; payload' <- zonkIdBndrX payload
+                          ; return (witness', payload') }) $ \(witness', payload') ->
+         do { body' <- zonkLExpr body
+            ; return (XExpr (NativeExistsUnpack witness' payload' result_ty' package' body')) } }
+
+zonkExpr (XExpr (NativeExistsQualUnpack ev_var payload schema result_ty pair body))
+  = do { schema' <- zonkTcTypeToTypeX schema
+       ; result_ty' <- zonkTcTypeToTypeX result_ty
+       ; pair' <- zonkLExpr pair
+       ; runZonkBndrT (do { ev_var' <- zonkEvBndrX ev_var
+                          ; payload' <- zonkIdBndrX payload
+                          ; return (ev_var', payload') }) $ \(ev_var', payload') ->
+         do { body' <- zonkLExpr body
+            ; return (XExpr (NativeExistsQualUnpack ev_var' payload' schema' result_ty' pair' body')) } }
+
+zonkExpr (XExpr (NativeCaseAlias scrut value proof result_ty body))
+  = do { scrut' <- zonkLExpr scrut
+       ; result_ty' <- zonkTcTypeToTypeX result_ty
+       ; runZonkBndrT (do { value' <- zonkIdBndrX value
+                         ; proof' <- zonkEvBndrX proof
+                         ; return (value', proof') }) $ \(value', proof') ->
+         do { body' <- zonkLExpr body
+            ; return (XExpr (NativeCaseAlias scrut' value' proof' result_ty' body')) } }
+
+-- See Note [Checked optional let alias] in GHC.Hs.Expr.
+zonkExpr (XExpr (NativeLetAlias rhs canonical value proof result_ty body))
+  = do { rhs' <- zonkLExpr rhs
+       ; canonical' <- zonk_canonical canonical
+       ; runZonkBndrT (do { value' <- zonkIdBndrX value
+                         ; proof' <- zonkEvBndrX proof
+                         ; return (value', proof') }) $ \(value', proof') ->
+         do { result_ty' <- zonkTcTypeToTypeX result_ty
+            ; body' <- zonkLExpr body
+            ; return (XExpr (NativeLetAlias rhs' canonical' value' proof' result_ty' body')) } }
+  where
+    zonk_canonical :: SourceLetRhs -> ZonkTcM SourceLetRhs
+    zonk_canonical (PendingSourceLetRhs (TcEvBinds var) rhs) = do
+      needs <- case var of
+        EvBindsVar { ebv_binds = ref } -> ebs_needs <$> readTcRef ref
+        CoEvBindsVar { ebv_needs = ref } -> readTcRef ref
+      if proof `elemVarSet` needs
+        then CheckedSourceLetRhs . Just <$> zonkCoreExpr rhs
+        else do
+          read_only <- lift isReadOnlyFinalZonk
+          return (if read_only then UnavailableSourceLetRhs else CheckedSourceLetRhs Nothing)
+    zonk_canonical PendingSourceLetRhs{} =
+      panic "NativeLetAlias: pending RHS has immutable evidence"
+    zonk_canonical (CheckedSourceLetRhs rhs) =
+      CheckedSourceLetRhs <$> traverse zonkCoreExpr rhs
+    zonk_canonical UnavailableSourceLetRhs =
+      return UnavailableSourceLetRhs
+
 zonkExpr e@(XExpr (ConLikeTc {}))
+  = return e
+
+-- The type comes from a complete signature, so it is zonked.
+zonkExpr e@(XExpr (ReusedDefinitionTc {}))
   = return e
 
 zonkExpr (XExpr (HsRecSelTc (FieldOcc occ (L l v))))
@@ -1241,7 +1428,20 @@ zonkCoFn (WpFun w arg res t1 t2) =
      ; t1' <- noBinders $ zonkTcTypeToTypeX t1
      ; t2' <- noBinders $ zonkTcTypeToTypeX t2
      ; return (WpFun w' arg' res' t1' t2') }
-zonkCoFn (WpCast co)   = WpCast  <$> noBinders (zonkCoToCo co)
+zonkCoFn (WpRetainedFun force_eta b w) = noBinders $
+  runZonkBndrT (WpRetainedFun force_eta <$> zonkIdBndrX b <*> zonkCoFn w) return
+zonkCoFn (WpExistsPack schema witness) = noBinders $
+  WpExistsPack <$> zonkTcTypeToTypeX schema <*> zonkTcTypeToTypeX witness
+zonkCoFn (WpQualifiedPack schema ev) = noBinders $
+  WpQualifiedPack <$> zonkTcTypeToTypeX schema <*> zonkEvTerm ev
+zonkCoFn (WpSizeCoerce rep actual expected ev) = noBinders $
+  WpSizeCoerce <$> zonkTcTypeToTypeX rep
+               <*> zonkTcTypeToTypeX actual
+               <*> zonkTcTypeToTypeX expected
+               <*> zonkEvTerm ev
+zonkCoFn (WpCast co)   = WpCast <$> noBinders
+                          (mapNativeIndexCastCoM zonkCoToCo co)
+  -- See Note [Zonking nominal native index casts] in GHC.Core.Coercion.
 zonkCoFn (WpEvLam ev)  = WpEvLam <$> zonkEvBndrX ev
 zonkCoFn (WpEvApp arg) = WpEvApp <$> noBinders (zonkEvTerm arg)
 zonkCoFn (WpTyLam tv)  = assert (isImmutableTyVar tv) $
@@ -1562,6 +1762,7 @@ zonk_pat p@(ConPat { pat_con = L con_loc con
                      , cpt_dicts = evs
                      , cpt_binds = binds
                      , cpt_wrap = wrapper
+                     , cpt_ordered_binds = ordered_binds
                      , cpt_arg_tys = tys
                      })
                    })
@@ -1571,10 +1772,31 @@ zonk_pat p@(ConPat { pat_con = L con_loc con
           -- Must zonk the existential variables, because their
           -- /kind/ need potential zonking.
           -- cf typecheck/should_compile/tc221.hs
+        -- The result coercion can refer to the selected field Id.
+        -- Telescope coercions between fields use the ordered groups below.
+        -- See Note [Constructor telescope after the fields] in GHC.Core.DataCon.
+        ; retained_args <- case con of
+            RealDataCon dc | dataConHasLateEvidence dc, null ordered_binds -> Just <$> zonkConStuff args
+            _ -> pure Nothing
         ; new_evs     <- zonkEvBndrsX evs
-        ; new_binds   <- zonkTcEvBinds binds
-        ; new_wrapper <- zonkCoFn wrapper
-        ; new_args    <- zonkConStuff args
+        ; (new_binds, new_wrapper, new_args, new_ordered) <- case con of
+            _ | Just args' <- retained_args ->
+                do { binds' <- zonkTcEvBinds binds
+                   ; pure (binds', wrapper, args', []) }
+            _ | not (null ordered_binds), PrefixCon x pats <- args ->
+                do { binds' <- zonkTcEvBinds binds
+                   ; wrapper' <- zonkCoFn wrapper
+                   ; (pats', scopes) <- zonkOrderedConPats 0 pats ordered_binds
+                   ; pure (binds', wrapper', PrefixCon x pats', scopes) }
+            RealDataCon dc | dataConHasTrailingContext dc ->
+              do { wrapper' <- zonkCoFn wrapper
+                 ; args' <- zonkConStuff args
+                 ; binds' <- zonkTcEvBinds binds
+                 ; pure (binds', wrapper', args', []) }
+            _ -> do { binds' <- zonkTcEvBinds binds
+                    ; wrapper' <- zonkCoFn wrapper
+                    ; args' <- zonkConStuff args
+                    ; pure (binds', wrapper', args', []) }
         ; new_con     <- case con of
             RealDataCon {} -> return con
               -- Data constructors never contain metavariables: they are
@@ -1590,6 +1812,7 @@ zonk_pat p@(ConPat { pat_con = L con_loc con
                    , cpt_dicts = new_evs
                    , cpt_binds = new_binds
                    , cpt_wrap = new_wrapper
+                   , cpt_ordered_binds = new_ordered
                    }
                  }
         }
@@ -1637,11 +1860,22 @@ zonk_pat (XPat ext) = case ext of
     do { pat' <- zonk_pat pat
        ; return $ XPat $ ExpansionPat orig pat' }
   ; CoPat co_fn pat ty ->
+    -- See Note [Eliminating reflexive CoPats] in GHC.HsToCore.Match
+    -- and Note [Retained constructor matches] in GHC.Tc.Gen.Match.
     do { co_fn'   <- zonkCoFn co_fn
        ; pat'     <- zonk_pat pat
        ; ty'      <- noBinders $ zonkTcTypeToTypeX ty
-       ; return (XPat $ CoPat co_fn' pat' ty')
-       } }
+       ; return $ if isReflHsWrapper co_fn'
+                     && not (anyFreeVarsOfType isNonCoVarId ty')
+                  then pat'
+                  else XPat $ CoPat co_fn' pat' ty' }
+  ; NativeExistsPat ty witness payload ev_binds pat ->
+    do { ty' <- noBinders $ zonkTcTypeToTypeX ty
+       ; witness' <- zonkTyBndrX witness
+       ; payload' <- zonkIdBndrX payload
+       ; ev_binds' <- zonkTcEvBinds ev_binds
+       ; pat' <- zonk_pat pat
+       ; return (XPat $ NativeExistsPat ty' witness' payload' ev_binds' pat') } }
 
 zonk_pat pat@(SplicePat {}) = pprPanic "zonk_pat" (ppr pat)
 zonk_pat pat@(QualLitPat {}) = pprPanic "zonk_pat" (ppr pat)
@@ -1667,6 +1901,17 @@ zonkConStuff (RecCon xx (HsRecFields x rpats dd))
         -- Field selectors have declared types; hence no zonking
 
 ---------------------------
+-- | Zonk each context after the patterns that can bind its evidence.
+zonkOrderedConPats :: Int -> [LPat GhcTc] -> [(Int, TcEvBinds)]
+                   -> ZonkBndrTcM ([LPat GhcTc], [(Int, TcEvBinds)])
+zonkOrderedConPats _ pats [] = (, []) <$> zonkPats pats
+zonkOrderedConPats entered pats ((n, evs) : groups) = do
+  let (before, after) = splitAt (n - entered) pats
+  before' <- zonkPats before
+  evs' <- zonkTcEvBinds evs
+  (after', groups') <- zonkOrderedConPats n after groups
+  return (before' ++ after', (n, evs') : groups')
+
 zonkPats :: Traversable f => f (LPat GhcTc) -> ZonkBndrTcM (f (LPat GhcTc))
 zonkPats = traverse zonkPat
 {-# SPECIALISE zonkPats :: [LPat GhcTc] -> ZonkBndrTcM [LPat GhcTc] #-}
@@ -1820,12 +2065,23 @@ zonkEvTerm (EvTypeable ty ev)
   = EvTypeable <$> zonkTcTypeToTypeX ty <*> zonkEvTypeable ev
 zonkEvTerm (EvFun { et_tvs = tvs, et_given = evs
                   , et_binds = ev_binds, et_body = body_id })
-  = runZonkBndrT (zonkTyBndrsX tvs)       $ \ new_tvs      ->
+  = runZonkBndrT (zonk_foralls tvs)       $ \ new_tvs      ->
     runZonkBndrT (zonkEvBndrsX evs)       $ \ new_evs      ->
     runZonkBndrT (zonkTcEvBinds ev_binds) $ \ new_ev_binds ->
   do { new_body_id  <- zonkIdOcc body_id
      ; return (EvFun { et_tvs = new_tvs, et_given = new_evs
                      , et_binds = new_ev_binds, et_body = new_body_id }) }
+  where
+    -- See Note [Runtime forall matchability] in GHC.Tc.Utils.Instantiate.
+    zonk_foralls :: [(TcEvBinds, CoercionN, TyCoVar)]
+                 -> ZonkBndrTcM [(TcEvBinds, CoercionN, TyCoVar)]
+    zonk_foralls [] = pure []
+    zonk_foralls ((binds, ma_co, tv) : rest)
+      = do { binds' <- zonkTcEvBinds binds
+           ; ma_co' <- noBinders (zonkCoToCo ma_co)
+           ; tv' <- if isCoVar tv then zonkEvBndrX tv else zonkTyBndrX tv
+           ; rest' <- zonk_foralls rest
+           ; pure ((binds', ma_co', tv') : rest') }
 
 zonkCoreExpr :: CoreExpr -> ZonkTcM CoreExpr
 zonkCoreExpr (Var v)
@@ -1841,7 +2097,8 @@ zonkCoreExpr (Type ty)
     = Type <$> zonkTcTypeToTypeX ty
 
 zonkCoreExpr (Cast e co)
-    = Cast <$> zonkCoreExpr e <*> zonkCoToCo co
+    = Cast <$> zonkCoreExpr e <*> mapNativeIndexCastCoM zonkCoToCo co
+    -- See Note [Zonking nominal native index casts] in GHC.Core.Coercion.
 zonkCoreExpr (Tick t e)
     = Tick t <$> zonkCoreExpr e -- Do we need to zonk in ticks?
 
@@ -1859,6 +2116,14 @@ zonkCoreExpr (Case scrut b ty alts)
          ; runZonkBndrT (zonkIdBndrX b) $ \ b' ->
       do { alts' <- mapM zonkCoreAlt alts
          ; return $ Case scrut' b' ty' alts' } }
+zonkCoreExpr (Pack schema witness payload)
+    = Pack <$> zonkTcTypeToTypeX schema
+           <*> zonkTcTypeToTypeX witness <*> zonkCoreExpr payload
+zonkCoreExpr (Unpack witness payload package body)
+    = do { package' <- zonkCoreExpr package
+         ; runZonkBndrT (zonkTyBndrX witness) $ \witness' ->
+           runZonkBndrT (zonkIdBndrX payload) $ \payload' ->
+             Unpack witness' payload' package' <$> zonkCoreExpr body }
 
 zonkCoreAlt :: CoreAlt -> ZonkTcM CoreAlt
 zonkCoreAlt (Alt dc bndrs rhs)
@@ -1893,11 +2158,13 @@ zonkEvTypeable (EvTypeableTyApp t1 t2)
   = do { t1' <- zonkEvTerm t1
        ; t2' <- zonkEvTerm t2
        ; return (EvTypeableTyApp t1' t2') }
-zonkEvTypeable (EvTypeableTrFun tm t1 t2)
-  = do { tm' <- zonkEvTerm tm
+zonkEvTypeable (EvTypeableTrFun ma tm t1 t2)
+  -- See Note [Typeable evidence terms] in GHC.Tc.Types.Evidence.
+  = do { ma' <- zonkEvTerm ma
+       ; tm' <- zonkEvTerm tm
        ; t1' <- zonkEvTerm t1
        ; t2' <- zonkEvTerm t2
-       ; return (EvTypeableTrFun tm' t1' t2') }
+       ; return (EvTypeableTrFun ma' tm' t1' t2') }
 zonkEvTypeable (EvTypeableTyLit t1)
   = do { t1' <- zonkEvTerm t1
        ; return (EvTypeableTyLit t1') }
@@ -1964,10 +2231,10 @@ to a lot of effort to prove Refl!  (Eg when solving  10+3 = 10+3; cf #5030)
 -}
 
 zonkTcMethInfoToMethInfoX :: TcMethInfo -> ZonkTcM MethInfo
-zonkTcMethInfoToMethInfoX (name, ty, gdm_spec)
+zonkTcMethInfoToMethInfoX (name, ty, gdm_spec, mb_hdr)
   = do { ty' <- zonkTcTypeToTypeX ty
        ; gdm_spec' <- zonk_gdm gdm_spec
-       ; return (name, ty', gdm_spec') }
+       ; return (name, ty', gdm_spec', mb_hdr) }
   where
     zonk_gdm :: Maybe (DefMethSpec (SrcSpan, TcType))
              -> ZonkTcM (Maybe (DefMethSpec (SrcSpan, Type)))

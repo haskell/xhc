@@ -1,0 +1,4 @@
+True
+(S (S Z),False)
+True
+(S Z,False)

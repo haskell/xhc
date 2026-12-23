@@ -30,6 +30,7 @@
    (EpVirtualBraces
     (EpaSpan { T24221.hs:3:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -100,13 +101,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -117,9 +112,7 @@
               []))
             (Unqual
              {OccName: Foo1}))
-           (False)
            []
-           (Nothing)
            (PrefixCon
             (NoExtField)
             [(CDF
@@ -183,13 +176,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -200,9 +187,7 @@
               []))
             (Unqual
              {OccName: Foo2}))
-           (False)
            []
-           (Nothing)
            (PrefixCon
             (NoExtField)
             [(CDF
@@ -264,13 +249,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -281,9 +260,7 @@
               []))
             (Unqual
              {OccName: :*}))
-           (False)
            []
-           (Nothing)
            (InfixCon
             (NoExtField)
             (CDF
@@ -434,13 +411,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -451,9 +422,7 @@
               []))
             (Unqual
              {OccName: :+}))
-           (False)
            []
-           (Nothing)
            (InfixCon
             (NoExtField)
             (CDF
@@ -604,13 +573,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -621,9 +584,7 @@
               []))
             (Unqual
              {OccName: :%}))
-           (False)
            []
-           (Nothing)
            (InfixCon
             (NoExtField)
             (CDF
@@ -800,13 +761,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -817,9 +772,7 @@
               []))
             (Unqual
              {OccName: :@}))
-           (False)
            []
-           (Nothing)
            (InfixCon
             (NoExtField)
             (CDF
@@ -996,13 +949,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -1013,9 +960,7 @@
               []))
             (Unqual
              {OccName: MkFoo6}))
-           (False)
            []
-           (Nothing)
            (RecCon
             ((,)
              (EpTok (EpaSpan { T24221.hs:28:10 }))
@@ -1239,13 +1184,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -1256,9 +1195,7 @@
               []))
             (Unqual
              {OccName: MkFoo7}))
-           (False)
            []
-           (Nothing)
            (RecCon
             ((,)
              (EpTok (EpaSpan { T24221.hs:33:5 }))
@@ -1495,13 +1432,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -1512,9 +1443,7 @@
               []))
             (Unqual
              {OccName: MkFoo8}))
-           (False)
            []
-           (Nothing)
            (RecCon
             ((,)
              (EpTok (EpaSpan { T24221.hs:38:10 }))

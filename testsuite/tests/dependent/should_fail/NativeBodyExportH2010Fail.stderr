@@ -1,0 +1,16 @@
+NativeBodyExportH2010Fail.hs:9:15: error: [GHC-83865]
+    • Couldn't match type: NativeBodyExportProv.half
+                             (NativeBodyExportProv.Succ
+                                (NativeBodyExportProv.Succ NativeBodyExportProv.Zero))
+                     with: NativeBodyExportProv.Succ NativeBodyExportProv.Zero
+      Expected: NativeBodyExportProv.Vec
+                  Bool (NativeBodyExportProv.Succ NativeBodyExportProv.Zero)
+        Actual: NativeBodyExportProv.Vec
+                  Bool
+                  (NativeBodyExportProv.half
+                     (NativeBodyExportProv.Succ
+                        (NativeBodyExportProv.Succ NativeBodyExportProv.Zero)))
+    • In the first argument of ‘onlyOne’, namely ‘halfVec’
+      In the expression: onlyOne halfVec
+      In an equation for ‘bad’: bad = onlyOne halfVec
+

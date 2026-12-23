@@ -1,0 +1,101 @@
+StrictFieldLargeElimFail.hs:74:7: error: [GHC-83865]
+    • Couldn't match type ‘kr (KRZ b)’ with ‘Int’
+      Expected: kr (KRZ b) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rKR’: rKR = Refl
+    • Relevant bindings include
+        rKR :: kr (KRZ b) :~: Int
+          (bound at StrictFieldLargeElimFail.hs:74:1)
+
+StrictFieldLargeElimFail.hs:77:7: error: [GHC-83865]
+    • Couldn't match type: sb (MkSB b)
+                     with: Proxy b
+      Expected: sb (MkSB b) :~: Proxy b
+        Actual: Proxy b :~: Proxy b
+    • In the expression: Refl
+      In an equation for ‘rSB’: rSB = Refl
+    • Relevant bindings include
+        rSB :: sb (MkSB b) :~: Proxy b
+          (bound at StrictFieldLargeElimFail.hs:77:1)
+
+StrictFieldLargeElimFail.hs:80:7: error: [GHC-83865]
+    • Couldn't match type ‘sm (MkSM m)’ with ‘Int’
+      Expected: sm (MkSM m) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rSM’: rSM = Refl
+    • Relevant bindings include
+        rSM :: sm (MkSM m) :~: Int
+          (bound at StrictFieldLargeElimFail.hs:80:1)
+
+StrictFieldLargeElimFail.hs:83:7: error: [GHC-83865]
+    • Couldn't match type ‘sp (MkSP x)’ with ‘Int’
+      Expected: sp (MkSP x) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rSP’: rSP = Refl
+    • Relevant bindings include
+        rSP :: sp (MkSP x) :~: Int
+          (bound at StrictFieldLargeElimFail.hs:83:1)
+
+StrictFieldLargeElimFail.hs:86:7: error: [GHC-83865]
+    • Couldn't match type ‘si (MkSI i)’ with ‘Int’
+      Expected: si (MkSI i) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rSI’: rSI = Refl
+    • Relevant bindings include
+        rSI :: si (MkSI i) :~: Int
+          (bound at StrictFieldLargeElimFail.hs:86:1)
+
+StrictFieldLargeElimFail.hs:89:7: error: [GHC-83865]
+    • Couldn't match type ‘sl (MkSL x)’ with ‘Int’
+      Expected: sl (MkSL x) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rSL’: rSL = Refl
+    • Relevant bindings include
+        rSL :: sl (MkSL x) :~: Int
+          (bound at StrictFieldLargeElimFail.hs:89:1)
+
+StrictFieldLargeElimFail.hs:92:7: error: [GHC-83865]
+    • Couldn't match type ‘sn (SSucc x)’ with ‘Bool’
+      Expected: sn (SSucc x) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rSN’: rSN = Refl
+    • Relevant bindings include
+        rSN :: sn (SSucc x) :~: Bool
+          (bound at StrictFieldLargeElimFail.hs:92:1)
+
+StrictFieldLargeElimFail.hs:95:7: error: [GHC-83865]
+    • Couldn't match type ‘ma (MkMA x)’ with ‘Int’
+      Expected: ma (MkMA x) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rMA’: rMA = Refl
+    • Relevant bindings include
+        rMA :: ma (MkMA x) :~: Int
+          (bound at StrictFieldLargeElimFail.hs:95:1)
+
+StrictFieldLargeElimFail.hs:98:8: error: [GHC-83865]
+    • Couldn't match type ‘sbe (MkSB b)’ with ‘Bool’
+      Expected: sbe (MkSB b) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rSBE’: rSBE = Refl
+    • Relevant bindings include
+        rSBE :: sbe (MkSB b) :~: Bool
+          (bound at StrictFieldLargeElimFail.hs:98:1)
+
+StrictFieldLargeElimFail.hs:101:8: error: [GHC-83865]
+    • Couldn't match type ‘snc (SSucc x)’ with ‘Bool’
+      Expected: snc (SSucc x) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rSNC’: rSNC = Refl
+    • Relevant bindings include
+        rSNC :: snc (SSucc x) :~: Bool
+          (bound at StrictFieldLargeElimFail.hs:101:1)
+

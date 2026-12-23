@@ -191,6 +191,14 @@ orP :: Quote m => (NonEmpty (m Pat)) -> m Pat
 orP ps = do ps' <- sequenceA ps
             pure (OrP ps')
 
+-- | Annotate a pattern with @-XModifiers@ prefixes.
+-- See Note [Class method header and modifier wrappers] in GHC.Internal.TH.Syntax.
+modifiedP :: Quote m => [m Type] -> m Pat -> m Pat
+modifiedP mods p = do
+  mods' <- sequenceA mods
+  p' <- p
+  pure (ModifiedP mods' p')
+
 fieldPat :: Quote m => Name -> m Pat -> m FieldPat
 fieldPat n p = do p' <- p
                   pure (n, p')
@@ -434,6 +442,14 @@ forallE tvars body = ForallE <$> sequenceA tvars <*> body
 
 forallVisE :: Quote m => [m (TyVarBndr ())] -> m Exp -> m Exp
 forallVisE tvars body = ForallVisE <$> sequenceA tvars <*> body
+
+-- | Set the matchability of an immediate, nonempty expression forall group.
+-- See Note [Forall matchability wrappers] in GHC.Internal.TH.Syntax.
+forallMatchE :: Quote m => m Type -> m Exp -> m Exp
+forallMatchE ma body = do
+  ma' <- ma
+  body' <- body
+  pure (ForallMatchE ma' body')
 
 constrainedE :: Quote m => [m Exp] -> m Exp -> m Exp
 constrainedE ctx body = ConstrainedE <$> sequenceA ctx <*> body
@@ -705,6 +721,21 @@ implicitParamBindD n e =
     e' <- e
     pure $ ImplicitParamBindD n e'
 
+-- | Wrap a class method signature with an explicit @-XClassMethodHeaders@ header.
+-- See Note [Class method header and modifier wrappers] in GHC.Internal.TH.Syntax.
+classMethodHeaderD :: Quote m => [(BndrVis, Name)] -> m Dec -> m Dec
+classMethodHeaderD hdr d = do
+  d' <- d
+  pure (ClassMethodHeaderD hdr d')
+
+-- | Annotate a declaration with @-XModifiers@ prefixes.
+-- See Note [Class method header and modifier wrappers] in GHC.Internal.TH.Syntax.
+modifiedD :: Quote m => [m Type] -> m Dec -> m Dec
+modifiedD mods d = do
+  mods' <- sequenceA mods
+  d' <- d
+  pure (ModifiedD mods' d')
+
 tySynEqn :: Quote m => (Maybe [m (TyVarBndr ())]) -> m Type -> m Type -> m TySynEqn
 tySynEqn mb_bndrs lhs rhs =
   do
@@ -751,11 +782,52 @@ forallC ns ctxt con = do
   con'  <- con
   pure $ ForallC ns' ctxt' con'
 
+-- | Set the matchability of an immediate, nonempty constructor forall group.
+-- See Note [Forall matchability wrappers] in GHC.Internal.TH.Syntax.
+forallMatchC :: Quote m => m Type -> m Con -> m Con
+forallMatchC ma con = do
+  ma' <- ma
+  con' <- con
+  pure (ForallMatchC ma' con')
+
 gadtC :: Quote m => [Name] -> [m StrictType] -> m Type -> m Con
 gadtC cons strtys ty = liftA2 (GadtC cons) (sequenceA strtys) ty
 
 recGadtC :: Quote m => [Name] -> [m VarStrictType] -> m Type -> m Con
 recGadtC cons varstrtys ty = liftA2 (RecGadtC cons) (sequenceA varstrtys) ty
+
+-- | Build a prefix GADT constructor with retained arguments.
+retainedGadtC :: Quote m => [Name] -> [m RetainedGadtArg] -> m Type -> m Con
+retainedGadtC names args result =
+  RetainedGadtC names <$> sequenceA args <*> result
+
+-- | Build an ordinary field with its source bang and multiplicity.
+gadtValueArg :: Quote m => m Bang -> m Type -> m Type -> m RetainedGadtArg
+gadtValueArg bang mult ty = GadtValueArg <$> bang <*> mult <*> ty
+
+-- | Build a retained field that binds a name in the remaining signature.
+gadtIndexArg :: Quote m => Name -> m Type -> m RetainedGadtArg
+gadtIndexArg name domain = GadtIndexArg name <$> domain
+
+-- | Build an invisible forall group in an ordered GADT signature.
+gadtInvisibleArgs :: Quote m => m Type -> [m (TyVarBndr Specificity)] -> m RetainedGadtArg
+gadtInvisibleArgs ma tvs = GadtInvisibleArgs <$> ma <*> sequenceA tvs
+
+-- | Build a required forall group in an ordered GADT signature.
+gadtRequiredArgs :: Quote m => m Type -> [m (TyVarBndr ())] -> m RetainedGadtArg
+gadtRequiredArgs ma tvs = GadtRequiredArgs <$> ma <*> sequenceA tvs
+
+-- | Build a context group in an ordered GADT signature.
+gadtContextArgs :: Quote m => m Cxt -> m RetainedGadtArg
+gadtContextArgs = fmap GadtContextArgs
+
+-- | Annotate a data constructor with @-XModifiers@ prefixes.
+-- See Note [Class method header and modifier wrappers] in GHC.Internal.TH.Syntax.
+modifiedC :: Quote m => [m Type] -> m Con -> m Con
+modifiedC mods con = do
+  mods' <- sequenceA mods
+  con' <- con
+  pure (ModifiedC mods' con')
 
 -------------------------------------------------------------------------------
 -- *   Type
@@ -769,6 +841,50 @@ forallT tvars ctxt ty = do
 
 forallVisT :: Quote m => [m (TyVarBndr ())] -> m Type -> m Type
 forallVisT tvars ty = ForallVisT <$> sequenceA tvars <*> ty
+
+-- | Construct an unrestricted retained function type. An invisible binder
+-- has specified specificity.
+forEachT :: Quote m => BndrVis -> Name -> m Type -> m Type -> m Type
+forEachT vis name = forEachWithT specificity name (pure (PromotedT manyName))
+  where
+    specificity = case vis of
+      BndrReq   -> Nothing
+      BndrInvis -> Just SpecifiedSpec
+
+-- | Construct a retained function type with explicit multiplicity. Use
+-- 'Nothing' for a required binder or give the specificity of an invisible
+-- binder. The type arguments give the multiplicity, domain, and result.
+forEachWithT :: Quote m => Maybe Specificity -> Name -> m Type -> m Type -> m Type -> m Type
+forEachWithT specificity name mult domain body =
+  ForEachT specificity name <$> mult <*> domain <*> body
+
+-- | Refer to a retained term variable in a type.
+indexVarT :: Quote m => Name -> m Type
+indexVarT = pure . IndexVarT
+
+-- | Construct an ordered type case.
+caseT :: Quote m => m Type -> [m TypeCaseAlt] -> m Type
+caseT scrutinee rows = CaseT <$> scrutinee <*> sequenceA rows
+
+-- | Construct a nonrecursive type let. The name is in scope in the body.
+letT :: Quote m => Name -> m Type -> m Type -> m Type
+letT name rhs body = LetT name <$> rhs <*> body
+
+-- | An anonymous type-level function with one or more bound variables.
+lamT :: Quote m => [Name] -> m Type -> m Type
+lamT names body = LamT names <$> body
+
+-- | Construct one pattern and result of an ordered type case.
+typeCaseAlt :: Quote m => m Type -> m Type -> m TypeCaseAlt
+typeCaseAlt pat rhs = TypeCaseAlt <$> pat <*> rhs
+
+-- | Set the matchability of an immediate, nonempty type forall group.
+-- See Note [Forall matchability wrappers] in GHC.Internal.TH.Syntax.
+forallMatchT :: Quote m => m Type -> m Type -> m Type
+forallMatchT ma ty = do
+  ma' <- ma
+  ty' <- ty
+  pure (ForallMatchT ma' ty')
 
 varT :: Quote m => Name -> m Type
 varT = pure . VarT
@@ -1109,6 +1225,8 @@ withDecDoc doc dec = do
     doc_loc (DefaultSigD _ _)        = Nothing
     doc_loc (ImplicitParamBindD _ _) = Nothing
     doc_loc (DefaultD _)             = Nothing
+    doc_loc (ClassMethodHeaderD _ d) = doc_loc d
+    doc_loc (ModifiedD _ d)          = doc_loc d
 
 -- | Variant of 'withDecDoc' that applies the same documentation to
 -- multiple declarations. Useful for documenting quoted declarations.

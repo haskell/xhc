@@ -24,11 +24,13 @@ $wf
         $j ww
           = $wh
               (Just ww)
-              (reverse1
-                 (reverse1
-                    (reverse1
-                       (reverse1
-                          (reverse1 (reverse1 (reverse1 (reverse1 xs []) []) []) []) [])
+              (reverseOnto
+                 (reverseOnto
+                    (reverseOnto
+                       (reverseOnto
+                          (reverseOnto
+                             (reverseOnto (reverseOnto (reverseOnto xs []) []) []) [])
+                          [])
                        [])
                     [])
                  []) } in

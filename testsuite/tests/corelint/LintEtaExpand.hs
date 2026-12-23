@@ -38,7 +38,7 @@ import GHC.Core
 import GHC.Core.Lint
   ( lintExpr )
 import GHC.Core.Type
-  ( mkVisFunTyMany )
+  ( mkVisFunTyManyU )
 
 import GHC.Driver.Config.Core.Lint
 import GHC.Driver.Session
@@ -79,7 +79,7 @@ test_exprs  =
         [ Type liftedDataConTy
         , Type liftedRepTy
         , Type intTy
-        , Type $ mkVisFunTyMany openAlphaTy openAlphaTy
+        , Type $ mkVisFunTyManyU openAlphaTy openAlphaTy
         ]
   , ("raise# OK 2", ) $
       -- raise# @Lifted @r

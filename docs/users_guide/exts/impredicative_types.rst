@@ -63,5 +63,11 @@ to typecheck an application like ``runST $ (do { ... })``, even though that
 instantiation may be impredicative.  This special case remains: even without
 :extension:`ImpredicativeTypes` GHC switches on Quick Look for applications of ``($)``.
 
+For a higher-rank retained callback, GHC can check ``f $ callback`` when the
+fixed type of ``f`` determines the lifted callback and result types. It can
+also check ``C x $ callback`` when ``x`` is the constructor's only retained
+argument, the expected result fixes all constructor type arguments, and ``C``
+has no written type applications.
+
 This flag was available in earlier versions of GHC (6.10.1 - 9.0),
 but the behavior was unpredictable and not officially supported.

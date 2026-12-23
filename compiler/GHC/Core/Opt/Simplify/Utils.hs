@@ -61,15 +61,18 @@ import GHC.Core.FVs
 import GHC.Core.Utils
 import GHC.Core.Make( mkWildValBinder )
 import GHC.Core.Opt.Arity
+import GHC.Core.Opt.OccurAnal ( SimplCoreMode(..) )
 import GHC.Core.Unfold
 import GHC.Core.Unfold.Make
 import GHC.Core.Opt.Simplify.Monad
 import GHC.Core.Type     hiding( substTy )
+import GHC.Core.TyCo.Rep ( Type(DepDictTy, DepFunTy) )
 import GHC.Core.Coercion hiding( substCo )
 import GHC.Core.Coercion.Opt    ( optCoercion )
 import GHC.Core.DataCon ( dataConWorkId, isNullaryRepDataCon )
 import GHC.Core.Multiplicity
 import GHC.Core.Opt.ConstantFold
+import GHC.Builtin.WiredIn.Types ( unmatchableDataConTy )
 
 import GHC.Types.Name
 import GHC.Types.Id
@@ -605,7 +608,7 @@ contHoleScaling (Select { sc_bndr = id, sc_cont = k })
 contHoleScaling (StrictArg { sc_fun_ty = fun_ty, sc_cont = k })
   = w `mkMultMul` contHoleScaling k
   where
-    (w, _, _) = splitFunTy fun_ty
+    (_, w, _, _) = splitFunTy fun_ty
 contHoleScaling (ApplyToTy { sc_cont = k }) = contHoleScaling k
 contHoleScaling (ApplyToVal { sc_cont = k }) = contHoleScaling k
 contHoleScaling (TickIt _ k) = contHoleScaling k
@@ -809,10 +812,10 @@ mkArgInfo env fun rules_for_fun cont
     add_type_strictness fun_ty dmds
       | null dmds = []
 
-      | Just (_, fun_ty') <- splitForAllTyCoVar_maybe fun_ty
+      | Just (_ma, _, fun_ty') <- splitForAllTyCoVar_maybe fun_ty
       = add_type_strictness fun_ty' dmds     -- Look through foralls
 
-      | Just (_, _, arg_ty, fun_ty') <- splitFunTy_maybe fun_ty        -- Add strict-type info
+      | Just (_, _, _, arg_ty, fun_ty') <- splitFunTy_maybe fun_ty        -- Add strict-type info
       , dmd : rest_dmds <- dmds
       , let dmd'
              | definitelyUnliftedType arg_ty
@@ -823,6 +826,19 @@ mkArgInfo env fun rules_for_fun cont
              -- it's strict.
              = dmd
       = dmd' : add_type_strictness fun_ty' rest_dmds
+
+      | DepFunTy _ b fun_ty' <- coreFullView fun_ty
+      , dmd : rest_dmds <- dmds
+      , let dmd'
+             | definitelyUnliftedType (varType b)
+             = strictifyDmd dmd
+             | otherwise
+             = dmd
+      = dmd' : add_type_strictness fun_ty' rest_dmds
+
+      | DepDictTy _ fun_ty' <- coreFullView fun_ty
+      , dmd : rest_dmds <- dmds
+      = dmd : add_type_strictness fun_ty' rest_dmds
 
       | otherwise
       = dmds
@@ -947,6 +963,8 @@ optOutCoercion :: SimplEnvIS -> OutCoercion -> Bool -> OutCoercion
 -- See Note [Avoid re-simplifying coercions]
 optOutCoercion env co already_optimised
   | already_optimised = co  -- Ditto
+  | sm_core_mode (seMode env) == RetainedCore
+  = mapRetainedCastCo (optCoercion opts empty_subst) co
   | otherwise         = optCoercion opts empty_subst co
   where
     empty_subst = mkEmptySubst (seInScope env)
@@ -1358,6 +1376,10 @@ interestingArg env clo
        | isTyVar v             = go env n e
        | n>0                   = NonTrivArg     -- (\x.b) e   is NonTriv
        | otherwise             = ValueArg
+    -- A Pack has the same evaluation cost as its payload. Unpack binds
+    -- the payload lazily, so its scrutinee supplies no value information.
+    go env _ (Pack _ _ payload) = go env 0 payload
+    go _ _ Unpack{}            = NonTrivArg
     go _ _ (Case {})           = NonTrivArg
     go env n (Let b e)         = case go env' n e of
                                    ValueArg -> ValueArg
@@ -1792,6 +1814,26 @@ Note [Do not inline CoVars unconditionally]
 Coercion variables appear inside coercions, and the RHS of a let-binding
 is a term (not a coercion) so we can't necessarily inline the latter in
 the former.
+
+Note [Do not unconditionally inline table-owning Ids]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In RetainedCore mode, a local binding that owns a source table
+('sourceTableId_maybe') or an uninterpreted table ('uninterpTableId_maybe')
+can appear inside a retained argument whose result type refers to that table
+by TyCon name (for example, @T:f arg@ or @U:f arg@) rather than by @Id@.
+
+Because the type annotation names the family TyCon instead of the Id, the
+annotation-variable scan does not pin the Id. If a single-use binding enters
+'seIdSubst' through 'preInlineLetUnconditionally' or
+'postInlineUnconditionally', then 'simplArg' substitutes the RHS directly
+into the protected retained operand (see Note [Keep checked source calls in
+retained arguments] in GHC.Core.Opt.Simplify.Iteration). Replacing @f arg@
+with @(\x -> ...) arg@ invalidates the retained operand and breaks Core Lint.
+
+Keep live table-owning bindings out of unconditional inlining in
+RetainedCore mode. Truly dead bindings ('isDeadOcc') still drop normally,
+and ordinary non-retained call sites still inline through the binding's
+unfolding.
 -}
 
 preInlineLetUnconditionally
@@ -1809,6 +1851,16 @@ preInlineLetUnconditionally env top_lvl bndr rhs rhs_env
   | isCoVar bndr                             = Nothing -- Note [Do not inline CoVars unconditionally]
   | isExitJoinId bndr                        = Nothing -- Note [Do not inline exit join points]
                                                        -- in module Exitify
+  | sm_core_mode (seMode env) == RetainedCore
+  , not (isDeadOcc (idOccInfo bndr))
+  , isJust (sourceTableId_maybe bndr) || isJust (uninterpTableId_maybe bndr)
+                                             = Nothing -- Note [Do not unconditionally inline table-owning Ids]
+  | sm_core_mode (seMode env) == RetainedCore
+  , Just arity <- join_or_tail_arity
+  , not (isDeadOcc (idOccInfo bndr))
+  , joinMayBlockRetainedBeta arity (idType bndr)
+                                             = Nothing -- Note [Retained join points and beta-reduction]
+                                                       -- in GHC.Core.Opt.Simplify.Iteration
   | not (one_occ (idOccInfo bndr))           = Nothing
   | not (isStableUnfolding unf)              = Just $! (extend_subst_with rhs)
 
@@ -1837,6 +1889,34 @@ preInlineLetUnconditionally env top_lvl bndr rhs rhs_env
            $ inlinePragmaActivation inline_prag
              -- See Note [pre/postInlineUnconditionally in gentle mode]
     inline_prag = idInlinePragma bndr
+
+    -- See Note [Retained join points and beta-reduction] in
+    -- GHC.Core.Opt.Simplify.Iteration.
+    join_or_tail_arity :: Maybe JoinArity
+    join_or_tail_arity
+      | isTopLevel top_lvl = Nothing
+      | JoinPoint arity <- idJoinPointHood bndr = Just arity
+      | AlwaysTailCalled arity <- tailCallInfo (idOccInfo bndr) = Just arity
+      | otherwise = Nothing
+
+    joinMayBlockRetainedBeta :: JoinArity -> Type -> Bool
+    joinMayBlockRetainedBeta 0 _ = False
+    joinMayBlockRetainedBeta n ty
+      | Just (_, _, res) <- splitForAllTyCoVar_maybe ty
+      = joinMayBlockRetainedBeta (n - 1) res
+      | DepFunTy _ fv res <- coreFullView ty
+      = fv `elemVarSet` tyCoVarsOfType res
+        || not (isManyTy (idMult fv))
+        || isNothing (typeLevity_maybe (varType fv))
+        || joinMayBlockRetainedBeta (n - 1) res
+      | DepDictTy fv res <- coreFullView ty
+      = fv `elemVarSet` tyCoVarsOfType res
+        || joinMayBlockRetainedBeta (n - 1) res
+      | Just (_, _, mult, arg_ty, res) <- splitFunTy_maybe ty
+      = not (isManyTy mult)
+        || isNothing (typeLevity_maybe arg_ty)
+        || joinMayBlockRetainedBeta (n - 1) res
+      | otherwise = False
 
     early_phase =
       case sePhase env of
@@ -2013,6 +2093,10 @@ postInlineUnconditionally env bind_cxt old_bndr bndr rhs
   | isWeakLoopBreaker occ_info  = False -- If it's a loop-breaker of any kind, don't inline
                                         -- because it might be referred to "earlier"
   | isStableUnfolding unfolding = False -- Note [Stable unfoldings and postInlineUnconditionally]
+  | sm_core_mode (seMode env) == RetainedCore
+  , not (isDeadOcc occ_info)
+  , isJust (sourceTableId_maybe old_bndr) || isJust (uninterpTableId_maybe old_bndr)
+                                = False -- Note [Do not unconditionally inline table-owning Ids]
   | isTopLevel (bindContextLevel bind_cxt)
                                 = False -- Note [Top level and postInlineUnconditionally]
   | exprIsTrivial rhs           = True
@@ -2260,10 +2344,11 @@ rebuildLam env bndrs@(bndr:_) body cont
       | -- Note [Casts and lambdas]
         seCastSwizzle env
       , not (any bad bndrs)
-      = mkCast (mk_lams bndrs body) (mkPiCos Representational bndrs co)
+      = mkCast (mk_lams bndrs body) (mkPiCos Representational [(unmatchableDataConTy,b) | b <- bndrs] co)
       where
         co_vars  = tyCoVarsOfCo co
-        bad bndr = isCoVar bndr && bndr `elemVarSet` co_vars
+        bad bndr = bndr `elemVarSet` co_vars
+                   && (isCoVar bndr || (isId bndr && not (isNativeOpaqueValueId bndr)))
 
     mk_lams bndrs body
       = mkLams bndrs body
@@ -2717,7 +2802,7 @@ abstractFloats uf_opts top_lvl main_tvs floats body
     mk_poly1 tvs_here var
       = do { uniq <- getUniqueM
            ; let  poly_name = setNameUnique (idName var) uniq      -- Keep same name
-                  poly_ty   = mkInfForAllTys tvs_here (idType var) -- But new type of course
+                  poly_ty   = mkInfForAllTys [(unmatchableDataConTy,tv) | tv <- tvs_here] (idType var) -- But new type of course
                   poly_id   = transferPolyIdInfo var tvs_here $ -- Note [transferPolyIdInfo] in GHC.Types.Id
                               mkLocalId poly_name (idMult var) poly_ty
            ; return (poly_id, mkTyApps (Var poly_id) (mkTyVarTys tvs_here)) }

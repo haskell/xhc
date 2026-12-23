@@ -10,6 +10,7 @@ module GHC.Linker.Deps
   ( LinkDepsOpts (..)
   , LinkDeps (..)
   , getLinkDeps
+  , getLinkDepsIfAvailable
   )
 where
 
@@ -41,10 +42,11 @@ import qualified GHC.Unit.Home.Graph as HUG
 import GHC.Data.Maybe
 
 import Control.Applicative
-import Control.Monad (filterM, foldM, forM_, unless, when)
+import Control.Monad (filterM, foldM, forM_, unless)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (catchE, runExceptT, throwE)
 
 import System.Directory (doesFileExist)
-
 
 data LinkDepsOpts = LinkDepsOpts
   { ldObjSuffix   :: !String                        -- ^ Suffix of .o files
@@ -56,7 +58,7 @@ data LinkDepsOpts = LinkDepsOpts
   , ldWays        :: !Ways                          -- ^ Enabled ways
   , ldFinderCache :: !FinderCache
   , ldFinderOpts  :: !FinderOpts
-  , ldLoadByteCode :: !(Module -> ModLocation -> IO (Maybe Linkable))
+  , ldFindByteCode :: !(Module -> ModLocation -> IO (Maybe (IO Linkable)))
   , ldGetDependencies :: !([Module] -> IO ([Module], UniqDSet UnitId))
   }
 
@@ -86,28 +88,53 @@ getLinkDeps
   -> [Module]     -- If you need these
   -> IO LinkDeps  -- ... then link these first
 getLinkDeps opts interp pls span mods = do
-      -- The interpreter and dynamic linker can only handle object code built
-      -- the "normal" way, i.e. no non-std ways like profiling or ticky-ticky.
-      -- So here we check the build tag: if we're building a non-standard way
-      -- then we need to find & link object files built the "normal" way.
-      checkNonStdWay opts interp span
+      result <- planLinkDeps False opts interp pls span mods
+      LinkDepsPlan loadable loaded units all_units stale <- either (dieWith opts span) pure result
+      lnks <- sequence loadable
+      let usages = mkLinkablesUsage (map (interpLinkable interp) lnks)
+      -- Do not retain 'Linkable' through lazy usage records.
+      pure $! seqList usages (LinkDeps
+        { ldNeededLinkables = lnks
+        , ldAllLinkables = loaded ++ usages
+        , ldUnits = units
+        , ldNeededUnits = all_units
+        , ldStaleModules = stale
+        })
 
-      get_link_deps opts interp pls span mods
+-- | Find the required packages if all home artifacts are available.
+-- Invalid interfaces and invalid ways still report errors.
+-- See Note [Probing interpreter dependencies].
+getLinkDepsIfAvailable :: LinkDepsOpts -> Interp -> LoaderState -> SrcSpan
+                       -> [Module] -> IO (Maybe [UnitId])
+getLinkDepsIfAvailable opts interp pls span mods = do
+  result <- planLinkDeps True opts interp pls span mods
+  pure $ case result of
+    Right (LinkDepsPlan _ _ units _ _) -> Just units
+    Left _ -> Nothing
+
+-- | Newly needed linkables may still need bytecode materialization.
+data LinkDepsPlan = LinkDepsPlan [IO Linkable] [LinkableUsage] [UnitId] (UniqDSet UnitId) ModuleSet
+
+planLinkDeps :: Bool -> LinkDepsOpts -> Interp -> LoaderState -> SrcSpan
+             -> [Module] -> IO (Either SDoc LinkDepsPlan)
+planLinkDeps check_artifacts opts interp pls span mods = do
+  checkNonStdWay opts interp span
+  get_link_deps check_artifacts opts interp pls mods
 
 get_link_deps
-  :: LinkDepsOpts
+  :: Bool
+  -> LinkDepsOpts
   -> Interp
   -> LoaderState
-  -> SrcSpan
   -> [Module]
-  -> IO LinkDeps
-get_link_deps opts interp pls span mods = do
+  -> IO (Either SDoc LinkDepsPlan)
+get_link_deps check_artifacts opts interp pls mods = runExceptT $ do
 
       -- Three step process:
 
         -- 1. Find the dependent home-pkg-modules/packages from each iface
         -- (omitting modules from the interactive package, which is already linked)
-      (mods_s, pkgs_s) <- ldGetDependencies opts relevant_mods
+      (mods_s, pkgs_s) <- lift (ldGetDependencies opts relevant_mods)
 
       let
         -- 2.  Exclude ones already linked
@@ -126,7 +153,7 @@ get_link_deps opts interp pls span mods = do
 
         -- Find linked modules whose hash disagrees with the home unit graph.
         -- See Note [Automatically reloading stale linkables] in GHC.Linker.Loader
-      stale_direct <- foldM add_if_stale [] links_linked
+      stale_direct <- lift $ foldM add_if_stale [] links_linked
       let stale_objects = filter is_loaded_object stale_direct
         -- Changed objects invalidate the loaded objects that transitively
         -- depend on them.
@@ -134,7 +161,7 @@ get_link_deps opts interp pls span mods = do
       object_taint <-
         if null stale_objects
           then pure []
-          else filterM (depends_on_stale stale_objects)
+          else lift $ filterM (depends_on_stale stale_objects)
                  [ m | m <- mods_s
                      , is_loaded_object m
                      , m `notElem` stale_direct ]
@@ -144,40 +171,31 @@ get_link_deps opts interp pls span mods = do
             | isEmptyModuleSet stale = (mods_unlinked, links_linked)
             | otherwise = partitionWith (split_mods stale) mods_s
 
-        -- 3.  For each dependent module, find its linkable
-        --     This will either be in the HPT or (in the case of one-shot
-        --     compilation) we may need to use maybe_getFileLinkable
-      lnks_needed <- mapM get_linkable mods_needed
-      -- The loader loads the interpreter's variant of each module object
-      let lnks_loaded = map (interpLinkable interp) lnks_needed
-      when (isJust (interpObjSuffix interp)) $
-        mapM_ check_objects lnks_loaded
-      let
-        lnks_needed_usages = mkLinkablesUsage lnks_loaded
-        new_link_deps lnks = LinkDeps
-          { ldNeededLinkables = lnks_needed
-          , ldAllLinkables    = lnks
-          , ldUnits           = pkgs_needed
-          , ldNeededUnits     = pkgs_s
-          , ldStaleModules    = stale
-          }
-        -- Make sure we do not retain 'Linkable' by evaluating '[LinkableUsage]'
-        link_deps =
-          seqList lnks_needed_usages (new_link_deps (links_got ++ lnks_needed_usages))
-
-      return link_deps
+        -- 3. Find each home artifact. Only getLinkDeps runs the actions.
+      loadable <- mapM get_linkable mods_needed
+      pure (LinkDepsPlan loadable links_got pkgs_needed pkgs_s stale)
   where
     unit_env = ldUnitEnv opts
     relevant_mods = filterOut isInteractiveModule mods
 
+    -- See Note [Using Byte Code rather than Object Code for Template Haskell].
+    home_object hmi
+      | ldUseByteCode opts, isJust (homeModInfoByteCode hmi) = Nothing
+      | otherwise = homeModInfoObject hmi
+
+    -- See Note [Probing interpreter dependencies].
     add_if_stale acc lu =
       HUG.lookupHugByModule m (ue_home_unit_graph unit_env) >>= \case
         Just hmi
-          | Just l <- homeModLinkable hmi
-          , linkableHash l /= linkableHash lu
-          -> pure (m : acc)
+          | Just obj <- home_object hmi -> compare_hash obj
+          | Just bc <- homeModInfoByteCode hmi
+          -> if check_artifacts then pure (m : acc) else compare_hash bc
         _ -> pure acc
-      where m = linkableModule lu
+      where
+        m = linkableModule lu
+        compare_hash l
+          | linkableHash l /= linkableHash lu = pure (m : acc)
+          | otherwise = pure acc
 
     is_loaded_object m =
       elemModuleEnv m (objs_loaded pls) && not (elemModuleEnv m (bcos_loaded pls))
@@ -186,64 +204,60 @@ get_link_deps opts interp pls span mods = do
       (deps, _) <- ldGetDependencies opts [m]
       pure (any (`elem` stale_objects) deps)
 
-    no_obj :: Outputable a => a -> IO b
-    no_obj mod = dieWith opts span $
-                     text "cannot find object file for module " <>
-                        quotes (ppr mod) $$
-                     while_linking_expr
+    no_obj mod = missing (text "cannot find object file for module" <+> quotes (ppr mod))
+    missing reason = throwE (reason $$ text "while linking an interpreted expression")
 
-    while_linking_expr = text "while linking an interpreted expression"
+    get_linkable mod = do
+      info <- lift $ HUG.lookupHugByModule mod (ue_home_unit_graph unit_env)
+      case info of
+        Just hmi
+          | Just obj <- home_object hmi ->
+              catchE (checked_object obj) $ \err -> home_bytecode hmi (throwE err)
+          | otherwise -> home_bytecode hmi (no_obj mod)
+        Nothing -> from_disk (no_obj mod) $ \loc -> do
+          object <- lift $ findObjectLinkableMaybe mod loc
+          maybe (no_obj mod) checked_object object
+      where
+        home_bytecode hmi on_missing
+          | Just bc <- homeModInfoByteCode hmi = pure (pure bc)
+          | otherwise = from_disk on_missing (const on_missing)
 
-    -- Check the objects exist here, where we can say which expression
-    -- needed them.
-    check_objects lnk =
-      forM_ (linkableParts lnk) $ \case
-        DotO f ModuleObject -> do
-          ok <- doesFileExist f
-          unless ok $ dieWith opts span $
-            text "cannot find object file" <+> quotes (text f) $$
-            while_linking_expr
+        from_disk on_missing no_bytecode
+          | Just home_unit <- ue_homeUnit unit_env = do
+              found <- lift $ runFinderM $ findHomeModule
+                         (ldFinderCache opts) (ldFinderOpts opts) home_unit (moduleName mod)
+              case found of
+                Found loc _ -> do
+                  bytecode <- lift $ ldFindByteCode opts mod loc
+                  maybe (no_bytecode loc) pure bytecode
+                _ -> on_missing
+          | otherwise = on_missing
+
+    checked_object lnk = do
+      forM_ (linkableParts (interpLinkable interp lnk)) $ \case
+        DotO file ModuleObject | isJust (interpObjSuffix interp) -> requireFile file
+        DotO file _ | check_artifacts -> requireFile file
         _ -> pure ()
+      pure (pure lnk)
 
-    -- See Note [Using Byte Code rather than Object Code for Template Haskell]
-    homeModLinkable :: HomeModInfo -> Maybe Linkable
-    homeModLinkable hmi =
-      if ldUseByteCode opts
-        then homeModInfoByteCode hmi <|> homeModInfoObject hmi
-        else homeModInfoObject hmi   <|> homeModInfoByteCode hmi
+    requireFile file = do
+      exists <- lift (doesFileExist file)
+      unless exists (missing (text "cannot find object file" <+> quotes (text file)))
 
-    get_linkable mod      -- A home-package module
-      = HUG.lookupHugByModule mod (ue_home_unit_graph unit_env) >>= \case
-          Just mod_info -> pure (expectJust (homeModLinkable mod_info))
-          Nothing -> do
-           -- It's not in the HPT because we are in one shot mode,
-           -- so use the Finder to get a ModLocation...
-           case ue_homeUnit unit_env of
-            Nothing -> no_obj mod
-            Just home_unit -> do
+{- Note [Probing interpreter dependencies]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A closed type call can check for executable dependencies before loading
+code. Keep bytecode discovery separate from materialization. In particular,
+reading linkableHash on home bytecode can compile interface Core and write
+foreign stubs. The probe treats that bytecode as potentially stale and
+checks the artifacts for its dependents too. Only an actual load compares
+bytecode hashes and drops stale modules.
+See Note [Automatically reloading stale linkables] in GHC.Linker.Loader.
 
-              let fc = ldFinderCache opts
-              let fopts = ldFinderOpts opts
-              mb_stuff <- runFinderM $ findHomeModule fc fopts home_unit (moduleName mod)
-              case mb_stuff of
-                Found loc _ -> do
-                  from_bc <- ldLoadByteCode opts mod loc
-                  maybe (fallback_no_bytecode home_unit mod) pure from_bc
-                _ -> fallback_no_bytecode home_unit mod
-        where
-
-            fallback_no_bytecode home_unit mod = do
-              let fc = ldFinderCache opts
-              let fopts = ldFinderOpts opts
-              mb_stuff <- runFinderM $ findHomeModule fc fopts home_unit (moduleName mod)
-              case mb_stuff of
-                Found loc _ -> do
-                  mb_lnk <- findObjectLinkableMaybe mod loc
-                  case mb_lnk of
-                    Nothing  -> no_obj mod
-                    Just lnk -> pure lnk
-                _ -> no_obj (moduleName mod)
-
+Check object paths and record usages for the interpreter's way. Return
+the original linkables to loadObjects in GHC.Linker.Loader. It applies
+interpLinkable to the original paths when it loads the objects.
+-}
 
 {-
 Note [Using Byte Code rather than Object Code for Template Haskell]

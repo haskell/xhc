@@ -1,0 +1,26 @@
+NativeBodyExportTypeOnly.hs:12:18: error: [GHC-83865]
+    • Couldn't match type: half (Succ (Succ n))
+                     with: Succ (half n)
+      Expected: half (Succ (Succ n)) :~: Succ (half n)
+        Actual: half (Succ (Succ n)) :~: half (Succ (Succ n))
+    • In the expression: Refl
+      In an equation for ‘halfStep’: halfStep Proxy = Refl
+    • Relevant bindings include
+        halfStep :: Proxy n -> half (Succ (Succ n)) :~: Succ (half n)
+          (bound at NativeBodyExportTypeOnly.hs:12:1)
+
+NativeBodyExportTypeOnly.hs:16:14: error: [GHC-83865]
+    • Couldn't match type: half (Succ (Succ Zero))
+                     with: Succ Zero
+      Expected: half (Succ (Succ Zero)) :~: Succ Zero
+        Actual: Succ Zero :~: Succ Zero
+    • In the expression: Refl
+      In an equation for ‘closedHalf’: closedHalf = Refl
+
+NativeBodyExportTypeOnly.hs:20:13: error: [GHC-83865]
+    • Couldn't match type ‘notB True’ with ‘False’
+      Expected: notB True :~: False
+        Actual: False :~: False
+    • In the expression: Refl
+      In an equation for ‘closedNot’: closedNot = Refl
+

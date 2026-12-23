@@ -1,0 +1,4 @@
+dep -O0 then -O1 -fignore-optim-changes: rejected, GHC-83605
+dep -O0 twice compiled: 
+dep -O0 then -O1 compiled: R P 
+plain -O0 then -O1 -fignore-optim-changes compiled: 

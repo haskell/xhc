@@ -250,3 +250,10 @@ test('T24686', normal, compile_fail, [''])
 test('T24686a', normal, compile_fail, [''])
 test('T25661', normal, compile_fail, [''])
 test('T13882', normal, compile, [''])
+test('CuskWarning', normal, compile, ['-Wcusks -Wno-error=cusks -fno-diagnostics-show-caret'])
+test('CuskWarningDefault', [extra_files(['CuskWarning.hs'])], multimod_compile,
+     ['CuskWarningDefault', '-v0 -Wno-compat'])
+test('CuskWarningCompat', [extra_files(['CuskWarning.hs'])], multimod_compile,
+     ['CuskWarningCompat', '-v0 -Wcompat -Wno-error=cusks -fno-diagnostics-show-caret'])
+test('CuskWarningStandalone', normal, compile, ['-Wcusks -Wno-deprecated-flags'])
+test('CuskWarningNoTypeImport', normal, compile, ['-Wcusks -Wno-error=cusks -fno-diagnostics-show-caret'])

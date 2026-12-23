@@ -1,0 +1,4 @@
+GadtListLitBuildRuleFail.hs:26:7: error: [GHC-83605]
+    • A rewrite rule can change the result of ‘build’, which GHC uses to check a dependent type.
+    • In the expression: Refl
+      In an equation for ‘ok0’: ok0 = Refl

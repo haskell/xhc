@@ -11,14 +11,28 @@
 -- And, as we have the info in hand, we may convert some lets to
 -- let-no-escapes.
 
-module GHC.CoreToStg ( CoreToStgOpts (..), coreToStg ) where
+module GHC.CoreToStg
+  ( CoreToStgOpts (..)
+  , coreToStg
+  , erasedTotalProofCon_maybe
+  , isSaturatedZeroPayloadProofExpr
+  , zeroPayloadProofConOfType
+  ) where
 
 import GHC.Prelude
 
 import GHC.Core
+import GHC.Core.FVs         ( exprFreeVars, exprsFreeVars, exprsFreeVarsList )
+import GHC.Core.Termination ( isLogicalProofType )
+import GHC.Core.Make        ( mkImpossibleExpr )
 import GHC.Core.Utils
 import GHC.Core.Opt.Arity   ( manifestArity )
+import GHC.Core.Coercion        ( mkUnivCo )
+import GHC.Core.Coercion.Axiom  ( Role (Nominal, Representational) )
 import GHC.Core.Type
+import GHC.Core.TyCo.FVs        ( anyFreeVarsOfType )
+import GHC.Core.TyCo.Rep        ( Type (..), UnivCoProvenance (PluginProv), scaledThing )
+import GHC.Core.Predicate   ( getEqPredTys_maybe, isCoVarType )
 import GHC.Core.TyCon
 import GHC.Core.DataCon
 
@@ -28,16 +42,20 @@ import GHC.Stg.Make
 import GHC.Stg.Utils (allowTopLevelConApp)
 
 import GHC.Types.RepType
+import GHC.Types.Var ( TerminationMode(LogicalMode), VarBndr (..), depFunTermMode, funTyTermMode, isCoVar, isInvisibleFunArg, isTyCoVar, isTyVar )
 import GHC.Types.Id
 import GHC.Types.Id.Info
+import GHC.Types.Totality ( TotalityInfo (..), TotalityVerdict (..) )
 import GHC.Types.CostCentre
 import GHC.Types.Tickish
 import GHC.Types.Var.Env
-import GHC.Types.Name   ( isExternalName )
+import GHC.Types.Var.Set ( VarSet, disjointVarSet, elemVarSet, emptyVarSet, extendVarSet, mkVarSet )
+import GHC.Types.Name   ( isExternalName, isInternalName )
 import GHC.Types.Basic  ( Arity, TypeOrConstraint(..) )
 import GHC.Types.Literal
 import GHC.Types.ForeignCall
 import GHC.Types.IPE
+import GHC.Types.Unique.Set ( UniqSet, addOneToUniqSet, elementOfUniqSet, emptyUniqSet )
 import GHC.Types.Unique.Supply
 import GHC.Types.Unique
 
@@ -45,16 +63,33 @@ import GHC.Unit.Module
 import GHC.Platform        ( Platform )
 import GHC.Platform.Ways
 
+import GHC.Builtin.KnownKeys ( closeCoPrimIdKey, coerceSizePrimIdKey, delayPrimIdKey, forcePrimIdKey )
 import GHC.Builtin.PrimOps
 import GHC.Builtin.WiredIn.Ids ( coercionTokenId )
+import GHC.Builtin.WiredIn.Size
+  ( delayedTyCon
+  , isSizeEvidenceId
+  , isSizeEvidencePredTy
+  , mkDelayedDataCon
+  , mkDelayedTy
+  , sizeTokenId
+  )
+import GHC.Builtin.WiredIn.Types ( anyTypeOfKind )
+import GHC.Builtin.WiredIn.Prim
+  ( charPrimTyCon, intPrimTyCon, int8PrimTyCon, int16PrimTyCon, int32PrimTyCon
+  , int64PrimTyCon, wordPrimTyCon, word8PrimTyCon, word16PrimTyCon
+  , word32PrimTyCon, word64PrimTyCon, floatPrimTyCon, doublePrimTyCon
+  , proxyPrimTyCon )
 
 import GHC.Utils.Outputable
 import GHC.Utils.Monad
-import GHC.Utils.Misc (HasDebugCallStack)
+import GHC.Utils.Misc ( HasDebugCallStack, equalLength, lengthIs )
 import GHC.Utils.Panic
 import GHC.Data.FastString
 
+import Control.Applicative ( (<|>) )
 import Control.Monad (ap)
+import Data.Maybe ( isJust, isNothing )
 
 {- Note [Live vs free]
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -311,6 +346,20 @@ coreTopBindsToStg _ _ ccs []
 coreTopBindsToStg opts this_mod ccs (b:bs)
   | NonRec _ rhs <- b, isTyCoArg rhs
   = coreTopBindsToStg opts this_mod ccs bs
+  | NonRec id rhs <- b
+  , isSizeEvidencePredTy (idType id)
+  , isPureSizeEvidenceExpr rhs
+  = do { env <- getCtsEnv
+       ; let env' = extendVarEnv env id (PayloadAlias sizeTokenId)
+       ; setCtsEnv env' $ coreTopBindsToStg opts this_mod ccs bs }
+  | NonRec id rhs <- b
+  , isInternalName (idName id)
+  , not (isExportedId id)
+  , Just p <- unwrapTrivialAliasVar id rhs
+  = do { p' <- resolvePayloadAlias p
+       ; env <- getCtsEnv
+       ; let env' = extendVarEnv env id (PayloadAlias p')
+       ; setCtsEnv env' $ coreTopBindsToStg opts this_mod ccs bs }
   | otherwise
   = do { (env1, ccs1, b' ) <- coreTopBindToStg opts this_mod ccs b
        ; (env2, ccs2, bs') <- setCtsEnv env1 $
@@ -422,18 +471,18 @@ coreToStgExpr (Coercion _)
   = coreToStgApp coercionTokenId [] [] (idType coercionTokenId)
 
 coreToStgExpr expr@(App _ _)
-  = case app_head of
-      Var f -> coreToStgApp f args ticks res_ty -- Regular application
-      Lit l | isLitRubbish l  -- Discard arguments if head is LitRubbish
-                              -- Recompute representation, because in
-                              -- '(RUBBISH[rep] x) :: (T :: TYPE rep2)'
-                              -- rep might not be equal to rep2
-            -> return (StgLit $ LitRubbish TypeLike $ getRuntimeRep res_ty)
+  = do { erase_proofs <- getEraseTotalProofs
+       ; let res_ty                  = exprType expr
+             (app_head, args, ticks) = myCollectArgs erase_proofs expr res_ty
+       ; case app_head of
+           Var f -> coreToStgApp f args ticks res_ty -- Regular application
+           Lit l | isLitRubbish l  -- Discard arguments if head is LitRubbish
+                                   -- Recompute representation, because in
+                                   -- '(RUBBISH[rep] x) :: (T :: TYPE rep2)'
+                                   -- rep might not be equal to rep2
+                 -> return (StgLit $ LitRubbish TypeLike $ getRuntimeRep res_ty)
 
-      _     -> pprPanic "coreToStgExpr - Invalid app head:" (ppr expr)
-    where
-      res_ty                  = exprType expr
-      (app_head, args, ticks) = myCollectArgs expr res_ty
+           _     -> pprPanic "coreToStgExpr - Invalid app head:" (ppr expr) }
 
 coreToStgExpr expr@(Lam {})
   | null val_bndrs
@@ -456,9 +505,39 @@ coreToStgExpr expr@(Lam {})
 
 coreToStgExpr (Tick tick expr)
   = do
-       let !stg_tick = coreToStgTick (exprType expr) tick
+       !stg_tick <- coreToStgTickM (exprType expr) tick
        !expr2 <- coreToStgExpr expr
        return (StgTick stg_tick expr2)
+
+coreToStgExpr (Pack _ _ payload) = coreToStgExpr payload
+
+-- See Note [Erasing a lexical existential].
+coreToStgExpr (Unpack _ payload package body)
+  | isDeadBinder payload
+  = coreToStgExpr body
+  | Just p <- unwrapPackageVar package
+  = do { p' <- resolvePayloadAlias p
+       ; extendVarEnvCts [(payload, PayloadAlias p')] (coreToStgExpr body) }
+  | isRubbishPackage package
+  = do { let err = mkImpossibleExpr (idType payload) "coreToStgExpr: absent existential payload"
+       ; rhs <- coreToStgRhs (payload, err)
+       ; body' <- extendVarEnvCts [(payload, LetBound NestedLet 0)] (coreToStgExpr body)
+       ; return (StgLet noExtFieldSilent (StgNonRec payload rhs) body') }
+  | otherwise
+  = do { rhs <- coreToStgRhs (payload, package)
+       ; body' <- extendVarEnvCts [(payload, LetBound NestedLet 0)] (coreToStgExpr body)
+       ; return (StgLet noExtFieldSilent (StgNonRec payload rhs) body') }
+  where
+    unwrapPackageVar (Var p)      = Just p
+    unwrapPackageVar (Cast e _)   = unwrapPackageVar e
+    unwrapPackageVar (Pack _ _ e) = unwrapPackageVar e
+    unwrapPackageVar _            = Nothing
+
+    isRubbishPackage (Lit l)    = isLitRubbish l
+    isRubbishPackage (App f _)  = isRubbishPackage f
+    isRubbishPackage (Cast e _) = isRubbishPackage e
+    isRubbishPackage (Tick _ e) = isRubbishPackage e
+    isRubbishPackage _          = False
 
 coreToStgExpr (Cast expr _)
   = coreToStgExpr expr
@@ -480,17 +559,58 @@ coreToStgExpr (Case scrut bndr _ alts)
   -- See (U2) in Note [Implementing unsafeCoerce] in base:Unsafe.Coerce
   = coreToStgExpr rhs
 
+  | [Alt DEFAULT [] rhs] <- alts
+  , isSizeEvidencePredTy (idType bndr)
+  , isPureSizeEvidenceExpr scrut
+  = extendVarEnvCts [(bndr, PayloadAlias sizeTokenId)] (coreToStgExpr rhs)
+
+  | [alt@(Alt DEFAULT [cv] rhs)] <- alts
+  , isNativeIndexAliasAlt alt
+  , isCoVar cv
+  , isSaturatedLiftedDataConApp bndr scrut
+  -- A saturated algebraic DataConWorkId application is already WHNF; lower
+  -- the erased index-alias case as a StgRhsCon let binding instead of StgCase
+  -- so heap checks coalesce and StgCse can reuse an identical scrutinee.
+  = coreToStgLet (NonRec bndr scrut) rhs
+
   | otherwise
-  = do { scrut2 <- coreToStgExpr scrut
-       ; alts2 <- extendVarEnvCts [(bndr, LambdaBound)] (mapM vars_alt alts)
-       ; return (StgCase scrut2 bndr (mkStgAltType bndr alts) alts2) }
+  = do { erase_proofs <- getEraseTotalProofs
+       ; case (if erase_proofs then isErasedTotalProofCase scrut bndr alts else Nothing) of
+           Just rhs ->
+             -- See Note [Erasing proven-total zero-payload proofs]
+             coreToStgExpr rhs
+           Nothing -> do
+             { scrut2 <- coreToStgExpr scrut
+             ; alts1 <- pruneKnownIndexAlts scrut bndr alts
+             ; alts2 <- extendVarEnvCts [(bndr, LambdaBound)] (mapM vars_alt alts1)
+             ; return (StgCase scrut2 bndr (mkStgAltType bndr alts) alts2) } }
   where
     vars_alt :: CoreAlt -> CtsM StgAlt
-    vars_alt (Alt con binders rhs)
-      = let     -- Remove type variables
-            binders' = filterStgBinders binders
+    vars_alt alt@(Alt con binders rhs)
+      = let -- Core Lint checks the final virtual proof. Keep real fields.
+            -- Keep ordinary coercion argument slots; see Note [Coercion tokens].
+            binders'
+              | isNativeIndexAliasAlt alt
+              , [cv] <- binders
+              , isCoVar cv
+              -- See Note [Native index alias evidence] in GHC.Core.Lint.
+              -- Mandatory native Core Lint checks this exact proof binder.
+              = []
+              | DataAlt dc <- con
+              , Just (ordinary, cv) <- splitNativeIndexedDataAlt dc binders
+              , isCoVar cv
+              = filterStgBinders ordinary
+              | DataAlt dc <- con
+              , isNativeIndexDataAlt dc binders || isStrictRetainedRecordDataAlt dc binders
+              , (fields, cvs) <- splitAt (dataConRepArity dc) binders
+              , not (null cvs)
+              , all isCoVar cvs
+              = filterStgBinders fields
+              | otherwise
+              = filterStgBinders binders
         in
-        extendVarEnvCts [(b, LambdaBound) | b <- binders'] $ do
+        extendVarEnvCts [(b, LambdaBound) | b <- binders'] $
+        extendKnownConsCts binders $ do
         rhs2 <- coreToStgExpr rhs
         return $! GenStgAlt{ alt_con   = con
                            , alt_bndrs = binders'
@@ -548,15 +668,92 @@ coreToStgApp :: Id            -- Function
              -> [StgTickish]  -- From the application nodes
              -> Type          -- Type of the whole application
              -> CtsM StgExpr
-coreToStgApp f core_args app_ticks res_ty
-  = do { how_bound             <- lookupVarCts f
-       ; (stg_args, arg_ticks) <- coreToStgArgs core_args
-       ; let app = mkStgApp f how_bound core_args stg_args res_ty
-             all_ticks =  app_ticks ++ arg_ticks
+coreToStgApp fun core_args app_ticks res_ty
+  = do { f <- resolvePayloadAlias fun
+       ; if isSizeEvidenceId f
+         then return (foldr add_tick (StgApp sizeTokenId []) app_ticks)
+         else case () of
+           _ | f `hasKey` coerceSizePrimIdKey
+             , Type _r : Type _a : Type _b : _ev : x : rest <- core_args
+             -> if null rest
+                  then do { stg_x <- coreToStgExpr x
+                          ; return (foldr add_tick stg_x app_ticks) }
+                  else do { (stg_xs, x_ticks, x_binds) <- coreToStgArgs [x]
+                          ; (stg_rest, rest_ticks, rest_binds) <- coreToStgArgs rest
+                          ; let app_expr = case stg_xs of
+                                  [StgVarArg x'] -> StgApp x' stg_rest
+                                  _              -> pprPanic "coreToStgApp: over-saturated coerceSize#" (ppr x)
+                                all_ticks = app_ticks ++ x_ticks ++ rest_ticks
+                          ; return (foldr (StgLet noExtFieldSilent)
+                                          (foldr add_tick app_expr all_ticks)
+                                          (x_binds ++ rest_binds)) }
 
-       -- Forcing these fixes a leak in the code generator,
-       -- noticed while profiling for #4367
-       ; app `seq` return (foldr add_tick app all_ticks)}
+             | f `hasKey` closeCoPrimIdKey
+             , Type _c : x : rest <- core_args
+             -> if null rest
+                  then do { stg_x <- coreToStgExpr x
+                          ; return (foldr add_tick stg_x app_ticks) }
+                  else do { (stg_xs, x_ticks, x_binds) <- coreToStgArgs [x]
+                          ; (stg_rest, rest_ticks, rest_binds) <- coreToStgArgs rest
+                          ; let app_expr = case stg_xs of
+                                  [StgVarArg x'] -> StgApp x' stg_rest
+                                  _              -> pprPanic "coreToStgApp: over-saturated closeCo#" (ppr x)
+                                all_ticks = app_ticks ++ x_ticks ++ rest_ticks
+                          ; return (foldr (StgLet noExtFieldSilent)
+                                          (foldr add_tick app_expr all_ticks)
+                                          (x_binds ++ rest_binds)) }
+
+             | f `hasKey` delayPrimIdKey
+             , [Type _k, Type _i, Type _f, g] <- core_args
+             -> do { (stg_gs, g_ticks, g_binds) <- coreToStgArgs [g]
+                   ; uniq <- getCtsUnique
+                   ; let thunk_ty   = anyTypeOfKind liftedTypeKind
+                         thunk      = mkSysLocal (fsLit "delayed") uniq ManyTy thunk_ty
+                         thunk_body = case stg_gs of
+                           [StgVarArg g'] -> StgApp g' [StgVarArg sizeTokenId]
+                           _              -> pprPanic "coreToStgApp: delay#" (ppr g)
+                         thunk_rhs  = StgRhsClosure noExtFieldSilent currentCCS Updatable [] thunk_body thunk_ty
+                         con_app    = StgConApp mkDelayedDataCon NoNumber [StgVarArg thunk] []
+                         all_ticks  = app_ticks ++ g_ticks
+                         body_expr  = StgLet noExtFieldSilent (StgNonRec thunk thunk_rhs)
+                                        (foldr add_tick con_app all_ticks)
+                   ; return (foldr (StgLet noExtFieldSilent) body_expr g_binds) }
+
+             | f `hasKey` forcePrimIdKey
+             , Type k_ty : Type i_ty : Type j_ty : Type f_ty : _ev : d : rest <- core_args
+             -> do { stg_d <- coreToStgExpr d
+                   ; (stg_rest, rest_ticks, rest_binds) <- coreToStgArgs rest
+                   ; u1 <- getCtsUnique
+                   ; u2 <- getCtsUnique
+                   ; let del_ty    = mkDelayedTy k_ty i_ty f_ty
+                         thunk_ty  = mkAppTy f_ty j_ty
+                         case_bndr = mkSysLocal (fsLit "delayed_val") u1 ManyTy del_ty
+                         thunk     = mkSysLocal (fsLit "delayed_thunk") u2 ManyTy thunk_ty
+                         alt       = GenStgAlt { alt_con   = DataAlt mkDelayedDataCon
+                                               , alt_bndrs = [thunk]
+                                               , alt_rhs   = StgApp thunk stg_rest }
+                         case_expr = StgCase stg_d case_bndr (AlgAlt delayedTyCon) [alt]
+                         all_ticks = app_ticks ++ rest_ticks
+                   ; return (foldr (StgLet noExtFieldSilent)
+                                   (foldr add_tick case_expr all_ticks)
+                                   rest_binds) }
+
+             | otherwise -> do { erase_proofs <- getEraseTotalProofs
+                               ; case (if erase_proofs then erasedTotalProofCon_maybe (const False) f core_args res_ty else Nothing) of
+                                   Just dc ->
+                                     -- See Note [Erasing proven-total zero-payload proofs]
+                                     let con_args = replicate (dataConRepArity dc) (StgVarArg coercionTokenId)
+                                         app      = StgConApp dc NoNumber con_args []
+                                     in app `seq` return (foldr add_tick app app_ticks)
+                                   Nothing -> do
+                                     { how_bound <- lookupVarCts f
+                                     ; (stg_args, arg_ticks, arg_binds) <- coreToStgArgs core_args
+                                     ; let app = mkStgApp f how_bound core_args stg_args res_ty
+                                           all_ticks = app_ticks ++ arg_ticks
+
+                                     -- Forcing these fixes a leak in the code generator,
+                                     -- noticed while profiling for #4367
+                                     ; app `seq` return (foldr (StgLet noExtFieldSilent) (foldr add_tick app all_ticks) arg_binds) } } }
   where
     add_tick !t !e = StgTick t e
 
@@ -620,24 +817,49 @@ getStgArgFromTrivialArg :: HasDebugCallStack => CoreArg -> StgArg
 -- CoreArgs may not immediately look trivial, e.g., `case e of {}` or
 -- `case unsafeequalityProof of UnsafeRefl -> e` might intervene.
 -- Good thing we can just call `trivial_expr_fold` here.
-getStgArgFromTrivialArg e = trivial_expr_fold StgVarArg StgLitArg panic panic e
+getStgArgFromTrivialArg e = go e
   where
+    go (Pack _ _ p)                       = go p
+    go (Cast p _)                         = go p
+    go (Tick t p) | not (tickishIsCode t) = go p
+    go p                                  = trivial_expr_fold StgVarArg StgLitArg panic panic p
     panic = pprPanic "getStgArgFromTrivialArg" (ppr e)
 
-coreToStgArgs :: [CoreArg] -> CtsM ([StgArg], [StgTickish])
+coreToStgArgs :: [CoreArg] -> CtsM ([StgArg], [StgTickish], [StgBinding])
 coreToStgArgs []
-  = return ([], [])
+  = return ([], [], [])
 
-coreToStgArgs (Type _ : args) = do     -- Type argument
-    (args', ts) <- coreToStgArgs args
-    return (args', ts)
+coreToStgArgs (Pack _ _ payload : args) = coreToStgArgs (payload : args)
+
+coreToStgArgs (Type _ : args) = coreToStgArgs args
 
 coreToStgArgs (Coercion _ : args) -- Coercion argument; See Note [Coercion tokens]
-  = do { (args', ts) <- coreToStgArgs args
-       ; return (StgVarArg coercionTokenId : args', ts) }
+  = do { (args', ts, binds) <- coreToStgArgs args
+       ; return (StgVarArg coercionTokenId : args', ts, binds) }
+
+coreToStgArgs (arg : args)
+  | is_size_ev_arg arg
+  = do { (args', ts, binds) <- coreToStgArgs args
+       ; return (StgVarArg sizeTokenId : args', ts, binds) }
+  where
+    is_size_ev_arg (Lit {}) = False
+    is_size_ev_arg (Var v)  = isSizeEvidencePredTy (idType v)
+    is_size_ev_arg e        = isSizeEvidencePredTy (exprType e) && isPureSizeEvidenceExpr e
+
+-- See Note [Naming computed retained arguments at erasure] in GHC.CoreToStg.Prep.
+coreToStgArgs (call : args)
+  | Just {} <- if exprIsTrivial call
+               then nativeComputedIndex (stripTicksTopE (not . tickishIsCode) call)
+               else nativeDeferredArgIndex call
+  = do { uniq <- getCtsUnique
+       ; let thunk = mkSysLocal (fsLit "retained_arg") uniq ManyTy (exprType call)
+       ; call' <- nameComputedOperands call
+       ; rhs <- coreToStgRhs (thunk, call')
+       ; (args', ts, binds) <- coreToStgArgs args
+       ; return (StgVarArg thunk : args', ts, StgNonRec thunk rhs : binds) }
 
 coreToStgArgs (arg : args) = do         -- Non-type argument
-    (stg_args, ticks) <- coreToStgArgs args
+    (stg_args, ticks, binds) <- coreToStgArgs args
     -- We know that `arg` must be trivial, but it may contain Ticks.
     -- Example from test case `decodeMyStack`:
     --   $ @... ((src<decodeMyStack.hs:18:26-28> Data.Tuple.snd) @Int @[..])
@@ -648,9 +870,11 @@ coreToStgArgs (arg : args) = do         -- Non-type argument
     -- Since the argument is trivial, the only place the Tick can occur is
     -- somehow wrapping a variable (give or take type args, as above).
     platform <- getPlatform
+    arg' <- case getStgArgFromTrivialArg arg of
+              StgVarArg var -> StgVarArg <$> resolvePayloadAlias var
+              literal -> pure literal
     let arg_ty = exprType arg
         ticks' = map (coreToStgTick arg_ty) (stripTicksT (not . tickishIsCode) arg)
-        arg' = getStgArgFromTrivialArg arg
         arg_rep = typePrimRep arg_ty
         stg_arg_rep = stgArgRep arg'
         bad_args = not (primRepsCompatible platform arg_rep stg_arg_rep)
@@ -663,7 +887,38 @@ coreToStgArgs (arg : args) = do         -- Non-type argument
     () <- warnPprTraceM bad_args
             "Dangerous-looking argument. Probable cause: bad unsafeCoerce#" (ppr arg)
 
-    return (arg' : stg_args, ticks' ++ ticks)
+    return (arg' : stg_args, ticks' ++ ticks, binds)
+
+-- | Name each non-atomic operand inside its enclosing computation thunk.
+-- See Note [Naming computed retained arguments at erasure] in GHC.CoreToStg.Prep.
+nameComputedOperands :: CoreExpr -> CtsM CoreExpr
+nameComputedOperands (Tick tick body) = Tick tick <$> nameComputedOperands body
+nameComputedOperands (Cast body co) = (`Cast` co) <$> nameComputedOperands body
+nameComputedOperands call = do
+    let (fun, args) = collectArgs call
+    (rev_binds, atoms) <- mapAccumLM name_operand [] args
+    if null rev_binds
+      then return call
+      else do
+        let app     = mkApps fun atoms
+            app_ty  = exprType app
+            call_ty = exprType call
+            bndrs   = bindersOfBinds rev_binds
+            -- A DepFunTy call can mention a newly named operand in app_ty.
+            -- CoreToStg erases Cast, so cast back to call_ty to keep exprType
+            -- closed over the outer Let binders.
+            body | any (\b -> anyFreeVarsOfType (== b) app_ty) bndrs
+                 = Cast app (mkUnivCo (PluginProv "CoreToStg") [] Representational app_ty call_ty)
+                 | otherwise = app
+        return (mkLets (reverse rev_binds) body)
+  where
+    name_operand binds arg
+      | exprIsTrivial arg = return (binds, arg)
+      | otherwise = do
+          rhs <- nameComputedOperands arg
+          uniq <- getCtsUnique
+          let cell = mkSysLocal (fsLit "retained_operand") uniq ManyTy (exprType arg)
+          return (NonRec cell rhs : binds, Var cell)
 
 coreToStgTick :: Type -- type of the ticked expression
               -> CoreTickish
@@ -672,6 +927,10 @@ coreToStgTick _ty (HpcTick m i)           = HpcTick m i
 coreToStgTick _ty (SourceNote span nm)    = SourceNote span nm
 coreToStgTick _ty (ProfNote cc cnt scope) = ProfNote cc cnt scope
 coreToStgTick !ty (Breakpoint _ bid fvs)  = Breakpoint ty bid fvs
+
+coreToStgTickM :: Type -> CoreTickish -> CtsM StgTickish
+coreToStgTickM !ty (Breakpoint _ bid fvs) = Breakpoint ty bid <$> mapM resolvePayloadAlias fvs
+coreToStgTickM !ty tick                   = pure (coreToStgTick ty tick)
 
 -- ---------------------------------------------------------------------------
 -- The magic for lets:
@@ -685,6 +944,25 @@ coreToStgLet
 coreToStgLet bind body
   | NonRec _ rhs <- bind, isTyCoArg rhs
   = coreToStgExpr body
+
+  | NonRec bndr rhs <- bind
+  , not (isJoinId bndr)
+  , isSizeEvidencePredTy (idType bndr)
+  , isPureSizeEvidenceExpr rhs
+  = extendVarEnvCts [(bndr, PayloadAlias sizeTokenId)] (coreToStgExpr body)
+
+  | NonRec bndr rhs <- bind
+  , not (isJoinId bndr)
+  , Just p <- unwrapTrivialAliasVar bndr rhs
+  = do { p' <- resolvePayloadAlias p
+       ; extendVarEnvCts [(bndr, PayloadAlias p')] (coreToStgExpr body) }
+
+  | NonRec f rhs <- bind
+  , not (isJoinId f)
+  , isInternalName (idName f)
+  , not (isExportedId f)
+  , Just lowered <- tryBetaReduceStgLet f rhs body
+  = lowered
 
   | otherwise
   = do { (bind2, env_ext) <- vars_bind bind
@@ -756,8 +1034,9 @@ coreToMkStgRhs bndr expr = do
 -- *down*.
 
 newtype CtsM a = CtsM
-    { unCtsM :: Platform -- Needed for checking for bad coercions in coreToStgArgs
+    { unCtsM :: CoreToStgOpts
              -> IdEnv HowBound
+             -> IdEnv DataCon
              -> UniqSM a
     }
     deriving (Functor)
@@ -769,6 +1048,8 @@ data HowBound
   | LetBound            -- A let(rec) in this module
         LetInfo         -- Whether top level or nested
         Arity           -- Its arity (local Ids don't have arity info at this point)
+
+  | PayloadAlias Id     -- The lifted package Id that owns an unpacked value.
 
   | LambdaBound         -- Used for both lambda and case
   deriving (Eq)
@@ -797,19 +1078,19 @@ data LetInfo
 initCts :: CoreToStgOpts -> UniqSupply -> CtsM a -> a
 initCts opts us cts_m
   = initUs_ us $
-    unCtsM cts_m (coreToStg_platform opts) emptyVarEnv
+    unCtsM cts_m opts emptyVarEnv emptyVarEnv
 
 
 {-# INLINE thenCts #-}
 {-# INLINE returnCts #-}
 
 returnCts :: a -> CtsM a
-returnCts e = CtsM $ \_ _ -> return e
+returnCts e = CtsM $ \_ _ _ -> return e
 
 thenCts :: CtsM a -> (a -> CtsM b) -> CtsM b
-thenCts m k = CtsM $ \platform env ->
-              do { v <- unCtsM m platform env
-                 ; unCtsM (k v) platform env }
+thenCts m k = CtsM $ \opts env kc ->
+              do { v <- unCtsM m opts env kc
+                 ; unCtsM (k v) opts env kc }
 
 instance Applicative CtsM where
     pure = returnCts
@@ -819,26 +1100,303 @@ instance Monad CtsM where
     (>>=)  = thenCts
 
 getPlatform :: CtsM Platform
-getPlatform = CtsM $ \platform _ -> return platform
+getPlatform = CtsM $ \opts _ _ -> return (coreToStg_platform opts)
+
+getEraseTotalProofs :: CtsM Bool
+getEraseTotalProofs = CtsM $ \opts _ _ -> return (coreToStg_eraseTotalProofs opts)
 
 -- Functions specific to this monad:
 
 setCtsEnv :: IdEnv HowBound -> CtsM a -> CtsM a
-setCtsEnv env thing = CtsM $ \platform _ -> unCtsM thing platform env
+setCtsEnv env thing = CtsM $ \opts _ kc -> unCtsM thing opts env kc
 
 getCtsEnv :: CtsM (IdEnv HowBound)
-getCtsEnv = CtsM $ \_ env -> return env
+getCtsEnv = CtsM $ \_ env _ -> return env
 
 getCtsUnique :: CtsM Unique
-getCtsUnique = CtsM $ \_ _ -> getUniqueM
+getCtsUnique = CtsM $ \_ _ _ -> getUniqueM
 
 extendVarEnvCts :: [(Id, HowBound)] -> CtsM a -> CtsM a
 extendVarEnvCts ids_w_howbound expr
-   =    CtsM $   \platform env
-   -> unCtsM expr platform (extendVarEnvList env ids_w_howbound)
+   = CtsM $ \opts env kc
+   -> unCtsM expr opts (extendVarEnvList env ids_w_howbound)
+                       (delVarEnvList kc (map fst ids_w_howbound))
+
+lookupKnownConCts :: Id -> CtsM (Maybe DataCon)
+lookupKnownConCts v = CtsM $ \_ _ kc -> return (lookupVarEnv kc v)
+
+-- | Record dynamic nominal constructor equalities @v ~# 'C ...@ from case
+-- alternative CoVars before STG strips coercion binders.
+-- See Note [Pruning impossible alternatives from index equalities].
+extendKnownConsCts :: [Var] -> CtsM a -> CtsM a
+extendKnownConsCts bndrs action = do
+  let raw = [ pair
+            | cv <- bndrs
+            , isCoVar cv
+            , Just (Nominal, lhs, rhs) <- [getEqPredTys_maybe (varType cv)]
+            , Just pair <- [extract lhs rhs <|> extract rhs lhs] ]
+  if null raw
+    then action
+    else do
+      resolved <- concat <$> mapM resolve_pair raw
+      CtsM $ \opts env kc ->
+        unCtsM action opts env (extendVarEnvList kc resolved)
+  where
+    extract var_side con_side
+      | TermVarTy v <- coreFullView var_side
+      , isLocalId v
+      , Just (ptc, _) <- splitTyConApp_maybe (coreFullView con_side)
+      , Just dc <- isPromotedDataCon_maybe ptc
+      , not (isNewDataCon dc)
+      , not (isUnboxedTupleDataCon dc)
+      , not (isUnboxedSumDataCon dc)
+      = Just (v, dc)
+      | otherwise = Nothing
+
+    resolve_pair (v, dc) = do
+      v' <- resolvePayloadAlias v
+      return $ if v' == v then [(v, dc)] else [(v, dc), (v', dc)]
+
+-- | Prune unreachable alternatives of a case expression on a variable whose
+-- constructor is already fixed by an enclosing nominal equality CoVar.
+-- See Note [Pruning impossible alternatives from index equalities].
+pruneKnownIndexAlts :: CoreExpr -> Id -> [CoreAlt] -> CtsM [CoreAlt]
+pruneKnownIndexAlts scrut bndr alts
+  | length alts > 1
+  , Var v <- strip_erased scrut
+  , Just (scrut_tc, _) <- splitTyConApp_maybe (unwrapType (idType bndr))
+  , isAlgTyCon scrut_tc
+  , not (isNewTyCon scrut_tc)
+  = do { mb_dc <- lookupKnownConCts v
+       ; mb_dc' <- case mb_dc of
+           Just _  -> return mb_dc
+           Nothing -> do
+             v' <- resolvePayloadAlias v
+             if v' == v then return Nothing else lookupKnownConCts v'
+       ; case mb_dc' of
+           Just dc
+             | dataConTyCon dc == scrut_tc
+             , Just alt <- findAlt (DataAlt dc) alts
+             -> case alt of
+                  Alt (DataAlt alt_dc) _ _ | alt_dc == dc -> return [alt]
+                  Alt DEFAULT [] _                        -> return [alt]
+                  _                                       -> return alts
+           _ -> return alts }
+  | otherwise
+  = return alts
+  where
+    strip_erased (Cast e _)   = strip_erased e
+    strip_erased (Pack _ _ e) = strip_erased e
+    strip_erased (Tick t e)
+      | not (tickishIsCode t) = strip_erased e
+    strip_erased e            = e
+
+{- Note [Pruning impossible alternatives from index equalities]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A GADT or retained case alternative can bind a nominal CoVar of the form
+@v ~# 'C args@ (or @'C args ~# v@) for a local runtime variable @v@ and a
+non-newtype algebraic constructor @C@. Inside that branch, @v@ can only
+evaluate to @C@ (or diverge).
+
+Pruning unreachable branches of @case v of ...@ must happen after Core
+optimizations, Core Tidy, and CorePrep:
+
+* In Core, pruning @Z@ from @case v of { Z -> ...; S k -> ... }@ drops the
+  evidence dependency and lets FloatOut hoist the single-branch @S@ case above
+  the enclosing GADT match, which would read past a nullary constructor closure
+  when the other GADT branch is taken.
+* Core Tidy exports unfoldings to interface files, which must preserve all
+  branches required by Core Lint in importing modules.
+
+CoreToStg runs strictly after FloatOut, Core Lint, Core Tidy, and CorePrep,
+while DataAlt coercion binders are still present before STG strips them.
+'extendKnownConsCts' records @v |-> C@ in the lexical 'CtsM' environment
+(clearing shadowed Ids in 'extendVarEnvCts'), and 'pruneKnownIndexAlts' narrows
+multi-branch cases on @v@ to the matching constructor or DEFAULT alternative so
+StgToCmm emits no redundant tag switch.
+-}
+
+{- Note [Erasing a lexical existential]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Pack has the payload's lifted representation. Unpack of an already named
+package aliases that same runtime variable. Use the payload type for the
+STG occurrence's calling/representation information. The package Id keeps
+its identity and binder. Typed Core never substitutes a package for a
+payload variable at an incompatible type.
+
+An arbitrary package expression is a normal lazy RHS. Use a single STG
+binding and do not introduce a data constructor or a strict case. An
+ordinary case inside the body can still demand the payload.
+-}
+
+-- | Unwrap a trivial lifted variable alias (through erased Cast, Pack, and
+-- type/coercion applications) that CorePrep retained for native Core Lint.
+unwrapTrivialAliasVar :: Id -> CoreExpr -> Maybe Id
+unwrapTrivialAliasVar bndr rhs
+  | definitelyLiftedType (idType bndr)
+  , Just p <- go rhs
+  , not (isPrimOpId p)
+  , not (isFCallId p)
+  , not (isDataConWorkId p)
+  , not (isCoVar p)
+  , definitelyLiftedType (idType p)
+  = Just p
+  | otherwise = Nothing
+  where
+    go (Var p)        = Just p
+    go (Cast e _)     = go e
+    go (Pack _ _ e)   = go e
+    go (App f arg)
+      | isTyCoArg arg = go f
+    go _              = Nothing
+
+-- | Recognize a saturated lifted algebraic DataConWorkId application whose
+-- value arguments are already trivial (post-CorePrep).
+isSaturatedLiftedDataConApp :: Id -> CoreExpr -> Bool
+isSaturatedLiftedDataConApp bndr scrut
+  | not (isDeadEndId bndr)
+  , definitelyLiftedType (idType bndr)
+  , (Var f, args) <- collectArgs (strip_casts scrut)
+  , Just dc <- isDataConWorkId_maybe f
+  , not (isUnboxedTupleDataCon dc)
+  , not (isUnboxedSumDataCon dc)
+  , not (isNewDataCon dc)
+  , let val_args = filter (not . isTypeArg) args
+  , val_args `lengthIs` dataConRepArity dc
+  , all exprIsTrivial val_args
+  = True
+  | otherwise = False
+  where
+    strip_casts (Cast e _)   = strip_casts e
+    strip_casts (Pack _ _ e) = strip_casts e
+    strip_casts e            = e
+
+-- | Beta-reduce a single-use internal local lambda immediately applied to
+-- saturated arguments in STG (after type and coercion erasure), avoiding heap
+-- closure allocation for unreduced retained beta-redexes and let-with-proofs.
+tryBetaReduceStgLet :: Id -> CoreExpr -> CoreExpr -> Maybe (CtsM StgExpr)
+tryBetaReduceStgLet f rhs body
+  | not (null lam_bndrs)
+  , any isId lam_bndrs
+  , (Var call_f, call_args) <- collectArgs (strip_casts call_expr)
+  , call_f == f
+  , lam_bndrs `equalLength` call_args
+  , not (any peeled_mentions_f peeled_lets)
+  , not (f `elemVarSet` exprsFreeVars call_args)
+  , disjointVarSet peeled_bndr_set (exprFreeVars rhs)
+  , disjointVarSet lam_bndr_set peeled_bndr_set
+  , disjointVarSet lam_bndr_set (exprsFreeVars call_args)
+  , Just arg_actions <- mapM match_arg (zip lam_bndrs call_args)
+  = Just (wrap_peeled peeled_lets (apply_args arg_actions (coreToStgExpr lam_body)))
+  | otherwise = Nothing
+  where
+    (lam_bndrs, lam_body) = collectBinders (strip_casts rhs)
+    lam_bndr_set = mkVarSet lam_bndrs
+    (peeled_lets, call_expr) = peel_lets (8 :: Int) body
+    peeled_bndr_set = mkVarSet [a | NonRec a _ <- peeled_lets]
+
+    strip_casts (Cast e _)   = strip_casts e
+    strip_casts (Pack _ _ e) = strip_casts e
+    strip_casts e            = e
+
+    peeled_mentions_f (NonRec _ a_rhs) = f `elemVarSet` exprFreeVars a_rhs
+    peeled_mentions_f _                = True
+
+    peel_lets !n (Cast e _) = peel_lets n e
+    peel_lets !n (Let b@(NonRec a _) e)
+      | n > 0
+      , not (isJoinId a)
+      , a /= f
+      = let (bs, inner) = peel_lets (n - 1) e in (b : bs, inner)
+    peel_lets !n (Case scrut cb _ [alt@(Alt DEFAULT [cv] e)])
+      | n > 0
+      , isNativeIndexAliasAlt alt
+      , isCoVar cv
+      , cb /= f
+      , isSaturatedLiftedDataConApp cb scrut
+      = let (bs, inner) = peel_lets (n - 1) e in (NonRec cb scrut : bs, inner)
+    peel_lets _ e = ([], e)
+
+    match_arg (b, arg)
+      | isTyVar b = if isTypeArg arg then Just Nothing else Nothing
+      | isCoVar b = if isCoArg arg then Just Nothing else Nothing
+      | isId b, not (isTyCoArg arg) = case unwrapTrivialAliasVar b arg of
+          Just p -> Just (Just (Left (b, p)))
+          Nothing
+            | definitelyLiftedType (idType b)
+            , definitelyLiftedType (exprType arg)
+            , isSaturatedLiftedDataConApp b arg || isJust (nativeDeferredArgIndex arg)
+            -> Just (Just (Right (NonRec b arg)))
+            | otherwise -> Nothing
+      | otherwise = Nothing
+
+    wrap_peeled [] action = action
+    wrap_peeled (b : bs) action = case b of
+      NonRec bndr a_rhs
+        | isTyCoArg a_rhs
+        -> wrap_peeled bs action
+        | Just p <- unwrapTrivialAliasVar bndr a_rhs
+        -> do { p' <- resolvePayloadAlias p
+              ; extendVarEnvCts [(bndr, PayloadAlias p')] (wrap_peeled bs action) }
+        | otherwise
+        -> do { rhs2 <- coreToStgRhs (bndr, a_rhs)
+              ; body2 <- extendVarEnvCts [(bndr, LetBound NestedLet (manifestArity a_rhs))]
+                                         (wrap_peeled bs action)
+              ; return (StgLet noExtFieldSilent (StgNonRec bndr rhs2) body2) }
+      _ -> pprPanic "tryBetaReduceStgLet: unexpected Rec" (ppr b)
+
+    apply_args [] action = action
+    apply_args (Nothing : rest) action = apply_args rest action
+    apply_args (Just (Left (b, p)) : rest) action = do
+      p' <- resolvePayloadAlias p
+      extendVarEnvCts [(b, PayloadAlias p')] (apply_args rest action)
+    apply_args (Just (Right (NonRec b arg)) : rest) action = do
+      arg' <- if exprIsTrivial arg then return arg else nameComputedOperands arg
+      -- See Note [Fresh bindings for STG beta reduction].
+      uniq <- getCtsUnique
+      let cell = setIdUnique b uniq
+      rhs2 <- coreToStgRhs (cell, arg')
+      body2 <- extendVarEnvCts [(b, PayloadAlias cell), (cell, LetBound NestedLet (manifestArity arg'))]
+                               (apply_args rest action)
+      return (StgLet noExtFieldSilent (StgNonRec cell rhs2) body2)
+    apply_args (Just (Right b) : _) _ = pprPanic "tryBetaReduceStgLet: unexpected Rec" (ppr b)
+
+{- Note [Fresh bindings for STG beta reduction]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+CorePrep can eta-expand after cloning. The new lambda parameters only have
+lexically fresh uniques. STG beta reduction can turn them into lazy let
+binders whose info tables need distinct labels throughout the module. Use a
+fresh code generation unique for each let binder and redirect the original
+occurrences to it. Keep the let arity on the fresh binder. Source notes on
+the argument can survive in the closure and belong to that info table.
+-}
+
+-- | Return 'True' when @expr@ is a pure zero-bit size evidence expression
+-- composed only of size evidence binders and wired-in @size*#@ combinators.
+-- Bottoms such as @error@ or arbitrary function calls return 'False'.
+isPureSizeEvidenceExpr :: CoreExpr -> Bool
+isPureSizeEvidenceExpr = go
+  where
+    go (Var v)              = isSizeEvidenceId v || isSizeEvidencePredTy (idType v)
+    go (App f (Type _))     = go f
+    go (App f (Coercion _)) = go f
+    go (App f a)            = go f && go a
+    go (Lam b body)         = (isTyCoVar b || isSizeEvidencePredTy (idType b)) && go body
+    go (Cast e _)           = go e
+    go (Tick _ e)           = go e
+    go (Let (NonRec b r) body)
+      = isId b && isSizeEvidencePredTy (idType b) && go r && go body
+    go _                    = False
+
+resolvePayloadAlias :: Id -> CtsM Id
+resolvePayloadAlias var = do
+    env <- getCtsEnv
+    case lookupVarEnv env var of
+      Just (PayloadAlias owner) -> return (setIdType owner (idType var))
+      _ -> return var
 
 lookupVarCts :: Id -> CtsM HowBound
-lookupVarCts v = CtsM $ \_ env -> return (lookupBinding env v)
+lookupVarCts v = CtsM $ \_ env _ -> return (lookupBinding env v)
 
 lookupBinding :: IdEnv HowBound -> Id -> HowBound
 lookupBinding env v = case lookupVarEnv env v of
@@ -877,8 +1435,8 @@ myCollectBinders (JoinPoint n) expr
 -- wrapped in casts, empty case, ticks, etc.
 -- So keep in sync with 'exprIsTrivial'.
 myCollectArgs :: HasDebugCallStack
-              => CoreExpr -> Type -> (CoreExpr, [CoreArg], [StgTickish])
-myCollectArgs expr res_ty
+              => Bool -> CoreExpr -> Type -> (CoreExpr, [CoreArg], [StgTickish])
+myCollectArgs erase_proofs expr res_ty
   = go expr [] []
   where
     go h@(Var f) as ts
@@ -890,8 +1448,9 @@ myCollectArgs expr res_ty
       | otherwise
       = (h, as, ts)
 
-    go (App f a)  as ts = go f (a:as) ts
-    go (Cast e _) as ts = go e as ts
+    go (App f a)    as ts = go f (a:as) ts
+    go (Cast e _)   as ts = go e as ts
+    go (Pack _ _ e) as ts = go e as ts
     go (Tick t e) as ts = assertPpr (not (tickishIsCode t) || all isTypeArg as)
                                     (ppr e $$ ppr as $$ ppr ts) $
                           -- See Note [Ticks in applications]
@@ -906,12 +1465,381 @@ myCollectArgs expr res_ty
                    go e [] ts -- NB: Empty case discards arguments
        | Just rhs <- isUnsafeEqualityCase e b alts
        = go rhs as ts         -- Discards unsafeCoerce in App heads
+       | erase_proofs
+       , Just rhs <- isErasedTotalProofCase e b alts
+       , exprIsTrivial rhs
+       = go rhs as ts         -- Discards proven-total zero-payload proof cases
 
     go (Lam b e) as ts
        | isTyVar b
        = go e (drop 1 as) ts -- Note [Collect args]
 
     go e as ts = (e, as, ts)
+
+{- Note [Erasing proven-total zero-payload proofs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Under -ferase-total-proofs (implied by -O1 and -O2; disable with
+-fno-erase-total-proofs; stored in 'coreToStg_eraseTotalProofs'), CoreToStg
+erases saturated calls to functions that the totality checker proved total and
+that return a single-constructor coercion-carrying zero-payload proof type
+(such as ':~:', ':~~:', or 'Eq#'). Like -fignore-asserts, this optimisation
+is justified by fast-and-loose reasoning on finite total inputs (Danielsson,
+Hughes, Jansson, and Gibbons, "Fast and Loose Reasoning is Morally Correct",
+POPL 2006) and assumes that arguments of erased proof calls are bottom-free
+finite values: a partial spine such as @S (throw e)@ is already in WHNF, so
+erasing a recursive proof call on it skips forcing the tail exception. Pass
+-fno-erase-total-proofs when exact partial-spine strictness must match -O0.
+
+Why erasure runs in both Core and CoreToStg:
+Under -ferase-total-proofs, 'CoreDoEraseTotalProofs' in GHC.Core.Opt.Pipeline
+erases non-self proven-total zero-payload proof calls early in Core (using
+'UnivCo (PluginProv "erase-total-proof")' witnesses that preserve Core Lint
+and allow the Simplifier, Demand Analysis, and Worker/Wrapper to drop dead
+proof scaffolding and dead index computations). Self-recursive calls inside a
+proof function's own 'Rec' SCC stay intact in Core so '-fno-erase-total-proofs'
+importers still observe exact partial-spine strictness. CoreToStg keeps the
+same erasure logic as a late backstop for proof calls exposed after Core
+optimisation and for self-calls inside proof definitions.
+
+Soundness invariants:
+1. Machine-verified or plugin-certified totality only:
+   The callee @f@ must carry @TotalityFun (VerdictTotal _)@ (either
+   @CoreTotalityProv@ or @PluginTotalityProv _@, matching the trust model of
+   @UnivCo (PluginProv _)@). Never erase @TotalityUnchecked@,
+   @VerdictNotTotal@, or @VerdictTotalAssuming@ (from @TERMINATING@ pragmas).
+   Do not attach verdicts for warning or dump flags such as
+   @-Wnon-total-bindings@, @-Wterminating-pragmas@, or @-ddump-totality@, so
+   warning and dump flags never change code generation.
+2. Non-bottoming callee:
+   Require @not (isDeadEndId f)@. This rejects vacuous eliminators such as
+   @absurd :: Void -> Int :~: Bool@, which are total yet never return @Refl@.
+3. Single-constructor coercion-carrying zero-payload result:
+   The result type must be an algebraic non-newtype, non-family 'TyCon' with a
+   single data constructor @dc@ whose representation fields are non-empty and
+   all coercion variables ('isZeroPayloadProofDataCon'). Requiring non-empty
+   coercion fields excludes @()@ and @Proxy@, so strictness helpers such as
+   @rnf :: [Int] -> ()@ are never erased.
+4. Hereditarily inhabited argument types:
+   In lazy Haskell, a total function is only guaranteed to return @dc@ on
+   bottom-free inputs. If an argument type can hold a partial value that
+   cannot be completed to a total value, erasing the call could forge a false
+   coercion from bottom:
+   - @sym :: a :~: b -> b :~: a@ applied to @undefined :: Int :~: Bool@
+   - @unwrap :: Wrapper a b -> a :~: b@ where @Wrapper !(a :~: b)@ auto-unpacks
+     to a coercion rep field
+   - @unbox :: Box a b -> a :~: b@ where @EqDict :: (a ~ b) => EqDict a b@
+     wraps a unary class newtype
+   - @tricky :: foreach (b :: Bool) -> (b :~: False -> Void) -> Choose b :~: Int@
+   - @listVoid :: foreach (xs :: List Void) -> ListRes xs :~: Int@ applied to
+     @[undefined]@, where @[]@ exists yet @(:)@ has an uninhabited field @Void@.
+   Therefore 'splitTotalFunSig' rejects any invisible constraint, dictionary,
+   or coercion argument, and every value argument type of @f@ must satisfy
+   'isHereditarilyInhabitedArgTy': it has a finite bottom-free value, never
+   unwraps a class newtype ('not (isClassTyCon tc)'), never treats a coercion
+   type as inhabited, and every constructor has no GADT equalities, no
+   existentials, no constraints, no dependent field binders, no coercion
+   representation fields, and only hereditarily inhabited original fields
+   ('dataConInstOrigArgTys_maybe'). Universally quantified lifted type
+   variables of @f@ itself are treated as inhabited because parametricity
+   requires @f@ to hold when they are instantiated to @()@.
+5. Non-bottom arguments and tick preservation:
+   Reject erasure when any argument is a known bottom ('isDeadEndId'), is a
+   complex non-spine expression, or contains a code tick ('tickishIsCode').
+   In 'Case' position, also require a dead case binder and no non-coercion
+   pattern binders.
+-}
+
+-- | Match a single-alternative 'Case' whose scrutinee is an erasable
+-- proven-total zero-payload proof call.
+-- See Note [Erasing proven-total zero-payload proofs].
+isErasedTotalProofCase :: CoreExpr -> Id -> [CoreAlt] -> Maybe CoreExpr
+isErasedTotalProofCase scrut bndr [Alt con bndrs rhs]
+  | isDeadBinder bndr
+  , alt_ok
+  , Just (f, args) <- peelScrut scrut
+  , Just dc <- erasedTotalProofCon_maybe (const False) f args (idType bndr)
+  , case con of
+      DataAlt alt_dc -> dc == alt_dc
+      DEFAULT        -> True
+      LitAlt _       -> False
+  = Just rhs
+  where
+    alt_ok = case con of
+      DataAlt _ -> all (\v -> not (isId v) || isCoVar v) bndrs
+      DEFAULT   -> null bndrs
+      LitAlt _  -> False
+
+    peelScrut = go []
+      where
+        go as (App fun a)  = go (a : as) fun
+        go as (Cast e _)   = go as e
+        go as (Pack _ _ e) = go as e
+        go as (Tick t e)
+          | not (tickishIsCode t) = go as e
+          | otherwise             = Nothing
+        go as (Var f)      = Just (f, as)
+        go _  _            = Nothing
+isErasedTotalProofCase _ _ _ = Nothing
+
+-- | Return the unique zero-payload constructor @dc@ when @f core_args@ is a
+-- saturated, erasable call to a proven-total proof function.
+-- @known_proofs@ lists local binders already bound to saturated zero-payload
+-- proof constructors.
+-- See Note [Erasing proven-total zero-payload proofs].
+erasedTotalProofCon_maybe :: (Id -> Bool) -> Id -> [CoreArg] -> Type -> Maybe DataCon
+erasedTotalProofCon_maybe is_known_proof f core_args res_ty
+  -- A logical declaration. See Note [Erasing calls of logical declarations].
+  | hasDeclaredLogicalResult (idInfo f)
+  , not (isDeadEndId f)
+  , Just dc <- zeroPayloadProofConOfType res_ty
+  , premisesKnown (idType f) core_args
+  = Just dc
+  | TotalityFun (VerdictTotal _) <- totalityInfo (idInfo f)
+  , not (isDeadEndId f)
+  , Just (poly_tvs, arg_tys, fun_res_ty) <- splitTotalFunSig (idType f)
+  , let val_args = filter (not . isTypeArg) core_args
+  , val_args `equalLength` arg_tys
+  , Just dc <- zeroPayloadProofConOfType fun_res_ty
+  , zeroPayloadProofConOfType res_ty == Just dc
+  , and (zipWith (erasableTotalArg poly_tvs) arg_tys val_args)
+  , not (any argIsBottom val_args)
+  = Just dc
+  | otherwise
+  = Nothing
+  where
+    -- Is the call complete, and does each proof among its premises show its conditions?
+    premisesKnown ty args = case (coreFullView ty, args) of
+      (ForAllTy _ (Bndr b _) res, Type _ : rest) | isTyVar b -> premisesKnown res rest
+      (FunTy { ft_af = af, ft_arg = arg_ty, ft_res = res }, arg : rest)
+        | not (isInvisibleFunArg af) -> premise (funTyTermMode af) arg_ty arg && premisesKnown res rest
+      (DepFunTy vis b res, arg : rest) -> premise (depFunTermMode vis) (varType b) arg && premisesKnown res rest
+      (_, []) -> isJust (zeroPayloadProofConOfType ty)
+      _ -> False
+    premise mode arg_ty arg
+      | mode == LogicalMode, isLogicalProofType arg_ty = all shown (exprsFreeVarsList [arg])
+      | otherwise = True
+    -- A proof has only proofs as fields. So another variable stands only in a type.
+    shown v = isTyVar v || isCoVar v || is_known_proof v || not (isLogicalProofType (idType v))
+
+    -- An argument is erasable if its type is hereditarily inhabited, or if it
+    -- is a zero-payload proof type whose actual call-site argument is already
+    -- a saturated WHNF constructor application carrying real coercion witnesses
+    -- (for example @Refl \@... \@co@), or a local binder that satisfies @is_known_proof@
+    -- bound to such a constructor. This lets total proof combinators such as
+    -- @sym@, @trans@, @cong@, and @compareNatTrans@ erase once their proof
+    -- inputs are concrete witnesses, while still rejecting @undefined@ or
+    -- arbitrary proof variables.
+    erasableTotalArg poly_tvs arg_ty val_arg
+      = isHereditarilyInhabitedArgTy poly_tvs arg_ty
+        || isSaturatedZeroPayloadProofArg arg_ty val_arg
+
+    isSaturatedZeroPayloadProofArg arg_ty val_arg
+      | Just arg_dc <- zeroPayloadProofConOfType arg_ty
+      , Just (Var v, con_args) <- peelNonCodeProof val_arg
+      = (null con_args && is_known_proof v)
+        || isSaturatedProofWorkApp arg_dc v con_args
+      | otherwise = False
+
+{- Note [Erasing calls of logical declarations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC checks each logical declaration, and its certificate is in the interface:
+
+  reuse :: foreach (a %L :: Bool) -> (a :~: True) %L -> a :~: True
+
+A call of such a function gives a proof if its logical arguments are finite. GHC has checked that
+for each call, see Note [Judging logical evidence one time] in GHC.Core.Lint. An argument that is
+not logical has no influence on this. So GHC can erase the call, without a TOTAL pragma and without
+-fwrite-totality.
+
+The result depends on the conditions of the premises. See Note [Conditions of an erased proof] in
+GHC.Core.Opt.Pipeline. If a premise uses a local value whose definition GHC does not see here, then
+its conditions are not known, and the call stays.
+-}
+
+-- | Return True if @expr@ is a saturated WHNF constructor application of a
+-- non-family zero-payload proof constructor carrying coercion witnesses and no
+-- code ticks.
+isSaturatedZeroPayloadProofExpr :: CoreExpr -> Bool
+isSaturatedZeroPayloadProofExpr expr
+  | Just (Var con_id, con_args) <- peelNonCodeProof expr
+  , Just arg_dc <- isDataConWorkId_maybe con_id
+  , not (isFamilyTyCon (dataConTyCon arg_dc))
+  , isZeroPayloadProofDataCon arg_dc
+  = isSaturatedProofWorkApp arg_dc con_id con_args
+  | otherwise = False
+
+isSaturatedProofWorkApp :: DataCon -> Id -> [CoreArg] -> Bool
+isSaturatedProofWorkApp arg_dc con_id con_args
+  = isDataConWorkId_maybe con_id == Just arg_dc
+    && null (dataConExTyCoVars arg_dc)
+    && filter isTypeArg con_args `equalLength` dataConUnivTyVars arg_dc
+    && let rep_args = filter (not . isTypeArg) con_args
+       in rep_args `equalLength` dataConRepArgTys arg_dc
+          && all isCoercionArg rep_args
+  where
+    isCoercionArg (Coercion _) = True
+    isCoercionArg _            = False
+
+peelNonCodeProof :: CoreExpr -> Maybe (CoreExpr, [CoreArg])
+peelNonCodeProof (Tick t e)
+  | not (tickishIsCode t) = peelNonCodeProof e
+  | otherwise             = Nothing
+peelNonCodeProof (Pack _ _ e) = peelNonCodeProof e
+peelNonCodeProof e            = Just (collectArgs e)
+
+-- | Split a function type into its universally quantified lifted type
+-- variables, its visible value argument types, and its result type.
+-- Reject any invisible constraint, dictionary, or coercion argument.
+splitTotalFunSig :: Type -> Maybe (VarSet, [Type], Type)
+splitTotalFunSig = go emptyVarSet []
+  where
+    go tvs arg_tys ty = case coreFullView ty of
+      ForAllTy _ (Bndr b _) res
+        | isCoVar b -> Nothing
+        | otherwise ->
+            let tvs' | isLiftedTypeKind (tyVarKind b) = extendVarSet tvs b
+                     | otherwise                      = tvs
+            in go tvs' arg_tys res
+      FunTy { ft_af = af, ft_arg = arg, ft_res = res }
+        | isInvisibleFunArg af || isCoVarType arg -> Nothing
+        | otherwise -> go tvs (arg : arg_tys) res
+      DepFunTy _ bndr res
+        | isCoVar bndr || isCoVarType (varType bndr) -> Nothing
+        | otherwise -> go tvs (varType bndr : arg_tys) res
+      DepDictTy {} -> Nothing
+      res_ty -> Just (tvs, reverse arg_tys, res_ty)
+
+-- | Return the single constructor of a zero-payload non-family algebraic proof
+-- type. Family TyCons stay excluded here because Core-to-STG proof erasure
+-- requires a generative algebraic representation.
+zeroPayloadProofConOfType :: Type -> Maybe DataCon
+zeroPayloadProofConOfType ty = case zeroPayloadProofDataCon_maybe ty of
+  Just dc
+    | not (isFamilyTyCon (dataConTyCon dc))
+    , not (isCoinductiveTyCon (dataConTyCon dc))
+    -> Just dc
+  _ -> Nothing
+
+-- | Return True if @ty@ is hereditarily inhabited, treating @poly_tvs@ as
+-- inhabited. See Note [Erasing proven-total zero-payload proofs].
+isHereditarilyInhabitedArgTy :: VarSet -> Type -> Bool
+isHereditarilyInhabitedArgTy poly_tvs = completable emptyUniqSet maxDepth
+  where
+    maxDepth :: Int
+    maxDepth = 8
+
+    isInhabitedPrimTyCon :: TyCon -> Bool
+    isInhabitedPrimTyCon tc =
+      tc == charPrimTyCon
+      || tc == intPrimTyCon
+      || tc == int8PrimTyCon
+      || tc == int16PrimTyCon
+      || tc == int32PrimTyCon
+      || tc == int64PrimTyCon
+      || tc == wordPrimTyCon
+      || tc == word8PrimTyCon
+      || tc == word16PrimTyCon
+      || tc == word32PrimTyCon
+      || tc == word64PrimTyCon
+      || tc == floatPrimTyCon
+      || tc == doublePrimTyCon
+      || tc == proxyPrimTyCon
+
+    inhabited :: UniqSet TyCon -> Int -> Type -> Bool
+    inhabited _ fuel _ | fuel <= 0 = False
+    inhabited no_reenter fuel ty = case coreFullView ty of
+      TyVarTy tv -> tv `elemVarSet` poly_tvs
+      FunTy { ft_af = af, ft_res = res }
+        | isInvisibleFunArg af -> False
+        | otherwise            -> inhabited no_reenter (fuel - 1) res
+      DepFunTy _ _ res -> inhabited no_reenter (fuel - 1) res
+      TyConApp tc args
+        | isInhabitedPrimTyCon tc -> True
+        | isNewTyCon tc
+        , not (isClassTyCon tc) ->
+            not (tc `elementOfUniqSet` no_reenter)
+            && tyConArity tc == length args
+            && inhabited (addOneToUniqSet no_reenter tc) (fuel - 1)
+                         (newTyConInstRhs tc args)
+        | isAlgTyCon tc
+        , not (isFamilyTyCon tc)
+        , not (isClassTyCon tc)
+        , not (isAbstractTyCon tc)
+        , Just dcs <- tyConDataCons_maybe tc
+        , not (tc `elementOfUniqSet` no_reenter) ->
+            let no_reenter' = addOneToUniqSet no_reenter tc
+            in any (con_inhabited no_reenter' (fuel - 1) args) dcs
+      _ -> False
+
+    con_inhabited :: UniqSet TyCon -> Int -> [Type] -> DataCon -> Bool
+    con_inhabited no_reenter fuel ty_args dc =
+      let (_, _, eq_spec, _, _, _) = dataConFullSig dc
+      in null eq_spec
+      && null (dataConExTyCoVars dc)
+      && null (dataConTheta dc)
+      && all isNothing (dataConRepArgBinders dc)
+      && not (any (isCoVarType . scaledThing) (dataConRepArgTys dc))
+      && dataConUnivTyVars dc `equalLength` ty_args
+      && case dataConInstOrigArgTys_maybe dc ty_args of
+           Just field_tys ->
+             all (inhabited no_reenter fuel . scaledThing) field_tys
+           Nothing -> False
+
+    completable :: UniqSet TyCon -> Int -> Type -> Bool
+    completable _ fuel _ | fuel <= 0 = False
+    completable assumed fuel ty = case coreFullView ty of
+      TyVarTy tv -> tv `elemVarSet` poly_tvs
+      FunTy { ft_af = af, ft_res = res }
+        | isInvisibleFunArg af -> False
+        | otherwise            -> completable assumed (fuel - 1) res
+      DepFunTy _ _ res -> completable assumed (fuel - 1) res
+      TyConApp tc args
+        | isInhabitedPrimTyCon tc -> True
+        | isNewTyCon tc
+        , not (isClassTyCon tc) ->
+            not (tc `elementOfUniqSet` assumed)
+            && tyConArity tc == length args
+            && completable (addOneToUniqSet assumed tc) (fuel - 1)
+                           (newTyConInstRhs tc args)
+        | isAlgTyCon tc
+        , not (isFamilyTyCon tc)
+        , not (isClassTyCon tc)
+        , not (isAbstractTyCon tc)
+        , Just dcs <- tyConDataCons_maybe tc
+        , not (null dcs) ->
+            if tc `elementOfUniqSet` assumed
+              then all (completable assumed (fuel - 1)) args
+              else inhabited emptyUniqSet fuel ty
+                   && let assumed' = addOneToUniqSet assumed tc
+                      in all (con_completable assumed' (fuel - 1) args) dcs
+      _ -> False
+
+    con_completable :: UniqSet TyCon -> Int -> [Type] -> DataCon -> Bool
+    con_completable assumed fuel ty_args dc =
+      let (_, _, eq_spec, _, _, _) = dataConFullSig dc
+      in null eq_spec
+      && null (dataConExTyCoVars dc)
+      && null (dataConTheta dc)
+      && all isNothing (dataConRepArgBinders dc)
+      && not (any (isCoVarType . scaledThing) (dataConRepArgTys dc))
+      && dataConUnivTyVars dc `equalLength` ty_args
+      && case dataConInstOrigArgTys_maybe dc ty_args of
+           Just field_tys ->
+             all (completable assumed fuel . scaledThing) field_tys
+           Nothing -> False
+
+-- | Return True if an argument is a known bottom, contains a code tick, or is
+-- a complex non-spine expression that erasure must not discard.
+argIsBottom :: CoreArg -> Bool
+argIsBottom (Coercion _) = False
+argIsBottom (Type _)     = False
+argIsBottom (Lit _)      = False
+argIsBottom (Var v)      = isDeadEndId v
+argIsBottom (Cast e _)   = argIsBottom e
+argIsBottom (Pack _ _ e) = argIsBottom e
+argIsBottom (Tick t e)   = tickishIsCode t || argIsBottom e
+argIsBottom (App f a)    = argIsBottom f || argIsBottom a
+argIsBottom _            = True
 
 {- Note [Collect args]
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -936,6 +1864,7 @@ stgArity :: Id -> HowBound -> Arity
 stgArity _ (LetBound _ arity) = arity
 stgArity f ImportBound        = idArity f
 stgArity _ LambdaBound        = 0
+stgArity _ (PayloadAlias _)   = 0
 
 data CoreToStgOpts = CoreToStgOpts
   { coreToStg_platform :: Platform
@@ -944,4 +1873,5 @@ data CoreToStgOpts = CoreToStgOpts
   , coreToStg_InfoTableMap :: Bool
   , coreToStg_ExternalDynamicRefs :: Bool
   , coreToStg_stgDebugOpts :: StgDebugOpts
+  , coreToStg_eraseTotalProofs :: !Bool
   }

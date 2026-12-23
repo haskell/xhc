@@ -1,0 +1,9 @@
+SizedExtDeclFail.hs:7:1: error: [GHC-92851]
+    Size parameter ‘s’ of inductive datatype ‘BadContraExt’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedExtDeclFail.hs:12:5: error: [GHC-92852]
+    Recursive occurrence ‘BadLoopExt
+                            s’ in constructor ‘MkBadLoopExt’ of sized datatype ‘BadLoopExt’ must use a strictly smaller Size.
+    Bind an existential size 'j' with '(j <# i) =>' and pass 'j' to the recursive occurrence.
+

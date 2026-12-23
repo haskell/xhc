@@ -1,0 +1,5 @@
+NativeImplicitFunctionDepMult.hs:13:1: warning: [GHC-52963] [-Wimplicit-function-quantification (in -Wdefault)]
+    The signature quantifies ‘f’ as a type variable, because no function of this name is in scope.
+    Its kind is ‘k -> Multiplicity’.
+    A variable of this kind usually stands for a function that this module does not import.
+    Import the function, or quantify ‘f’ with an explicit ‘forall’.

@@ -1,0 +1,9 @@
+LargeElimCaseOfFail.hs:18:7: error: [GHC-83865]
+    • Couldn't match type ‘pc b’ with ‘Int’
+      Expected: pc b :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rPc’: rPc = Refl
+    • Relevant bindings include
+        rPc :: pc b :~: Int (bound at LargeElimCaseOfFail.hs:18:1)
+

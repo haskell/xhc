@@ -152,6 +152,17 @@ newtype IfaceExtension = IfaceExtension LangExt.Extension
 instance NFData IfaceExtension where
   rnf (IfaceExtension !_) = ()
 
+{- Note [Extension tags in interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With -fwrite-if-self-recomp-flags, the interface stores the Enum tag
+of each enabled extension. An older reader can skip this information
+when it imports the module. However, --show-iface decodes the tags.
+Even appending a constructor to Extension can then make toEnum fail.
+
+When the set or order of tags changes, update hiVersion in
+GHC.Settings.Constants. The interface header check then reports
+the version mismatch before the reader decodes the flags.
+-}
 instance Binary IfaceExtension where
   put_ bh (IfaceExtension f) = put_ bh (fromEnum f)
   get bh = IfaceExtension . toEnum <$> get bh

@@ -18,7 +18,7 @@ import GHC.Unit.Module.Warnings
 
 import GHC.Core.InstEnv ( InstEnv, ClsInst )
 import GHC.Core.FamInstEnv
-import GHC.Core         ( CoreProgram, CoreRule )
+import GHC.Core         ( CoreExpr, CoreProgram, CoreRule )
 import GHC.Core.TyCon
 import GHC.Core.PatSyn
 
@@ -33,10 +33,12 @@ import GHC.Types.ForeignStubs
 import GHC.Types.HpcInfo
 import GHC.Types.Name.Reader
 import GHC.Types.Name.Set (NameSet)
+import GHC.Types.Var.Env (VarEnv)
 import GHC.Types.SafeHaskell
 import GHC.Types.SourceFile ( HscSource(..), hscSourceToIsBoot )
 import GHC.Types.SrcLoc
 import GHC.Types.CostCentre
+import GHC.Utils.Fingerprint ( Fingerprint )
 
 import Data.Set (Set)
 
@@ -54,6 +56,9 @@ data ModGuts
         mg_deps      :: !Dependencies,   -- ^ What it depends on, directly or
                                          -- otherwise
         mg_usages    :: !(Maybe [Usage]), -- ^ What was used?  Used for interfaces.
+        mg_proof_units :: ![(UnitId, Fingerprint)],
+        -- ^ Installed unit library hashes required by closed-call proofs.
+        -- See Note [Installed proof dependencies] in GHC.Iface.Make.
 
         mg_rdr_env   :: !GlobalRdrEnv,   -- ^ Top-level lexical environment
 
@@ -98,7 +103,21 @@ data ModGuts
                                                 -- See Note [Trust Own Package]
                                                 -- in "GHC.Rename.Names"
 
-        mg_docs         :: !(Maybe Docs)       -- ^ Documentation.
+        mg_docs         :: !(Maybe Docs),       -- ^ Documentation.
+
+        mg_has_dep_constructs :: !Bool,         -- ^ True when @-XDependentTypes@
+                                                -- is enabled or an imported interface
+                                                -- carries dependent constructs.
+        mg_has_logical_constructs :: !Bool,     -- ^ True when @-XLogicalTypes@
+                                                -- is enabled, an imported interface
+                                                -- carries logical constructs, or
+                                                -- logical-result bodies are present.
+        mg_logical_bodies :: !(VarEnv CoreExpr), -- ^ Published Core bodies for imported
+                                                -- logical-result functions.
+        mg_certified :: NameSet
+          -- ^ The bindings with a certificate for their result, from the Core directly
+          -- after the desugarer. Lazy, because only Tidy needs it.
+          -- See Note [Certificates of the checked Core] in GHC.Core.Termination.
     }
 
 mg_mnwib :: ModGuts -> ModuleNameWithIsBoot
@@ -145,5 +164,8 @@ data CgGuts
                 -- ^ Static pointer table entries for static forms defined in
                 -- the module.
                 -- See Note [Grand plan for static forms] in "GHC.Iface.Tidy.StaticPtrTable"
-        cg_hpc_info :: HpcInfo
+        cg_hpc_info :: HpcInfo,
+        cg_has_dep_constructs :: !Bool,
+        cg_has_logical_constructs :: !Bool,
+        cg_logical_bodies :: !(VarEnv CoreExpr)
     }

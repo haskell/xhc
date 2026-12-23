@@ -1,0 +1,2 @@
+Binding ‘badIsTrue’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badTagToEnum’ has a TOTAL pragma, but could not be verified as total

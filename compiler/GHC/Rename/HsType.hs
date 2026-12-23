@@ -9,18 +9,22 @@
 
 module GHC.Rename.HsType (
         -- Type related stuff
-        rnHsType, rnLHsType, rnLHsTypes, rnContext, rnMaybeContext,
-        rnModifier, rnModifierWith,
+        rnHsType, rnLHsType, rnLHsTypes, rnLHsGadtSuffix, rnContext, rnMaybeContext,
+        rnModifier, rnModifierWith, rnModifierPrintsAs,
         rnModifierContext, rnModifiersContext, rnModifiersContextAndWarn,
         rnLHsKind, rnLHsTypeArgs,
-        rnHsSigType, rnHsWcType, rnHsModifiedFunArrWith,
-        HsPatSigTypeScoping(..), rnHsSigWcType, rnHsPatSigType, rnHsPatSigKind,
+        rnHsSigType, rnHsWcType, rnHsTypeApp, rnHsModifiedFunArrWith,
+        HsPatSigTypeScoping(..), rnHsSigWcType, rnLocalHsSigWcType,
+        rnScopedHsSigWcType, signatureWrittenKinds, withWrittenSignatureKinds,
+        rnHsPatSigType, rnHsPatSigKind,
         newTyVarNameRn,
-        rnHsConDeclRecFields,
+        rnHsConDeclRecFields, rnRetainedHsRecordFields,
         lookupField, mkHsOpTyRn,
-        rnLTyVar,
+        rnLTyVar, classifyTypeCasePattern, freshTypeBinder, warnPunnedTypeSyntax, warnPunnedTyConSyntax,
 
-        rnHsConDeclField,
+        rnHsConDeclField, rnRetainedSigType, rnRetainedGadtSuffix,
+        isInferredForEachBndr, splitForEachBndrModifiers,
+        rnWithRetainedAliases,
 
         -- Precence related stuff
         NegationHandling(..),
@@ -30,8 +34,8 @@ module GHC.Rename.HsType (
         -- Binding related stuff
         bindHsOuterTyVarBndrs, bindHsForAllTelescope, bindHsGadtTelescopes,
         bindLHsTyVarBndr, bindLHsTyVarBndrs, WarnUnusedForalls(..),
-        rnImplicitTvOccs, bindSigTyVarsFV, bindHsQTyVars,
-        FreeKiTyVars, filterInScopeM,
+        rnImplicitTvOccs, bindSigTyVarsFV, bindHsQTyVars, hsQTyVarKindOccs,
+        FreeKiTyVars, filterInScopeM, filterGadtConTyVars,
         extractHsTyRdrTyVars, extractHsTyRdrTyVarsKindVars,
         extractHsTysRdrTyVars, extractRdrKindSigVars,
         extractConDeclGADTDetailsTyVars, extractDataDefnKindVars,
@@ -45,27 +49,35 @@ module GHC.Rename.HsType (
 
 import GHC.Prelude
 
-import {-# SOURCE #-} GHC.Rename.Splice( rnSpliceType, checkThLocalTyName, checkThLocalNameNoLift )
+import {-# SOURCE #-} GHC.Rename.Splice( rnSpliceType, rnSpliceTypeWith,
+                                        checkThLocalTyName, checkThLocalNameNoLift )
 
 import GHC.Core.TyCo.FVs ( tyCoVarsOfTypeList )
+import GHC.Core.TyCo.Rep ( Type, DepFunTyFlag (DepFunInvisible) )
 import GHC.Core.TyCon    ( isKindName )
 import GHC.Driver.Flags
+import GHC.Data.List.SetOps (findDupsEq)
+import GHC.Iface.Env     ( lookupOrig, newGlobalBinder )
+import GHC.Parser.PostProcess (setRdrNameSpace)
 
 import GHC.Hs
 
 import GHC.Rename.Env
 import GHC.Rename.Doc
-import GHC.Rename.Utils  ( mapFvRn, bindLocalNamesFV
+import GHC.Rename.Utils  ( mapFvRn, bindLocalNamesFV, bindImplicitLocalNamesFV, bindLocalExactNameFV
                          , typeAppErr, newLocalBndrRn, checkDupRdrNames
-                         , checkShadowedRdrNames )
+                         , checkShadowedRdrNames, recordImplicitPunBinders
+                         , warnUnusedTypePatterns )
 import GHC.Rename.Fixity ( lookupFieldFixityRn, lookupFixityRn
-                         , lookupTypeFixityRn )
+                         , lookupTypeFixityRn, lookupTypeFixityWithUsesRn )
 import GHC.Rename.Unbound ( notInScopeErr, WhereLooking(WL_LocalOnly) )
 
 import GHC.Tc.Errors.Types
 import GHC.Tc.Errors.Ppr ( pprHsDocContext )
+import GHC.Types.Error ( mkPlainError )
 import GHC.Tc.Utils.Monad
 
+import GHC.Tc.Utils.Env ( experimentalUnitId )
 import GHC.Types.Name.Reader
 import GHC.Types.Hint ( UntickedPromotedThing(..) )
 import GHC.Types.Name
@@ -78,19 +90,30 @@ import GHC.Types.Basic  ( TypeOrKind(..) )
 
 import GHC.Builtin( mkUnboundName, isUnboundName )
 import GHC.Builtin.KnownKeys
+import GHC.Builtin.Modules (gHC_TYPES, mkGhcInternalModule)
 import GHC.Builtin.KnownOccs
-import GHC.Builtin.WiredIn.Types( oneDataConName )
+import GHC.Builtin.WiredIn.Types
+  ( falseDataConName, listTyConName, oneDataConName, trueDataConName
+  , unboxedSumDataConName )
 
-import GHC.Unit.Module ( getModule )
+import GHC.Unit.Module ( getModule, mkModule, mkModuleName )
+import GHC.Unit.Types  ( GenUnit(RealUnit), Definite(Definite) )
 
+import GHC.Utils.Encoding (zEncodeString)
+import GHC.Utils.Lexeme (isLexVarSym)
 import GHC.Utils.Misc
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 import GHC.Data.FastString
 import GHC.Data.Maybe
 import qualified GHC.LanguageExtensions as LangExt
+import Language.Haskell.Syntax.Specificity (Specificity(..))
 
+import Data.Foldable (for_)
 import Data.List (nubBy, partition)
+import qualified Data.List.NonEmpty as NE
+import Data.Data (Data, cast, gmapQ, gmapT)
+import Data.Typeable (eqT, (:~:)(Refl))
 import Control.Monad
 
 {-
@@ -139,20 +162,408 @@ data HsPatSigTypeScoping
     -- See also @Note [Pattern signature binders and scoping]@ in
     -- "GHC.Hs.Type".
 
+-- | Rename a local signature with aliases for already-scoped term Names.
+-- The caller checks DependentTypes and LocalBindCtxt.
+-- See Note [Local retained signature aliases].
+rnLocalHsSigWcType :: NameSet -> HsDocContext -> LHsSigWcType GhcPs
+                  -> RnM (LHsSigWcType GhcRn, FreeNames)
+rnLocalHsSigWcType bound_names doc ty@(HsWC { hswc_body = sig_ty })
+  = do { free_vars <- filterInScopeM (extract_lhs_sig_ty sig_ty)
+       ; rnWithRetainedAliases bound_names RetainedPartialSignature free_vars sig_ty $
+           rnScopedHsSigWcType doc ty }
+
+-- | Rename a scoped local signature.
+rnScopedHsSigWcType :: HsDocContext -> LHsSigWcType GhcPs
+                    -> RnM (LHsSigWcType GhcRn, FreeNames)
+rnScopedHsSigWcType = rnHsSigWcType
+
+-- | Retained for compatibility with signature-scoping callers in "GHC.Rename.Bind".
+signatureWrittenKinds :: [Name] -> LHsSigType GhcRn -> LocalSignatureKinds
+signatureWrittenKinds _ _ = []
+
+-- | Retained for compatibility with signature-scoping callers in "GHC.Rename.Bind".
+withWrittenSignatureKinds :: LocalSignatureKinds -> RnM a -> RnM a
+withWrittenSignatureKinds _ action = action
+
+-- | Rename a visible type argument with aliases for lexical runtime indices.
+-- Preserve the written syntax in 'HsAppTypeSource' when the argument contains
+-- a type lambda so diagnostics print the source argument.
+-- See Note [Runtime indices in visible type arguments].
+rnHsTypeApp :: LHsWcType GhcPs
+            -> RnM (LHsWcType GhcRn, Maybe HsAppTypeSource, FreeNames)
+rnHsTypeApp ty@(HsWC { hswc_body = hs_ty })
+  = do { experimental <- xoptM LangExt.DependentTypes
+       ; (argument, fvs) <- if experimental
+           then do { free_vars <- filterInScopeM (extractHsTyRdrTyVars hs_ty)
+                   ; rnWithRetainedAliases emptyNameSet RetainedPartialTypeArgument free_vars hs_ty $
+                       rnHsWcType HsTypeCtx ty }
+           else rnHsWcType HsTypeCtx ty
+       ; let src = if experimental && hasRenamedTypeLambda (hswc_body argument)
+                   then Just (HsAppTypeSource ty)
+                   else Nothing
+       ; pure (argument, src, fvs) }
+  where
+    hasRenamedTypeLambda :: Data a => a -> Bool
+    hasRenamedTypeLambda thing
+      | Just (L _ (XHsType HsTypeLambdaQuoteRn{})) <- (cast thing :: Maybe (LHsType GhcRn)) = True
+      | Just (L _ (XHsType HsTypeLambdaCheckRn{})) <- (cast thing :: Maybe (LHsType GhcRn)) = True
+      | Just (L _ (HsSpliceTy (HsUntypedSpliceTop _ inner) _)) <- (cast thing :: Maybe (LHsType GhcRn))
+      = hasRenamedTypeLambda inner
+      | Just (L _ HsSpliceTy{}) <- (cast thing :: Maybe (LHsType GhcRn)) = False
+      | Just _ <- (cast thing :: Maybe Name) = False
+      | otherwise = or (gmapQ hasRenamedTypeLambda thing)
+
+-- | Scope aliases for complete types that capture lexical runtime Names.
+-- The excluded Names belong to an unavailable signature binding group.
+rnWithRetainedAliases :: Data a => NameSet -> RetainedQuantificationError -> FreeKiTyVars -> a
+                      -> RnM b -> RnM b
+rnWithRetainedAliases bound_names partial_error free_vars syntax action
+  = do { env <- getLocalRdrEnv
+       ; named_wildcards <- xoptM LangExt.NamedWildCards
+       ; aliases <- fmap catMaybes $ mapM (candidate env named_wildcards) free_vars
+       ; unless (null aliases) $
+           do { level <- getThLevel
+              ; case level of
+                  Comp -> return ()
+                  UntypedBrack{} -> return ()
+                  TypedBrack{} -> return ()
+                  _ -> failWithTc $ TcRnRetainedQuantificationError RetainedStaging
+              ; partial_sigs <- xoptM LangExt.PartialTypeSignatures
+              ; (wildcards, _) <- partition_nwcs free_vars
+              ; let allow_partial = case partial_error of
+                      RetainedPartialSignature -> not (hasParsedRetainedPi syntax)
+                      _ -> False
+                    bad_anon
+                      | allow_partial && partial_sigs = Nothing
+                      | otherwise = retainedWildcardSpan syntax
+                    bad_named
+                      | allow_partial && named_wildcards = Nothing
+                      | otherwise = getLocA <$> listToMaybe wildcards
+              ; case bad_anon `mplus` bad_named of
+                  Nothing -> return ()
+                  Just loc -> setSrcSpan loc $
+                    failWithTc $ TcRnRetainedQuantificationError partial_error }
+       ; let env' = foldl' (\env (occ, name) -> extendLocalRdrEnvWithAlias env occ name)
+                          env aliases
+       ; setLocalRdrEnv env' action }
+  where
+    candidate env named_wildcards (L loc rdr)
+      | Unqual occ <- rdr
+      , not (named_wildcards && startsWithUnderscore occ)
+      , Nothing <- lookupLocalRdrEnv env rdr
+      , Just term_rdr <- demoteRdrNameTv rdr
+      , Just name <- lookupLocalRdrEnv env term_rdr
+      = do { when (name `elemNameSet` bound_names) $
+               setSrcSpanA loc $
+                 failWithTc $ TcRnRetainedQuantificationError RetainedLocalSignatureIndex
+           ; return (Just (occ, name)) }
+      | otherwise = return Nothing
+
+-- | Find a parsed anonymous wildcard without entering splice payloads.
+retainedWildcardSpan :: Data a => a -> Maybe SrcSpan
+retainedWildcardSpan thing
+  | Just (L loc HsWildCardTy{}) <- (cast thing :: Maybe (LHsType GhcPs))
+  = Just (locA loc)
+  | Just (L _ HsSpliceTy{}) <- (cast thing :: Maybe (LHsType GhcPs))
+  = Nothing
+  | Just (L _ XHsType{}) <- (cast thing :: Maybe (LHsType GhcPs))
+  = Nothing
+  | otherwise = msum (gmapQ retainedWildcardSpan thing)
+
+-- | Find a source Pi at any depth without entering splice payloads.
+hasParsedRetainedPi :: Data a => a -> Bool
+hasParsedRetainedPi thing
+  | Just (L _ HsForEachTy{}) <- (cast thing :: Maybe (LHsType GhcPs)) = True
+  | Just (L _ HsSpliceTy{}) <- (cast thing :: Maybe (LHsType GhcPs)) = False
+  | Just (L _ XHsType{}) <- (cast thing :: Maybe (LHsType GhcPs)) = False
+  | otherwise = or (gmapQ hasParsedRetainedPi thing)
+
+-- | Find a wildcard in a renamed type, including an expanded type splice.
+-- Inspect only the expanded type, not its module finalizers.
+renamedRetainedWildcardSpan :: Data a => a -> Maybe SrcSpan
+renamedRetainedWildcardSpan thing
+  | Just (L loc HsWildCardTy{}) <- (cast thing :: Maybe (LHsType GhcRn))
+  = Just (locA loc)
+  | Just (L _ (HsSpliceTy (HsUntypedSpliceTop _ ty) _))
+      <- (cast thing :: Maybe (LHsType GhcRn))
+  = renamedRetainedWildcardSpan ty
+  | Just (L _ HsSpliceTy{}) <- (cast thing :: Maybe (LHsType GhcRn)) = Nothing
+  | Just (L _ XHsType{}) <- (cast thing :: Maybe (LHsType GhcRn)) = Nothing
+  | Just _ <- (cast thing :: Maybe Name) = Nothing
+  | otherwise = msum (gmapQ renamedRetainedWildcardSpan thing)
+
+{- Note [Runtime indices in visible type arguments]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With DependentTypes, a complete visible type argument can refer to
+an already-bound runtime index, for example f @(Vec Int n). Use the same lexical
+aliases as complete local signatures. Keep the actual term Name and Unique.
+Existing erased type variables take precedence. Do not capture named wildcards,
+global terms, or Names inside quotations. Reject partial types when they capture
+an index. Ordinary visible type arguments keep their existing wildcard rules.
+Type splices can produce anonymous wildcards after this initial scan. The
+typechecker also rejects HsWildCardTy under HM_VTA when mode_indices is nonempty.
+HsWC's extension contains only named wildcards. See Note
+[Wildcards in visible type application] in GHC.Tc.Gen.HsType.
+
+The typechecker validates each captured Id and seeds only mode_indices. It keeps
+HM_VTA, kind checking, validity checking, and the normal type application order.
+No type metavariable receives a runtime index. Unlike a local signature, an
+expression type argument has no unavailable signature binding group to exclude.
+See Note [Local retained signature aliases] and
+Note [Local runtime indices in signatures] in GHC.Tc.Gen.HsType.
+-}
+
+{- Note [Local retained signature aliases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A complete local signature can refer to an already-bound runtime index.
+Install type-variable occurrence aliases only while renaming that signature.
+Each alias keeps the term Name and Unique. Ordinary type lookup then prevents
+implicit quantification over the index. Preserve existing type-variable lookup,
+explicit forall shadowing, and RequiredTypeArguments capture.
+
+The local reader environment already contains every binder in the current
+binding group. Reject those Names instead of capturing a forward reference or
+an outer Name hidden by one of them. Do not look in the global reader environment.
+The typechecker checks the actual local Id's domain, multiplicity and scope.
+The same alias mechanism preserves a lexical function head in f n. It does
+not classify that Name as a type variable or make a bare function an index.
+The typechecker checks the complete call before ordinary type application.
+See Note [Source opaque call indices] in GHC.Tc.Gen.HsType.
+
+Do not alias named wildcards. If a signature needs a new alias, reject its
+partial type at a wildcard before installing aliases. Keep capture outside
+quotations, including untyped quotations that will not check the body yet.
+Keep all other signatures
+on the ordinary path. Type splices and compiler Core types have no parsed
+signature wildcard to inspect here.
+
+Agda checks a declared let type and its RHS in the existing local context
+(Norell, PhD thesis, 2007). This precedent does not make Haskell runtime bindings
+definitionally transparent: the index remains the actual opaque Id and no RHS is
+unfolded or evaluated (GHC Proposal #378).
+-}
+
 rnHsSigWcType :: HsDocContext
               -> LHsSigWcType GhcPs
               -> RnM (LHsSigWcType GhcRn, FreeNames)
 rnHsSigWcType doc (HsWC { hswc_body =
     sig_ty@(L loc (HsSig{sig_bndrs = outer_bndrs, sig_body = body_ty })) })
-  = do { free_vars <- filterInScopeM (extract_lhs_sig_ty sig_ty)
+  = do { experimental <- xoptM LangExt.DependentTypes
+       ; free_vars <- filterInScopeM (extract_lhs_sig_ty sig_ty)
        ; (nwc_rdrs', imp_tv_nms) <- partition_nwcs free_vars
        ; let nwc_rdrs = nubL nwc_rdrs'
+       ; when (experimental && hasParsedRetainedPi body_ty) $
+           case retainedWildcardSpan body_ty `mplus`
+                (getLocA <$> listToMaybe nwc_rdrs) of
+             Nothing -> pure ()
+             Just wc_loc -> setSrcSpan wc_loc $
+               failWithTc $ TcRnRetainedQuantificationError RetainedPartialSignature
+       ; checkForEachForallOrNothing outer_bndrs body_ty imp_tv_nms
        ; bindHsOuterTyVarBndrs doc Nothing imp_tv_nms outer_bndrs $ \outer_bndrs' ->
-    do { (wcs, body_ty', fvs) <- rnWcBodyType doc nwc_rdrs body_ty
+    do { let env = mkTyKiEnv doc TypeLevel RnTypeBody
+       ; (wcs, body_ty', fvs) <-
+           if | hsHasForEachTy (unLoc body_ty)
+              -> do { case doc of
+                       TypeSigCtx{}       -> pure ()
+                       ExprWithTySigCtx{} -> pure ()
+                       _ -> failWithTc $ TcRnRetainedQuantificationError RetainedUnsupportedContext
+                   ; unless (null nwc_rdrs) $
+                       failWithTc $ TcRnRetainedQuantificationError RetainedPartialSignature
+                   ; (body', fvs) <- rnRetainedSigTypeWith env body_ty
+                   ; pure ([], body', fvs) }
+              | HsOuterImplicit{} <- outer_bndrs
+              , L splice_loc (HsSpliceTy _ splice) <- body_ty
+              -> setSrcSpanA splice_loc $ do
+                   (body', fvs) <- rnSpliceTypeWith [] (rnSpliceSigBody doc) splice
+                   pure ([], L splice_loc body', fvs)
+              | otherwise -> rnWcBodyTyKi TypeLevel doc nwc_rdrs body_ty
        ; pure ( HsWC  { hswc_ext = wcs, hswc_body = L loc $
                 HsSig { sig_ext = noExtField
                       , sig_bndrs = outer_bndrs', sig_body = body_ty' }}
               , fvs) } }
+  where
+    rnSpliceSigBody ctxt raw
+      | TypeSigCtx{} <- ctxt
+      , hsHasForEachTy (unLoc raw)
+      = rnRetainedSigType ctxt raw
+      | ExprWithTySigCtx{} <- ctxt
+      , hsHasForEachTy (unLoc raw)
+      = rnRetainedSigType ctxt raw
+      | otherwise
+      = rnLHsType (SpliceTypeCtx raw) raw
+
+-- | Rename retained telescopes in the arrow positions of a value signature.
+-- See Note [Source retained signatures] in GHC.Tc.Gen.HsType.
+rnRetainedSigType :: HsDocContext -> LHsType GhcPs
+                  -> RnM (LHsType GhcRn, FreeNames)
+rnRetainedSigType doc = rnRetainedSigTypeWith (mkTyKiEnv doc TypeLevel RnTypeBody)
+
+-- | Rename retained telescopes and annotated fields in a GADT constructor suffix.
+-- See Note [Late GADT field annotations].
+rnRetainedGadtSuffix :: HsDocContext -> LHsType GhcPs
+                     -> RnM (LHsType GhcRn, FreeNames)
+rnRetainedGadtSuffix doc = rnRetainedSigTypeWith (mkTyKiEnv doc TypeLevel RnGadtSuffix)
+
+-- | Preserve the splice continuation while traversing a retained telescope.
+rnRetainedSigTypeWith :: RnTyKiEnv -> LHsType GhcPs
+                     -> RnM (LHsType GhcRn, FreeNames)
+rnRetainedSigTypeWith env (L loc (HsParTy _ body))
+  = do { (body', fvs) <- rnRetainedSigTypeWith env body
+       ; pure (L loc (HsParTy noAnn body'), fvs) }
+rnRetainedSigTypeWith env (L loc (HsQualTy _ ctxt body))
+  = setSrcSpanA loc $
+    do { (ctxt', ctxt_fvs) <- rnTyKiContext env ctxt
+       ; (body', body_fvs) <- rnRetainedSigTypeWith env body
+       ; pure (L loc (HsQualTy noExtField ctxt' body'), ctxt_fvs `plusFN` body_fvs) }
+rnRetainedSigTypeWith env (L loc (HsFunTy x mult arg res))
+  -- See Note [Late GADT field annotations].
+  | RnGadtSuffix <- rtke_what env
+  , field <- mkConDeclField mult arg
+  , cdf_bang field /= NoSrcStrict || cdf_unpack field /= NoSrcUnpack
+  = setSrcSpanA loc $
+    do { (field', fvs1) <- rnHsConDeclFieldTyKi (env { rtke_what = RnTypeBody }) field
+       ; (res', fvs2) <- rnRetainedSigTypeWith env res
+       ; let arg' = L (getLoc arg) (XHsType (HsGadtFieldRn field'))
+       ; pure (L loc (HsFunTy x (cdf_multiplicity field') arg' res'),
+               fvs1 `plusFN` fvs2) }
+  | otherwise
+  = setSrcSpanA loc $
+    do { (arg', arg_fvs) <- rnRetainedSigTypeWith field_env arg
+       ; (res', res_fvs) <- rnRetainedSigTypeWith env res
+       ; (mult', mult_fvs) <- rnHsModifiedFunArrWith (rnPiModifier field_env) mult
+       ; pure (L loc (HsFunTy x mult' arg' res'),
+               plusFNs [arg_fvs, res_fvs, mult_fvs]) }
+  where
+    field_env | RnGadtSuffix <- rtke_what env = env { rtke_what = RnTypeBody }
+              | otherwise = env
+rnRetainedSigTypeWith env (L loc (HsForEachTy x bndrs body))
+  = setSrcSpanA loc $
+    do { ((bndrs', body'), fvs) <-
+           rnRetainedTelescope env rnRetainedSigTypeWith bndrs body
+       ; pure (L loc (HsForEachTy x bndrs' body'), fvs) }
+rnRetainedSigTypeWith env ty = rnLHsTyKi env ty
+
+-- | Rename a retained telescope in the caller's type context.
+-- Scope each fresh runtime Name over subsequent binders and the body only.
+-- See Note [Retained Pi type formation] below.
+rnRetainedTelescope :: RnTyKiEnv
+                    -> (RnTyKiEnv -> a -> RnM (b, FreeNames))
+                    -> [LHsTyVarBndr () GhcPs] -> a
+                    -> RnM (([LHsTyVarBndr () GhcRn], b), FreeNames)
+rnRetainedTelescope env rn_body bndrs body
+  = do { experimental <- xoptM LangExt.DependentTypes
+       ; unless (experimental && not (isRnKindLevel env)) $
+           failWithTc TcRnRetainedQuantificationNotImplemented
+       ; level <- getThLevel
+       ; case level of
+           Comp -> pure ()
+           UntypedBrack{} -> pure ()
+           TypedBrack{} -> pure ()
+           _ -> failWithTc $ TcRnRetainedQuantificationError RetainedStaging
+       ; when (null bndrs) $
+           failWithTc $ TcRnRetainedQuantificationError RetainedBinderCount
+       ; checkDupRdrNames (mapMaybe hsLTyVarLocName bndrs)
+       ; bind_bndrs env bndrs }
+  where
+    bind_bndrs env []
+      = do { (body', fvs) <- rn_body env body
+           ; pure (([], body'), fvs) }
+    bind_bndrs env (L lb bndr : rest)
+      = setSrcSpanA lb $
+        let (mods, raw_kind) = splitForEachBndrModifiers bndr
+        in case bndr of
+          HsTvb xb () (HsBndrVar _ (L lv rdr)) _
+            | Just term_rdr <- retained_binder rdr ->
+            do { (mods', mod_fvs) <- mapFvRn (rnPiModifier env) mods
+               ; (mb_kind', domain_fvs) <- rn_bndr_kind raw_kind
+               ; name <- newLocalBndrRn (L lv term_rdr)
+               ; let occ = setOccNameSpace tvName (rdrNameOcc rdr)
+                     bndr' = L lb (rebuildForEachBndr lb xb (HsBndrVar noExtField (L lv name)) mods' mb_kind')
+                     env' = env{rtke_indices = rtke_indices env ++ [name]}
+               ; ((rest', body'), body_fvs) <- bindLocalNamesFV [name] $
+                   do { rdr_env <- getLocalRdrEnv
+                      ; setLocalRdrEnv (extendLocalRdrEnvWithAlias rdr_env occ name) $
+                          bind_bndrs env' rest }
+               ; pure ((bndr' : rest', body'), plusFNs [mod_fvs, domain_fvs, body_fvs]) }
+          HsTvb xb () (HsBndrWildCard hk) _ ->
+            do { (mods', mod_fvs) <- mapFvRn (rnPiModifier env) mods
+               ; (mb_kind', domain_fvs) <- rn_bndr_kind raw_kind
+               ; let bndr' = L lb (rebuildForEachBndr lb xb (HsBndrWildCard hk) mods' mb_kind')
+               ; ((rest', body'), body_fvs) <- bind_bndrs env rest
+               ; pure ((bndr' : rest', body'), plusFNs [mod_fvs, domain_fvs, body_fvs]) }
+          _ -> failWithTc $ TcRnRetainedQuantificationError RetainedBinderNeedsName
+      where
+        domain_env | RnGadtSuffix <- rtke_what env = env { rtke_what = RnTypeBody }
+                   | otherwise = env
+        rn_bndr_kind (HsBndrKind _ domain) = do
+          (domain', domain_fvs) <- rnLHsTyKi domain_env domain
+          pure (HsBndrKind noExtField domain', domain_fvs)
+        rn_bndr_kind (HsBndrNoKind _) =
+          pure (HsBndrNoKind noExtField, emptyFNs)
+
+    retained_binder (Unqual occ) = Just (mkRdrUnqual (setOccNameSpace varName occ))
+    retained_binder rdr
+      | Just name <- rdrNameExactName_maybe rdr
+      , not (isExternalName name)
+      , isVarName name
+      = Just rdr
+      | otherwise
+      = Nothing
+
+-- | Rebuild a @foreach@ binder with optional renamed multiplicity modifiers.
+rebuildForEachBndr
+  :: SrcSpanAnnA
+  -> AnnTyVarBndr 'Parsed
+  -> HsBndrVar GhcRn
+  -> [LHsModifier GhcRn]
+  -> HsBndrKind GhcRn
+  -> HsTyVarBndr () GhcRn
+rebuildForEachBndr lb xb = mkHsForEachBndr noExtField lb (xb { atv_modifiers = [] }) spec
+  where
+    spec | isInferredForEachAnn xb = InferredSpec
+         | otherwise               = SpecifiedSpec
+
+{- Note [Multiplicity annotations on retained foreach binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Proposal #378 (Section 4.4) and GraD allow multiplicity modifiers on retained
+foreach binders under -XDependentTypes and -XLinearTypes, for example:
+
+  foreach (x %1 :: a) -> b x
+  foreach (x %Many :: a) -> b x
+  foreach (x %m :: a) -> b x
+
+When a binder omits a multiplicity modifier, its runtime Id defaults to ManyTy.
+When a binder carries a modifier, tcCheckRetainedType checks the modifier with
+tc_modifiers_mult and stores the resulting Mult in the DepFunTy binder Id.
+
+Type-level occurrences of x in b x use TermVarTy and consume zero runtime
+multiplicity. Term-level occurrences of x in the function body and at call
+sites use the declared multiplicity of x.
+
+The parser stores binder modifiers inside tvb_kind and records a tag in atv_tv
+so HsTyVarBndr keeps its existing layout. Implicit quantification traverses
+tvb_kind and collects free multiplicity variables such as m above.
+-}
+
+{- Note [Retained Pi type formation]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Rename a supported Pi in a TypeLevel position with the same telescope worker
+as a retained signature. Preserve the caller's context and named wildcard set.
+Each binder has a fresh term Name and a type-lookup alias of that same Name.
+Its domain precedes its scope. Its scope contains later domains and the body.
+Untyped quotations can introduce a retained binder. Keep its exact term name
+when the quotation is spliced back. A retained binder does not bind at kind
+level. The typechecker checks the domain, multiplicity, kind, and equality
+evidence independently.
+
+A visible type argument containing a source Pi must be complete. Reject both
+anonymous and named wildcards before renaming that argument. This also covers
+wildcards outside the Pi within the same argument. Inspect the renamed argument
+again to catch holes in already-expanded splices, including sibling arguments.
+Do not expand a splice twice or inspect its module finalizers. Ordinary arguments
+such as @_ keep their existing rules. Generated holes within a Pi also remain
+subject to the typechecker's native-index completeness guard.
+-}
 
 rnHsPatSigType :: HsPatSigTypeScoping
                -> HsDocContext
@@ -194,7 +605,7 @@ rnHsPatSigTyKi level scoping ctx sig_ty thing_inside
     do { (nwcs, pat_sig_ty', fvs1) <- rnWcBodyTyKi level ctx nwc_rdrs pat_sig_ty
        ; let sig_names = HsPSRn { hsps_nwcs = nwcs, hsps_imp_tvs = imp_tvs }
              sig_ty'   = HsPS { hsps_ext = sig_names, hsps_body = pat_sig_ty' }
-       ; (res, fvs2) <- thing_inside sig_ty'
+       ; (res, fvs2) <- recordImplicitPunBinders imp_tvs (thing_inside sig_ty')
        ; return (res, fvs1 `plusFN` fvs2) } }
   where
     pat_sig_ty = hsPatSigType sig_ty
@@ -204,25 +615,33 @@ rnHsWcType ctxt (HsWC { hswc_body = hs_ty })
   = do { free_vars <- filterInScopeM (extractHsTyRdrTyVars hs_ty)
        ; (nwc_rdrs', _) <- partition_nwcs free_vars
        ; let nwc_rdrs = nubL nwc_rdrs'
-       ; (wcs, hs_ty', fvs) <- rnWcBodyType ctxt nwc_rdrs hs_ty
+       ; (wcs, hs_ty', fvs) <- rnWcBodyTyKi TypeLevel ctxt nwc_rdrs hs_ty
        ; let sig_ty' = HsWC { hswc_ext = wcs, hswc_body = hs_ty' }
        ; return (sig_ty', fvs) }
 
-
-rnWcBodyType :: HsDocContext -> [LocatedN RdrName] -> LHsType GhcPs
-  -> RnM ([Name], LHsType GhcRn, FreeNames)
-rnWcBodyType = rnWcBodyTyKi TypeLevel
-
 rnWcBodyTyKi :: TypeOrKind -> HsDocContext -> [LocatedN RdrName] -> LHsType GhcPs
-         -> RnM ([Name], LHsType GhcRn, FreeNames)
+             -> RnM ([Name], LHsType GhcRn, FreeNames)
 rnWcBodyTyKi level ctxt nwc_rdrs hs_ty
-  = do { nwcs <- mapM newLocalBndrRn nwc_rdrs
-       ; let env = RTKE { rtke_level = level
-                        , rtke_what  = RnTypeBody
-                        , rtke_nwcs  = mkNameSet nwcs
-                        , rtke_ctxt  = ctxt }
+  = do { experimental <- xoptM LangExt.DependentTypes
+       ; let pi_argument = experimental && TypeLevel == level &&
+                 case ctxt of
+                   HsTypeCtx -> hasParsedRetainedPi hs_ty
+                   _ -> False
+       ; when pi_argument $
+           case retainedWildcardSpan hs_ty `mplus`
+                (getLocA <$> listToMaybe nwc_rdrs) of
+             Nothing -> pure ()
+             Just loc -> setSrcSpan loc $
+               failWithTc $ TcRnRetainedQuantificationError RetainedPartialTypeArgument
+       ; nwcs <- mapM newLocalBndrRn nwc_rdrs
+       ; let env = (mkTyKiEnv ctxt level RnTypeBody) { rtke_nwcs = mkNameSet nwcs }
        ; (hs_ty', fvs) <- bindLocalNamesFV nwcs $
                           rn_lty env hs_ty
+       ; when pi_argument $
+           case renamedRetainedWildcardSpan hs_ty' of
+             Nothing -> pure ()
+             Just loc -> setSrcSpan loc $
+               failWithTc $ TcRnRetainedQuantificationError RetainedPartialTypeArgument
        ; return (nwcs, hs_ty', fvs) }
   where
     rn_lty env (L loc hs_ty)
@@ -232,12 +651,16 @@ rnWcBodyTyKi level ctxt nwc_rdrs hs_ty
 
     rn_ty :: RnTyKiEnv -> HsType GhcPs -> RnM (HsType GhcRn, FreeNames)
     -- A lot of faff just to allow the extra-constraints wildcard to appear
+    rn_ty env ty@HsForEachTy{}
+      = rnHsTyKi env ty
+
     rn_ty env (HsForAllTy { hst_tele = tele, hst_body = hs_body })
-      = bindHsForAllTelescope (rtke_ctxt env) tele $ \ tele' ->
-        do { (hs_body', fvs) <- rn_lty env hs_body
-           ; return (HsForAllTy { hst_xforall = noExtField
-                                , hst_tele = tele', hst_body = hs_body' }
-                    , fvs) }
+      = do { env' <- updateForAllScope env tele
+           ; bindHsForAllTelescope (rtke_ctxt env) tele $ \ tele' ->
+             do { (hs_body', fvs) <- rn_lty env' hs_body
+                ; return (HsForAllTy { hst_xforall = noExtField
+                                     , hst_tele = tele', hst_body = hs_body' }
+                         , fvs) } }
 
     rn_ty env (HsQualTy { hst_ctxt = L cx (HsContext ac hs_ctxt)
                         , hst_body = hs_ty })
@@ -351,14 +774,31 @@ rnHsSigType ctx level
            HsOuterExplicit{} -> checkPolyKinds env (HsSigType sig_ty)
            HsOuterImplicit{} -> pure ()
        ; imp_vars <- filterInScopeM $ extractHsTyRdrTyVars body
+       ; checkForEachForallOrNothing outer_bndrs body imp_vars
        ; bindHsOuterTyVarBndrs ctx Nothing imp_vars outer_bndrs $ \outer_bndrs' ->
-    do { (body', fvs) <- rnLHsTyKi env body
+    do { (body', fvs) <- case ctx of
+           SpecialiseSigCtx{} | hsHasForEachTy (unLoc body)
+             -> rnRetainedSigTypeWith env body
+           _ -> rnLHsTyKi env body
 
        ; return ( L loc $ HsSig { sig_ext = noExtField
                                 , sig_bndrs = outer_bndrs', sig_body = body' }
                 , fvs ) } }
   where
     env = mkTyKiEnv ctx level RnTypeBody
+
+-- | Explain an unbound variable of a signature that starts with an
+-- invisible @foreach@. The forall-or-nothing rule binds nothing implicitly
+-- there. See Note [Implicit quantification under an outermost foreach]
+-- in GHC.Hs.Utils.
+checkForEachForallOrNothing :: HsOuterTyVarBndrs flag GhcPs -> LHsType GhcPs
+                            -> FreeKiTyVars -> RnM ()
+checkForEachForallOrNothing HsOuterExplicit{ hso_bndrs = [] }
+                            (L _ (HsForEachTy { hst_xforeach = ann })) (L loc tv : _)
+  | hsForEachVisibility ann == DepFunInvisible
+  = setSrcSpanA loc $ failWithTc $ TcRnRetainedQuantificationError $
+      RetainedForEachImplicitVariable tv
+checkForEachForallOrNothing _ _ _ = pure ()
 
 -- | Create new renamed type variables corresponding to source-level ones.
 -- Duplicates are permitted, but will be removed. This is intended especially for
@@ -380,9 +820,10 @@ rnImplicitTvOccs mb_assoc implicit_vs_with_dups thing_inside
          -- See Note [Source locations for implicitly bound type variables].
        ; loc <- getSrcSpanM
        ; let loc' = noAnnSrcSpan loc
-       ; vars <- mapM (newTyVarNameRnImplicit mb_assoc . L loc' . unLoc) implicit_vs
+       ; vars <- mapM (newTyVarNameRnImplicit mb_assoc implicit_vs_with_dups . L loc' . unLoc)
+                      implicit_vs
 
-       ; bindLocalNamesFV vars $
+       ; bindImplicitLocalNamesFV vars $
          thing_inside vars }
 
 {-
@@ -420,13 +861,19 @@ want a gratuitous knot.
 -}
 
 data RnTyKiEnv
-  = RTKE { rtke_ctxt  :: HsDocContext
-         , rtke_level :: TypeOrKind  -- Am I renaming a type or a kind?
-         , rtke_what  :: RnTyKiWhat  -- And within that what am I renaming?
-         , rtke_nwcs  :: NameSet     -- These are the in-scope named wildcards
+  = RTKE { rtke_ctxt             :: HsDocContext
+         , rtke_level            :: TypeOrKind  -- Am I renaming a type or a kind?
+         , rtke_what             :: RnTyKiWhat  -- And within that what am I renaming?
+         , rtke_nwcs             :: NameSet     -- These are the in-scope named wildcards
+         , rtke_indices          :: [Name]      -- Enclosing retained foreach binders
+         , rtke_outer_tvs        :: NameSet     -- Enclosing local type binders before shadowing
+         , rtke_lambda_forall_ok :: Bool        -- Enclosing nested foralls permit type lambdas
+         , rtke_case_forall_ok   :: Bool        -- Enclosing nested foralls permit type cases
     }
 
 data RnTyKiWhat = RnTypeBody
+                | RnTypeCasePat     -- A classified type-case pattern
+                | RnGadtSuffix      -- The right spine of an ordered GADT signature
                 | RnTopConstraint   -- Top-level context of HsSigWcTypes
                 | RnConstraint      -- All other constraints
 
@@ -439,13 +886,44 @@ instance Outputable RnTyKiEnv where
 
 instance Outputable RnTyKiWhat where
   ppr RnTypeBody      = text "RnTypeBody"
+  ppr RnTypeCasePat   = text "RnTypeCasePat"
+  ppr RnGadtSuffix    = text "RnGadtSuffix"
   ppr RnTopConstraint = text "RnTopConstraint"
   ppr RnConstraint    = text "RnConstraint"
 
 mkTyKiEnv :: HsDocContext -> TypeOrKind -> RnTyKiWhat -> RnTyKiEnv
 mkTyKiEnv cxt level what
  = RTKE { rtke_level = level, rtke_nwcs = emptyNameSet
-        , rtke_what = what, rtke_ctxt = cxt }
+        , rtke_what = what, rtke_ctxt = cxt
+        , rtke_indices = [], rtke_outer_tvs = emptyNameSet
+        , rtke_lambda_forall_ok = True, rtke_case_forall_ok = True }
+
+updateForAllScope :: RnTyKiEnv -> HsForAllTelescope GhcPs -> RnM RnTyKiEnv
+updateForAllScope env tele = do
+  lcl <- getLocalRdrEnv
+  let outer_tvs' = rtke_outer_tvs env `unionNameSet` mkNameSet (localRdrEnvElts lcl)
+      (lam_ok, case_ok) = case tele of
+        HsForAllInvis { hsf_matchability = mb_ma, hsf_invis_bndrs = bndrs }
+          | allows_forall_ma mb_ma
+          , Just rdrs <- traverse spec_bndr bndrs
+          , null (findDupsEq (==) rdrs)
+          -> let kind_occs = map unLoc (extractHsTyVarBndrsKVs bndrs)
+                 all_kinded = all (\b -> has_kind b || maybe False (`elem` kind_occs) (hsLTyVarName b)) bndrs
+                 no_shadow  = not (any (`elemLocalRdrEnv` lcl) rdrs)
+                 ty_syn_ctx = case rtke_ctxt env of { TySynCtx{} -> True; _ -> False }
+             in ( rtke_lambda_forall_ok env && (not ty_syn_ctx || no_shadow)
+                , rtke_case_forall_ok env && all_kinded && (not ty_syn_ctx || no_shadow) )
+        _ -> (False, False)
+  pure (env { rtke_outer_tvs = outer_tvs', rtke_lambda_forall_ok = lam_ok, rtke_case_forall_ok = case_ok })
+  where
+    allows_forall_ma Nothing = True
+    allows_forall_ma (Just (L _ (HsTyVar _ _ (L _ r)))) =
+      occNameString (rdrNameOcc r) `elem` ["Unmatchable", "U"]
+    allows_forall_ma _ = False
+    spec_bndr (L _ HsTvb { tvb_flag = SpecifiedSpec, tvb_var = HsBndrVar _ (L _ rdr) }) = Just rdr
+    spec_bndr _ = Nothing
+    has_kind (L _ HsTvb { tvb_kind = HsBndrKind{} }) = True
+    has_kind _ = False
 
 isRnKindLevel :: RnTyKiEnv -> Bool
 isRnKindLevel (RTKE { rtke_level = KindLevel }) = True
@@ -465,7 +943,7 @@ rnModifierWith :: (mPs -> Maybe mRn)
                -> (mPs -> RnM (mRn, FreeNames))
                -> LHsModifierOf mPs GhcPs
                -> RnM (LHsModifierOf mRn GhcRn, FreeNames)
-rnModifierWith acceptLiteral1 rn (L l (HsModifier _ ty)) = do
+rnModifierWith acceptLiteral1 rn (L l (HsModifier tok ty)) = do
   -- If we see a %1 modifier, and have LinearTypes enabled, treat it the same as
   -- %One. Only %1 counts, not e.g. %01. See #18888. With NoLinearTypes, it's
   -- not special and means the same as %(1 :: Nat), but we still mark it
@@ -479,7 +957,13 @@ rnModifierWith acceptLiteral1 rn (L l (HsModifier _ ty)) = do
           return (L l (HsModifier ModifierPrintsAs1 ty'), fns)
     Nothing -> do
       (ty', fns) <- rn ty
-      return (L l (HsModifier ModifierPrintsAsSelf ty'), fns)
+      return (L l (HsModifier (rnModifierPrintsAs tok) ty'), fns)
+
+-- | Preserve whether the parser supplied a percent token.
+-- See Note [Termination modifiers after quotation] in GHC.Tc.Gen.HsType.
+rnModifierPrintsAs :: EpToken "%" -> ModifierPrintsAs
+rnModifierPrintsAs (EpTok (EpaSpan UnhelpfulSpan{})) = ModifierPrintsAsGenerated
+rnModifierPrintsAs _ = ModifierPrintsAsSelf
 
 rnModifier :: RnTyKiEnv -> LHsModifier GhcPs -> RnM (LHsModifier GhcRn, FreeNames)
 rnModifier env =
@@ -493,6 +977,43 @@ rnModifier env =
       _ -> False
     oneType = noLocA $ HsTyVar noAnn NotPromoted $ noLocA $ noUserRdr oneDataConName
 
+-- | In an arrow or binder, try the default mode names after scope
+-- lookup. See Note [Unqualified termination modifiers].
+rnPiModifier :: RnTyKiEnv -> LHsModifier GhcPs -> RnM (LHsModifier GhcRn, FreeNames)
+rnPiModifier env mod@(L loc (HsModifier tok (L ty_loc (HsTyVar _ NotPromoted (L name_loc rdr)))))
+  | Unqual occ <- rdr
+  , Just mode_occ <- case unpackFS (occNameFS occ) of
+      "L" -> Just (mkTcOcc "Logical")
+      "P" -> Just (mkTcOcc "Programmatic")
+      _   -> Nothing
+  = do { mode_names <- xoptM LangExt.LogicalTypes <||> xoptM LangExt.DependentTypes
+       ; modifiers <- xoptM LangExt.Modifiers
+       ; if not (mode_names && modifiers) then rnModifier env mod else do
+       { local <- getLocalRdrEnv
+       ; global <- getGlobalRdrEnv
+       ; this_mod <- getModule
+       ; let in_scope name = isJust (lookupLocalRdrEnv local name)
+                          || not (null (lookupGRE global (LookupRdrName name (RelevantGREsFOS WantNormal))))
+       ; if this_mod == gHC_TYPES || in_scope rdr || maybe False in_scope (demoteRdrNameTcCls rdr)
+         then rnModifier env mod
+         else do { name <- lookupOrig gHC_TYPES mode_occ
+                 ; let ty = L ty_loc (HsTyVar noAnn NotPromoted (L name_loc (WithUserRdr rdr name)))
+                 ; pure (L loc (HsModifier (rnModifierPrintsAs tok) ty), unitFN name) } } }
+rnPiModifier env mod = rnModifier env mod
+
+{- Note [Unqualified termination modifiers]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Only a bare, unqualified %L or %P can use the fallback. Scoped type names
+and data constructors take precedence. Check for candidates without
+recording a use or handling ambiguity here. Ordinary renaming does both.
+Resolve the index in the wired-in ghc-internal unit. Skip the fallback
+when compiling its defining module. The public aliases in base can also
+be used with an ordinary explicit import.
+
+The fallback also resolves these annotations under DependentTypes alone.
+This lets the typechecker diagnose the missing LogicalTypes extension.
+-}
+
 rnModifierAndWarn :: RnTyKiEnv -> LHsModifier GhcPs -> RnM (LHsModifier GhcRn, FreeNames)
 rnModifierAndWarn env mod = do
   (mod', fns) <- rnModifier env mod
@@ -500,7 +1021,7 @@ rnModifierAndWarn env mod = do
   let (L _ mod''@(HsModifier modPrintsAs _)) = mod'
       suggestLinear = case modPrintsAs of
         ModifierPrintsAs1 -> SuggestLinear
-        ModifierPrintsAsSelf -> DontSuggestLinear
+        _ -> DontSuggestLinear
   diagnosticTc warn_unrecognised $ TcRnUnrecognisedModifier mod'' suggestLinear
   return (mod', fns)
 
@@ -519,6 +1040,10 @@ rnModifiersAndWarn env = rnModifiersWith (rnModifierAndWarn env)
 
 rnLHsType  :: HsDocContext -> LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
 rnLHsType ctxt ty = rnLHsTyKi (mkTyKiEnv ctxt TypeLevel RnTypeBody) ty
+
+-- | Rename the fields and groups after the first group of an ordered GADT.
+rnLHsGadtSuffix :: HsDocContext -> LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
+rnLHsGadtSuffix ctxt = rnLHsTyKi (mkTyKiEnv ctxt TypeLevel RnGadtSuffix)
 
 rnLHsTypes :: HsDocContext -> [LHsType GhcPs] -> RnM ([LHsType GhcRn], FreeNames)
 rnLHsTypes doc tys = mapFvRn (rnLHsType doc) tys
@@ -584,15 +1109,37 @@ rnMaybeContext doc (Just theta)
 rnLHsTyKi  :: RnTyKiEnv -> LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
 rnLHsTyKi env (L loc ty)
   = setSrcSpanA loc $
-    do { (ty', fvs) <- rnHsTyKi env ty
+    do { (ty', fvs) <- rnHsTyKi env' ty
        ; return (L loc ty', fvs) }
+  where
+    env' | RnGadtSuffix <- rtke_what env = case ty of
+             HsForAllTy{}  -> env
+             HsForEachTy{} -> env
+             HsQualTy{}    -> env
+             HsFunTy{}     -> env
+             HsParTy{}     -> env
+             _             -> env { rtke_what = RnTypeBody }
+         | otherwise = env
 
 rnHsTyKi :: RnTyKiEnv -> HsType GhcPs -> RnM (HsType GhcRn, FreeNames)
 
+rnHsTyKi env (XHsType (HsTypeExists (_, sep_tok) binder body))
+  = bindLHsTyVarBndrs (rtke_ctxt env) WarnUnusedForalls Nothing [binder] $ \case
+      [binder'] -> do
+        (body', fvs) <- rnLHsTyKi env body
+        pure (XHsType (HsTypeExistsRn (hsExistsTyFlag sep_tok) binder' body'), fvs)
+      _ -> panic "rnHsTyKi: existential binder count"
+
+rnHsTyKi env (HsForEachTy x bndrs body)
+  = do { ((bndrs', body'), fvs) <-
+           rnRetainedTelescope env rnLHsTyKi bndrs body
+       ; pure (HsForEachTy x bndrs' body', fvs) }
+
 rnHsTyKi env ty@(HsForAllTy { hst_tele = tele, hst_body = tau })
   = do { checkPolyKinds env (HsType ty)
+       ; env' <- updateForAllScope env tele
        ; bindHsForAllTelescope (rtke_ctxt env) tele $ \ tele' ->
-    do { (tau',  fvs) <- rnLHsTyKi env tau
+    do { (tau',  fvs) <- rnLHsTyKi env' tau
        ; return ( HsForAllTy { hst_xforall = noExtField
                              , hst_tele = tele' , hst_body =  tau' }
                 , fvs) } }
@@ -607,51 +1154,56 @@ rnHsTyKi env (HsQualTy { hst_ctxt = lctxt, hst_body = tau })
                           , hst_body =  tau' }
                 , fvs1 `plusFN` fvs2) }
 
-rnHsTyKi env tv@(HsTyVar _ ip (L loc rdr_name))
-  = do { when (isRnKindLevel env && isRdrTyVar rdr_name) $
-         unlessXOptM LangExt.PolyKinds $ addErr $
-         TcRnWithHsDocContext (rtke_ctxt env) $
-         TcRnUnexpectedKindVar rdr_name
-           -- Any type variable at the kind level is illegal without the use
-           -- of PolyKinds (see #14710)
-       ; gre <- rnTyVar env rdr_name
-       ; this_mod <- getModule
-       ; explicit_level_imports <- xoptM LangExt.ExplicitLevelImports
-       ; let loc_gre_with_rdr = L loc $ WithUserRdr rdr_name gre
-             name = greName gre
-       ; if  | explicit_level_imports
-             -- See Note [Strict level checks with ExplicitLevelImports]
-             -> checkThLocalNameNoLift loc_gre_with_rdr
-
-             | nameIsLocalOrFrom this_mod name
-             -> checkThLocalTyName gre
-
-             | otherwise -> pure ()
-       ; checkPromotedDataConName env tv Prefix ip $ greName gre
-       ; return (HsTyVar noAnn ip $ fmap greName <$> loc_gre_with_rdr, unitFN name) }
+rnHsTyKi env tv@(HsTyVar ann ip name)
+  | isDataHeraldTyVar ann = rnHsDataHeraldTyVar DataHeraldBare env tv name
+  | otherwise             = rnHsTyVar lookupTypeOccRn env tv ip name
 
 rnHsTyKi env ty@(HsOpTy _ ty1 tyop ty2)
   = setSrcSpan (getLocA tyop) $
     do  { (tyop', fvs1) <- rnHsTyOp env ty tyop
-        ; fix <- lookupTypeFixityRn tyop'
+        ; (fix, fix_fvs) <- lookupTypeFixityWithUsesRn tyop'
         ; (ty1', fvs2) <- rnLHsTyKi env ty1
         ; (ty2', fvs3) <- rnLHsTyKi env ty2
         ; res_ty <- mkHsOpTyRn tyop' fix ty1' ty2'
-        ; return (res_ty, plusFNs [fvs1, fvs2, fvs3]) }
+        ; return (res_ty, plusFNs [fvs1, fvs2, fvs3, fix_fvs]) }
 
 rnHsTyKi env (HsParTy _ ty)
   = do { (ty', fvs) <- rnLHsTyKi env ty
        ; return (HsParTy noAnn ty', fvs) }
 
 rnHsTyKi env (HsFunTy u mult ty1 ty2)
-  = do { (ty1', fvs1) <- rnLHsTyKi env ty1
+  -- See Note [Late GADT field annotations].
+  | RnGadtSuffix <- rtke_what env
+  , field <- mkConDeclField mult ty1
+  , cdf_bang field /= NoSrcStrict || cdf_unpack field /= NoSrcUnpack
+  = do { (field', fvs1) <- rnHsConDeclFieldTyKi (env { rtke_what = RnTypeBody }) field
        ; (ty2', fvs2) <- rnLHsTyKi env ty2
-       ; (mult', w_fvs) <- rnHsModifiedFunArrWith (rnModifier env) mult
+       ; let ty1' = L (getLoc ty1) (XHsType (HsGadtFieldRn field'))
+       ; return (HsFunTy u (cdf_multiplicity field') ty1' ty2', fvs1 `plusFN` fvs2) }
+  | otherwise
+  = do { (ty1', fvs1) <- rnLHsTyKi field_env ty1
+       ; (ty2', fvs2) <- rnLHsTyKi env ty2
+       ; (mult', w_fvs) <- rnHsModifiedFunArrWith (rnPiModifier field_env) mult
        ; return (HsFunTy u mult' ty1' ty2'
                 , plusFNs [fvs1, fvs2, w_fvs]) }
+  where
+    field_env | RnGadtSuffix <- rtke_what env = env { rtke_what = RnTypeBody }
+              | otherwise = env
+
+{- Note [Late GADT field annotations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The parser stores the signature after the first late group as a type.
+An arrow on that suffix spine represents a field. Rename its annotated
+domain as a constructor field and keep it in HsGadtFieldRn.
+splitGadtInterior then recovers the fields in order.
+
+Stop treating arrows as fields inside a field type, a predicate, or the
+constructor result. A bang there is subject to the ordinary type rules.
+-}
 
 rnHsTyKi env listTy@(HsListTy x ty)
-  = do { when (isRnKindLevel env) $
+  = do { warnPunnedTypeSyntax listTy
+       ; when (isRnKindLevel env) $
            checkDataKinds env listTy
        ; (ty', fvs) <- rnLHsTyKi env ty
        ; return (HsListTy x ty', fvs) }
@@ -667,7 +1219,8 @@ rnHsTyKi env (HsKindSig x ty k)
 -- Unboxed tuples are allowed to have poly-typed arguments.  These
 -- sometimes crop up as a result of CPR worker-wrappering dictionaries.
 rnHsTyKi env tupleTy@(HsTupleTy x tup_con tys)
-  = do { when (isRnKindLevel env) $
+  = do { warnPunnedTypeSyntax tupleTy
+       ; when (isRnKindLevel env) $
            checkDataKinds env tupleTy
        ; (tys', fvs) <- mapFvRn (rnLHsTyKi env) tys
        ; return (HsTupleTy x tup_con tys', fvs) }
@@ -683,14 +1236,12 @@ rnHsTyKi env tyLit@(HsTyLit src lit)
        ; return (HsTyLit src (convertLit lit), emptyFNs) }
 
 rnHsTyKi env (HsAppTy _ ty1 ty2)
-  = do { (ty1', fvs1) <- rnLHsTyKi env ty1
-       ; (ty2', fvs2) <- rnLHsTyKi env ty2
-       ; return (HsAppTy noExtField ty1' ty2', fvs1 `plusFN` fvs2) }
+  = rnHsAppTy env (True, False) ty1 ty2
 
 rnHsTyKi env (HsAppKindTy _ ty k)
   = do { kind_app <- xoptM LangExt.TypeApplications
        ; unless kind_app (addErr (typeAppErr KindLevel k))
-       ; (ty', fvs1) <- rnLHsTyKi env ty
+       ; (ty', fvs1) <- rnLHsAppHead env (False, False) ty
        ; (k', fvs2) <- rnLHsTyKi (env {rtke_level = KindLevel }) k
        ; return (HsAppKindTy noExtField ty' k', fvs1 `plusFN` fvs2) }
 
@@ -702,8 +1253,13 @@ rnHsTyKi env t@(HsIParamTy x n ty)
 rnHsTyKi _ (HsStarTy x)
   = return (HsStarTy x, emptyFNs)
 
-rnHsTyKi _ (HsSpliceTy _ sp)
-  = rnSpliceType sp
+rnHsTyKi env (HsSpliceTy _ sp)
+  | isRnKindLevel env || null (rtke_indices env) = rnSpliceType sp
+  | otherwise = flip (rnSpliceTypeWith (rtke_indices env)) sp $ \raw ->
+      let splice_env = env { rtke_ctxt = SpliceTypeCtx raw, rtke_nwcs = emptyNameSet }
+      in if hsHasForEachTy (unLoc raw)
+         then rnRetainedSigTypeWith splice_env raw
+         else rnLHsTyKi splice_env raw
 
 rnHsTyKi env (HsDocTy x ty haddock_doc)
   = do { (ty', fvs) <- rnLHsTyKi env ty
@@ -713,7 +1269,7 @@ rnHsTyKi env (HsDocTy x ty haddock_doc)
 -- See Note [Renaming HsCoreTys]
 rnHsTyKi env (XHsType (HsCoreTy ty))
   = do mapM_ (check_in_scope . nameRdrName) fvs_list
-       return (XHsType ty, fvs)
+       return (XHsType (HsCoreTyRn ty), fvs)
   where
     fvs_list = map getName $ tyCoVarsOfTypeList ty
     fvs = mkFNs fvs_list
@@ -734,6 +1290,161 @@ rnHsTyKi env ty@(XHsType (HsBangTy _ bang (L _ inner))) = do
     TcRnWithHsDocContext (rtke_ctxt env) $
       TcRnUnexpectedAnnotation ty bang
   rnHsTyKi env inner
+
+rnHsTyKi env (XHsType (HsTypeLambda _ binders body)) =
+  rnTypeLambda env binders (rnLHsTyKi env body)
+
+-- See Note [Renaming type expression sugar].
+rnHsTyKi env (XHsType (HsTypeIf ((EpTok if_loc, _, _), _) cond yes no)) = do
+  unlessXOptM LangExt.DependentTypes $
+    failWithTc (typeSugarError "Type-level if requires -XDependentTypes.")
+  rebind <- lookupIfThenElse
+  case rebind of
+    Just name ->
+      rnHsTyKi env (unLoc (foldl' mkHsAppTy (exactTypeVar NotPromoted name) [cond, yes, no]))
+    Nothing -> do
+      let alt name rhs = L (getLoc rhs) (HsTypeCaseAlt (exactTypeVar IsPromoted name) noAnn rhs)
+          rows = [alt trueDataConName yes, alt falseDataConName no]
+          case_ty = XHsType (HsTypeCase (EpTok if_loc, noAnn) Nothing cond rows)
+      rnTypeCase env case_ty (getEpTokenSrcSpan (EpTok if_loc)) cond rows
+        (rnLHsTyKi env) rnGeneratedBoolPattern
+
+rnHsTyKi env (XHsType (HsTypeSumArm _ before payload after)) = do
+  unlessXOptM LangExt.DependentTypes $
+    failWithTc (typeSugarError "Promoted unboxed sums require -XDependentTypes.")
+  unlessXOptM LangExt.UnboxedSums $
+    failWithTc (typeSugarError "Promoted unboxed sums require -XUnboxedSums.")
+  let tag = length before + 1
+      arity = tag + length after
+      con = exactTypeVar IsPromoted (unboxedSumDataConName tag arity)
+  rnHsTyKi env (unLoc (mkHsAppTy con payload))
+
+rnHsTyKi env (XHsType (HsTypeRange _ first next end)) = do
+  unlessXOptM LangExt.DependentTypes $
+    failWithTc (typeSugarError "Type-level ranges require -XDependentTypes.")
+  let (method, args) = case next of
+        Nothing     -> (enumFromToClassOpOcc, [first, end])
+        Just (_, n) -> (enumFromThenToClassOpOcc, [first, n, end])
+  name <- rnLookupKnownOccName method
+  rnHsTyKi env (unLoc (mkHsAppTys (exactTypeVar NotPromoted name) args))
+
+rnHsTyKi env whole@(XHsType (HsTypeListComp (_, bar, _) body quals)) = do
+  unlessXOptM LangExt.DependentTypes $
+    failWithTc (typeSugarError "Type-level list comprehensions require -XDependentTypes.")
+  -- Use the checked list family, including under NoImplicitPrelude.
+  let list_mod = mkGhcInternalModule (fsLit "GHC.Internal.List")
+  concat_map <- lookupOrig list_mod (mkTcOcc "ConcatMap")
+  (result, fvs) <- rnTypeListComp env whole (getEpTokenSrcSpan bar)
+                      concat_map body (NE.toList quals)
+  pure (unLoc result, fvs)
+
+rnHsTyKi env (XHsType (HsTypeSectionL _ operand op)) =
+  rnTypeSection env InfixL operand op
+
+rnHsTyKi env (XHsType (HsTypeSectionR _ op operand)) =
+  rnTypeSection env InfixR operand op
+
+rnHsTyKi env (XHsType (HsTypeLamCase (EpTok slash_loc, _) _ alts)) = do
+  unlessXOptM LangExt.DependentTypes $
+    failWithTc (typeSugarError "Type-level lambda-case requires -XDependentTypes.")
+  let arity = case alts of
+        L _ (HsTypeLamCaseAlt ps _ _) : _ -> length ps
+        [] -> 1
+      same_arity (L _ (HsTypeLamCaseAlt ps _ _)) = length ps == arity
+      as_scrutinee [v] = v
+      as_scrutinee vs =
+        let span = foldl' combineSrcSpans noSrcSpan (map getLocA vs)
+        in L (noAnnSrcSpan span) (HsExplicitTupleTy noAnn IsPromoted vs)
+      lower_alt (L loc (HsTypeLamCaseAlt ps arrow rhs)) =
+        L loc (HsTypeCaseAlt (as_scrutinee ps) arrow rhs)
+  unless (arity >= 1 && all same_arity alts) $
+    failWithTc (typeSugarError "Type-level lambda-cases alternatives must have the same positive arity.")
+  binders <- forM [1 .. arity] $ \i ->
+    freshTypeBinder ("_lambda_case" ++ show i)
+  let (tvbs, vars) = unzip binders
+      scrutinee = as_scrutinee vars
+      rows = map lower_alt alts
+      case_ty = XHsType (HsTypeCase (EpTok slash_loc, noAnn) Nothing scrutinee rows)
+      rename_case_part | arity == 1 = rnLHsTyKi
+                       | otherwise  = rnGeneratedTypeTuple
+  rnTypeLambda env tvbs $ do
+    (body, fvs) <- rnTypeCase env case_ty (getEpTokenSrcSpan (EpTok slash_loc))
+      scrutinee rows (rename_case_part env)
+        (rename_case_part (env { rtke_what = RnTypeCasePat }))
+    pure (noLocA body, fvs)
+
+rnHsTyKi _ (XHsType HsTypeLambdaCheck{}) = failWithTc TcRnTypeLambdaContext
+
+-- Lower @some (x :: A) | B@ (and @.@) directly to @Sigma A (\x -> B)@
+-- via 'HsTypeLambdaQuoteRn'.
+-- See Note [Post-renaming lowering of lambdas, sums, and cases] in GHC.Tc.Gen.HsType.
+rnHsTyKi env (XHsType (HsTypeSome _ binder domain body)) = do
+  experimental <- xoptM LangExt.DependentTypes
+  unless (experimental && not (isRnKindLevel env)) $
+    failWithTc (TcRnRetainedQuantificationError RetainedSumContext)
+  level <- getThLevel
+  case level of
+    Comp -> lower_some
+    UntypedBrack{} -> lower_some
+    _ -> failWithTc (TcRnRetainedQuantificationError RetainedSumContext)
+  where
+    lower_some = do
+      sigma_unit <- experimentalUnitId >>= \case
+        Just unit -> pure unit
+        Nothing -> failWithTc (mkTcRnUnknownMessage (mkPlainError []
+          (text "Dependent sum syntax needs the package ghc-experimental, which defines GHC.Sigma.")))
+      let sigma_mod = mkModule (RealUnit (Definite sigma_unit)) (mkModuleName "GHC.Sigma")
+      sigma_name <- lookupOrig sigma_mod (mkTcOcc "Sigma")
+      (domain', dom_fvs) <- rnLHsTyKi env domain
+      let rdr = unLoc binder
+          b_loc = getLoc binder
+      (bndr_name, (body', body_fvs)) <-
+        if isUnderscore (rdrNameOcc rdr)
+          then do
+            nm <- newSysName (mkTyVarOcc "_")
+            res <- rnLHsTyKi env body
+            pure (nm, res)
+          else do
+            nm <- newLocalBndrRn (L b_loc (setRdrNameSpace rdr tvName))
+            res <- bindLocalNamesFV [nm] (rnLHsTyKi env body)
+            pure (nm, res)
+      some_span <- getSrcSpanM
+      let sigma_ty = noLocA (HsTyVar noAnn NotPromoted (noLocA (noUserRdr sigma_name)))
+          some_tvb = L (l2l b_loc) (HsTvb noAnn () (HsBndrVar noExtField (L b_loc bndr_name)) (HsBndrNoKind noExtField))
+          lam_ty   = L (noAnnSrcSpan some_span) (XHsType (HsTypeLambdaQuoteRn [some_tvb] body'))
+      pure ( HsAppTy noExtField (noLocA (HsAppTy noExtField sigma_ty domain')) lam_ty
+           , plusFNs [dom_fvs, body_fvs, unitFN sigma_name] )
+
+-- A bare case pattern prefers a data constructor, falling back to the type namespace.
+rnHsTyKi env (XHsType (HsTypeCaseHead name))
+  = do { let data_name = fmap (`setRdrNameSpace` srcDataName) name
+       ; found <- lookupOccRn_maybe (unLoc data_name)
+       ; case found of
+           Just gre -> rnHsTyVar (const (pure gre)) env (HsTyVar noAnn IsPromoted data_name) IsPromoted data_name
+           Nothing -> rnHsTyVar lookupTypeOccRn env (HsTyVar noAnn NotPromoted name) NotPromoted
+                        (fmap (`setRdrNameSpace` tcName) name) }
+
+rnHsTyKi _ (XHsType HsTypeCaseAlias{}) = failWithTc TcRnTypeCaseContext
+
+rnHsTyKi env (XHsType let_ty@(HsTypeLet (let_kw, _) _ _ binds result)) = do
+  let (binder, rhs, body) = splitHsTypeLet binds result
+  enabled <- xoptM LangExt.DependentTypes
+  unless enabled $
+    setSrcSpan (getEpTokenSrcSpan let_kw) $ failWithTc TcRnTypeLetDisabled
+  (rhs', rhs_fvs) <- rnLHsTyKi env rhs
+  name <- newLocalBndrRn binder
+  (body', body_fvs) <- bindLocalNamesFV [name] (rnLHsTyKi env body)
+  return (XHsType (HsTypeLetRn (typeLetSource let_ty) (fmap (const name) binder) rhs' body'),
+          rhs_fvs `plusFN` body_fvs)
+
+rnHsTyKi env (XHsType (HsTypeLetProductCheck con arity rhs)) = do
+  con' <- lookupLocatedOccRn WL_Constructor con
+  (rhs', rhs_fvs) <- rnLHsTyKi env rhs
+  pure (XHsType (HsTypeLetProductCheckRn con' arity rhs'), extendNameSet rhs_fvs (unLoc con'))
+
+rnHsTyKi env whole@(XHsType (HsTypeCase (case_kw, _) _ scrutinee alts)) =
+  rnTypeCase env whole (getEpTokenSrcSpan case_kw) scrutinee alts (rnLHsTyKi env)
+    (rnLHsTyKi (env { rtke_what = RnTypeCasePat }))
 
 rnHsTyKi env ty@(XHsType (HsRecTy {})) = do
   -- Record types (which only show up temporarily in constructor
@@ -758,6 +1469,521 @@ rnHsTyKi env ty@(HsExplicitTupleTy _ ip tys)
 rnHsTyKi env (HsWildCardTy h)
   = do { checkAnonWildCard env
        ; return (HsWildCardTy h, emptyFNs) }
+
+-- See Note [Renaming type lambdas and type cases].
+rnTypeLambda
+  :: RnTyKiEnv -> [LHsTyVarBndr () GhcPs] -> RnM (LHsType GhcRn, FreeNames)
+  -> RnM (HsType GhcRn, FreeNames)
+rnTypeLambda env binders rename_body = do
+  enabled <- xoptM LangExt.DependentTypes <||> xoptM LangExt.SizedTypes
+  unless enabled $ failWithTc TcRnTypeLambdaDisabled
+  when (isRnKindLevel env || null binders) $ failWithTc TcRnTypeLambdaContext
+  level <- getThLevel
+  let named_rdrs = [rdr | L _ (HsTvb _ _ (HsBndrVar _ rdr) _) <- binders]
+      rename_bndr_tele [] k = do
+        (res, fvs) <- k
+        pure (([], res), fvs)
+      rename_bndr_tele (L bloc (HsTvb _ () bvar bkind) : bs) k = do
+        (bkind', kfvs) <- rnHsBndrKind (rtke_ctxt env) bkind
+        case bvar of
+          HsBndrVar _ lrdr@(L vloc _) -> do
+            nm <- newLocalBndrRn lrdr
+            let tvb' = L bloc (HsTvb noAnn () (HsBndrVar noExtField (L vloc nm)) bkind')
+                bind_bndr | isSystemName nm = bindLocalExactNameFV nm
+                          | otherwise       = bindLocalNamesFV [nm]
+            ((bs', res), bfvs) <- bind_bndr (rename_bndr_tele bs k)
+            pure ((tvb' : bs', res), kfvs `plusFN` bfvs)
+          HsBndrWildCard _ -> do
+            nm <- newSysName (mkTyVarOcc "_")
+            let wloc = noAnnSrcSpan (locA bloc)
+                tvb' = L bloc (HsTvb noAnn () (HsBndrVar noExtField (L wloc nm)) bkind')
+            ((bs', res), bfvs) <- rename_bndr_tele bs k
+            pure ((tvb' : bs', res), kfvs `plusFN` bfvs)
+      rename_parts = do
+        checkDupRdrNames named_rdrs
+        rename_bndr_tele binders rename_body
+      rename_quote = do
+        ((binders', body'), fvs) <- rename_parts
+        pure (XHsType (HsTypeLambdaQuoteRn binders' body'), fvs)
+      has_bndr_wildcard bs =
+        any hasExprWildcardRn [k | L _ (HsTvb _ _ _ (HsBndrKind _ k)) <- bs]
+      reject_wildcards binders' body' fvs =
+        when (has_bndr_wildcard binders' || hasExprWildcardRn body'
+              || not (isEmptyNameSet (fvs `intersectNameSet` rtke_nwcs env))) $
+          failWithTc TcRnTypeLambdaContext
+  case level of
+    UntypedBrack{} -> rename_quote
+    Comp -> do
+      unless (rtke_lambda_forall_ok env && allowed_lambda_ctxt (rtke_ctxt env)) $
+        failWithTc TcRnTypeLambdaContext
+      ((binders', body'), fvs) <- rename_parts
+      reject_wildcards binders' body' fvs
+      pure (XHsType (HsTypeLambdaQuoteRn binders' body'), fvs)
+    Brack Comp RnPendingTyped -> rn_typed_quote rename_parts reject_wildcards
+    Brack (Splice Typed Comp) RnPendingTyped -> rn_typed_quote rename_parts reject_wildcards
+    Brack _ RnPendingTyped -> do
+      _ <- checkNoErrs rename_quote
+      failWithTc TcRnTypeLambdaContext
+    _ -> failWithTc TcRnTypeLambdaContext
+  where
+    allowed_lambda_ctxt TySynCtx{}         = True
+    allowed_lambda_ctxt TypeSigCtx{}       = True
+    allowed_lambda_ctxt ConDeclCtx{}       = True
+    allowed_lambda_ctxt ExprWithTySigCtx{} = True
+    allowed_lambda_ctxt HsTypeCtx{}        = True
+    allowed_lambda_ctxt SpliceTypeCtx{}    = True
+    allowed_lambda_ctxt _                  = False
+
+    typed_quote_label (TypeSigCtx (L _ rdr : _)) = Just (occNameString (rdrNameOcc rdr))
+    typed_quote_label ExprWithTySigCtx           = Just "$expression"
+    typed_quote_label HsTypeCtx                  = Just "$type-argument"
+    typed_quote_label _                          = Nothing
+
+    rn_typed_quote rename_parts reject_wildcards =
+      case typed_quote_label (rtke_ctxt env) of
+        Just owner_label | rtke_lambda_forall_ok env -> do
+          ((binders', body'), fvs) <- rename_parts
+          reject_wildcards binders' body' fvs
+          let source_name nm = isVarName nm || isJust (sourceTableTermOcc (nameOccName nm))
+          when (nameSetAny source_name fvs) $ failWithTc TcRnTypeLambdaContext
+          cur_mod <- getModule
+          uniq_occ <- chooseUniqueOccTc (mkInstTyTcOcc "$typed-quote")
+          loc <- getSrcSpanM
+          let suffix  = zEncodeString (occNameString uniq_occ)
+              syn_occ = mkTcOcc ("$signature-lambda:" ++ owner_label ++ ":" ++ suffix)
+          syn_name <- newGlobalBinder cur_mod syn_occ Nothing loc
+          let caps      = freeLocalTyVarsInOrder emptyNameSet
+                            (noLocA (XHsType (HsTypeLambdaQuoteRn binders' body')))
+              syn_var   = noLocA (HsTyVar noAnn NotPromoted (noLocA (noUserRdr syn_name)))
+              cap_vars  = [noLocA (HsTyVar noAnn NotPromoted (noLocA (noUserRdr c))) | c <- caps]
+              helper    = foldl' mkHsAppTy syn_var cap_vars
+          pure (XHsType (HsTypeLambdaCheckRn binders' body' helper), fvs `addOneFN` syn_name)
+        _ -> do
+          _ <- checkNoErrs rename_parts
+          failWithTc TcRnTypeLambdaContext
+
+
+rnTypeCase
+  :: RnTyKiEnv -> HsType GhcPs -> SrcSpan -> LHsType GhcPs -> [LocatedA HsTypeCaseAlt]
+  -> (LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames))
+  -> (LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames))
+  -> RnM (HsType GhcRn, FreeNames)
+rnTypeCase env whole case_span scrutinee alts rename_scrutinee rename_pat =
+  rnTypeCaseRows env whole case_span scrutinee
+    [(pat, rnLHsTyKi env rhs) | L _ (HsTypeCaseAlt pat _ rhs) <- alts]
+    rename_scrutinee rename_pat
+
+-- | Rename each result in the scope of its checked pattern.
+rnTypeCaseRows
+  :: RnTyKiEnv -> HsType GhcPs -> SrcSpan -> LHsType GhcPs
+  -> [(LHsType GhcPs, RnM (LHsType GhcRn, FreeNames))]
+  -> (LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames))
+  -> (LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames))
+  -> RnM (HsType GhcRn, FreeNames)
+rnTypeCaseRows env whole case_span scrutinee alts rename_scrutinee rename_pat = do
+  enabled <- xoptM LangExt.DependentTypes
+  unless enabled $ setSrcSpan case_span $ failWithTc TcRnTypeCaseDisabled
+  rows <- forM alts $ \(pat, rhs) ->
+    case classifyTypeCasePattern pat of
+      Just (pattern', _) -> pure (pattern', rhs)
+      Nothing -> setSrcSpanA (getLoc pat) $
+        failWithTc (TcRnTypeCasePattern Nothing)
+  level <- getThLevel
+  case level of
+    UntypedBrack{} -> do
+      (scrutinee', scrutinee_fvs) <- rename_scrutinee scrutinee
+      (rows', rows_fvs) <- mapFvRn (rn_row False) rows
+      pure (XHsType (HsTypeCaseRn scrutinee' rows'), scrutinee_fvs `plusFN` rows_fvs)
+    Comp -> do
+      unless (not (isRnKindLevel env) && rtke_case_forall_ok env && allowed_case_ctxt (rtke_ctxt env)) $
+        setSrcSpan case_span $ failWithTc TcRnTypeCaseContext
+      check_case_capture_hygiene case_span rows
+      (scrutinee', scrutinee_fvs) <- rename_scrutinee scrutinee
+      (rows', rows_fvs) <- mapFvRn (rn_row True) rows
+      pure (XHsType (HsTypeCaseRn scrutinee' rows'), scrutinee_fvs `plusFN` rows_fvs)
+    _ -> setSrcSpan case_span $ failWithTc TcRnTypeCaseContext
+  where
+    allowed_case_ctxt TySynCtx{}          = True
+    allowed_case_ctxt TypeSigCtx{}        = True
+    allowed_case_ctxt ConDeclCtx{}        = True
+    allowed_case_ctxt SpliceTypeCtx{}     = True
+    allowed_case_ctxt ExprWithTySigCtx{}  = True
+    allowed_case_ctxt PatCtx{}            = True
+    allowed_case_ctxt ClassMethodSigCtx{} = True
+    allowed_case_ctxt _                   = False
+
+    rn_row warn_unused (pat, rhs) = do
+      names <- mapM newLocalBndrRn (extractHsTyRdrTyVars pat)
+      bindLocalNamesFV names $ do
+        -- See Note [Renaming type lambdas and type cases].
+        (pat', pat_fvs) <- rename_pat pat
+        (rhs', rhs_fvs) <- rhs
+        when warn_unused $ warnUnusedTypePatterns names rhs_fvs
+        pure ((names, pat', rhs'), pat_fvs `plusFN` rhs_fvs)
+
+    check_case_capture_hygiene case_span rows = case rtke_ctxt env of
+      ConDeclCtx{} -> do
+        envs@(_, lcl) <- getRdrEnvs
+        let fvs = map unLoc (extract_lty (noLocA whole) [])
+        ok <- and <$> mapM (in_con_field_scope envs lcl) fvs
+        unless ok $ setSrcSpan case_span $ failWithTc TcRnTypeCaseContext
+      SpliceTypeCtx{} -> do
+        lcl <- getLocalRdrEnv
+        let lcl_set = extendNameSetList (rtke_outer_tvs env) (rtke_indices env)
+            in_scope n = inLocalRdrEnvScope n lcl || n `elemNameSet` lcl_set
+            free_rdrs = collectFreeCaseRdrs whole
+            bad_free r
+              | Unqual{} <- r = elemLocalRdrEnv r lcl || maybe False (`elemLocalRdrEnv` lcl) (demoteRdrNameTv r)
+              | Just n <- rdrNameExactName_maybe r, not (isExternalName n) = not (in_scope n)
+              | otherwise = False
+            bad_pat_bndr (pat, _) = any (\(L _ r) -> maybe False in_scope (rdrNameExactName_maybe r))
+                                        (extractHsTyRdrTyVars pat)
+        when (any bad_free free_rdrs || any bad_pat_bndr rows) $
+          setSrcSpan case_span $ failWithTc TcRnTypeCaseContext
+      _ -> pure ()
+
+    in_con_field_scope envs lcl rdr
+      | elemLocalRdrEnv rdr lcl = pure True
+      | Just term_rdr <- demoteRdrNameTv rdr =
+          if elemLocalRdrEnv term_rdr lcl
+            then pure True
+            else not . null <$> lookupSourceTables False envs term_rdr
+      | otherwise = pure False
+
+
+-- | Rename a list comprehension. Each generator binds in subsequent qualifiers
+-- and in the result. See Note [Renaming type-level list comprehensions].
+rnTypeListComp
+  :: RnTyKiEnv -> HsType GhcPs -> SrcSpan -> Name -> LHsType GhcPs
+  -> [LocatedA HsTypeQualifier] -> RnM (LHsType GhcRn, FreeNames)
+rnTypeListComp env whole span concat_map body = go
+  where
+    loc = noAnnSrcSpan span
+    list xs = L loc (HsExplicitListTy noExtField IsPromoted xs)
+    empty_list = pure (list [], emptyFNs)
+
+    go [] = do
+      (item, fvs) <- rnLHsTyKi env body
+      pure (list [item], fvs)
+    go (L qloc q : rest) = setSrcSpanA qloc $ case q of
+      HsTypeGuard cond -> do
+        let bool name = exactTypeVar IsPromoted name
+            bool_patterns = [(bool trueDataConName, go rest), (bool falseDataConName, empty_list)]
+        (result, fvs) <- rnTypeCaseRows env whole span cond bool_patterns
+                           (rnLHsTyKi env) rnGeneratedBoolPattern
+        pure (L qloc result, fvs)
+      HsTypeGenerator pat _ input -> do
+        (xs, xfvs) <- rnLHsTyKi env input
+        let make_callback binder action = do
+              (lam, fvs) <- rnTypeLambda env [binder] action
+              (cm, cfvs) <- rnLHsTyKi env (exactTypeVar NotPromoted concat_map)
+              pure (mkHsAppTys cm [L qloc lam, xs], plusFNs [cfvs, fvs, xfvs])
+        case unLoc (ignoreParens pat) of
+          HsTyVar _ NotPromoted rdr | isRdrTyVar (unLoc rdr) ->
+            make_callback (L (getLoc pat) (HsTvb noAnn () (HsBndrVar noExtField rdr)
+                                                          (HsBndrNoKind noExtField))) (go rest)
+          HsWildCardTy{} -> do
+            (binder, _) <- freshTypeBinder "_generator"
+            make_callback binder (go rest)
+          _ -> do
+            (binder, arg) <- freshTypeBinder "_generator"
+            let fallback = L (getLoc pat) (HsWildCardTy GHC.Hs.HoleError)
+            make_callback binder $ do
+              (result, fvs) <- rnTypeCaseRows env whole span arg
+                                 [(pat, go rest), (fallback, empty_list)]
+                                 (rnLHsTyKi env) (rnLHsTyKi (env { rtke_what = RnTypeCasePat }))
+              pure (L qloc result, fvs)
+
+-- | These patterns come from Boolean syntax. The user did not write a promoted
+-- constructor, so the DataKinds check applies only to the user's operands.
+rnGeneratedBoolPattern :: LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
+rnGeneratedBoolPattern (L loc (HsTyVar _ IsPromoted (L nloc rdr)))
+  | Just name <- rdrNameExactName_maybe rdr =
+    pure (L loc (HsTyVar noAnn IsPromoted (L nloc (WithUserRdr rdr name))), unitFN name)
+rnGeneratedBoolPattern _ = panic "rnGeneratedBoolPattern"
+
+{- Note [Renaming type-level list comprehensions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Use the list translation in section 3.11 of the Haskell Report. A generator
+concatenates its results in input order. Its checked closed family applies
+the callback to each known element and stays stuck on an unknown list tail.
+A variable pattern binds the element directly. A refutable pattern uses a
+checked case with an empty-list fallback. A guard tests Bool even when the
+source enables RebindableSyntax. Generated list constructors need no
+user-written tick. Rename the user's expressions under their original
+extensions and scope.
+-}
+
+{- Note [Renaming type expression sugar]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Keep these forms in the parsed syntax for exact printing. At renaming, use
+the same scoped binders, cases and operator applications as the explicit
+forms. This gives the type checker the existing patterns and family checks.
+
+Use the wired-in Boolean constructors for the default type-level if. If
+RebindableSyntax is on, select the term Name with lookupIfThenElse and send
+its application through the ordinary source-function checks. This preserves
+the surrounding lexical binding and any restrictions on its use in a type.
+
+A section introduces an exact binder. Its spelling can survive quotation
+without shadowing an existing source name. Rename the operand before checking
+the section precedence. Keep that operand intact in the generated application.
+For a multi-argument lambda-case, use a tuple case and preserve the source
+order of the columns. The checker recognizes refutable fields as nested
+patterns. Its ordered case compiler tests the columns from left to right.
+It can only skip a row after the first demanded field rules it out.
+-}
+
+-- | Rename the tuple generated for a multi-argument lambda-case. Check
+-- DataKinds in its written fields, not for the generated wrapper.
+rnGeneratedTypeTuple :: RnTyKiEnv -> LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
+rnGeneratedTypeTuple env (L loc (HsExplicitTupleTy _ _ fields)) = do
+  (fields', fvs) <- mapFvRn (rnLHsTyKi env) fields
+  pure (L loc (HsExplicitTupleTy noExtField IsPromoted fields'), fvs)
+rnGeneratedTypeTuple _ _ = panic "rnGeneratedTypeTuple: expected tuple"
+
+typeSugarError :: String -> TcRnMessage
+typeSugarError = mkTcRnUnknownMessage . mkPlainError [] . text
+
+exactTypeVar :: PromotionFlag -> Name -> LHsType GhcPs
+exactTypeVar promotion name = noLocA (HsTyVar noAnn promotion (noLocA (nameRdrName name)))
+
+-- | Produce a fresh exact type binder and its occurrence.
+-- The label must be a valid type variable spelling for quotation round trips.
+freshTypeBinder :: String -> RnM (LHsTyVarBndr () GhcPs, LHsType GhcPs)
+freshTypeBinder label = do
+  name <- newSysName (mkTyVarOcc label)
+  loc <- getSrcSpanM
+  let rdr = L (noAnnSrcSpan loc) (nameRdrName name)
+      bndr = HsTvb noAnn () (HsBndrVar noExtField rdr) (HsBndrNoKind noExtField)
+  pure (L (noAnnSrcSpan loc) bndr, exactTypeVar NotPromoted name)
+
+rnTypeSection
+  :: RnTyKiEnv -> FixityDirection -> LHsType GhcPs -> LHsType GhcPs
+  -> RnM (HsType GhcRn, FreeNames)
+rnTypeSection env direction operand op = do
+  unlessXOptM LangExt.DependentTypes $
+    failWithTc (typeSugarError "Type operator sections require -XDependentTypes.")
+  (bndr, fresh) <- freshTypeBinder "_section"
+  let sides :: a -> a -> (a, a)
+      sides binder arg = case direction of
+        InfixL -> (arg, binder)
+        _      -> (binder, arg)
+      (left, right) = sides fresh operand
+      application = HsOpTy noExtField left op right
+  rnTypeLambda env [bndr] $ do
+    (op', op_fvs) <- setSrcSpanA (getLoc op) (rnHsTyOp env application op)
+    (fix@(Fixity section_prec _), fix_fvs) <- lookupTypeFixityWithUsesRn op'
+    (operand', arg_fvs) <- rnLHsTyKi env operand
+    case unLoc operand' of
+      HsOpTy _ _ arg_op _ -> do
+        arg_fix@(Fixity arg_prec assoc) <- lookupTypeFixityRn arg_op
+        unless (section_prec < arg_prec || (section_prec == arg_prec && direction == assoc)) $
+          precParseErr (get_tyop op', fix) (get_tyop arg_op, arg_fix)
+      _ -> pure ()
+    (fresh', fresh_fvs) <- rnLHsTyKi env fresh
+    let (left', right') = sides fresh' operand'
+    pure (noLocA (HsOpTy noExtField left' op' right'),
+          plusFNs [op_fvs, fix_fvs, arg_fvs, fresh_fvs])
+
+
+-- | Recognize a type case pattern and collect its branch-local binders.
+-- See Note [Renaming type lambdas and type cases].
+classifyTypeCasePattern :: LHsType GhcPs -> Maybe (LHsType GhcPs, [RdrName])
+classifyTypeCasePattern pat = do
+  (pat', bound) <- argumentPattern pat
+  guard (null (findDupsEq (==) bound))
+  pure (pat', bound)
+  where
+    argumentPattern field = case unLoc (ignoreParens field) of
+      HsTyVar _ NotPromoted (L _ name) | isRdrTyVar name -> Just (field, [name])
+      HsWildCardTy{} -> Just (field, [])
+      _ -> constructorPattern field
+
+    constructorPattern (L loc (HsParTy ann pat)) = do
+      (pat', bound) <- constructorPattern pat
+      pure (L loc (HsParTy ann pat'), bound)
+    constructorPattern (L loc (HsAppTy ann con field)) = do
+      (con', bound) <- constructorPattern con
+      (field', field_bound) <- argumentPattern field
+      pure (L loc (HsAppTy ann con' field'), bound ++ field_bound)
+    constructorPattern (L loc (HsAppKindTy ann con ki)) = do
+      (con', bound) <- constructorPattern con
+      pure (L loc (HsAppKindTy ann con' ki), bound)
+    constructorPattern (L loc (HsOpTy ann lhs tyop rhs)) = do
+      (con', b_con) <- constructorPattern tyop
+      (lhs', b_lhs) <- argumentPattern lhs
+      (rhs', b_rhs) <- argumentPattern rhs
+      pure (L loc (HsOpTy ann lhs' con' rhs'), b_con ++ b_lhs ++ b_rhs)
+    constructorPattern (L loc (HsExplicitListTy ann ip tys)) = do
+      pairs <- traverse argumentPattern tys
+      let (tys', bss) = unzip pairs
+      pure (L loc (HsExplicitListTy ann ip tys'), concat bss)
+    constructorPattern (L loc (HsExplicitTupleTy ann ip tys))
+      | length tys /= 1 = do
+          pairs <- traverse argumentPattern tys
+          let (tys', bss) = unzip pairs
+          pure (L loc (HsExplicitTupleTy ann ip tys'), concat bss)
+    constructorPattern (L loc pat@(HsTyVar _ promotion name))
+      | isRdrTc (unLoc name) || isRdrDataCon (unLoc name)
+      = Just (L loc (if isPromoted promotion then pat else XHsType (HsTypeCaseHead name)), [])
+    constructorPattern _ = Nothing
+
+{- Note [Renaming type lambdas and type cases]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Type lambdas, dependent sums (@some@), type @let@ bindings, and type @case@
+expressions are renamed directly in 'rnHsTyKi' without pre-renaming 'GhcPs'
+closure conversion (GHC Proposals #281, #378, #425, #473, and #523; Eisenberg
+and Stolarek, Haskell Symposium 2014; Danvy and Nielsen, PPDP 2001).
+
+* Type lambdas ('HsTypeLambda'): check duplicate binders, allocate fresh local
+  'Name's, and rename the body in the extended lexical scope, rejecting
+  expression wildcards outside type-case patterns. At 'Comp' and in untyped
+  quotations, produce 'HsTypeLambdaQuoteRn' for 'GHC.Tc.Gen.HsType' (or
+  'GHC.HsToCore.Quote'). In a typed quotation, pre-allocate a module-unique
+  helper 'Name' via 'HsTypeLambdaCheckRn' so cross-module typed splices resolve
+  the synthesized 'TyCon' from the producer's interface.
+* Dependent sums ('HsTypeSome'): rewrite @some (x :: A) | B@ directly to
+  @GHC.Sigma.Sigma A (\x -> B)@ using 'HsTypeLambdaQuoteRn'.
+* Type cases ('HsTypeCase'): classify each branch pattern with
+  'classifyTypeCasePattern', rename the pattern under 'RnTypeCasePat' (allowing
+  pattern wildcards even in contexts such as type synonyms where expression
+  wildcards are rejected), scope branch binders over both the pattern and the
+  right-hand side, and emit '-Wunused-type-patterns' at 'Comp'. Closed type
+  family equations lower 'HsTypeCaseRn' in 'GHC.Rename.Module'; all other sites
+  lower in 'GHC.Tc.Gen.HsType'.
+-}
+
+-- | Test whether a renamed type contains an expression wildcard outside
+-- type-case patterns.
+hasExprWildcardRn :: Data a => a -> Bool
+hasExprWildcardRn thing
+  | Just (_ :: SrcSpanAnnA) <- cast thing = False
+  | Just (_ :: SrcSpanAnnN) <- cast thing = False
+  | Just (_ :: SrcSpan)     <- cast thing = False
+  | Just (_ :: Name)        <- cast thing = False
+  | Just (_ :: Type)        <- cast thing = False
+  | Just (L _ HsWildCardTy{}) <- (cast thing :: Maybe (LHsType GhcRn)) = True
+  | Just (L _ (HsSpliceTy (HsUntypedSpliceTop _ inner) _)) <- (cast thing :: Maybe (LHsType GhcRn))
+  = hasExprWildcardRn inner
+  | Just (L _ HsSpliceTy{}) <- (cast thing :: Maybe (LHsType GhcRn)) = False
+  | Just (L _ (XHsType (HsTypeCaseRn scrut rows))) <- (cast thing :: Maybe (LHsType GhcRn))
+  = hasExprWildcardRn scrut || any (\(_, _, rhs) -> hasExprWildcardRn rhs) rows
+  | otherwise = or (gmapQ hasExprWildcardRn thing)
+
+-- | Collect distinct free local 'TyVar' 'Name's of a renamed type in
+-- left-to-right occurrence order.
+freeLocalTyVarsInOrder :: NameSet -> LHsType GhcRn -> [Name]
+freeLocalTyVarsInOrder bound0 root = dedup emptyNameSet (go bound0 root)
+  where
+    dedup _ [] = []
+    dedup seen (n : ns)
+      | n `elemNameSet` seen = dedup seen ns
+      | otherwise            = n : dedup (extendNameSet seen n) ns
+
+    go :: Data a => NameSet -> a -> [Name]
+    go bound thing
+      | Just (_ :: SrcSpanAnnA) <- cast thing = []
+      | Just (_ :: SrcSpanAnnN) <- cast thing = []
+      | Just (_ :: SrcSpan)     <- cast thing = []
+      | Just (_ :: Type)        <- cast thing = []
+      | Just (nm :: Name)       <- cast thing
+      = [nm | isTyVarName nm, not (isExternalName nm), not (nm `elemNameSet` bound)]
+      | Just (L _ (HsSpliceTy (HsUntypedSpliceTop _ inner) _)) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go bound inner
+      | Just (L _ HsSpliceTy{}) <- (cast thing :: Maybe (LHsType GhcRn)) = []
+      | Just (L _ (HsForAllTy _ tele body)) <- (cast thing :: Maybe (LHsType GhcRn))
+      = case tele of
+          HsForAllVis   _ ma vs -> go bound ma ++ go_tvbs bound vs body
+          HsForAllInvis _ ma vs -> go bound ma ++ go_tvbs bound vs body
+      | Just (L _ (HsForEachTy _ bndrs body)) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go_tvbs bound bndrs body
+      | Just (L _ (XHsType (HsTypeExistsRn _ bndr body))) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go_tvbs bound [bndr] body
+      | Just (L _ (XHsType (HsTypeLambdaQuoteRn bndrs body))) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go_tvbs bound bndrs body
+      | Just (L _ (XHsType (HsTypeLambdaCheckRn _ _ helper))) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go bound helper
+      | Just (L _ (XHsType (HsTypeLetRn _ (L _ b) rhs body))) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go bound rhs ++ go (extendNameSet bound b) body
+      | Just (L _ (XHsType (HsTypeCaseRn scrut rows))) <- (cast thing :: Maybe (LHsType GhcRn))
+      = go bound scrut ++ concat [go (extendNameSetList bound ns) rhs | (ns, _, rhs) <- rows]
+      | otherwise = concat (gmapQ (go bound) thing)
+
+    go_tvbs bound [] body = go bound body
+    go_tvbs bound (L _ b : bs) body =
+      concat [ go bound ty | L _ (HsModifier _ ty) <- atv_modifiers (tvb_ext b) ] ++
+      go_bkind bound (tvb_kind b) ++
+      go_tvbs (maybe bound (extendNameSet bound) (hsTyVarName b)) bs body
+
+    go_bkind bound (HsBndrKind _ k) = go bound k
+    go_bkind _     _                = []
+
+-- | Collect free 'RdrName' occurrences (including 'Exact' names) of a parsed
+-- type expression for splice hygiene checks.
+collectFreeCaseRdrs :: HsType GhcPs -> [RdrName]
+collectFreeCaseRdrs root = go [] (noLocA root)
+  where
+    go :: [RdrName] -> LHsType GhcPs -> [RdrName]
+    go bound (L _ ty) = case ty of
+      HsTyVar _ _ (L _ r)          -> [r | r `notElem` bound]
+      HsAppTy _ f a                -> go bound f ++ go bound a
+      HsAppKindTy _ t k            -> go bound t ++ go bound k
+      HsFunTy _ (HsModifiedFunArr _ mods _) a b ->
+        concat [go bound m | L _ (HsModifier _ m) <- mods] ++ go bound a ++ go bound b
+      HsListTy _ t                 -> go bound t
+      HsTupleTy _ _ ts             -> concatMap (go bound) ts
+      HsSumTy _ ts                 -> concatMap (go bound) ts
+      HsOpTy _ a op b              -> go bound a ++ go bound op ++ go bound b
+      HsParTy _ t                  -> go bound t
+      HsIParamTy _ _ t             -> go bound t
+      HsDocTy _ t _                -> go bound t
+      HsExplicitListTy _ _ ts      -> concatMap (go bound) ts
+      HsExplicitTupleTy _ _ ts     -> concatMap (go bound) ts
+      HsKindSig _ t k              -> go bound t ++ go bound k
+      HsForAllTy _ tele body       -> case tele of
+        HsForAllVis   _ ma vs -> maybe [] (go bound) ma ++ go_tvbs bound vs body
+        HsForAllInvis _ ma vs -> maybe [] (go bound) ma ++ go_tvbs bound vs body
+      HsForEachTy _ vs body        -> go_tvbs bound vs body
+      HsQualTy _ (L _ (HsContext _ cs)) body -> concatMap (go bound) cs ++ go bound body
+      XHsType (HsBangTy _ _ t)     -> go bound t
+      XHsType (HsTypeExists _ v b) -> go_tvbs bound [v] b
+      XHsType (HsTypeLambda _ vs b) -> go_tvbs bound vs b
+      XHsType (HsTypeSome _ v d b) -> go bound d ++ go (unLoc v : bound) b
+      XHsType (HsTypeLet _ _ _ binds res) ->
+        let (v, rhs, body) = splitHsTypeLet binds res
+        in go bound rhs ++ go (unLoc v : bound) body
+      XHsType (HsTypeIf _ cond yes no) -> concatMap (go bound) [cond, yes, no]
+      XHsType (HsTypeSectionL _ operand op) -> go bound operand ++ go bound op
+      XHsType (HsTypeSectionR _ op operand) -> go bound op ++ go bound operand
+      XHsType (HsTypeSumArm _ _ payload _) -> go bound payload
+      XHsType (HsTypeLamCase _ _ alts) -> concat
+          [ let pvs = concatMap (map unLoc . extractHsTyRdrTyVars) pats
+                row_bound = pvs ++ bound
+            in concatMap (go row_bound) pats ++ go row_bound rhs
+          | L _ (HsTypeLamCaseAlt pats _ rhs) <- alts ]
+      XHsType (HsTypeRange _ first next end) ->
+        concatMap (go bound) (first : maybe [] (pure . snd) next ++ [end])
+      XHsType (HsTypeListComp _ body qs) ->
+        let collect bs [] = go bs body
+            collect bs (L _ (HsTypeGuard guard) : rest) = go bs guard ++ collect bs rest
+            collect bs (L _ (HsTypeGenerator pat _ xs) : rest) =
+              let bs' = map unLoc (extractHsTyRdrTyVars pat) ++ bs
+              in go bs xs ++ go bs' pat ++ collect bs' rest
+        in collect bound (NE.toList qs)
+      XHsType (HsTypeCaseHead (L _ r)) -> [r | r `notElem` bound]
+      XHsType (HsTypeCase _ _ scrut alts) ->
+        go bound scrut ++ concat
+          [ let pvs = map unLoc (extractHsTyRdrTyVars pat)
+            in go (pvs ++ bound) pat ++ go (pvs ++ bound) rhs
+          | L _ (HsTypeCaseAlt pat _ rhs) <- alts ]
+      _ -> []
+
+    go_tvbs bound [] body = go bound body
+    go_tvbs bound (L _ b : bs) body =
+      concat [ go bound ty | L _ (HsModifier _ ty) <- atv_modifiers (tvb_ext b) ] ++
+      (case tvb_kind b of { HsBndrKind _ k -> go bound k; _ -> [] }) ++
+      go_tvbs (maybe bound (: bound) (hsTyVarName b)) bs body
 
 {-
 Note [Strict level checks with ExplicitLevelImports]
@@ -835,11 +2061,269 @@ throw an error accordingly.
 -}
 
 --------------
-rnTyVar :: RnTyKiEnv -> RdrName -> RnM GlobalRdrElt
-rnTyVar env rdr_name
-  = do { gre <- lookupTypeOccRn rdr_name
-       ; checkNamedWildCard env $ greName gre
-       ; return gre }
+-- | Preserve ordinary lookup for closed unqualified source equations.
+-- Only a spine of symbolic/constructor operands with at least one variable
+-- can request local open evaluation.
+-- See Note [Unquoted constructors in symbolic source operands].
+rnHsAppTy :: RnTyKiEnv -> (Bool, Bool) -> LHsType GhcPs -> LHsType GhcPs -> RnM (HsType GhcRn, FreeNames)
+rnHsAppTy env (eligible, has_sym) fun arg = do
+  dependent <- xoptM LangExt.DependentTypes
+  let parsed_var rdr = isRdrTyVar rdr || isVarOcc (rdrNameOcc rdr)
+      parsed_open = isOpenTypeOperandWith parsed_var (isDataOcc . rdrNameOcc) arg
+      parsed_closed_con = isClosedConOperand (isDataOcc . rdrNameOcc) arg
+  checked_arg <- if dependent && eligible && not parsed_open && not parsed_closed_con
+                   && maybe False (parsed_var . unLoc) (hsTyGetAppHead_maybe fun)
+                   && (isOpenTypeOperandWith parsed_var possible_constructor arg
+                       || isClosedConOperand possible_constructor arg)
+                 then Just <$> checkNoErrs (rnLHsTyKi env arg)
+                 else pure Nothing
+  let renamed_var n = isTyVarName n || (isVarName n && not (isExternalName n))
+      (arg_ok, arg_sym) = case checked_arg of
+        Just (ty, _) ->
+          let sym = isOpenTypeOperandWith (renamed_var . unwrapUserRdr) (isDataConName . unwrapUserRdr) ty
+              con = isClosedConOperand (isDataConName . unwrapUserRdr) ty
+          in (sym || con, sym)
+        Nothing -> (parsed_open || parsed_closed_con, parsed_open)
+  (fun', fun_fvs) <- rnLHsAppHead env (eligible && arg_ok, has_sym || arg_sym) fun
+  (arg', arg_fvs) <- case checked_arg of
+    Just renamed -> pure renamed
+    Nothing | sourceCallHead fun' -> rn_operand arg
+            | otherwise -> rnLHsTyKi env arg
+  return (HsAppTy noExtField fun' arg', fun_fvs `plusFN` arg_fvs)
+  where
+    possible_constructor rdr = isDataOcc occ || isTcOcc occ
+      where occ = rdrNameOcc rdr
+
+    isClosedConOperand :: (IdOccP (GhcPass p) -> Bool) -> LHsType (GhcPass p) -> Bool
+    isClosedConOperand constructor ty = case unLoc (ignoreParens ty) of
+      HsKindSig _ operand _ -> isClosedConOperand constructor operand
+      HsExplicitTupleTy _ _ elems -> length elems /= 1 && all (isClosedConOperand constructor) elems
+      HsTupleTy _ _ elems -> length elems /= 1 && all (isClosedConOperand constructor) elems
+      HsExplicitListTy _ _ elems -> all (isClosedConOperand constructor) elems
+      HsOpTy _ lhs op rhs
+        | HsTyVar _ _ (L _ name) <- unLoc (ignoreParens op) ->
+            constructor name && all (isClosedConOperand constructor) [lhs, rhs]
+        | otherwise -> False
+      _ -> case app_spine ty [] of
+        (HsTyVar _ _ (L _ name), fields) ->
+          constructor name && all (isClosedConOperand constructor) fields
+        _ -> False
+
+    app_spine ty fields = case unLoc (ignoreParens ty) of
+      HsAppTy _ f field -> app_spine f (field : fields)
+      head_ty -> (head_ty, fields)
+
+    sourceCallHead :: LHsType GhcRn -> Bool
+    sourceCallHead (L _ (HsAppTy _ head_ty _)) = sourceCallHead head_ty
+    sourceCallHead (L _ (HsParTy _ ty)) = sourceCallHead ty
+    sourceCallHead (L _ (HsTyVar _ NotPromoted (L _ (WithUserRdr _ name)))) =
+      isVarName name || isJust (sourceTableTermOcc (nameOccName name))
+    sourceCallHead _ = False
+
+    rn_operand :: LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
+    rn_operand (L l tv@(HsTyVar ann NotPromoted name)) = setSrcSpanA l $ do
+      (tv', fvs) <- if isDataHeraldTyVar ann
+                    then rnHsDataHeraldTyVar DataHeraldCallOperand env tv name
+                    else rnHsTyVar lookupTypeCallOperandRn env tv NotPromoted name
+      return (L l tv', fvs)
+    rn_operand (L l (HsParTy _ ty)) = do
+      (ty', fvs) <- rn_operand ty
+      return (L l (HsParTy noAnn ty'), fvs)
+    rn_operand ty = rnLHsTyKi env ty
+
+{- Note [Unquoted constructors in symbolic source operands]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A same-module call such as `f m x (TMu x m)` can request the checked
+equations for f before its consumer's kind is checked. The parser puts
+bare TMu in the type namespace. The normal type renamer can resolve it
+to a data constructor by demotion, or to a type constructor with the
+same spelling.
+
+For an ordinary identifier in the application head, rename a possible
+open constructor operand before requesting the equations. Use the
+resolved data constructor Name and keep the renamed operand and its free
+names. This uses ordinary DataKinds lookup and preserves its warnings
+and errors. The tick remains necessary when a type constructor shadows
+the data constructor. A fully closed spine still cannot request open
+evaluation.
+
+Bare variables keep the existing head-first path. The head determines
+whether a bare operand can name a source callback. A compound operand
+already uses the ordinary operand renamer in either case.
+-}
+
+-- | Carry the operand test to the head of a parenthesized application.
+rnLHsAppHead :: RnTyKiEnv -> (Bool, Bool) -> LHsType GhcPs -> RnM (LHsType GhcRn, FreeNames)
+rnLHsAppHead env (eligible, has_sym) (L l tv@(HsTyVar ann ip name)) = setSrcSpanA l $ do
+  let allow_closed = allowLocalClosedHead env
+  (tv', fvs) <- if isDataHeraldTyVar ann
+                then rnHsDataHeraldTyVar (DataHeraldAppHead (eligible && has_sym) allow_closed) env tv name
+                else rnHsTyVar (lookupTypeAppHeadRn (eligible && has_sym) allow_closed) env tv ip name
+  return (L l tv', fvs)
+rnLHsAppHead env state (L l (HsAppTy _ fun arg)) = setSrcSpanA l $ do
+  (ty', fvs) <- rnHsAppTy env state fun arg
+  return (L l ty', fvs)
+rnLHsAppHead env state (L l (HsAppKindTy _ ty k)) = setSrcSpanA l $ do
+  kind_app <- xoptM LangExt.TypeApplications
+  unless kind_app (addErr (typeAppErr KindLevel k))
+  (ty', fvs1) <- rnLHsAppHead env state ty
+  (k', fvs2) <- rnLHsTyKi (env { rtke_level = KindLevel }) k
+  return (L l (HsAppKindTy noExtField ty' k'), fvs1 `plusFN` fvs2)
+rnLHsAppHead env state (L l (HsParTy _ ty)) = do
+  (ty', fvs) <- rnLHsAppHead env state ty
+  return (L l (HsParTy noAnn ty'), fvs)
+rnLHsAppHead env _ ty = rnLHsTyKi env ty
+
+-- | Permit unqualified local closed evaluation outside type synonym declarations,
+-- preserving open-only unqualified lookup in @type Syn = ...@.
+allowLocalClosedHead :: RnTyKiEnv -> Bool
+allowLocalClosedHead env = case rtke_ctxt env of
+  TySynCtx{} -> False
+  _          -> True
+
+-- | Syntactic role of an identifier inside an explicit @data@ herald in a type.
+-- See Note [Explicit data herald in type syntax].
+data DataHeraldPosition
+  = DataHeraldBare
+  | DataHeraldAppHead !Bool !Bool
+  | DataHeraldCallOperand
+
+-- | Test whether a parsed 'HsTyVar' was marked by an explicit @data@ herald.
+-- See Note [Explicit data herald in type syntax].
+isDataHeraldTyVar :: EpToken "'" -> Bool
+isDataHeraldTyVar (EpTok (EpaDelta _ (SameLine 1) _)) = True
+isDataHeraldTyVar _                                   = False
+
+-- | Rename an 'HsTyVar' inside an explicit @data@ herald, looking up in the
+-- data/value namespace before falling back to the type namespace.
+-- See Note [Explicit data herald in type syntax].
+rnHsDataHeraldTyVar :: DataHeraldPosition -> RnTyKiEnv -> HsType GhcPs
+                    -> LocatedN RdrName -> RnM (HsType GhcRn, FreeNames)
+rnHsDataHeraldTyVar pos env tv (L loc rdr_name) = do
+  gre <- lookupDataHeraldOcc pos rdr_name
+  let ip' = if isDataConName (greName gre) then IsPromoted else NotPromoted
+  rnHsTyVar (const (pure gre)) env tv ip' (L loc rdr_name)
+
+-- | Resolve an occurrence under @data@ in @dataName@/@varName@ first, falling
+-- back to @tcName@/@tvName@ when no value or data binding is in scope.
+-- See Note [Explicit data herald in type syntax].
+lookupDataHeraldOcc :: DataHeraldPosition -> RdrName -> RnM GlobalRdrElt
+lookupDataHeraldOcc pos rdr_name
+  | Just _ <- rdrNameExactName_maybe rdr_name
+  = lookupTypeOccRn rdr_name
+  | isDataOcc occ
+  = do { mb_data <- lookupOccRn_maybe rdr_name
+       ; case mb_data of
+           Just gre -> return gre
+           Nothing  -> fallback_type (setRdrNameSpace rdr_name tcName) }
+  | otherwise
+  = do { (gbl_env, lcl_env) <- getRdrEnvs
+       ; if elemLocalRdrEnv rdr_name lcl_env
+         then do { mb_lcl <- lookupOccRn_maybe rdr_name
+                 ; case mb_lcl of
+                     Just gre -> return gre
+                     Nothing  -> fallback_type ty_rdr }
+         else do { let gbl_vals = lookupGRE gbl_env
+                                    (LookupRdrName rdr_name (RelevantGREsFOS WantNormal))
+                 ; if null gbl_vals
+                   then fallback_type ty_rdr
+                   else setLocalRdrEnv (minusLocalRdrEnvList lcl_env [ty_occ]) $
+                        updGblEnv (\g -> g { tcg_rdr_env = delFromOccEnv (tcg_rdr_env g) ty_occ }) $
+                        fallback_type ty_rdr } }
+  where
+    occ    = rdrNameOcc rdr_name
+    ty_ns  = if isLexVarSym (occNameFS occ) then tcName else tvName
+    ty_rdr = setRdrNameSpace rdr_name ty_ns
+    ty_occ = rdrNameOcc ty_rdr
+
+    fallback_type rdr = case pos of
+      DataHeraldBare                     -> lookupTypeOccRn rdr
+      DataHeraldAppHead open allow_close -> lookupTypeAppHeadRn open allow_close rdr
+      DataHeraldCallOperand              -> lookupTypeCallOperandRn rdr
+
+{- Note [Explicit data herald in type syntax]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC Proposal #378 §4.3.4 defines `data` as the namespace herald dual to `type`.
+Under `-XExplicitNamespaces` (implied by `-XDependentTypes`), `data <atype>` in
+type syntax and `data <aexp>` in expression and pattern syntax switch name
+resolution to the value and data-constructor namespaces first:
+
+* For a constructor or constructor operator (`True`, `Zero`, `T`, `(:)`), the
+  parser places the `RdrName` in `srcDataName` and records the `data`-herald
+  marker in `XTyVar`. `lookupDataHeraldOcc` looks up `srcDataName` first and
+  falls back to `tcName` only when no data constructor of that name is in scope.
+  Therefore `Proxy T` selects the type `T :: Type` for `data T = T`, while
+  `Proxy (data T)` selects the promoted constructor `'T :: T` without a tick.
+
+* For a variable or variable operator (`x`, `rev`, `(++)`), the parser places
+  the `RdrName` in `varName`. `lookupDataHeraldOcc` checks `LocalRdrEnv` at
+  `varName` first (selecting a term binder `x` even when an enclosing `forall x.`
+  is in scope), then resolves top-level or imported promoted functions in
+  `GlobalRdrEnv` while hiding competing `tvName` and `tcName` entries, and
+  finally falls back to `tvName` or `tcName` when `varName` is unbound.
+
+* List and boxed tuple syntax inside `data` (`data []`, `data [x]`, `data ()`,
+  `data (x, y)`) denotes promoted list and tuple constructors regardless of
+  `ListTuplePuns`. Explicit `:: kind` and `@kind` subtrees return to type
+  syntax, so `Proxy (data (T :: T))` checks `'T` at type `T`.
+
+* Because the programmer wrote an explicit `data` herald, `rnHsTyVar`,
+  `rnHsTyOp`, and `expr_to_type` suppress `-Wpun-uses`,
+  `-Wunticked-promoted-constructors`, and T2T pun-ambiguity errors inside the
+  guarded subtree.
+-}
+
+-- | Warn about written list and boxed tuple type syntax.
+warnPunnedTypeSyntax :: HsType GhcPs -> RnM ()
+warnPunnedTypeSyntax ty = case ty of
+  HsListTy (EpTok (EpaSpan (RealSrcSpan _ _)), _) _ -> warn
+  HsTupleTy (AnnParens (EpTok (EpaSpan (RealSrcSpan _ _))) _) _ _ -> warn
+  _ -> pure ()
+  where
+    warn = addDiagnostic (TcRnPunnedTypeSyntax (ppr ty))
+
+-- | Warn about a written list or boxed tuple type constructor.
+warnPunnedTyConSyntax :: LocatedN RdrName -> Name -> RnM ()
+warnPunnedTyConSyntax (L loc rdr) name =
+  -- Template Haskell-generated types do not carry written punctuation.
+  case anns loc of
+    NameAnnOnly (NameSquare _ _) _ | name == listTyConName ->
+      addDiagnosticAt (locA loc) (TcRnPunnedTypeSyntax (text "[]"))
+    NameAnnCommas (NameParens _ _) _ _ | isTupleTyConName name ->
+      addDiagnosticAt (locA loc) (TcRnPunnedTypeSyntax (ppr rdr))
+    _ -> pure ()
+
+rnHsTyVar :: (RdrName -> RnM GlobalRdrElt) -> RnTyKiEnv -> HsType GhcPs
+          -> PromotionFlag -> LocatedN RdrName -> RnM (HsType GhcRn, FreeNames)
+rnHsTyVar lookup_occ env tv ip (L loc rdr_name)
+  = do { when (isRnKindLevel env && isRdrTyVar rdr_name) $
+         unlessXOptM LangExt.PolyKinds $ addErr $
+         TcRnWithHsDocContext (rtke_ctxt env) $
+         TcRnUnexpectedKindVar rdr_name
+           -- Any type variable at the kind level is illegal without the use
+           -- of PolyKinds (see #14710)
+       ; gre <- lookup_occ rdr_name
+       ; let from_data_herald = case tv of
+               HsTyVar ann _ _ -> isDataHeraldTyVar ann
+               _               -> False
+       ; unless (isPromoted ip || from_data_herald) $ do
+           warnPunUse (L loc rdr_name) gre
+           warnPunnedTyConSyntax (L loc rdr_name) (greName gre)
+       ; checkNamedWildCard env (greName gre)
+       ; this_mod <- getModule
+       ; explicit_level_imports <- xoptM LangExt.ExplicitLevelImports
+       ; let loc_gre_with_rdr = L loc $ WithUserRdr rdr_name gre
+             name = greName gre
+       ; if  | explicit_level_imports || (isVarName name && not (isExternalName name))
+             -- See Note [Strict level checks with ExplicitLevelImports]
+             -> checkThLocalNameNoLift loc_gre_with_rdr
+
+             | nameIsLocalOrFrom this_mod name
+             -> checkThLocalTyName gre
+
+             | otherwise -> pure ()
+       ; checkPromotedDataConName env tv Prefix ip $ greName gre
+       ; return (HsTyVar noAnn ip $ fmap greName <$> loc_gre_with_rdr, unitFN name) }
 
 rnLTyVar :: LocatedN RdrName -> RnM (LocatedN GlobalRdrElt)
 -- Called externally; does not deal with wildcards
@@ -852,14 +2336,29 @@ rnHsTyOp :: RnTyKiEnv -> HsType GhcPs -> LHsType GhcPs
          -> RnM (LHsType GhcRn, FreeNames)
 rnHsTyOp env overall_ty tyop
   | L l (HsTyVar ann prom (L loc op)) <- tyop
-  = do { opgre <- rnTyVar env op
+  = do { let parsed_var rdr = isRdrTyVar rdr || isVarOcc (rdrNameOcc rdr)
+             open_operands
+                 | isLexVarSym (occNameFS (rdrNameOcc op))
+                 , HsOpTy _ left _ right <- overall_ty
+                 = any (isOpenTypeOperandWith parsed_var (isDataOcc . rdrNameOcc)) [left, right]
+                 | otherwise = False
+             from_data_herald = isDataHeraldTyVar ann
+             allow_closed = allowLocalClosedHead env
+       ; opgre <- if from_data_herald
+                  then lookupDataHeraldOcc (DataHeraldAppHead open_operands allow_closed) op
+                  else lookupTypeAppHeadRn open_operands allow_closed op
        ; let opName = greName opgre
+             prom' | from_data_herald = if isDataConName opName then IsPromoted else NotPromoted
+                   | otherwise        = prom
+       ; unless (isPromoted prom' || from_data_herald) $
+           warnPunUse (L loc op) opgre
+       ; checkNamedWildCard env opName
        ; unlessXOptM LangExt.TypeOperators $
            if opName `hasKey` eqTyConKey -- See [eqTyCon (~) compatibility fallback] in GHC.Rename.Env
            then addDiagnostic TcRnTypeEqualityRequiresOperators
            else addErr $ TcRnIllegalTypeOperator (ppr overall_ty) op
-       ; checkPromotedDataConName env overall_ty Infix prom opName
-       ; let tyop' = L l (HsTyVar ann prom (L loc (WithUserRdr op opName)))
+       ; checkPromotedDataConName env overall_ty Infix prom' opName
+       ; let tyop' = L l (HsTyVar noAnn prom' (L loc (WithUserRdr op opName)))
        ; return (tyop', unitFN opName) }
   | otherwise
   = rnLHsTyKi env tyop
@@ -882,13 +2381,13 @@ checkAnonWildCard env
   = checkWildCard env Nothing mb_bad
   where
     mb_bad :: Maybe BadAnonWildcardContext
-    mb_bad | not (wildCardsAllowed env)
-           = Just WildcardsNotAllowedAtAll
-           | otherwise
-           = case rtke_what env of
-               RnTypeBody      -> Nothing
-               RnTopConstraint -> Just WildcardNotLastInConstraint
-               RnConstraint    -> Just WildcardNotLastInConstraint
+    mb_bad = case rtke_what env of
+      RnTypeCasePat -> Nothing
+      _ | not (wildCardsAllowed env) -> Just WildcardsNotAllowedAtAll
+      RnTypeBody      -> Nothing
+      RnGadtSuffix    -> Nothing
+      RnTopConstraint -> Just WildcardNotLastInConstraint
+      RnConstraint    -> Just WildcardNotLastInConstraint
 
 checkNamedWildCard :: RnTyKiEnv -> Name -> RnM ()
 -- Report an error if a named wildcard is illegal here
@@ -902,6 +2401,8 @@ checkNamedWildCard env name
            | otherwise
            = case rtke_what env of
                RnTypeBody      -> Nothing   -- Allowed
+               RnTypeCasePat   -> Just WildcardsNotAllowedAtAll
+               RnGadtSuffix    -> Nothing
                RnTopConstraint -> Nothing   -- Allowed; e.g.
                   -- f :: (Eq _a) => _a -> Int
                   -- g :: (_a, _b) => T _a _b -> Int
@@ -967,6 +2468,17 @@ bindSigTyVarsFV tvs thing_inside
                 bindLocalNamesFV tvs thing_inside }
 
 ---------------
+-- | Find potential implicit kind binders before filtering the ambient scope.
+-- Return all occurrences and the subset from the result alone.
+hsQTyVarKindOccs :: [LHsTyVarBndr flag GhcPs] -> FreeKiTyVars
+                 -> (FreeKiTyVars, FreeKiTyVars)
+hsQTyVarKindOccs tv_bndrs rhs_kvs =
+  (filterFreeNamesToBind explicit (binder_kvs ++ rhs_kvs),
+   filterFreeNamesToBind binder_kvs (filterFreeNamesToBind explicit rhs_kvs))
+  where
+    explicit = mapMaybe hsLTyVarLocName tv_bndrs
+    binder_kvs = extractHsTyVarBndrsKVs tv_bndrs
+
 bindHsQTyVars :: forall a b.
                  HsDocContext
               -> Maybe (a, [Name])  -- Just _  => an associated type decl
@@ -986,16 +2498,7 @@ bindHsQTyVars :: forall a b.
 -- (b) Bring type variables into scope
 --
 bindHsQTyVars doc mb_assoc body_kv_occs hsq_bndrs thing_inside
-  = do { let bndr_kv_occs = extractHsTyVarBndrsKVs hs_tv_bndrs
-
-       ; let -- See Note [bindHsQTyVars examples] for what
-             -- all these various things are doing
-             bndrs, all_implicit_kvs :: [LocatedN RdrName]
-             bndrs        = mapMaybe hsLTyVarLocName hs_tv_bndrs
-             all_implicit_kvs = filterFreeNamesToBind bndrs $
-               bndr_kv_occs ++ body_kv_occs
-             body_remaining = filterFreeNamesToBind bndr_kv_occs $
-              filterFreeNamesToBind bndrs body_kv_occs
+  = do { let (all_implicit_kvs, body_remaining) = hsQTyVarKindOccs hs_tv_bndrs body_kv_occs
 
        ; implicit_kvs <-
            case mb_assoc of
@@ -1005,7 +2508,6 @@ bindHsQTyVars doc mb_assoc body_kv_occs hsq_bndrs thing_inside
 
        ; traceRn "checkMixedVars3" $
            vcat [ text "bndrs"   <+> ppr hs_tv_bndrs
-                , text "bndr_kv_occs"   <+> ppr bndr_kv_occs
                 , text "body_kv_occs"   <+> ppr body_kv_occs
                 , text "implicit_kvs"   <+> ppr implicit_kvs
                 , text "body_remaining" <+> ppr body_remaining
@@ -1204,7 +2706,7 @@ bindHsOuterTyVarBndrs doc mb_cls implicit_vars outer_bndrs thing_inside =
       rnImplicitTvOccs mb_cls implicit_vars $ \implicit_vars' ->
         thing_inside $ HsOuterImplicit { hso_ximplicit = implicit_vars' }
 
-    HsOuterExplicit{hso_bndrs = exp_bndrs} ->
+    HsOuterExplicit{hso_matchability = ma, hso_bndrs = exp_bndrs} ->
       -- The type already has an explicit, user-written, invisible forall,
       --     so do not add an implicit forall
       -- See Note [forall-or-nothing rule] in Language.Haskell.Syntax.Type
@@ -1213,40 +2715,73 @@ bindHsOuterTyVarBndrs doc mb_cls implicit_vars outer_bndrs thing_inside =
       -- will use class variables for any names the user meant to bring in
       -- scope here. This is an explicit forall, so we want fresh names, not
       -- class variables. Thus: always pass Nothing.
-      bindLHsTyVarBndrs doc WarnUnusedForalls Nothing exp_bndrs $ \exp_bndrs' -> do
-        checkForAllTelescopeWildcardBndrs doc exp_bndrs'
-        thing_inside $ HsOuterExplicit { hso_xexplicit = noExtField
-                                       , hso_bndrs     = exp_bndrs' }
+      do { checkEmptyForAllMatchability ma (null exp_bndrs)
+         ; (ma', ma_fvs) <- rnForAllMatchability doc ma
+         ; (result, fvs) <- bindLHsTyVarBndrs doc WarnUnusedForalls Nothing exp_bndrs $ \exp_bndrs' -> do
+             checkForAllTelescopeWildcardBndrs doc exp_bndrs'
+             thing_inside $ HsOuterExplicit { hso_xexplicit = noExtField
+                                            , hso_matchability = ma'
+                                            , hso_bndrs = exp_bndrs' }
+         ; return (result, ma_fvs `plusFN` fvs) }
 
 -- See Note [Term variable capture and implicit quantification]
-warn_term_var_capture :: LocatedN RdrName -> RnM ()
-warn_term_var_capture lVar = do
-    gbl_env <- getGlobalRdrEnv
-    local_env <- getLocalRdrEnv
+warn_term_var_capture :: FreeKiTyVars -> LocatedN RdrName -> Name -> RnM ()
+warn_term_var_capture occurrences lVar chosen = do
+  pun_uses <- woptM Opt_WarnPunUses
+  legacy_capture <- woptM Opt_WarnTermVariableCapture
+  when (pun_uses || legacy_capture) $ do
+    (gbl_env, local_env) <- getRdrEnvs
     case demoteRdrNameTv $ unLoc lVar of
       Nothing           -> return ()
       Just demoted_name -> do
-        let global_vars = lookupGRE gbl_env (LookupRdrName demoted_name SameNameSpace)
-        let mlocal_var  = lookupLocalRdrEnv local_env demoted_name
-        case mlocal_var of
-          Just name -> warnCapturedTerm lVar (Right name)
-          Nothing   -> unless (null global_vars) $
-                         warnCapturedTerm lVar (Left global_vars)
+        -- An in-scope selector function is an alternative for pun warnings.
+        -- Keep the legacy check aligned with RequiredTypeArguments.
+        let which | pun_uses = RelevantGREsFOS WantNormal
+                  | otherwise = SameNameSpace
+            global_vars = lookupGRE gbl_env (LookupRdrName demoted_name which)
+        case lookupLocalRdrEnv local_env demoted_name of
+          Just name -> warn pun_uses (Right name) (mkLocalVanillaGRE NoParent name NE.:| [])
+          Nothing   -> for_ (NE.nonEmpty global_vars) $ warn pun_uses (Left global_vars)
+  where
+    warn pun_uses captured alternatives
+      | pun_uses = for_ occurrences $ \(L loc rdr) ->
+          when (rdr == unLoc lVar) $
+            addDiagnosticAt (locA loc)
+              (TcRnPunUse rdr (mkLocalVanillaGRE NoParent chosen) alternatives)
+      | otherwise = warnCapturedTerm lVar captured
 
 bindHsForAllTelescope :: HsDocContext
                       -> HsForAllTelescope GhcPs
                       -> (HsForAllTelescope GhcRn -> RnM (a, FreeNames))
                       -> RnM (a, FreeNames)
 bindHsForAllTelescope doc tele thing_inside =
-  case tele of
-    HsForAllVis { hsf_vis_bndrs = bndrs } ->
-      bindLHsTyVarBndrs doc WarnUnusedForalls Nothing bndrs $ \bndrs' -> do
-        checkForAllTelescopeWildcardBndrs doc bndrs'
-        thing_inside $ mkHsForAllVisTele noAnn bndrs'
-    HsForAllInvis { hsf_invis_bndrs = bndrs } ->
-      bindLHsTyVarBndrs doc WarnUnusedForalls Nothing bndrs $ \bndrs' -> do
-        checkForAllTelescopeWildcardBndrs doc bndrs'
-        thing_inside $ mkHsForAllInvisTele noAnn bndrs'
+  do { checkEmptyForAllMatchability (hsf_matchability tele) (null (hsForAllTelescopeBndrs tele))
+     ; (ma', ma_fvs) <- rnForAllMatchability doc (hsf_matchability tele)
+     ; (result, fvs) <- case tele of
+         HsForAllVis { hsf_vis_bndrs = bndrs } ->
+           bindLHsTyVarBndrs doc WarnUnusedForalls Nothing bndrs $ \bndrs' -> do
+             checkForAllTelescopeWildcardBndrs doc bndrs'
+             thing_inside $ (mkHsForAllVisTele noAnn bndrs') { hsf_matchability = ma' }
+         HsForAllInvis { hsf_invis_bndrs = bndrs } ->
+           bindLHsTyVarBndrs doc WarnUnusedForalls Nothing bndrs $ \bndrs' -> do
+             checkForAllTelescopeWildcardBndrs doc bndrs'
+             thing_inside $ (mkHsForAllInvisTele noAnn bndrs') { hsf_matchability = ma' }
+     ; return (result, ma_fvs `plusFN` fvs) }
+
+-- | An annotation needs a semantic forall binder.
+checkEmptyForAllMatchability :: Maybe (LHsType GhcPs) -> Bool -> RnM ()
+checkEmptyForAllMatchability (Just ma) True =
+  setSrcSpanA (getLoc ma) $ failWithTc TcRnEmptyForallMatchability
+checkEmptyForAllMatchability _ _ = return ()
+
+-- | Rename a group annotation before its binders enter scope.
+-- See Note [Source forall matchability] in GHC.Hs.Type.
+rnForAllMatchability :: HsDocContext -> Maybe (LHsType GhcPs)
+                    -> RnM (Maybe (LHsType GhcRn), FreeNames)
+rnForAllMatchability _ Nothing = return (Nothing, emptyFNs)
+rnForAllMatchability doc (Just ma) = do
+  (ma', fvs) <- rnLHsKind doc ma
+  return (Just ma', fvs)
 
 bindHsGadtTelescopes :: HsDocContext
                      -> [LHsGadtTelescope GhcPs]
@@ -1261,6 +2796,12 @@ bindHsGadtTelescopes doc (L l (HsGadtForAll _ tele) : args) thing_inside =
   bindHsForAllTelescope doc tele $ \tele' ->
   bindHsGadtTelescopes        doc args $ \args' ->
     thing_inside (L l (HsGadtForAll noExtField tele') : args')
+
+bindHsGadtTelescopes doc (L l (HsGadtContext ctxt) : args) thing_inside =
+  do { (ctxt', ctxt_fvs) <- rnContext doc ctxt
+     ; (a, fvs) <- bindHsGadtTelescopes doc args $ \args' ->
+         thing_inside (L l (HsGadtContext ctxt') : args')
+     ; return (a, ctxt_fvs `plusFN` fvs) }
 
 -- See Note [Wildcard binders in disallowed contexts] in GHC.Hs.Type
 checkForAllTelescopeWildcardBndrs :: HsDocContext
@@ -1319,11 +2860,13 @@ bindLHsTyVarBndr :: HsDocContext
                  -> LHsTyVarBndr flag GhcPs
                  -> (LHsTyVarBndr flag GhcRn -> RnM (b, FreeNames))
                  -> RnM (b, FreeNames)
-bindLHsTyVarBndr doc mb_assoc (L loc (HsTvb x fl bvar kind)) thing_inside
-  = do { (kind', fvs1) <- rnHsBndrKind doc kind
-       ; (b, fvs2) <- bindHsBndrVar mb_assoc bvar $ \bvar' ->
-            thing_inside (L loc (HsTvb x fl bvar' kind'))
-       ; return (b, fvs1 `plusFN` fvs2) }
+bindLHsTyVarBndr doc mb_assoc (L loc (HsTvb ann fl bvar kind)) thing_inside
+  = do { (mods', mod_fvs) <-
+           mapFvRn (rnPiModifier (mkTyKiEnv doc KindLevel RnTypeBody)) (atv_modifiers ann)
+       ; (kind', kind_fvs) <- rnHsBndrKind doc kind
+       ; (b, body_fvs) <- bindHsBndrVar mb_assoc bvar $ \bvar' ->
+            thing_inside (L loc (HsTvb (ann { atv_modifiers = mods' }) fl bvar' kind'))
+       ; return (b, plusFNs [mod_fvs, kind_fvs, body_fvs]) }
 
 bindHsBndrVar :: Maybe a   -- associated class
               -> HsBndrVar GhcPs
@@ -1363,13 +2906,16 @@ rnHsBndrVis :: HsBndrVis GhcPs -> HsBndrVis GhcRn
 rnHsBndrVis (HsBndrRequired _)    = HsBndrRequired  noExtField
 rnHsBndrVis (HsBndrInvisible _at) = HsBndrInvisible noExtField
 
-newTyVarNameRn, newTyVarNameRnImplicit
-  :: Maybe a -- associated class
-  -> LocatedN RdrName -> RnM Name
-newTyVarNameRn         mb_assoc = new_tv_name_rn mb_assoc newLocalBndrRn
-newTyVarNameRnImplicit mb_assoc = new_tv_name_rn mb_assoc $ \lrdr ->
-  do { warn_term_var_capture lrdr
-     ; newLocalBndrRn lrdr }
+newTyVarNameRn :: Maybe a -- associated class
+               -> LocatedN RdrName -> RnM Name
+newTyVarNameRn mb_assoc = new_tv_name_rn mb_assoc newLocalBndrRn
+
+newTyVarNameRnImplicit :: Maybe a -- associated class
+                       -> FreeKiTyVars -> LocatedN RdrName -> RnM Name
+newTyVarNameRnImplicit mb_assoc occurrences = new_tv_name_rn mb_assoc $ \lrdr ->
+  do { name <- newLocalBndrRn lrdr
+     ; warn_term_var_capture occurrences lrdr name
+     ; return name }
 
 new_tv_name_rn :: Maybe a -- associated class
                -> (LocatedN RdrName -> RnM Name) -- how to create a new name
@@ -1423,6 +2969,11 @@ parent class.
 
 The solution is to check if it's a class variable (this is done in `new_tv_name_rn`)
 before we check for term variable capture.
+
+With -Wpun-uses, report every written occurrence of this newly bound
+variable. In a unified namespace, implicit quantification could not
+shadow the term name. Use the source locations before removing duplicate
+free variables. Emit the old binder-level message when -Wpun-uses is off.
 -}
 
 {-
@@ -1448,6 +2999,136 @@ rnHsConDeclRecFields ctxt fls fields
   where
     env    = mkTyKiEnv ctxt TypeLevel RnTypeBody
     fl_env = mkFsEnv [ (mkFastStringShortText (field_label $ flLabel fl), fl) | fl <- fls ]
+
+-- | Rename the record fields under the names of their stored witnesses.
+-- See Note [Named retained record fields].
+rnRetainedHsRecordFields :: Either RetainedRecordClause (LHsType GhcRn)
+                         -> HsDocContext -> [FieldLabel] -> [LHsConDeclRecField GhcPs]
+                         -> RnM (Maybe (LHsType GhcRn, [LHsConDeclRecField GhcRn], FreeNames))
+rnRetainedHsRecordFields parent_or_err ctxt fls raw_fields
+  | length flat_fields >= 2
+  , all (\(_, _, spec) -> plain_mult spec) flat_fields
+  = do { enabled <- xoptM LangExt.DependentTypes
+       ; strict_ext <- xoptM LangExt.Strict
+       ; locals <- getLocalRdrEnv
+       ; let annotated =
+               [ (loc, fld_occ, spec, is_witness)
+               | (i, (loc, fld_occ@(L _ (FieldOcc _ name)), spec)) <- zip [0 :: Int ..] flat_fields
+               , let witness_tv = mkRdrUnqual (setOccNameSpace tvName (rdrNameOcc (unLoc name)))
+                     later_specs = [s | (_, _, s) <- drop (i + 1) flat_fields]
+                     is_witness = not (elemLocalRdrEnv witness_tv locals)
+                               && any (uses_witness witness_tv) later_specs ]
+             witness_locs = [loc | (loc, _, _, True) <- annotated]
+             bad_bang_locs = [loc | (loc, _, spec, True) <- annotated, not (plain_witness_bang spec)]
+       ; case witness_locs of
+           first_w_loc : _ | enabled ->
+             case parent_or_err of
+               Left clause ->
+                 setSrcSpanA first_w_loc $
+                   failWithTc $ TcRnRetainedQuantificationError (RetainedRecordUnsupportedClause clause)
+               Right result
+                 | strict_ext ->
+                     setSrcSpanA first_w_loc $
+                       failWithTc $ TcRnRetainedQuantificationError
+                         (RetainedRecordUnsupportedClause RetainedRecordStrictExt)
+                 | bad_loc : _ <- bad_bang_locs ->
+                     setSrcSpanA bad_loc $
+                       failWithTc $ TcRnRetainedQuantificationError
+                         (RetainedRecordUnsupportedClause RetainedRecordStrictWitness)
+                 | otherwise -> do
+                     ((sig, display_fields), fvs) <- go result env annotated
+                     pure (Just (sig, display_fields, fvs))
+           _ -> pure Nothing }
+  where
+    flat_fields =
+      [ (loc, fld_occ, spec)
+      | L loc (HsConDeclRecField _ fld_occs spec) <- raw_fields
+      , fld_occ <- fld_occs ]
+
+    go result _ [] = pure ((result, []), emptyFNs)
+    go result e ((loc, fld_occ, spec, False) : rest) = do
+      (rec_fld', fvs1) <- rnField fl_env e (L loc (HsConDeclRecField noExtField [fld_occ] spec))
+      ((body_ty, rest_flds), fvs2) <- go result e rest
+      let arg_ty = wrap_payload (cdrf_spec (unLoc rec_fld'))
+          sig = nlHsFunTy arg_ty body_ty
+      pure ((sig, rec_fld' : rest_flds), plusFN fvs1 fvs2)
+    go result e ((loc, fld_occ@(L _ (FieldOcc _ name)), spec, True) : rest) = do
+      let witness_rdr = L (getLoc name)
+                            (mkRdrUnqual (setOccNameSpace varName (rdrNameOcc (unLoc name))))
+          binder = L loc (HsTvb noAnn () (HsBndrVar noExtField witness_rdr)
+                           (HsBndrKind noExtField (cdf_type spec)))
+      ((binders, (body_ty, rest_flds)), fvs) <- rnRetainedTelescope e (go result) [binder] rest
+      doc <- traverse rnLHsDoc (cdf_doc spec)
+      let (local_witness, domain) = case binders of
+            [L _ (HsTvb{tvb_var = HsBndrVar _ (L _ b_nm), tvb_kind = HsBndrKind _ ty})] -> (b_nm, ty)
+            _ -> panic "rnRetainedHsRecordFields: expected one witness"
+          witness_fld = fmap (lookupField fl_env) fld_occ
+          selector_name = case witness_fld of
+            L _ (FieldOcc _ (L _ sel)) -> sel
+          field = spec
+            { cdf_multiplicity = HsModifiedFunArr noExtField []
+                (HsStandardArr noExtField)
+            , cdf_type = domain
+            , cdf_doc = doc }
+          witness_field = L loc (HsConDeclRecField noExtField [witness_fld] field)
+          display_rest = substWitnessName local_witness selector_name rest_flds
+          sig = L loc (HsForEachTy (noEpTok, Left noEpUniTok) binders body_ty)
+      pure ((sig, witness_field : display_rest), fvs)
+
+    wrap_payload fld
+      | cdf_bang fld == NoSrcStrict && cdf_unpack fld == NoSrcUnpack
+      = cdf_type fld
+      | otherwise
+      = L (getLoc (cdf_type fld)) (XHsType (HsGadtFieldRn fld))
+
+    substWitnessName :: forall a. Data a => Name -> Name -> a -> a
+    substWitnessName old_nm new_nm x
+      | Just Refl <- eqT @a @Name
+      = if x == old_nm then new_nm else x
+      | Just _ <- (cast x :: Maybe SrcSpan)
+      = x
+      | Just _ <- (cast x :: Maybe NameSet)
+      = x
+      | Just _ <- (cast x :: Maybe Type)
+      = x
+      | otherwise
+      = gmapT (substWitnessName old_nm new_nm) x
+    env = mkTyKiEnv ctxt TypeLevel RnTypeBody
+    fl_env = mkFsEnv [(mkFastStringShortText (field_label (flLabel fl)), fl) | fl <- fls]
+
+    plain_mult CDF{cdf_multiplicity = HsModifiedFunArr _ [] (HsStandardArr _)} = True
+    plain_mult _ = False
+
+    plain_witness_bang CDF{cdf_bang = bang, cdf_unpack = NoSrcUnpack}
+      = bang == NoSrcStrict || bang == SrcLazy
+    plain_witness_bang _ = False
+
+    uses_witness witness field =
+      any ((== witness) . unLoc) (extractHsTyRdrTyVars (cdf_type field))
+rnRetainedHsRecordFields _ _ _ _ = pure Nothing
+
+{- Note [Named retained record fields]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With DependentTypes, any field of a Haskell98 record that is mentioned by a
+strictly later field binds its stored value in all strictly later field types.
+Use the same renaming scope as foreach. Each witness field's own type is
+outside its own scope. An existing type variable takes precedence. GADT records
+retain their existing implicit quantification rules.
+Check the local type scope directly. The global scope already contains
+the field selector, and implicit quantification also checks term names.
+
+NoFieldSelectors, DuplicateRecordFields, StrictData (keeping witness
+fields lazy), and inline deriving clauses are accepted (stock deriving
+reports its standard existential-constructor error during deriving).
+Unsupported clauses on a dependent record (DatatypeContexts, Strict,
+strict or UNPACK witness annotations, CTYPE pragmas, and inline kind
+signatures) report a dedicated GHC-83605 diagnostic instead of falling
+through to GHC-45510.
+
+Keep the renamed fields for the record syntax. Save an interleaved arrow and
+foreach telescope in the Haskell98 declaration extension for constructor
+checking. The result type applies the datatype to its ordinary type parameters.
+-}
 
 rnField :: FastStringEnv FieldLabel -> RnTyKiEnv -> LHsConDeclRecField GhcPs
         -> RnM (LHsConDeclRecField GhcRn, FreeNames)
@@ -2032,18 +3713,96 @@ filterInScopeNonClass cls_tvs tvc envs = filterOut (in_scope_non_class . unLoc)
 -- the environment's LocalRdrEnv. Note that this includes named wildcards,
 -- which look like perfectly ordinary type variables at this point.
 filterInScopeM :: FreeKiTyVars -> RnM FreeKiTyVars
+filterInScopeM [] = return []
 filterInScopeM vars
   = do { tvc <- getTermVariableCapture
        ; envs <- getRdrEnvs
-       ; return (filterInScope tvc envs vars) }
+       ; filterSourceTableNames envs (filterInScope tvc envs vars) }
 
 -- | Like 'filterInScopeM', but keep parent class variables intact.
 -- Used with associated types. See Note [Class variables and filterInScope]
 filterInScopeNonClassM :: [Name] -> FreeKiTyVars -> RnM FreeKiTyVars
+filterInScopeNonClassM _ [] = return []
 filterInScopeNonClassM cls_tvs vars
   = do { tvc <- getTermVariableCapture
        ; envs <- getRdrEnvs
-       ; return (filterInScopeNonClass cls_tvs tvc envs vars) }
+       ; filterSourceTableNames envs (filterInScopeNonClass cls_tvs tvc envs vars) }
+
+-- | Collect implicit constructor binders after resolving names in both namespaces.
+-- See Note [Implicit quantification in dependent constructor signatures].
+filterGadtConTyVars :: ConDecl GhcPs -> FreeKiTyVars -> RnM FreeKiTyVars
+filterGadtConTyVars _ [] = return []
+filterGadtConTyVars decl vars = do
+  dependent <- xoptM LangExt.DependentTypes
+  if dependent
+    then do { envs <- getRdrEnvs
+            ; return (filterOut (already_bound envs . unLoc) vars) }
+    else return vars
+  where
+    already_bound envs rdr
+      | rdr `elem` field_indices = inScope DontCaptureTermVars envs rdr
+      | otherwise                = inScope CaptureTermVars envs rdr
+
+    field_indices
+      | ConDeclGADT{con_g_args = RecConGADT _ (L _ fields)} <- decl
+      = [ rdr | L _ field <- fields
+              , L _ rdr <- extractHsTyRdrTyVars (cdf_type (cdrf_spec field))
+              , Just label <- [demoteRdrNameTv rdr]
+              , label `elem` [unLoc (foLabel (unLoc name))
+                             | L _ rec <- fields, name <- cdrf_names rec]
+              , rdr `notElem` applied ]
+      | otherwise = []
+
+    applied = [unLoc occurrence | occurrence <- application_heads decl
+                                , any (same_occurrence occurrence) vars]
+    same_occurrence a b = unLoc a == unLoc b && getLocA a == getLocA b
+
+    application_heads :: Data a => a -> FreeKiTyVars
+    application_heads node = maybeToList head_name ++ concat (gmapQ application_heads node)
+      where
+        head_name = case cast node :: Maybe (LHsType GhcPs) of
+          Just ty@(L _ HsAppTy{})     -> hsTyGetAppHead_maybe ty
+          Just ty@(L _ HsAppKindTy{}) -> hsTyGetAppHead_maybe ty
+          Just ty@(L _ HsOpTy{})      -> hsTyGetAppHead_maybe ty
+          _                           -> Nothing
+
+{- Note [Implicit quantification in dependent constructor signatures]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Consider a module that defines a term function step and declares
+
+  data Witness (target :: Term) where
+    W :: Witness (step t)
+
+With DependentTypes, step refers to the existing function.
+Only t is implicitly quantified if its name is free in both namespaces.
+Quantifying step as well would let a caller choose a different function
+with visible type application. Resolve names before checking whether GHC
+can use the function in the type. A missing set of checked equations
+must not change the type of the exported constructor.
+
+An own record field can share its name with an independent type index.
+In { n :: Nat, xs :: Vec a n }, the field type Vec a n introduces n as
+an index. A use in the result alone does not get this exception. Keep
+term lookup when a free occurrence is an application head in the
+signature. Compare occurrence locations to ignore shadowed applications.
+
+An explicit forall still binds its names. Modules that do not enable
+DependentTypes keep the usual GADT implicit binders.
+-}
+
+-- | Exclude finite source functions before binding implicit type variables.
+-- Keep the earlier implicit binding for a newly certified identity.
+-- See Note [Names of finite source functions] in GHC.Rename.Env.
+filterSourceTableNames :: (GlobalRdrEnv, LocalRdrEnv) -> FreeKiTyVars -> RnM FreeKiTyVars
+filterSourceTableNames _ [] = return []
+filterSourceTableNames envs@(_, lcl) vars = do
+  experimental <- xoptM LangExt.DependentTypes
+  if experimental then filterM implicit vars else return vars
+  where
+    implicit (L _ rdr)
+      | not (elemLocalRdrEnv rdr lcl), Just term_rdr <- demoteRdrNameTv rdr =
+          all (isNothing . snd) <$> lookupSourceTables True envs term_rdr
+      | otherwise = return True
 
 inScope :: TermVariableCapture -> (GlobalRdrEnv, LocalRdrEnv) -> RdrName -> Bool
 inScope tvc (gbl, lcl) rdr =
@@ -2153,8 +3912,8 @@ extractHsTyRdrTyVarsKindVars (L _ ty) =
 extractHsTysRdrTyVars :: [LHsType GhcPs] -> FreeKiTyVars -> FreeKiTyVars
 extractHsTysRdrTyVars tys = extract_ltys tys
 
--- Returns the free kind variables of any explicitly-kinded binders, returning
--- variable occurrences in left-to-right order.
+-- Returns free variables from binder modifiers and kind annotations in
+-- left-to-right order.
 -- See Note [Ordering of implicit variables].
 -- NB: Does /not/ delete the binders themselves.
 --     E.g. given  [k1, a:k1, b:k2]
@@ -2236,12 +3995,53 @@ extract_lty (L _ ty) acc
       HsForAllTy { hst_tele = tele, hst_body = ty }
                                   -> extract_hs_for_all_telescope tele acc $
                                      extract_lty ty []
+      HsForEachTy { hst_bndrs = bndrs, hst_body = ty }
+                                  -> extract_hs_tv_bndrs bndrs acc $
+                                     extract_lty ty []
       HsQualTy { hst_ctxt = ctxt, hst_body = ty }
                                   -> extract_lctxt ctxt $
                                      extract_lty ty acc
+      XHsType (HsBangTy _ _ ty)    -> extract_lty ty acc
+      XHsType (HsTypeExists _ binder body) ->
+        extract_hs_tv_bndrs [binder] acc (extract_lty body [])
+      XHsType (HsTypeCaseAlias _ (_, _, alias) body) ->
+        filter (\v -> Just (unLoc v) /= (unLoc <$> alias)) (extract_lty body []) ++ acc
+      XHsType (HsTypeLambda _ binders body)
+                                  -> extract_hs_tv_bndrs binders acc (extract_lty body [])
+      XHsType (HsTypeLet _ _ _ binds result) ->
+        let (binder, rhs, body) = splitHsTypeLet binds result
+        in extract_lty rhs (extract_body [unLoc binder] body acc)
+      XHsType (HsTypeLambdaCheck binders body helper)
+                                  -> extract_hs_tv_bndrs binders (extract_lty helper acc) (extract_lty body [])
+      XHsType (HsTypeLetProductCheck _ _ rhs) -> extract_lty rhs acc
+      XHsType (HsTypeSome _ binder domain body)
+                                  -> extract_lty domain (extract_body [unLoc binder] body acc)
+      XHsType (HsTypeCase _ _ scrutinee alts)
+                                  -> extract_lty scrutinee (foldr extract_alt acc alts)
+      XHsType (HsTypeSumArm _ _ payload _) -> extract_lty payload acc
+      XHsType (HsTypeRange _ first next end) ->
+        extract_ltys (first : maybe [] (pure . snd) next ++ [end]) acc
+      XHsType (HsTypeListComp _ body qs) ->
+        let collect [] = extract_lty body []
+            collect (L _ (HsTypeGuard guard) : rest) = extract_lty guard (collect rest)
+            collect (L _ (HsTypeGenerator pat _ xs) : rest) =
+              let bound = map unLoc (extractHsTyRdrTyVars pat)
+              in extract_lty xs (filter ((`notElem` bound) . unLoc) (collect rest))
+        in collect (NE.toList qs) ++ acc
+      XHsType (HsTypeIf _ cond yes no) -> extract_ltys [cond, yes, no] acc
+      XHsType (HsTypeSectionL _ operand op) -> extract_ltys [operand, op] acc
+      XHsType (HsTypeSectionR _ op operand) -> extract_ltys [op, operand] acc
+      XHsType (HsTypeLamCase _ _ alts) -> foldr extract_lam_alt acc alts
       XHsType {}                  -> acc
       -- We deal with these separately in rnLHsTypeWithWildCards
       HsWildCardTy {}             -> acc
+  where
+    extract_alt (L _ (HsTypeCaseAlt pat _ body)) acc =
+      extract_body (map unLoc (extract_lty pat [])) body acc
+    extract_lam_alt (L _ (HsTypeLamCaseAlt pats _ body)) acc =
+      extract_body (map unLoc (extract_ltys pats [])) body acc
+    extract_body bound body acc =
+      filter ((`notElem` bound) . unLoc) (extract_lty body []) ++ acc
 
 extract_kind_sig :: LHsType GhcPs -- type
                  -> LHsType GhcPs -- kind
@@ -2273,6 +4073,7 @@ extract_hs_for_all_telescope :: HsForAllTelescope GhcPs
                              -> FreeKiTyVars -- Accumulator
                              -> FreeKiTyVars -- Free in body
                              -> FreeKiTyVars
+-- Annotation names must already be in scope. See Note [Source forall matchability].
 extract_hs_for_all_telescope tele acc_vars body_fvs =
   case tele of
     HsForAllVis { hsf_vis_bndrs = bndrs } ->
@@ -2298,6 +4099,9 @@ extractHsGadtTelescopes (L _ (HsGadtForAll _ tele) : args) body_fvs =
   extract_hs_for_all_telescope tele [] $
   extractHsGadtTelescopes args body_fvs
 
+extractHsGadtTelescopes (L _ (HsGadtContext ctxt) : args) body_fvs =
+  extract_lctxt ctxt $ extractHsGadtTelescopes args body_fvs
+
 extract_hs_tv_bndrs :: [LHsTyVarBndr flag GhcPs]
                     -> FreeKiTyVars  -- Accumulator
                     -> FreeKiTyVars  -- Free in body
@@ -2317,15 +4121,18 @@ extract_hs_tv_bndrs tv_bndrs acc_vars body_vars = new_vars ++ acc_vars
     tv_bndr_rdrs = mapMaybe hsLTyVarLocName tv_bndrs
 
 extract_hs_tv_bndrs_kvs :: [LHsTyVarBndr flag GhcPs] -> FreeKiTyVars
--- Returns the free kind variables of any explicitly-kinded binders, returning
--- variable occurrences in left-to-right order.
+-- Returns free variables from binder modifiers and kind annotations in
+-- left-to-right order.
 -- See Note [Ordering of implicit variables].
 -- NB: Does /not/ delete the binders themselves.
 --     E.g. given  [k1, a:k1, b:k2]
 --          the function returns [k1,k2], even though k1 is bound here
-extract_hs_tv_bndrs_kvs tv_bndrs =
-    foldr extract_lty []
-          [k | L _ (HsTvb { tvb_kind = HsBndrKind _ k }) <- tv_bndrs]
+extract_hs_tv_bndrs_kvs = foldr extract_bndr []
+  where
+    extract_bndr (L _ (HsTvb ann _ _ bkind)) acc =
+      extract_hs_modifiers (atv_modifiers ann) $ case bkind of
+        HsBndrKind _ k -> extract_lty k acc
+        HsBndrNoKind _ -> acc
 
 extract_tv :: LocatedN RdrName -> FreeKiTyVars -> FreeKiTyVars
 extract_tv tv acc =

@@ -4,5 +4,5 @@ T22141b.hs:10:1: error: [GHC-68567]
       In the expansion of type synonym ‘MyNat’
       In the data type declaration for ‘Vector’
     Suggested fix:
-      Perhaps you intended to use the ‘DataKinds’ extension (implied by ‘UnliftedDatatypes’)
+      Perhaps you intended to use the ‘DataKinds’ extension (implied by ‘UnliftedDatatypes’ and ‘DependentTypes’)
 

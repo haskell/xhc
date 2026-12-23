@@ -1,0 +1,54 @@
+DependentRecordMultiWitnessUpdFail.hs:8:18: error: [GHC-83605]
+    • Constructor ‘MkTagVec’ requires witness field ‘tvLen’.
+    • In the expression: MkTagVec {tvTag = True, tvVec = VNil}
+      In an equation for ‘badConNonFirst’:
+          badConNonFirst = MkTagVec {tvTag = True, tvVec = VNil}
+
+DependentRecordMultiWitnessUpdFail.hs:12:15: error: [GHC-83605]
+    • Constructor ‘MkGridRec’ requires witness field ‘grCols’.
+    • In the expression:
+        MkGridRec
+          {grTag = True, grRows = Z, grMid = 0, grGrid = GNil, grRow = VNil}
+      In an equation for ‘badConMulti’:
+          badConMulti
+            = MkGridRec
+                {grTag = True, grRows = Z, grMid = 0, grGrid = GNil, grRow = VNil}
+
+DependentRecordMultiWitnessUpdFail.hs:16:24: error: [GHC-83605]
+    • Updating witness field ‘tvLen’ of constructor ‘MkTagVec’
+        requires replacement for field ‘tvVec’.
+    • In the expression: r {tvLen = Z}
+      In an equation for ‘badUpdNonFirst’:
+          badUpdNonFirst r = r {tvLen = Z}
+
+DependentRecordMultiWitnessUpdFail.hs:20:20: error: [GHC-83605]
+    • Updating witness field ‘grRows’ of constructor ‘MkGridRec’
+        requires replacement for fields ‘grGrid’, ‘grRow’.
+    • In the expression: m {grRows = Z}
+      In an equation for ‘badUpdRows’: badUpdRows m = m {grRows = Z}
+
+DependentRecordMultiWitnessUpdFail.hs:24:20: error: [GHC-83605]
+    • Updating witness field ‘grCols’ of constructor ‘MkGridRec’
+        requires replacement for field ‘grGrid’.
+    • In the expression: m {grCols = Z}
+      In an equation for ‘badUpdCols’: badUpdCols m = m {grCols = Z}
+
+DependentRecordMultiWitnessUpdFail.hs:28:47: error: [GHC-83605]
+    • Updating witness field ‘grRows’ of constructor ‘MkGridRec’
+        requires replacement for fields ‘grGrid’, ‘grRow’.
+    • In the expression: m {grCols = grCols m, grRows = Z}
+      In an equation for ‘badUpdPartialProof’:
+          badUpdPartialProof m = m {grCols = grCols m, grRows = Z}
+
+DependentRecordMultiWitnessUpdFail.hs:32:23: error: [GHC-83605]
+    • Updating witness field ‘mxLen’ of constructor ‘MXWith’
+        requires replacement for field ‘mxVec’.
+    • In the expression: mx {mxLen = Z}
+      In an equation for ‘badUpdMixed’: badUpdMixed mx = mx {mxLen = Z}
+
+DependentRecordMultiWitnessUpdFail.hs:36:14: error: [GHC-83605]
+    • Match the fields of a retained record in declaration order.
+    • In the pattern: MkTagVec {tvVec = VCons x _, tvLen = S _}
+      In an equation for ‘badPatOrder’:
+          badPatOrder (MkTagVec {tvVec = VCons x _, tvLen = S _}) = x
+

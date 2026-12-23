@@ -1,0 +1,5 @@
+:set -XDependentTypes
+:load InferredRetainedPrintDefs.hs
+:type skipInferred
+:type onlyInferred
+skipInferred @Int @Z (VCons 1 VNil) VNil

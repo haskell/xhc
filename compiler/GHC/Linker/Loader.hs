@@ -35,6 +35,7 @@ module GHC.Linker.Loader
    , rmDupLinkables
    , modifyLoaderState
    , initLinkDepsOpts
+   , executableDependenciesAvailable
    , getGccSearchDirectory
    , mkDynLoadLib
    , loadMoreUnits
@@ -79,6 +80,7 @@ import GHC.SysTools
 import GHC.Types.Basic
 import GHC.Types.Name
 import GHC.Types.Name.Env
+import GHC.Types.Name.Set (mkNameSet, elemNameSet)
 import GHC.Types.SrcLoc
 import GHC.Types.Unique.DSet
 import GHC.Types.Unique.DFM
@@ -171,19 +173,19 @@ import Foreign.Ptr (nullPtr)
 uninitialised :: a
 uninitialised = panic "Loader not initialised"
 
-modifyLoaderState_ :: SafeInterp -> (Interp -> LoaderState -> IO LoaderState) -> IO ()
-modifyLoaderState_ interp0 f = withInterp interp0 $ \ interp ->
-  modifyMVarMasked_ (loader_state (interpLoader interp))
-    (fmap pure . f interp . fromMaybe uninitialised)
+modifyLoaderState_ :: Interp -> (LoaderState -> IO LoaderState) -> IO ()
+modifyLoaderState_ interp f =
+  modifyMVar_ (loader_state (interpLoader interp))
+    (fmap pure . f . fromMaybe uninitialised)
 
-modifyLoaderState :: SafeInterp -> (Interp -> LoaderState -> IO (LoaderState, a)) -> IO a
-modifyLoaderState interp0 f = withInterp interp0 $ \ interp ->
-  modifyMVarMasked (loader_state (interpLoader interp))
-    (fmapFst pure . f interp . fromMaybe uninitialised)
+modifyLoaderState :: Interp -> (LoaderState -> IO (LoaderState, a)) -> IO a
+modifyLoaderState interp f =
+  modifyMVar (loader_state (interpLoader interp))
+    (fmapFst pure . f . fromMaybe uninitialised)
   where fmapFst f = fmap (\(x, y) -> (f x, y))
 
-getLoaderState :: SafeInterp -> IO (Maybe LoaderState)
-getLoaderState (SafeInterp interp) = readMVar (loader_state (interpLoader interp))
+getLoaderState :: Interp -> IO (Maybe LoaderState)
+getLoaderState interp = readMVar (loader_state (interpLoader interp))
 
 
 emptyLoaderState :: UnitEnv -> LoaderState
@@ -209,21 +211,53 @@ emptyLoaderState unit_env = LoaderState
                        pkg_to_dfm rtsUnitId
                      ] ++ fmap pkg_to_dfm deps
 
-extendLoadedEnv :: SafeInterp -> BytecodeLoaderStateModifier -> [(Name,ForeignHValue)] -> IO ()
+-- | Plan the same dependencies as the interpreter, without loading code.
+-- Check for concrete libraries. A system DLL with no resolved path cannot
+-- establish that this staged type call has an executable dependency.
+executableDependenciesAvailable :: Interp -> HscEnv -> SrcSpan -> Module -> IO Bool
+executableDependenciesAvailable interp hsc_env span mod = do
+  pls <- fromMaybe (emptyLoaderState (hsc_unit_env hsc_env)) <$> getLoaderState interp
+  plan <- getLinkDepsIfAvailable (initLinkDepsOpts hsc_env) interp pls span [mod]
+  case plan of
+    Nothing -> pure False
+    Just units -> do
+      (packages, _) <- loadMoreUnits hsc_env units (pkgs_loaded pls)
+      registered <- allM (concreteLibraries []) packages
+      if registered
+        then pure True
+        else do
+          let dflags = hsc_dflags hsc_env
+          paths <- getGCCPaths (hsc_logger hsc_env) (targetPlatform dflags) (configureLd dflags)
+          allM (concreteLibraries paths) packages
+  where
+    concreteLibraries gcc_paths pkg
+      | [] <- libraries = pure (unitId pkg /= moduleUnitId mod)
+      | otherwise = do
+          dirs <- addEnvPaths "LIBRARY_PATH" (libraryDirsForWay' (interpreterDynamic interp) pkg)
+          let bytecode_dirs = map ST.unpack (Packages.unitLibraryBytecodeDirs pkg)
+              find_lib = locateLibWithWarning False interp hsc_env True bytecode_dirs dirs gcc_paths
+          allM (fmap concrete . find_lib) libraries
+      where
+        libraries = map ST.unpack (Packages.unitLibraries pkg)
+
+    concrete DLL{} = False
+    concrete _ = True
+
+extendLoadedEnv :: Interp -> BytecodeLoaderStateModifier -> [(Name,ForeignHValue)] -> IO ()
 extendLoadedEnv interp modify_bytecode_loader_state new_bindings =
-  modifyLoaderState_ interp $ \_ pls -> do
+  modifyLoaderState_ interp $ \pls -> do
     return $! modifyBytecodeLoaderState modify_bytecode_loader_state pls $ \bco_loader_state ->
       modifyClosureEnv bco_loader_state $ \ce -> extendClosureEnv ce new_bindings
     -- strictness is important for not retaining old copies of the pls
 
-deleteFromLoadedHomeEnv :: SafeInterp -> [Name] -> IO ()
+deleteFromLoadedHomeEnv :: Interp -> [Name] -> IO ()
 deleteFromLoadedHomeEnv interp to_remove =
-  modifyLoaderState_ interp $ \_ pls -> do
+  modifyLoaderState_ interp $ \pls -> do
     return $ modifyBytecodeLoaderState modifyHomePackageBytecodeState pls $ \bco_state ->
       modifyClosureEnv bco_state $ \ce -> delListFromNameEnv ce to_remove
 
 -- | Have we already loaded a name into the interpreter?
-lookupFromLoadedEnv :: SafeInterp -> Name -> IO (Maybe ForeignHValue)
+lookupFromLoadedEnv :: Interp -> Name -> IO (Maybe ForeignHValue)
 lookupFromLoadedEnv interp name = do
   mstate <- getLoaderState interp
   return $ do
@@ -234,30 +268,29 @@ lookupFromLoadedEnv interp name = do
 -- | Load the module containing the given Name and get its associated 'HValue'.
 --
 -- Throws a 'ProgramError' if loading fails or the name cannot be found.
-loadName :: SafeInterp -> HscEnv -> Name -> IO (ForeignHValue, [LinkableUsage], PkgsLoaded)
-loadName interp0 hsc_env name = do
-  initLoaderState interp0 hsc_env
-  (ok, m, links, pkgs) <- modifyLoaderState interp0 $ \interp pls0 -> do
-    (pls, ok, links, pkgs) <- if not (isExternalName name)
-       then return (pls0, Succeeded, [], emptyUDFM)
-       else loadDependencies interp hsc_env pls0 noSrcSpan [nameModule name]
+loadName :: Interp -> HscEnv -> Name -> IO (ForeignHValue, [LinkableUsage], PkgsLoaded)
+loadName interp hsc_env name = do
+  initLoaderState interp hsc_env
+  modifyLoaderState interp $ \pls0 -> do
+    (pls, links, pkgs) <- if not (isExternalName name)
+       then return (pls0, [], emptyUDFM)
+       else do
+         (pls', ok, links, pkgs) <- loadDependencies interp hsc_env pls0 noSrcSpan
+                                      [nameModule name]
+         if failed ok
+           then throwGhcExceptionIO (ProgramError "")
+           else return (pls', links, pkgs)
 
-    m <- case lookupNameBytecodeState (bco_loader_state pls) name of
-      _ | failed ok -> return Nothing
-      Just (_,aa) -> return (Just aa)
+    case lookupNameBytecodeState (bco_loader_state pls) name of
+      Just (_,aa) -> return (pls,(aa, links, pkgs))
       Nothing     -> assertPpr (isExternalName name) (ppr name) $
-                     -- TODO: does not take loader state lock
-                     interpUninterruptibleMask_ interp $
-                       lookupClosure interp sym_to_find
-    return (pls, (ok, m, links, pkgs))
-
-  when (failed ok) $ throwGhcExceptionIO (ProgramError "")
-  case m of
-    Just fhv -> return (fhv, links, pkgs)
-    Nothing -> linkFail "GHC.Linker.Loader.loadName"
-                 (ppr sym_to_find)
-  where
-    sym_to_find = IClosureSymbol name
+                     do let sym_to_find = IClosureSymbol name
+                        m <- lookupClosure interp sym_to_find
+                        r <- case m of
+                          Just hvref -> mkFinalizedHValue interp hvref
+                          Nothing -> linkFail "GHC.Linker.Loader.loadName"
+                                       (ppr sym_to_find)
+                        return (pls,(r, links, pkgs))
 
 -- | Restrict a 'PkgsLoaded' map to the packages directly needed and their
 -- full transitive closure (via 'loaded_pkg_trans_deps').
@@ -300,7 +333,7 @@ loadDependencies interp hsc_env pls span needed_mods = do
 -- | Temporarily extend the loaded env.
 withExtendedLoadedEnv
   :: (ExceptionMonad m)
-  => SafeInterp
+  => Interp
   -> [(Name,ForeignHValue)]
   -> m a
   -> m a
@@ -319,9 +352,9 @@ withExtendedLoadedEnv interp new_env action
 
 
 -- | Display the loader state.
-showLoaderState :: SafeInterp -> IO SDoc
+showLoaderState :: Interp -> IO SDoc
 showLoaderState interp = do
-  ls <- getLoaderState interp
+  ls <- readMVar (loader_state (interpLoader interp))
   let docs = case ls of
         Nothing  -> [ text "Loader not initialised"]
         Just pls -> [ text "Pkgs:" <+> ppr (map loaded_pkg_uid $ eltsUDFM $ pkgs_loaded pls)
@@ -357,8 +390,8 @@ showLoaderState interp = do
 -- nothing.  This is useful in Template Haskell, where we call it before
 -- trying to link.
 --
-initLoaderState :: SafeInterp -> HscEnv -> IO ()
-initLoaderState interp0 hsc_env = withInterp interp0 $ \ interp -> do
+initLoaderState :: Interp -> HscEnv -> IO ()
+initLoaderState interp hsc_env = do
   modifyMVar_ (loader_state (interpLoader interp)) $ \pls -> do
     case pls of
       Just  _ -> return pls
@@ -387,10 +420,10 @@ reallyInitLoaderState interp hsc_env = do
       loadCmdLineLibs' interp hsc_env pls
 
 
-loadCmdLineLibs :: SafeInterp -> HscEnv -> IO ()
-loadCmdLineLibs interp0 hsc_env = do
-  initLoaderState interp0 hsc_env
-  modifyLoaderState_ interp0 $ \interp pls ->
+loadCmdLineLibs :: Interp -> HscEnv -> IO ()
+loadCmdLineLibs interp hsc_env = do
+  initLoaderState interp hsc_env
+  modifyLoaderState_ interp $ \pls ->
     loadCmdLineLibs' interp hsc_env pls
 
 
@@ -469,7 +502,7 @@ loadCmdLineLibs'' interp hsc_env pls =
                            ++ map Framework frameworks
       if null cmdline_lib_specs
          then return pls
-         else interpUninterruptibleMask_ interp $ do
+         else do
            -- Add directories to library search paths, this only has an effect
            -- on Windows. On Unix OSes this function is a NOP.
            let all_paths = let paths = takeDirectory (pgm_c dflags)
@@ -657,34 +690,38 @@ initLinkDepsOpts hsc_env = opts
             , ldMsgOpts     = initIfaceMessageOpts dflags
             , ldWays        = ways dflags
             , ldGetDependencies = get_reachable_nodes hsc_env
-            , ldLoadByteCode
+            , ldFindByteCode
             }
     dflags = hsc_dflags hsc_env
 
-    ldLoadByteCode mod locn = do
-      bytecode_linkable <-  findBytecodeLinkableMaybe hsc_env locn
+    ldFindByteCode mod locn = do
+      bytecode_linkable <- findBytecodeLinkableMaybe hsc_env locn
       case bytecode_linkable of
         Nothing -> findWholeCoreBindings hsc_env mod
         Just bco -> return (Just bco)
 
-findWholeCoreBindings :: HscEnv -> Module -> IO (Maybe Linkable)
+findWholeCoreBindings :: HscEnv -> Module -> IO (Maybe (IO Linkable))
 findWholeCoreBindings hsc_env mod = do
       _ <- initIfaceLoad hsc_env $
              loadInterface (text "get_reachable_nodes" <+> parens (ppr mod))
                  mod ImportBySystem
       EPS {eps_iface_bytecode} <- hscEPS hsc_env
-      sequence (lookupModuleEnv eps_iface_bytecode mod)
+      pure (lookupModuleEnv eps_iface_bytecode mod)
 
 
-findBytecodeLinkableMaybe :: HscEnv -> ModLocation -> IO (Maybe Linkable)
+findBytecodeLinkableMaybe :: HscEnv -> ModLocation -> IO (Maybe (IO Linkable))
 findBytecodeLinkableMaybe hsc_env locn = do
   let bytecode_fn = ml_bytecode_file locn
   exists <- doesFileExist bytecode_fn
   if not exists
     then return Nothing
     else do
-      bco <- readBinByteCode hsc_env bytecode_fn
-      return $ Just $ mkModuleByteCodeLinkable bco
+      on_disk <- readOnDiskModuleByteCode hsc_env bytecode_fn
+      -- The serialized foreign object bytes travel with the .gbc.
+      -- Leave unpacking them to the actual load, along with bytecode.
+      return $ Just $ do
+        bco <- decodeOnDiskModuleByteCode hsc_env on_disk
+        pure (mkModuleByteCodeLinkable bco)
 
 get_reachable_nodes :: HscEnv -> [Module] -> IO ([Module], UniqDSet UnitId)
 get_reachable_nodes hsc_env mods
@@ -734,38 +771,41 @@ get_reachable_nodes hsc_env mods
   ********************************************************************* -}
 
 -- | Load the dependencies of a linkable, and then load the linkable itself.
-loadDecls :: SafeInterp -> HscEnv -> SrcSpan -> Linkable -> IO ([LinkableUsage], PkgsLoaded)
-loadDecls interp0 hsc_env span linkable = do
-    -- Initialise the linker (if it's not been done already)
-    initLoaderState interp0 hsc_env
-
-    -- Take lock for the actual work.
-    (ok, ok2, links_needed, units_needed) <- modifyLoaderState interp0 $ \interp pls0 -> do
-      -- Link the packages and modules required
-      (pls, ok, links_needed, units_needed) <- loadDependencies interp hsc_env pls0 span needed_mods
-      (pls2, ok2) <- if failed ok
-        then return (pls, Failed)
-        else loadInternalModuleLinkables interp hsc_env pls [linkable]
-      return (pls2, (ok, ok2, links_needed, units_needed))
-
-    when (failed ok) $
-      throwGhcExceptionIO (ProgramError "could not load dependencies for decls")
-    when (failed ok2) $
-      throwGhcExceptionIO (ProgramError "could not load linkable for decls")
-    return (links_needed, units_needed)
+loadDecls :: Interp -> HscEnv -> SrcSpan -> Linkable -> IO ([LinkableUsage], PkgsLoaded)
+loadDecls interp hsc_env span linkable = do
+    initLoaderState interp hsc_env
+    modifyLoaderState interp $ \pls0 -> do
+      let bco_st = bco_loader_state pls0
+          in_bco_st n = isJust (lookupNameBytecodeState bco_st n)
+                        || isJust (lookupInfoTableBytecodeState bco_st n)
+          loaded_home_mod m = not (isInteractiveModule m)
+                              && (isJust (lookupModuleEnv (bcos_loaded pls0) m)
+                                  || isJust (lookupModuleEnv (objs_loaded pls0) m))
+          needed_mods =
+            [ mod
+            | n <- free_names
+            , isExternalName n       -- Names from other modules
+            , not (isWiredInName n)  -- Exclude wired-in names (see note below)
+            , not (n `elemNameSet` local_itbls)
+            , let mod = nameModule n
+            , not (in_bco_st n) || loaded_home_mod mod
+            ]
+      (pls, ok, links, packages) <- loadDependencies interp hsc_env pls0 span needed_mods
+      when (failed ok) $
+        throwGhcExceptionIO (ProgramError "could not load dependencies for decls")
+      (pls2, ok2) <- loadInternalModuleLinkables interp hsc_env pls [linkable]
+      when (failed ok2) $
+        throwGhcExceptionIO (ProgramError "could not load linkable for decls")
+      pure (pls2, (links, packages))
   where
     cbcs = linkableBCOs linkable
+
+    local_itbls = mkNameSet [ nm | cbc <- cbcs, (nm, _) <- bc_itbls cbc ]
 
     free_names = uniqDSetToList $
       foldl'
         (\acc cbc -> foldl' (\acc' bco -> bcoFreeNames bco `unionUniqDSets` acc') acc (bc_bcos cbc))
         emptyUniqDSet cbcs
-
-    needed_mods :: [Module]
-    needed_mods = [ nameModule n | n <- free_names,
-                    isExternalName n,       -- Names from other modules
-                    not (isWiredInName n)   -- Exclude wired-in names
-                  ]                         -- (see note below)
     -- Exclude wired-in names because we may not have read
     -- their interface files, so getLinkDeps will fail
     -- All wired-in names are in the base package, which we link
@@ -777,14 +817,14 @@ loadDecls interp0 hsc_env span linkable = do
 
   ********************************************************************* -}
 
-loadModule :: SafeInterp -> HscEnv -> Module -> IO ()
-loadModule interp0 hsc_env mod = do
-  initLoaderState interp0 hsc_env
-  ok <- modifyLoaderState interp0 $ \interp pls -> do
+loadModule :: Interp -> HscEnv -> Module -> IO ()
+loadModule interp hsc_env mod = do
+  initLoaderState interp hsc_env
+  modifyLoaderState_ interp $ \pls -> do
     (pls', ok, _, _) <- loadDependencies interp hsc_env pls noSrcSpan [mod]
-    return (pls', ok)
-  when (failed ok) $
-    throwGhcExceptionIO (ProgramError "could not load module")
+    if failed ok
+      then throwGhcExceptionIO (ProgramError "could not load module")
+      else return pls'
 
 {- **********************************************************************
 
@@ -938,7 +978,7 @@ loadInternalModuleLinkables interp hsc_env pls linkables  =
 
 loadModuleLinkables :: Interp -> HscEnv -> LoaderState -> KeepModuleLinkableDefinitions -> ModuleSet -> [Linkable] -> IO (LoaderState, SuccessFlag)
 loadModuleLinkables interp hsc_env pls keep_spec to_drop linkables
-  = interpUninterruptibleMask_ interp $ do  -- don't want to be interrupted by ^C in here
+  = mask_ $ do  -- don't want to be interrupted by ^C in here
 
         debugTraceMsg (hsc_logger hsc_env) 3 $
           hang (text "Loading module linkables") 2 $ vcat [
@@ -1004,19 +1044,18 @@ loadObjects interp hsc_env pls objs = do
         if interpreterDynamic interp
             then do pls2 <- dynLoadObjs interp hsc_env pls1 wanted_objs
                     return (pls2, Succeeded)
-            else do loaded <- newIORef []
-                    let load obj = loadObj interp obj >> modifyIORef' loaded (obj :)
-                        undo     = readIORef loaded >>= mapM_ (unloadObj interp)
+            else do mapM_ (loadObj interp) wanted_objs
 
                     -- Link them all together
-                    ok <- (mapM_ load wanted_objs >> resolveObjs interp)
-                            `onException` undo
+                    ok <- resolveObjs interp
 
+                    -- If resolving failed, unload all our
+                    -- object modules and carry on
                     if succeeded ok then
                             return (pls1, Succeeded)
                       else do
-                            undo
-                            return (pls, Failed)
+                            pls2 <- unload_wkr interp pls1
+                            return (pls2, Failed)
 
 
 -- | Create a shared library containing the given object files
@@ -1180,22 +1219,17 @@ dynLinkCompiledByteCode interp pkgs_loaded whole_bytecode_state traverse_bytecod
           let lb2 = lb1 { breakarray_env = be2, ccs_env = ce2 }
           return $! bytecode_state { bco_linker_env = le2, bco_linked_breaks = lb2 }
 
-        -- mask, so we are sure to free/finalize the name_and_refs.
-        new_binds <- mask_ $ do
-          -- NB: Important to pass the whole bytecode loader state to linkSomeBCOs so that you can find Names in local
-          -- and external packages.
-          names_and_refs <- linkSomeBCOs interp pkgs_loaded st1 cbcs
+        -- NB: Important to pass the whole bytecode loader state to linkSomeBCOs so that you can find Names in local
+        -- and external packages.
+        names_and_refs <- linkSomeBCOs interp pkgs_loaded st1 cbcs
 
-          -- We only want to add the external ones to the ClosureEnv
-          let (to_add, to_drop) = partition (keepDefinitions keep_spec . fst) names_and_refs
-          -- Wrap finalizers on the ones we want to keep.
-          new_binds <- makeForeignNamedHValueRefs interp to_add
+        -- We only want to add the external ones to the ClosureEnv
+        let (to_add, to_drop) = partition (keepDefinitions keep_spec . fst) names_and_refs
 
-          -- Release any HValueRefs we're not going to add
-          -- Done last because interruptible while waiting for response.
-          freeHValueRefs interp (map snd to_drop)
-
-          return new_binds
+        -- Immediately release any HValueRefs we're not going to add
+        freeHValueRefs interp (map snd to_drop)
+        -- Wrap finalizers on the ones we want to keep
+        new_binds <- makeForeignNamedHValueRefs interp to_add
 
         traverse_bytecode_state st1 $ \bytecode_state -> do
           let ce2 = extendClosureEnv (closure_env (bco_linker_env bytecode_state)) new_binds
@@ -1290,33 +1324,6 @@ linkITbls interp = foldlM $ \env (nm, itbl) -> do
 
   ********************************************************************* -}
 
-{- Note [LoaderState may lag the interpreter]
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Since the external interpreter stopped dying on exceptions, a command can take
-effect in the interpreter and still have its result rolled back here: every
-caller runs under modifyLoaderState, which restores the pre-command state when
-the action throws.
-
-That is safe in the loading direction, because the LoaderState then describes
-*less* than is actually loaded and the load commands are idempotent, so redoing
-them converges:
-
-  - loadObj_ and loadArchive_ both ignore a repeated load of a path, via
-    isAlreadyLoaded.
-  - loadNativeObj_POSIX returns the handle of an already-loaded object, and
-    addDLL_PEi386 does the same from loaded_dll_cache, see Note [Avoiding
-    repeated DLL loading]
-  - the wasm dyld dedups by soname in its downsweep, and loadObj, loadArchive
-    and unloadObj are unsupported there in any case
-  - initLinker_ is guarded by linker_init_done, and wasm's initObjLinker and
-    resolveObjs do nothing at all
-
-What we need to avoid is having more in the 'LoaderState' than is actually
-loaded. This can only happen while unloading, which is why purge the symbol cache
-before the unload.
-
--}
-
 -- ---------------------------------------------------------------------------
 -- | Unloading old objects ready for a new compilation sweep.
 --   * compilation artifacts for home modules that we might be about to recompile
@@ -1324,19 +1331,20 @@ before the unload.
 --   * we also implicitly unload all temporary bindings at this point.
 --
 unload
-  :: SafeInterp
+  :: Interp
   -> HscEnv
   -> IO ()
-unload interp0 hsc_env
+unload interp hsc_env
   = mask_ $ do -- mask, so we're safe from Ctrl-C in here
 
         -- Initialise the linker (if it's not been done already)
-        initLoaderState interp0 hsc_env
+        initLoaderState interp hsc_env
 
-        withInterp interp0 $ \_ -> do
-          err <- modifyLoaderState interp0 $ \interp ->
-            interpUninterruptibleMask_ interp . unload_wkr interp
-          mapM_ throwIO err
+        _new_pls <- modifyLoaderState interp $ \pls -> do
+                 pls1 <- unload_wkr interp pls
+                 return (pls1, pls1)
+
+        return ()
 
 -- | Drop the given modules and every loaded module that transitively
 -- refers to them. Reloading stale code does not need this, it happens
@@ -1344,17 +1352,17 @@ unload interp0 hsc_env
 -- longer need. Interactive modules are ignored.
 -- See Note [Automatically reloading stale linkables]
 -- See Note [Unloading vs purging objects] in GHC.Runtime.Interpreter
-unloadModules :: SafeInterp -> HscEnv -> [Module] -> IO ()
-unloadModules interp0 hsc_env mods
+unloadModules :: Interp -> HscEnv -> [Module] -> IO ()
+unloadModules interp hsc_env mods
   = mask_ $ do
-        initLoaderState interp0 hsc_env
-        modifyLoaderState_ interp0 $ \interp ->
+        initLoaderState interp hsc_env
+        modifyLoaderState_ interp $
           dropModules interp (mkModuleSet (filter (not . isInteractiveModule) mods))
 
 unload_wkr
   :: Interp
   -> LoaderState
-  -> IO (LoaderState, Maybe SomeException)
+  -> IO LoaderState
 -- Does the core unload business
 -- (the wrapper blocks exceptions and deals with the LS get and put)
 
@@ -1363,39 +1371,26 @@ unload_wkr interp pls@LoaderState{..}  = do
   -- we're unloading some code.  -fghci-leak-check with the tests in
   -- testsuite/ghci can detect space leaks here.
 
-  let objs_to_unload = mapModuleEnv nubOrd $
-        plusModuleEnv_C (++) (mapModuleEnv linkableUsageObjs objs_loaded)
-                             (mapModuleEnv linkableUsageObjs bcos_loaded)
+  let linkables_to_unload = moduleEnvElts objs_loaded ++ moduleEnvElts bcos_loaded
+      objs_to_unload = nubOrd (concatMap linkableUsageObjs linkables_to_unload)
+
+  dropLinkableObjs interp objs_to_unload
 
   -- If we unloaded any object files at all, we need to purge the cache
   -- of lookupSymbol results.
-  -- We do so before actually unloading, so the cache is never stale.
-  --
-  -- See Note [LoaderState may lag the interpreter]
-  when (any (not . null) (moduleEnvElts objs_to_unload)) $
+  when (not (null objs_to_unload)) $
     purgeLookupSymbolCache interp
 
   mapM_ (removeSptEntry interp) (concat (moduleEnvElts loaded_spt_keys))
 
-  (objs_left, err) <- foldM unloadObjs (objs_loaded, Nothing) (moduleEnvToList objs_to_unload)
-
   let !new_pls = pls { bco_loader_state = modifyHomePackageBytecodeState bco_loader_state $ \_ -> emptyBytecodeState,
                        -- NB: we don't unload the external package
                        bcos_loaded   = emptyModuleEnv,
-                       objs_loaded   = objs_left,
+                       objs_loaded   = emptyModuleEnv,
                        loaded_deps   = emptyModuleEnv,
                        loaded_spt_keys = emptyModuleEnv }
 
-  return (new_pls, err)
-  where
-    unloadObjs
-      :: (LinkableSet LinkableUsage, Maybe SomeException)
-      -> (Module, [FilePath])
-      -> IO (LinkableSet LinkableUsage, Maybe SomeException)
-    unloadObjs acc@(_, Just _) _ = return acc
-    unloadObjs (objs_left, Nothing) (mod, objs) = do
-      r <- try $ dropLinkableObjs interp objs
-      return (delModuleEnv objs_left mod, either Just (const Nothing) r)
+  return new_pls
 
 showLS :: LibrarySpec -> String
 showLS (Objects nms)  = "(static) [" ++ intercalate ", " nms ++ "]"
@@ -1410,7 +1405,7 @@ showLS (BytecodeLibrary nm) = "(bytecode) " ++ nm
 -- automatically, and it doesn't matter what order you specify the input
 -- packages.
 --
-loadPackages :: SafeInterp -> HscEnv -> [UnitId] -> IO ()
+loadPackages :: Interp -> HscEnv -> [UnitId] -> IO ()
 -- NOTE: in fact, since each module tracks all the packages it depends on,
 --       we don't really need to use the package-config dependencies.
 --
@@ -1419,11 +1414,11 @@ loadPackages :: SafeInterp -> HscEnv -> [UnitId] -> IO ()
 -- perhaps makes the error message a bit more localised if we get a link
 -- failure.  So the dependency walking code is still here.
 
-loadPackages interp0 hsc_env new_pkgs = do
+loadPackages interp hsc_env new_pkgs = do
   -- It's probably not safe to try to load packages concurrently, so we take
   -- a lock.
-  initLoaderState interp0 hsc_env
-  modifyLoaderState_ interp0 $ \interp pls ->
+  initLoaderState interp hsc_env
+  modifyLoaderState_ interp $ \pls ->
     loadPackages' interp hsc_env new_pkgs pls
 
 -- | Compute 'LoadedPkgInfo' metadata (with transitive deps) for new packages,
@@ -1490,8 +1485,7 @@ loadPackages' :: Interp -> HscEnv -> [UnitId] -> LoaderState -> IO LoaderState
 loadPackages' interp hsc_env new_pks pls = do
   (reverse -> pkgs_info_list, pkgs_almost_loaded) <-
     loadMoreUnits hsc_env new_pks (pkgs_loaded pls)
-  interpUninterruptibleMask_ interp $
-    loadPackage interp hsc_env pkgs_info_list (pls { pkgs_loaded = pkgs_almost_loaded })
+  loadPackage interp hsc_env pkgs_info_list (pls { pkgs_loaded = pkgs_almost_loaded })
 
 
 loadPackage :: Interp -> HscEnv -> [UnitInfo] -> LoaderState -> IO LoaderState
@@ -1725,7 +1719,12 @@ locateLib
   -> [FilePath]
   -> String
   -> IO LibrarySpec
-locateLib interp hsc_env is_hs bc_dirs lib_dirs gcc_dirs lib0
+locateLib = locateLibWithWarning True
+
+locateLibWithWarning
+  :: Bool -> Interp -> HscEnv -> Bool -> [FilePath] -> [FilePath] -> [FilePath]
+  -> String -> IO LibrarySpec
+locateLibWithWarning warn_missing interp hsc_env is_hs bc_dirs lib_dirs gcc_dirs lib0
   | not is_hs
     -- For non-Haskell libraries (e.g. gmp, iconv):
     --   first look in library-dirs for a dynamic library (on User paths only)
@@ -1892,7 +1891,8 @@ locateLib interp hsc_env is_hs bc_dirs lib_dirs gcc_dirs lib0
      -- But only for haskell libraries, as C libraries don't have a
      -- profiling/non-profiling distinction to begin with.
      assumeDll
-      | is_hs
+      | warn_missing
+      , is_hs
       , not loading_dynamic_hs_libs
       , interpreterProfiled interp
       = do

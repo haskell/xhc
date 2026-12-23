@@ -7,15 +7,22 @@ module GHC.Tc.Types.LclEnv (
   , getLclEnvThBndrs
   , getLclEnvTypeEnv
   , getLclEnvBinderStack
+  , getLclEnvPolySigIds
+  , getLclEnvSigIds
   , getLclEnvErrCtxt
   , getLclEnvLoc
   , getLclEnvRdrEnv
   , getLclEnvTcLevel
+  , getLclEnvTermDepth
+  , getLclEnvIdDepths
+  , getLclEnvDotLetRhss
   , getLclEnvThLevel
   , setLclEnvTcLevel
   , setLclEnvLoc
   , setLclEnvRdrEnv
   , setLclEnvBinderStack
+  , setLclEnvPolySigIds
+  , setLclEnvSigIds
   , setLclEnvErrCtxt
   , setLclEnvThLevel
   , setLclEnvTypeEnv
@@ -31,19 +38,31 @@ module GHC.Tc.Types.LclEnv (
   , ArrowCtxt(..)
   , ThBindEnv
   , TcTypeEnv
+  , OpeningKey
+  , OpenedPkg(..)
+  , AppUnpackEnv(..)
+  , AppUnpackState(..)
 ) where
 
 import GHC.Prelude
 
-import GHC.Tc.Utils.TcType ( TcLevel )
+import GHC.Tc.Utils.TcType ( TcLevel, TcType, TcTyVar, TermScopeDepth )
 import GHC.Tc.Errors.Types ( TcRnMessage )
 
 import GHC.Core.UsageEnv ( UsageEnv )
 
+import GHC.Hs.Expr ( LHsExpr )
+import GHC.Hs.Extension ( GhcTc )
+
+import GHC.Types.Name ( Name )
 import GHC.Types.Name.Reader ( LocalRdrEnv )
 import GHC.Types.Name.Env ( NameEnv )
+import Language.Haskell.Syntax.Basic ( FieldLabelString )
 import GHC.Types.SrcLoc ( RealSrcSpan )
-import GHC.Types.Basic ( TopLevelFlag )
+import GHC.Types.Basic ( TopLevelFlag, TypeOrKind )
+import GHC.Types.Var ( EvVar, Id )
+import GHC.Types.Var.Env ( VarEnv )
+import GHC.Types.Var.Set ( DTyCoVarSet, VarSet )
 
 import GHC.Types.Error ( Messages )
 
@@ -52,6 +71,8 @@ import GHC.Tc.Types.TH
 import GHC.Tc.Types.TcRef
 import GHC.Tc.Types.ErrCtxt
 import GHC.Tc.Types.Constraint ( WantedConstraints )
+
+import qualified Data.Map.Strict as Map
 
 {-
 ************************************************************************
@@ -86,8 +107,52 @@ data TcLclEnv           -- Changes as we move inside an expression
 
         tcl_usage :: TcRef UsageEnv, -- Required multiplicity of bindings is accumulated here.
         tcl_lie  :: TcRef WantedConstraints,    -- Place to accumulate type constraints
-        tcl_errs :: TcRef (Messages TcRnMessage)     -- Place to accumulate diagnostics
+        -- Omitted arrows default at their source level. Telescope indices can generalize.
+        tcl_kind_arrow_defaults :: Maybe (TcRef [(TcTyVar, TypeOrKind)], TcRef [TcTyVar]),
+        tcl_errs :: TcRef (Messages TcRnMessage),     -- Place to accumulate diagnostics
+        -- See Note [Read-only final zonking during constraint solving] in GHC.Tc.Zonk.Type.
+        tcl_read_only_final_zonk :: !Bool,
+        -- See Note [Implicit existential arguments] in GHC.Tc.Gen.App.
+        tcl_app_unpack_state :: !(Maybe AppUnpackState)
     }
+
+-- | Lexical key for sharing an unrestricted existential opening across one
+-- application spine: either a local package variable @(v, Nothing)@ or a
+-- monomorphic unary producer call @(f, Just v)@.
+-- See Note [Implicit existential arguments] in GHC.Tc.Gen.App.
+type OpeningKey = (Name, Maybe Name)
+
+-- | One opened implicit existential binder or qualified pair recorded for an
+-- application spine.
+data OpenedPkg
+  = OpenedExists
+      { oe_witness  :: TcTyVar
+      , oe_payload  :: Id
+      , oe_pkg_expr :: LHsExpr GhcTc
+      }
+  | OpenedQualPair
+      { oq_ev_var    :: EvVar
+      , oq_payload   :: Id
+      , oq_schema    :: TcType
+      , oq_pair_expr :: LHsExpr GhcTc
+      }
+
+-- | Mutable accumulator of packages opened within the active application scope.
+data AppUnpackEnv = AppUnpackEnv
+  { aue_rev_pkgs        :: [OpenedPkg]
+  , aue_keys            :: Map.Map (OpeningKey, Bool) (TcType, Id)
+  , aue_pkg_wanted      :: WantedConstraints
+  , aue_constrained_tvs :: DTyCoVarSet
+  }
+
+-- | Application-scoped state for @L+1@ implicit existential unpacking.
+data AppUnpackState = AppUnpackState
+  { aus_app_lvl           :: TcLevel
+  , aus_can_share         :: Bool
+  , aus_under_many        :: Bool
+  , aus_in_constrained_ql :: Bool
+  , aus_env_ref           :: TcRef AppUnpackEnv
+  }
 
 
 data TcLclCtxt
@@ -96,8 +161,36 @@ data TcLclCtxt
         tcl_in_gen_code :: Bool,            -- Are we type checking a generated expression?
         tcl_err_ctxt    :: ErrCtxtStack,
         tcl_tclvl       :: TcLevel,
+        tcl_term_depth  :: !TermScopeDepth,
+        tcl_id_depths   :: !(VarEnv TermScopeDepth),
+        tcl_funext_host :: !(Maybe Name), -- Signed logical source declaration.
+        tcl_logical     :: !Bool, -- In the signature or the body of a logical declaration.
+                                  -- See Note [The mode of a declaration] in GHC.Tc.Utils.Monad.
+        tcl_lexical_givens :: LexicalGivens, -- Evidence parameters and written premises.
+                                            -- See Note [Lexical Givens]
+                                            -- in GHC.Tc.Utils.Monad.
+        tcl_source_let_views :: VarEnv TcType, -- Candidates for argument selection.
+        tcl_dot_let_rhss :: !(NameEnv (Name, [FieldLabelString])),
+                                            -- Local unsigned dot-projection let bindings.
+                                            -- See Note [Let-bound receivers of a dependent projection]
+                                            -- in GHC.Tc.Gen.App.
+        tcl_motive_scrutinees :: VarSet,    -- Scrutinees whose names a dependent-case
+                                            -- motive rebinds. See Note [Kind-dependent
+                                            -- variables of a dependent case]
+                                            -- in GHC.Tc.Gen.Match.
         tcl_bndrs       :: TcBinderStack,   -- Used for reporting relevant bindings,
                                             -- and for tidying type
+        tcl_poly_sig_ids :: !(NameEnv TcId),
+                                            -- Maps a 'tcPolyCheck' monomorphic RHS
+                                            -- binder 'Name' to its polymorphic
+                                            -- signature 'TcId' for hole fits.
+                                            -- See Note [Polymorphic recursion in valid hole fits]
+                                            -- in GHC.Tc.Errors.Hole.
+        tcl_sig_ids     :: ![(Int, TcId)],  -- Local complete-signature 'TcId's
+                                            -- paired with @length tcl_bndrs@ at
+                                            -- entry for hole fits.
+                                            -- See Note [Polymorphic recursion in valid hole fits]
+                                            -- in GHC.Tc.Errors.Hole.
 
         tcl_rdr :: LocalRdrEnv,         -- Local name envt
                 -- Maintained during renaming, of course, but also during
@@ -113,6 +206,8 @@ data TcLclCtxt
 
 
         tcl_th_ctxt    :: ThLevel,         -- Template Haskell context
+        tcl_th_retained_indices :: [Name], -- See Note [Retained indices in meta hooks]
+                                           -- in GHC.Tc.Gen.Splice.
         tcl_th_bndrs   :: ThBindEnv,       -- and binder info
             -- The ThBindEnv records the TH binding level of in-scope Names
             -- defined in this module (not imported)
@@ -135,6 +230,9 @@ setLclEnvThLevel l = modifyLclCtxt (\env -> env { tcl_th_ctxt = l })
 getLclEnvThBndrs :: TcLclEnv -> ThBindEnv
 getLclEnvThBndrs = tcl_th_bndrs . tcl_lcl_ctxt
 
+getLclEnvDotLetRhss :: TcLclEnv -> NameEnv (Name, [FieldLabelString])
+getLclEnvDotLetRhss = tcl_dot_let_rhss . tcl_lcl_ctxt
+
 getLclEnvArrowCtxt :: TcLclEnv -> ArrowCtxt
 getLclEnvArrowCtxt = tcl_arrow_ctxt . tcl_lcl_ctxt
 
@@ -152,6 +250,12 @@ modifyLclEnvTcLevel f = modifyLclCtxt (\env -> env { tcl_tclvl = f (tcl_tclvl en
 
 getLclEnvTcLevel :: TcLclEnv -> TcLevel
 getLclEnvTcLevel = tcl_tclvl . tcl_lcl_ctxt
+
+getLclEnvTermDepth :: TcLclEnv -> TermScopeDepth
+getLclEnvTermDepth = tcl_term_depth . tcl_lcl_ctxt
+
+getLclEnvIdDepths :: TcLclEnv -> VarEnv TermScopeDepth
+getLclEnvIdDepths = tcl_id_depths . tcl_lcl_ctxt
 
 setLclEnvLoc :: RealSrcSpan -> TcLclEnv -> TcLclEnv
 setLclEnvLoc loc = modifyLclCtxt (\lenv -> lenv { tcl_loc = loc })
@@ -189,6 +293,18 @@ getLclEnvBinderStack = tcl_bndrs . tcl_lcl_ctxt
 
 setLclEnvBinderStack :: TcBinderStack -> TcLclEnv -> TcLclEnv
 setLclEnvBinderStack stack = modifyLclCtxt (\env -> env { tcl_bndrs = stack })
+
+getLclEnvPolySigIds :: TcLclEnv -> NameEnv TcId
+getLclEnvPolySigIds = tcl_poly_sig_ids . tcl_lcl_ctxt
+
+setLclEnvPolySigIds :: NameEnv TcId -> TcLclEnv -> TcLclEnv
+setLclEnvPolySigIds sigs = modifyLclCtxt (\env -> env { tcl_poly_sig_ids = sigs })
+
+getLclEnvSigIds :: TcLclEnv -> [(Int, TcId)]
+getLclEnvSigIds = tcl_sig_ids . tcl_lcl_ctxt
+
+setLclEnvSigIds :: [(Int, TcId)] -> TcLclEnv -> TcLclEnv
+setLclEnvSigIds sigs = modifyLclCtxt (\env -> env { tcl_sig_ids = sigs })
 
 getLclEnvRdrEnv :: TcLclEnv -> LocalRdrEnv
 getLclEnvRdrEnv = tcl_rdr . tcl_lcl_ctxt
@@ -250,8 +366,11 @@ Here the call of 'foo' gives rise to a (Foo a) constraint that should not
 be captured by the pattern match on 'Bar'.  Rather it should join the
 constraints from further out.  So we must capture the constraint bag
 from further out in the ArrowCtxt that we push inwards.
+Restore the lexical native Givens as well, so generated evidence applications
+cannot capture dictionaries introduced inside the proc.
 -}
 
 data ArrowCtxt   -- Note [Escaping the arrow scope]
   = NoArrowCtxt
-  | ArrowCtxt LocalRdrEnv (TcRef WantedConstraints)
+  | ArrowCtxt LocalRdrEnv (TcRef WantedConstraints) LexicalGivens (VarEnv TcType)
+              TermScopeDepth (VarEnv TermScopeDepth)

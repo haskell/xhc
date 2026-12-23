@@ -1,0 +1,7 @@
+IndexedLargeElimFam.hs:9:7: error: [GHC-83865]
+    • Couldn't match type ‘w (WP KZ KGV)’ with ‘Bool’
+      Expected: w (WP KZ KGV) :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘pWV’: pWV = Refl
+

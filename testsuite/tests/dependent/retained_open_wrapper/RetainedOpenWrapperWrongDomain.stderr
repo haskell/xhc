@@ -1,0 +1,2 @@
+RetainedOpenWrapperWrongDomain.hs:15:9: [GHC-18872]
+Couldn't match kind

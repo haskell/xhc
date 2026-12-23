@@ -1,0 +1,5 @@
+DataFamilyDepMatchWrongBranch.hs:18:20: error: [GHC-83865]
+    • Couldn't match expected type ‘Bool’ with actual type ‘Int’
+    • In the first argument of ‘not’, namely ‘v’
+      In the first argument of ‘show’, namely ‘(not v)’
+      In the expression: show (not v)

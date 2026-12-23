@@ -30,6 +30,7 @@
    (EpVirtualBraces
     (EpaDelta { <no location info> } (SameLine 0) []))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Nothing)
   (Nothing)
@@ -129,7 +130,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })

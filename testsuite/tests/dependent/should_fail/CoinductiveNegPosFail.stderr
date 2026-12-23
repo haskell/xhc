@@ -1,0 +1,5 @@
+CoinductiveNegPosFail.hs:5:1: error: [GHC-92846]
+    Coinductive datatype ‘BadCo’ is not strictly positive.
+
+CoinductiveNegPosFail.hs:11:1: error: [GHC-92846]
+    Coinductive datatype ‘BadFam’ is not strictly positive.

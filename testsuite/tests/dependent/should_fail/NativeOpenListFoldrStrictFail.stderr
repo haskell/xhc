@@ -1,0 +1,18 @@
+NativeOpenListFoldrStrictFail.hs:26:26: error: [GHC-70565]
+    • Cannot evaluate ‘C.ambiguous’ in a type.
+        This argument is a type variable. Closed evaluation requires a known value.
+    • In the first argument of ‘(:~:)’, namely
+        ‘C.ambiguous k z (x ': xs)’
+      In the type signature:
+        ambigCons :: forall a
+                            b
+                            (k :: a %U -> b %U -> b)
+                            (z :: b)
+                            (x :: a)
+                            (xs :: [a]). Proxy k
+                                         -> Proxy z
+                                            -> Proxy x
+                                               -> Proxy xs
+                                                  -> C.ambiguous k z (x ': xs)
+                                                     :~: k x (C.ambiguous k z xs)
+

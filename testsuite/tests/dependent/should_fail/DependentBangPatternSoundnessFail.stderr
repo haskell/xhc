@@ -1,0 +1,25 @@
+DependentBangPatternSoundnessFail.hs:13:8: error: [GHC-25897]
+    • Couldn't match type ‘n’ with ‘plusStrictArg Z n’
+      Expected: plusStrictArg Z n :~: n
+        Actual: n :~: n
+      ‘n’ is a rigid type variable bound by
+        the type signature for:
+          bad1 :: forall (n :: Nat). plusStrictArg Z n :~: n
+        at DependentBangPatternSoundnessFail.hs:12:1-31
+    • In the expression: Refl
+      In an equation for ‘bad1’: bad1 = Refl
+    • Relevant bindings include
+        bad1 :: plusStrictArg Z n :~: n
+          (bound at DependentBangPatternSoundnessFail.hs:13:1)
+
+DependentBangPatternSoundnessFail.hs:16:8: error: [GHC-83865]
+    • Couldn't match type: plusStrictArg (S n) m
+                     with: S (plusStrictArg n m)
+      Expected: plusStrictArg (S n) m :~: S (plusStrictArg n m)
+        Actual: plusStrictArg (S n) m :~: plusStrictArg (S n) m
+    • In the expression: Refl
+      In an equation for ‘bad2’: bad2 = Refl
+    • Relevant bindings include
+        bad2 :: plusStrictArg (S n) m :~: S (plusStrictArg n m)
+          (bound at DependentBangPatternSoundnessFail.hs:16:1)
+

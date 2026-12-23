@@ -30,6 +30,7 @@
    (EpVirtualBraces
     (EpaSpan { DumpParsedAst.hs:5:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -138,13 +139,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -155,9 +150,7 @@
               []))
             (Unqual
              {OccName: Zero}))
-           (False)
            []
-           (Nothing)
            (PrefixCon
             (NoExtField)
             [])
@@ -169,13 +162,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -186,9 +173,7 @@
               []))
             (Unqual
              {OccName: Succ}))
-           (False)
            []
-           (Nothing)
            (PrefixCon
             (NoExtField)
             [(CDF
@@ -851,13 +836,7 @@
            (EpaComments
             []))
           (ConDeclH98
-           (AnnConDeclH98
-            (EpUniTok (EpaSpan { <no location info> }) NormalSyntax)
-            (EpTok
-             (EpaSpan { <no location info> }))
-            (EpUniTok
-             (EpaSpan { <no location info> })
-             (NormalSyntax)))
+           (NoExtField)
            []
            (L
             (EpAnn
@@ -868,9 +847,7 @@
               []))
             (Unqual
              {OccName: MkT}))
-           (False)
            []
-           (Nothing)
            (PrefixCon
             (NoExtField)
             [(CDF
@@ -1924,7 +1901,8 @@
              []
              (EpUniTok
               (EpaSpan { DumpParsedAst.hs:23:7-8 })
-              (NormalSyntax)))
+              (NormalSyntax))
+             (False))
             []
             (:|
              (L
@@ -1945,7 +1923,6 @@
                []))
              (HsOuterImplicit
               (NoExtField)))
-            []
             []
             (PrefixConGADT
              (NoExtField)
@@ -1988,12 +1965,14 @@
                    (HsForAllInvis
                     (EpAnn
                      (EpaSpan { DumpParsedAst.hs:23:11-20 })
-                     ((,)
+                     ((,,)
                       (EpUniTok (EpaSpan { DumpParsedAst.hs:23:11-16 }) NormalSyntax)
                       (EpTok
-                       (EpaSpan { DumpParsedAst.hs:23:20 })))
+                       (EpaSpan { DumpParsedAst.hs:23:20 }))
+                      (Nothing))
                      (EpaComments
                       []))
+                    (Nothing)
                     [(L
                       (EpAnn
                        (EpaSpan { DumpParsedAst.hs:23:18-19 })
@@ -2262,7 +2241,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })

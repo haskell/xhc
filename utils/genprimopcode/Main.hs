@@ -9,6 +9,7 @@ module Main where
 
 import Parser
 import Syntax
+import qualified SimdOps
 
 import Control.Applicative (asum)
 import Data.Char
@@ -114,6 +115,23 @@ desugarVectorSpec i              = case vecOptions i of
     conWidth "Double" = "W64"
     conWidth con      = error $ "conWidth: unknown type constructor " ++ con ++ "\n"
 
+-- | Resolve explicit vector types from the declarations in primops.txt.pp.
+-- A single VECTOR substitution cannot express mixed-width operations.
+resolveVectorTypes :: Info -> Info
+resolveVectorTypes (Info defaults entries) = Info defaults (map resolveOp entries)
+  where
+    vecTypes = [ (s, tc) | spec <- entries, is_primtype spec
+                         , PrimVecTypeSpec { ty = TyApp tc@(VecTyCon s _) [] }
+                             <- desugarVectorSpec spec ]
+    resolveOp po@PrimOpSpec{} = po { ty = resolve (ty po) }
+    resolveOp entry = entry
+    resolve (TyF a b) = TyF (resolve a) (resolve b)
+    resolve (TyC a b) = TyC (resolve a) (resolve b)
+    resolve (TyApp (TyCon s) []) | Just tc <- lookup s vecTypes = TyApp tc []
+    resolve (TyApp tc ts) = TyApp tc (map resolve ts)
+    resolve (TyUTup ts) = TyUTup (map resolve ts)
+    resolve t@TyVar{} = t
+
 main :: IO ()
 main = getArgs >>= \args ->
        if length args /= 1 || head args `notElem` known_args
@@ -133,12 +151,16 @@ main = getArgs >>= \args ->
           s <- getContents
           case parse s of
              Left err -> error ("parse error at " ++ (show err))
-             Right p_o_specs@(Info _ _)
-                -> seq (sanityTop p_o_specs) (
+             Right parsed@(Info defaults entries)
+                -> let p_o_specs = resolveVectorTypes (Info defaults (entries ++ SimdOps.primops))
+                   in seq (sanityTop p_o_specs) (
                    case head args of
 
                       "--data-decl"
-                         -> putStr (gen_data_decl p_o_specs)
+                         -> putStr (gen_data_decl parsed ++ SimdOps.primopConstructors)
+
+                      "--primop-simd"
+                         -> putStr SimdOps.machOps
 
                       "--out-of-line"
                          -> putStr (gen_switch_from_attribs
@@ -219,6 +241,7 @@ main = getArgs >>= \args ->
 known_args :: [String]
 known_args
    = [ "--data-decl",
+       "--primop-simd",
        "--out-of-line",
        "--commutable",
        "--code-size",
@@ -343,6 +366,7 @@ gen_wrappers (Info _ entries)
             [ is_primop entry
             , not $ name entry `elem` magical_primops
             , not $ is_vector entry
+            , null [ () | VecTyCon{} <- tyconsIn (ty entry) ]
                 -- We currently don't generate wrappers for vector primops.
                 --
                 -- SIMD NCG TODO: this was the logic in place when SIMD primops
@@ -835,7 +859,7 @@ ppType (TyApp (VecTyCon _ pptc) [])      = pptc
 ppType (TyUTup ts) = "(mkTupleTy Unboxed "
                      ++ listify (map ppType ts) ++ ")"
 
-ppType (TyF s d) = "(mkVisFunTyMany ("   ++ ppType s ++ ") (" ++ ppType d ++ "))"
+ppType (TyF s d) = "(mkVisFunTyManyU ("  ++ ppType s ++ ") (" ++ ppType d ++ "))"
 ppType (TyC s d) = "(mkInvisFunTy (" ++ ppType s ++ ") (" ++ ppType d ++ "))"
 
 ppType other

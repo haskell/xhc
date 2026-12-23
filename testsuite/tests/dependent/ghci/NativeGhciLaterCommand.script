@@ -1,0 +1,40 @@
+:load *GhciScopeDefs.hs
+:set -XDependentTypes
+:{
+g :: Nat -> Type
+g x = Fin (Succ x)
+:}
+:type (FZ :: g Zero)
+:kind! g Zero
+let count = Succ (Succ Zero)
+print (toListVec (vreplicate count 'q'))
+print (let n = count in toListVec (vreplicate n 'x'))
+data Saved where Saved :: foreach (n :: Nat) -> Vec Char n -> Saved
+let saved = let n = count in Saved n (vreplicate n 'x')
+:type saved
+print (case saved of Saved n xs -> (toListVec xs, toListVec (vreplicate n 'y')))
+let escaped = case saved of Saved _ xs -> xs
+import Control.Exception (ErrorCall, evaluate, try)
+let savedDirect = Saved count (vreplicate count 'p')
+:type savedDirect
+:type (toListVec (vreplicate count 'q'))
+:type (vreplicate count 'z')
+let escapedCount = vreplicate count 'z'
+let count = Succ Zero
+print (toListVec (vreplicate count 'r'))
+print (case saved of Saved n xs -> (toListVec xs, toListVec (vreplicate n 'y')))
+print (case savedDirect of Saved n xs -> (toListVec xs, toListVec (vreplicate n 'w')))
+let bad = error "unused retained count" :: Nat
+:set -XStrict
+print (const True (toListVec (vreplicate bad 's')))
+try @ErrorCall (evaluate (length (toListVec (vreplicate bad 's')))) >>= print . either (takeWhile (/= '\n') . show) show
+:set -XTypeFamilies -XNoStrict
+:{
+type family Forget (n :: Nat) :: Type where
+  Forget n = Int
+:}
+let { close :: foreach (n :: Nat) -> Forget n; close _ = (7 :: Int) }
+:type (close count)
+let { closed :: Int; closed = close count }
+:type closed
+print closed

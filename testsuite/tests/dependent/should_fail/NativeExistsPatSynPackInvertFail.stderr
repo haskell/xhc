@@ -1,0 +1,7 @@
+NativeExistsPatSynPackInvertFail.hs:10:19: error: [GHC-69317]
+    Invalid right-hand side of bidirectional pattern synonym ‘BadPack’:
+      Pattern ‘Pack _ Nothing’ is not invertible
+    RHS pattern: Pack _ Nothing
+    Suggested fix:
+      Instead use an explicitly bidirectional pattern synonym, e.g.
+        pattern BadPack <- Pack _ Nothing where BadPack = ...

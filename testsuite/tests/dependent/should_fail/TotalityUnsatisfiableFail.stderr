@@ -1,0 +1,2 @@
+Binding ‘badUnsatErr’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badUnsatCoerce’ has a TOTAL pragma, but could not be verified as total

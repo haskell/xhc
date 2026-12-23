@@ -30,6 +30,7 @@
    (EpVirtualBraces
     (EpaSpan { T17544_kw.hs:13:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -207,7 +208,8 @@
             []
             (EpUniTok
              (EpaSpan { T17544_kw.hs:14:15-16 })
-             (NormalSyntax)))
+             (NormalSyntax))
+            (False))
            []
            (:|
             (L
@@ -228,7 +230,6 @@
               []))
             (HsOuterImplicit
              (NoExtField)))
-           []
            []
            (PrefixConGADT
             (NoExtField)
@@ -316,7 +317,8 @@
            []
            (EpUniTok
             (EpaSpan { T17544_kw.hs:17:15-16 })
-            (NormalSyntax)))
+            (NormalSyntax))
+           (False))
           []
           (:|
            (L
@@ -337,7 +339,6 @@
              []))
            (HsOuterImplicit
             (NoExtField)))
-          []
           []
           (PrefixConGADT
            (NoExtField)
@@ -472,11 +473,13 @@
         (SigD
          (NoExtField)
          (ClassOpSig
-          (AnnSig
-           (EpUniTok
-            (EpaSpan { T17544_kw.hs:22:15-16 })
-            (NormalSyntax))
-           (Nothing)
+          (ClassOpSigAnn
+           (AnnSig
+            (EpUniTok
+             (EpaSpan { T17544_kw.hs:22:15-16 })
+             (NormalSyntax))
+            (Nothing)
+            (Nothing))
            (Nothing))
           (False)
           [(L

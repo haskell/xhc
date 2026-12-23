@@ -1,0 +1,24 @@
+NativeOpenTypeOperandsStuck.hs:17:13: error: [GHC-83865]
+    • Couldn't match type ‘F b’ with ‘Int’
+      Expected: F b :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘stuckId’: stuckId _ = Refl
+    • Relevant bindings include
+        stuckId :: Proxy b -> F b :~: Int
+          (bound at NativeOpenTypeOperandsStuck.hs:17:1)
+
+NativeOpenTypeOperandsStuck.hs:20:13: error: [GHC-25897]
+    • Couldn't match type ‘a’ with ‘Int’
+      Expected: a :~: Int
+        Actual: a :~: a
+      ‘a’ is a rigid type variable bound by
+        the type signature for:
+          rigidId :: forall a. Proxy a -> a :~: Int
+        at NativeOpenTypeOperandsStuck.hs:19:1-55
+    • In the expression: Refl
+      In an equation for ‘rigidId’: rigidId _ = Refl
+    • Relevant bindings include
+        rigidId :: Proxy a -> a :~: Int
+          (bound at NativeOpenTypeOperandsStuck.hs:20:1)
+

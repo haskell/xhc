@@ -1,0 +1,26 @@
+TotalityOccursFail.hs:22:1: error: [GHC-92844]
+    Binding ‘unmatchable’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:27:1: error: [GHC-92844]
+    Binding ‘unknownMatchability’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:32:1: error: [GHC-92844]
+    Binding ‘familyResult’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:37:1: error: [GHC-92844]
+    Binding ‘kindOnly’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:43:1: error: [GHC-92844]
+    Binding ‘matchableKindFamily’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:48:1: error: [GHC-92844]
+    Binding ‘callback’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:58:1: error: [GHC-92844]
+    Binding ‘method’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.Refl.
+
+TotalityOccursFail.hs:66:1: error: [GHC-92844]
+    Binding ‘castLeft’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.HRefl.
+
+TotalityOccursFail.hs:70:1: error: [GHC-92844]
+    Binding ‘castRight’ has a TOTAL pragma, but could not be verified as total: missing cases: GHC.Internal.Data.Type.Equality.HRefl.

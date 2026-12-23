@@ -1,0 +1,10 @@
+finite True returned
+finite Other returned
+strict True raised
+strict False raised
+partial returned
+saturated raised
+both bottom raised
+boxed implicit bang raised
+boxed lazy override returned
+boxed explicit bang raised

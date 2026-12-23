@@ -86,6 +86,7 @@ test('ghci044a', normal, ghci_script, ['ghci044a.script'])
 test('ghci045', normal, ghci_script, ['ghci045.script'])
 test('ghci046', normal, ghci_script, ['ghci046.script'])
 test('ghci047', normal, ghci_script, ['ghci047.script'])
+test('ghciDataDeclPrompt', normal, ghci_script, ['ghciDataDeclPrompt.script'])
 test('ghci048', normal, ghci_script, ['ghci048.script'])
 test('ghci049', normal, ghci_script, ['ghci049.script'])
 test('ghci050', normal, ghci_script, ['ghci050.script'])
@@ -326,6 +327,8 @@ test('T17549', normal, ghci_script, ['T17549.script'])
 test('T17669', [extra_run_opts('-fexternal-interpreter -fobject-code'),
                 req_rts_linker ],
      ghci_script, ['T17669.script'])
+test('ExternalEvalStringMask', [extra_run_opts('-fexternal-interpreter'), req_rts_linker],
+     ghci_script, ['ExternalEvalStringMask.script'])
 test('T18330', [copy_files, extra_files(['T18330.extra', 'T18330.hs'])
                , filter_stdout_lines(r'ghci>.*')
                , extra_hc_opts('-v1')]

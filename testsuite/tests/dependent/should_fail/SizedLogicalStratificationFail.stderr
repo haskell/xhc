@@ -1,0 +1,58 @@
+SizedLogicalStratificationFail.hs:26:19: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘Maybe
+                                                                    Size’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: Maybe Size :~: Maybe Size) x
+      In an equation for ‘reflMaybeSize’:
+          reflMaybeSize x = reflectEq (Refl :: Maybe Size :~: Maybe Size) x
+
+SizedLogicalStratificationFail.hs:29:22: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘Maybe
+                                                                    ExtSize’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: Maybe ExtSize :~: Maybe ExtSize) x
+      In an equation for ‘reflMaybeExtSize’:
+          reflMaybeExtSize x
+            = reflectEq (Refl :: Maybe ExtSize :~: Maybe ExtSize) x
+
+SizedLogicalStratificationFail.hs:33:14: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘Size’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression: reflectEq (Refl :: Size :~: Size) x
+      In an equation for ‘reflSize’:
+          reflSize x = reflectEq (Refl :: Size :~: Size) x
+
+SizedLogicalStratificationFail.hs:36:17: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘ExtSize’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression: reflectEq (Refl :: ExtSize :~: ExtSize) x
+      In an equation for ‘reflExtSize’:
+          reflExtSize x = reflectEq (Refl :: ExtSize :~: ExtSize) x
+
+SizedLogicalStratificationFail.hs:43:16: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘ExtSize’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression: reflectEq (Refl :: BadExt :~: BadExt) x
+      In an equation for ‘reflBadExt’:
+          reflBadExt x = reflectEq (Refl :: BadExt :~: BadExt) x
+
+SizedLogicalStratificationFail.hs:49:22: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘forall (i :: Size).
+                                                                  SList (Fin i) Bool’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: BadRank2Size :~: BadRank2Size) x
+      In an equation for ‘reflBadRank2Size’:
+          reflBadRank2Size x
+            = reflectEq (Refl :: BadRank2Size :~: BadRank2Size) x
+
+SizedLogicalStratificationFail.hs:53:16: error: [GHC-93017]
+    • Logical types cannot use the coinductive datatype ‘Stream’.
+    • In the expression:
+        reflectEq (Refl :: Stream Infty Bool :~: Stream Infty Bool) x
+      In an equation for ‘reflStream’:
+          reflStream x
+            = reflectEq (Refl :: Stream Infty Bool :~: Stream Infty Bool) x
+

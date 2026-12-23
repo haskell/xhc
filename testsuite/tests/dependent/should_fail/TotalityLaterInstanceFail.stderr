@@ -1,0 +1,5 @@
+TotalityLaterInstanceFail.hs:18:1: error: [GHC-92844]
+    Binding ‘badClass’ has a TOTAL pragma, but could not be verified as total: calls ‘useK’, which is not total (calls ‘unD’, which is not total (uses the non-positive type ‘D’)) at 18:12.
+
+TotalityLaterInstanceFail.hs:26:1: error: [GHC-92844]
+    Binding ‘badData’ has a TOTAL pragma, but could not be verified as total: calls ‘useD1’, which is not total (calls ‘unD1’, which is not total (uses the non-positive type ‘D1’)) at 26:11.

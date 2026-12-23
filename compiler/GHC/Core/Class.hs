@@ -7,8 +7,8 @@
 
 module GHC.Core.Class (
         Class,
-        ClassOpItem,
-        ClassATItem(..), TyFamEqnValidityInfo(..),
+        ClassOpItem, ClassOpHeader,
+        ClassATItem(..), TyFamEqnValidityInfo(..), TypeCasePattern(..), nestedTypeCasePattern,
         ClassMinimalDef,
         DefMethInfo, pprDefMethInfo,
 
@@ -89,6 +89,12 @@ type ClassOpItem = ( Id           -- Dictionary selector function
                                   -- See Note [Dictionary selectors]
                    , DefMethInfo) -- Default-method info
 
+-- | Optional class method header: a permutation of the class type variable
+-- indices paired with each binder's 'ForAllTyFlag' ('Inferred', 'Specified',
+-- or 'Required').
+-- See Note [Class method headers] in "GHC.Types.Id.Make".
+type ClassOpHeader = [(Int, ForAllTyFlag)]
+
 type DefMethInfo = Maybe (Name, DefMethSpec Type)
    -- Nothing                    No default method
    -- Just ($dm, VanillaDM)      A polymorphic default method, name $dm
@@ -130,6 +136,8 @@ data TyFamEqnValidityInfo
       -- introduces the kind variable @k@ for the kind of @a@. See #23734.
     , vi_pats :: [Type]
       -- ^ LHS patterns
+    , vi_case_pattern :: Maybe (Name, Int, TypeCasePattern, Type)
+      -- ^ Written constructor pattern and its checked type for a lifted case
     , vi_rhs :: Type
       -- ^ RHS of the equation
       --
@@ -137,6 +145,19 @@ data TyFamEqnValidityInfo
       -- *before* applying the substitution from
       -- Note [Type-checking default assoc decls] in GHC.Tc.TyCl.
     }
+
+-- | Written demands within a lifted type-case scrutinee pattern.
+data TypeCasePattern
+  = CasePatternField
+  | CasePatternConstructor SrcSpan Name [TypeCasePattern]
+
+-- | Does this row demand any field below the outer constructor?
+nestedTypeCasePattern :: TypeCasePattern -> Bool
+nestedTypeCasePattern (CasePatternConstructor _ _ fields) = any isConstructor fields
+  where
+    isConstructor CasePatternConstructor{} = True
+    isConstructor _ = False
+nestedTypeCasePattern CasePatternField = False
 
 type ClassMinimalDef = BooleanFormula GhcRn -- Required methods
 

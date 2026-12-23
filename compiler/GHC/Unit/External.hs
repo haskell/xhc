@@ -3,6 +3,8 @@ module GHC.Unit.External
    , initExternalUnitCache
    , eucEPS
    , ExternalPackageState (..)
+   , forgetHomeSourceTables
+   , discardHomeSourceTables
    , KnownKeyNameMaps
    , initExternalPackageState
    , EpsStats(..)
@@ -32,6 +34,7 @@ import GHC.Types.CompleteMatch
 import GHC.Types.DefaultEnv (DefaultEnv)
 import GHC.Types.TypeEnv
 import GHC.Types.Name
+import GHC.Types.Name.Env (delListFromNameEnv)
 import GHC.Types.Unique.DSet
 
 import GHC.Utils.Fingerprint ( Fingerprint )
@@ -94,6 +97,8 @@ initExternalPackageState = EPS
                             , n_rules_out = 0
                             }
   , eps_defaults         = emptyModuleEnv
+  , eps_source_table_mods = emptyModuleEnv
+  , eps_home_source_names = emptyModuleEnv
   }
 
 
@@ -184,8 +189,50 @@ data ExternalPackageState
                                                          -- packages, keyed off the module that declared them
 
         eps_stats :: !EpsStats,                 -- ^ Statistics about what was loaded from external packages
-        eps_defaults :: !(ModuleEnv DefaultEnv) -- ^ Default declarations exported by external packages
+        eps_defaults :: !(ModuleEnv DefaultEnv), -- ^ Default declarations exported by external packages
+        eps_home_source_names :: !(ModuleEnv [Name]),
+          -- ^ Entries added to the package type environment on behalf of
+          -- home modules. See Note [Reloading home source tables].
+        eps_source_table_mods :: !(ModuleEnv (Fingerprint, Bool))
+          -- ^ The modules that GHC tried to certify source tables for, with
+          -- the interface hash that it used and whether it added tables. See
+          -- Note [Source tables of imported functions] in
+          -- "GHC.Tc.Gen.ImportedTable".
   }
+
+{- Note [Reloading home source tables]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A home module can supply an equation through its unfolding. The home
+package table keeps the original declaration. The external package state
+caches the owner with its equation, the family and its axiom.
+
+A reload can keep the Name but remove the unfolding. For example, a
+projection can change fields and the new interface can omit pragmas.
+Adding the new equations to the old environment would leave the old
+projection in scope. A client could then prove the wrong equality.
+
+Discard the cached names and the certification marker together when we
+discard the home package table. Do this before reading client interfaces.
+An interface can refer to an axiom without first looking up its owner.
+Record the names at insertion time. Traversing the package environment
+would force unrelated interface declarations.
+-}
+
+-- | Discard the equations that depend on one home module's interface.
+forgetHomeSourceTables :: ExternalPackageState -> Module -> ExternalPackageState
+forgetHomeSourceTables eps mod
+  | Just names <- lookupModuleEnv (eps_home_source_names eps) mod
+  = eps { eps_PTE = delListFromNameEnv (eps_PTE eps) names
+        , eps_home_source_names = delModuleEnv (eps_home_source_names eps) mod
+        , eps_source_table_mods = delModuleEnv (eps_source_table_mods eps) mod }
+  | otherwise = eps
+
+-- | Remove the evidence for the previous home unit graph before replacing it.
+-- See Note [Reloading home source tables].
+discardHomeSourceTables :: ExternalUnitCache -> IO ()
+discardHomeSourceTables cache =
+  atomicModifyIORef' (euc_eps cache) $ \eps ->
+    (foldl' forgetHomeSourceTables eps (moduleEnvKeys (eps_home_source_names eps)), ())
 
 -- | Accumulated statistics about what we are putting into the 'ExternalPackageState'.
 -- \"In\" means stuff that is just /read/ from interface files,

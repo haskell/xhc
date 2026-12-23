@@ -1,0 +1,52 @@
+NativeClosedUninterpGivenFail.hs:10:12: error: [GHC-83865]
+    • Couldn't match type ‘'X'’ with ‘'Q'’
+      Expected: toUpper c :~: 'X'
+        Actual: 'X' :~: 'X'
+    • In the expression: Refl
+      In an equation for ‘badWrong’: badWrong = Refl
+
+NativeClosedUninterpGivenFail.hs:14:11: error: [GHC-83865]
+    • Couldn't match type ‘toUpper c’ with ‘'Q'’
+      Expected: toUpper c :~: 'Q'
+        Actual: 'Q' :~: 'Q'
+    • In the expression: Refl
+      In an equation for ‘badOpen’: badOpen = Refl
+    • Relevant bindings include
+        badOpen :: toUpper c :~: 'Q'
+          (bound at NativeClosedUninterpGivenFail.hs:14:1)
+
+NativeClosedUninterpGivenFail.hs:18:15: error: [GHC-05617]
+    • Could not deduce ‘secretUpper 'q' ~ 'Q'’
+      from the context: c ~ 'q'
+        bound by the type signature for:
+                   badWithheld :: forall (c :: Char).
+                                  (c ~ 'q') =>
+                                  secretUpper c :~: 'Q'
+        at NativeClosedUninterpGivenFail.hs:17:1-69
+      Expected: secretUpper c :~: 'Q'
+        Actual: 'Q' :~: 'Q'
+    • In the expression: Refl
+      In an equation for ‘badWithheld’: badWithheld = Refl
+
+NativeClosedUninterpGivenFail.hs:22:12: error: [GHC-05617]
+    • Could not deduce ‘ruledUpper 'q' ~ 'Q'’
+      from the context: c ~ 'q'
+        bound by the type signature for:
+                   badRuled :: forall (c :: Char). (c ~ 'q') => ruledUpper c :~: 'Q'
+        at NativeClosedUninterpGivenFail.hs:21:1-65
+      Expected: ruledUpper c :~: 'Q'
+        Actual: 'Q' :~: 'Q'
+    • In the expression: Refl
+      In an equation for ‘badRuled’: badRuled = Refl
+
+NativeClosedUninterpGivenFail.hs:26:11: error: [GHC-05617]
+    • Could not deduce ‘boomUpper 'q' ~ 'Q'’
+      from the context: c ~ 'q'
+        bound by the type signature for:
+                   badBoom :: forall (c :: Char). (c ~ 'q') => boomUpper c :~: 'Q'
+        at NativeClosedUninterpGivenFail.hs:25:1-63
+      Expected: boomUpper c :~: 'Q'
+        Actual: 'Q' :~: 'Q'
+    • In the expression: Refl
+      In an equation for ‘badBoom’: badBoom = Refl
+

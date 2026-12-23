@@ -53,16 +53,16 @@ SplicesUsed.hs:13:13: warning: [GHC-88464] [-Wpartial-type-signatures (in -Wdefa
     • In the type signature: filter' :: (_ -> _ -> _)
 
 SplicesUsed.hs:16:2: warning: [GHC-88464] [-Wpartial-type-signatures (in -Wdefault)]
-    • Found extra-constraints wildcard standing for ‘Eq a’
-      Where: ‘a’ is a rigid type variable bound by
-               the inferred type of foo :: Eq a => a -> a -> Bool
+    • Found extra-constraints wildcard standing for ‘Eq t’
+      Where: ‘t’ is a rigid type variable bound by
+               the inferred type of foo :: Eq t => t -> t -> Bool
                at SplicesUsed.hs:16:2-11
     • In the type signature: foo :: _ => _
 
 SplicesUsed.hs:16:2: warning: [GHC-88464] [-Wpartial-type-signatures (in -Wdefault)]
-    • Found type wildcard ‘_’ standing for ‘a -> a -> Bool’
-      Where: ‘a’ is a rigid type variable bound by
-               the inferred type of foo :: Eq a => a -> a -> Bool
+    • Found type wildcard ‘_’ standing for ‘t -> t -> Bool’
+      Where: ‘t’ is a rigid type variable bound by
+               the inferred type of foo :: Eq t => t -> t -> Bool
                at SplicesUsed.hs:16:2-11
     • In the type signature: foo :: _ => _
 

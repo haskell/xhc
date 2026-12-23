@@ -5,8 +5,6 @@
 module GHC.Runtime.Interpreter.Types
    ( Interp(..)
    , interpLinkable
-   , SafeInterp(..)
-   , HasInterpInstance(..)
    , InterpInstance(..)
    , InterpProcess (..)
    , ExtInterp (..)
@@ -48,7 +46,7 @@ import GHC.Prelude
 import GHC.Linker.Types
 
 import GHCi.RemoteTypes
-import GHCi.Message         ( Pipe, RemoteResource )
+import GHCi.Message         ( Pipe )
 
 import GHC.Data.FastString.Env
 import GHC.Platform
@@ -69,40 +67,13 @@ import GHC.Runtime.Interpreter.Types.SymbolCache
 
 import Control.Concurrent
 import System.FilePath  ( stripExtension, (<.>) )
-import Data.IORef
-import System.Exit
 import System.Process   ( ProcessHandle, CreateProcess )
 import System.IO
 import GHC.Unit.Finder.Types (FinderCache, FinderOpts)
 
-{-
-Note [Interpreter locks order]
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-To avoid deadlocks, the 'interpLoader' lock should be taken before the lock that
-contains the 'InterpStatus'.
-
-Further, you should wrap the code that takes the 'interpLoader' lock with
-'withInterp', as it will cleanup the whole interpreter state in case the
-external interpreter pipe died:
-```
-withInterp :: ExceptionMonad m => SafeInterp -> (Interp -> m a) -> m a
-```
-
-'SafeInterp' is a newtype introduced to aid with the discipline: only code that
-has ownership over a 'SafeInterp' should take its 'interpLoader' lock.
--}
-
-
-
-
--- | An 'Interp' where we have not taken the 'interpLoader' lock in this thread.
---
--- See Note [Interpreter locks order]
-newtype SafeInterp = SafeInterp Interp
-
 -- | Interpreter
 data Interp = Interp
-  { _interpInstance :: !InterpInstance
+  { interpInstance :: !InterpInstance
       -- ^ Interpreter instance (internal, external)
 
   , interpLoader   :: !Loader
@@ -134,13 +105,6 @@ interpLinkable interp lnk = case interpObjSuffix interp of
         Nothing   -> pprPanic "interpLinkable" (text file <+> text from)
       swap part = part
 
-class HasInterpInstance a where
-  interpInstance :: a -> InterpInstance
-instance HasInterpInstance SafeInterp where
-  interpInstance (SafeInterp interp) = interpInstance interp
-instance HasInterpInstance Interp where
-  interpInstance = _interpInstance
-
 data InterpInstance
    = ExternalInterp !ExtInterp -- ^ External interpreter
 #if defined(HAVE_INTERNAL_INTERPRETER)
@@ -171,13 +135,13 @@ type WasmInterp = ExtInterpState WasmInterpConfig ()
 data InterpProcess = InterpProcess
   { interpPipe   :: !Pipe           -- ^ Pipe to communicate with the server
   , interpHandle :: !ProcessHandle  -- ^ Process handle of the server
+  , interpLock   :: !(MVar ())      -- ^ Lock to prevent concurrent access to the stream
   }
 
 -- | Status of an external interpreter
 data InterpStatus inst
    = InterpPending       -- ^ Not spawned yet
    | InterpRunning !inst -- ^ Running
-   | InterpStopped !(IORef (Maybe ExitCode)) -- ^ Died already.
 
 -- | Configuration needed to spawn an external interpreter
 data IServConfig = IServConfig
@@ -187,6 +151,7 @@ data IServConfig = IServConfig
   , iservConfDynamic  :: !Bool     -- ^ Use Dynamic way
   , iservConfHook     :: !(Maybe (CreateProcess -> IO ProcessHandle)) -- ^ Hook
   , iservConfTrace    :: IO ()     -- ^ Trace action executed after spawn
+  , iservConfHasSymbol :: !Bool    -- ^ On-demand server with the same protocol
   }
 
 -- | Common field between native external interpreter and the JS one
@@ -194,7 +159,7 @@ data ExtInterpInstance c = ExtInterpInstance
   { instProcess       :: {-# UNPACK #-} !InterpProcess
       -- ^ External interpreter process and its pipe (communication channel)
 
-  , instPendingFrees  :: !(MVar [RemoteResource])
+  , instPendingFrees  :: !(MVar [HValueRef])
       -- ^ Values that need to be freed before the next command is sent.
       -- Finalizers for ForeignRefs can append values to this list
       -- asynchronously.
@@ -204,7 +169,7 @@ data ExtInterpInstance c = ExtInterpInstance
   }
 
 -- | Interpreter uses Profiling way
-interpreterProfiled :: HasInterpInstance a => a -> Bool
+interpreterProfiled :: Interp -> Bool
 interpreterProfiled interp = case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
   InternalInterp     -> hostIsProfiled
@@ -215,7 +180,7 @@ interpreterProfiled interp = case interpInstance interp of
     ExtWasm i -> wasmInterpProfiled $ interpConfig i
 
 -- | Interpreter uses Dynamic way
-interpreterDynamic :: HasInterpInstance a => a -> Bool
+interpreterDynamic :: Interp -> Bool
 interpreterDynamic interp = case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
   InternalInterp     -> hostIsDynamic

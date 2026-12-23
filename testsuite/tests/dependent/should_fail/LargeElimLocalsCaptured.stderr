@@ -1,0 +1,78 @@
+LargeElimLocalsCaptured.hs:9:24: error: [GHC-83865]
+    • Couldn't match type ‘result2 True’ with ‘Int’
+      Expected: result2 True :~: Int
+        Actual: result2 True :~: result2 True
+    • In the expression: Refl :: result True :~: Int
+      In the expression: case (Refl :: result True :~: Int) of Refl -> 0
+      In an equation for ‘capturesTerm’:
+          capturesTerm x
+            = case (Refl :: result True :~: Int) of Refl -> 0
+            where
+                result :: Bool -> Type
+                result True = if x then type Int else type Bool
+                result False = Bool
+
+LargeElimLocalsCaptured.hs:17:24: error: [GHC-83865]
+    • Couldn't match type: result1 True
+                     with: Maybe a
+      Expected: result1 True :~: Maybe a
+        Actual: result1 True :~: result1 True
+    • In the expression: Refl :: result True :~: Maybe a
+      In the expression:
+        case (Refl :: result True :~: Maybe a) of Refl -> 0
+      In an equation for ‘capturesType’:
+          capturesType _
+            = case (Refl :: result True :~: Maybe a) of Refl -> 0
+            where
+                result :: Bool -> Type
+                result True = Maybe a
+                result False = Bool
+    • Relevant bindings include
+        capturesType :: Proxy a -> Int
+          (bound at LargeElimLocalsCaptured.hs:17:1)
+
+LargeElimLocalsCaptured.hs:25:17: error: [GHC-83865]
+    • Couldn't match type ‘result b’ with ‘Int’
+      Expected: result b :~: Int
+        Actual: result b :~: result b
+    • In the expression: Refl :: result b :~: Int
+      In the expression: case (Refl :: result b :~: Int) of Refl -> 0
+      In an equation for ‘rigid’:
+          rigid _
+            = case (Refl :: result b :~: Int) of Refl -> 0
+            where
+                result :: Bool -> Type
+                result True = Int
+                result False = Bool
+    • Relevant bindings include
+        rigid :: Proxy b -> Int (bound at LargeElimLocalsCaptured.hs:25:1)
+
+LargeElimLocalsCaptured.hs:33:21: error: [GHC-83865]
+    • Couldn't match type ‘a1’ with ‘z1’
+      Expected: a1 :~: z1
+        Actual: a1 :~: a1
+    • In the expression: Refl :: pick False :~: z
+      In the expression:
+        case (Refl :: pick False :~: z) of Refl -> (Refl, Refl)
+      In an equation for ‘swapped’:
+          swapped z a
+            = case (Refl :: pick False :~: z) of Refl -> (Refl, Refl)
+            where
+                pick :: Bool -> Bool
+                pick False = a
+                pick True = z
+
+LargeElimLocalsCaptured.hs:41:19: error: [GHC-83865]
+    • Couldn't match type ‘select True’ with ‘z’
+      Expected: select True :~: z
+        Actual: select True :~: select True
+    • In the expression: Refl :: select True :~: z
+      In the expression:
+        case (Refl :: select True :~: z) of Refl -> (Refl, Refl)
+      In an equation for ‘mixed’:
+          mixed z a
+            = case (Refl :: select True :~: z) of Refl -> (Refl, Refl)
+            where
+                select :: Bool -> Bool
+                select False = a
+                select True = z

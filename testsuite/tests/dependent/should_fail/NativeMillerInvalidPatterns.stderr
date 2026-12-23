@@ -1,0 +1,35 @@
+NativeMillerInvalidPatterns.hs:19:23: error: [GHC-83865]
+    • Couldn't match type: [f1 b]
+                     with: f1 b
+      Expected: Slot b -> f1 b -> (f1 b, f1 b)
+        Actual: Slot b -> f1 b -> (f1 b, [f1 b])
+    • In the first argument of ‘recursive’, namely ‘pairList’
+      In the expression: recursive pairList
+      In an equation for ‘badOccurs’: badOccurs = recursive pairList
+
+NativeMillerInvalidPatterns.hs:26:33: error: [GHC-83865]
+    • Couldn't match type: (Slot b, Slot b)
+                     with: f0 b b
+      Expected: Slot b -> f0 b b
+        Actual: Slot b -> (Slot b, Slot b)
+    • In the first argument of ‘repeated’, namely ‘callback’
+      In the expression: repeated callback
+      In an equation for ‘badRepeated’:
+          badRepeated callback = repeated callback
+
+NativeMillerInvalidPatterns.hs:29:10: error: [GHC-25897]
+    • Couldn't match type ‘f’
+                     with ‘(type lambda in the signature for ‘badEta’) f’
+      Expected: (type lambda in the signature for ‘badEta’) f :~: f
+        Actual: (type lambda in the signature for ‘badEta’) f
+                :~: (type lambda in the signature for ‘badEta’) f
+      ‘f’ is a rigid type variable bound by
+        the type signature for:
+          badEta :: forall (f :: Bool %U -> *).
+                    (type lambda in the signature for ‘badEta’) f :~: f
+        at NativeMillerInvalidPatterns.hs:28:1-73
+    • In the expression: Refl
+      In an equation for ‘badEta’: badEta = Refl
+    • Relevant bindings include
+        badEta :: (type lambda in the signature for ‘badEta’) f :~: f
+          (bound at NativeMillerInvalidPatterns.hs:29:1)

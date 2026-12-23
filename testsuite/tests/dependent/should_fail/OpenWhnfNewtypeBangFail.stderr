@@ -1,0 +1,10 @@
+
+OpenWhnfNewtypeBangFail.hs:16:7: error: [GHC-83865]
+    • Couldn't match type ‘constStrict (MkWrap n)’ with ‘Z’
+      Expected: constStrict (MkWrap n) :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘bad’: bad = Refl
+    • Relevant bindings include
+        bad :: constStrict (MkWrap n) :~: Z
+          (bound at OpenWhnfNewtypeBangFail.hs:16:1)

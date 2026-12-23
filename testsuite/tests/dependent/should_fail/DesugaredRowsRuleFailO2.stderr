@@ -1,0 +1,32 @@
+DesugaredRowsRuleFail.hs:9:12: error: [GHC-83865]
+    • Couldn't match type: sizeR (RNode Z t)
+                     with: S (sizeR t)
+      Expected: sizeR (RNode Z t) :~: S (sizeR t)
+        Actual: sizeR (RNode Z t) :~: sizeR (RNode Z t)
+    • In the expression: Refl
+      In an equation for ‘sizeNode’: sizeNode = Refl
+    • Relevant bindings include
+        sizeNode :: sizeR (RNode Z t) :~: S (sizeR t)
+          (bound at DesugaredRowsRuleFail.hs:9:1)
+
+DesugaredRowsRuleFail.hs:12:13: error: [GHC-83865]
+    • Couldn't match type: countR (RNode Z t)
+                     with: S (countR t)
+      Expected: countR (RNode Z t) :~: S (countR t)
+        Actual: countR (RNode Z t) :~: countR (RNode Z t)
+    • In the expression: Refl
+      In an equation for ‘countNode’: countNode = Refl
+    • Relevant bindings include
+        countNode :: countR (RNode Z t) :~: S (countR t)
+          (bound at DesugaredRowsRuleFail.hs:12:1)
+
+DesugaredRowsRuleFail.hs:15:11: error: [GHC-83865]
+    • Couldn't match type ‘sizeTm2 (Con Z ANil)’ with ‘Z’
+      Expected: sizeTm2 (Con Z ANil) :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘sizeNil’: sizeNil = Refl
+    • Relevant bindings include
+        sizeNil :: sizeTm2 (Con Z ANil) :~: Z
+          (bound at DesugaredRowsRuleFail.hs:15:1)
+

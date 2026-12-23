@@ -1,0 +1,10 @@
+ForallMatchabilityContext.hs:10:61: error: [GHC-25897]
+    • Couldn't match expected type ‘Unmatchable’ with actual type ‘m’
+    • In the definition of data constructor ‘MkT4’
+      In the data type declaration for ‘T4’
+
+ForallMatchabilityContext.hs:13:68: error: [GHC-25897]
+    • Couldn't match expected type ‘Unmatchable’ with actual type ‘m’
+    • In the definition of data constructor ‘MkT5’
+      In the data type declaration for ‘T5’
+

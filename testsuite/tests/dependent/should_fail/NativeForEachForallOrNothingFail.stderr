@@ -1,0 +1,5 @@
+NativeForEachForallOrNothingFail.hs:13:43: error: [GHC-83605]
+    Not in scope: type variable ‘a’.
+    A signature that starts with an invisible ‘foreach’ binds no type variable implicitly (the forall-or-nothing rule).
+    Bind ‘a’ explicitly: write ‘forall {a}.’ or ‘forall a.’ before the ‘foreach’, or ‘forall a.’ after its binders.
+

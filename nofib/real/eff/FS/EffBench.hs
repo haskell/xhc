@@ -36,9 +36,11 @@ instance Applicative (FS s) where
   {-# inline (<*>) #-}
 
 instance Monad (FS s) where
+  return = Pure
   Pure a  >>= f = f a
   Get k   >>= f = Get ((>>= f) . k)
   Put s k >>= f = Put s (k >>= f)
+  {-# inline return #-}
   {-# inline (>>=) #-}
 
 fmodify :: (s -> s) -> FS s ()

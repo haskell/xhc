@@ -23,24 +23,32 @@ module GHC.Tc.Types(
 
         -- The environment types
         Env(..),
-        TcGblEnv(..), TcLclEnv(..), modifyLclCtxt, TcLclCtxt(..),
+        TcGblEnv(..), SourceRuleUses(..), emptySourceRuleUses, plusSourceRuleUses, plusRuleTypes,
+        SourceCheckState(..), emptySourceCheckState,
+        SynthTypeState(..), emptySynthTypeState,
+        TcLclEnv(..), modifyLclCtxt, TcLclCtxt(..),
+        OpeningKey, OpenedPkg(..), AppUnpackEnv(..), AppUnpackState(..),
         setLclEnvTcLevel, getLclEnvTcLevel,
         setLclEnvLoc, getLclEnvLoc, lclEnvInGeneratedCode,
         IfGblEnv(..), IfLclEnv(..),
         tcVisibleOrphanMods,
-        RewriteEnv(..),
+        RewriteEnv(..), RewriteCoercionPolicy(..), TypeEvalEvents(..),
+        noTypeEvalEvents, re_zap_coercions, re_type_eval_plugins,
+        re_closed_eval_ref, disableZapAndTypeEval,
 
         -- Frontend types (shouldn't really be here)
         FrontendResult(..),
 
         -- Renamer types
         HsCtxt,
+        LocalSignatureKinds,
         ImportAvails(..), emptyImportAvails, plusImportAvails,
         ImportUserSpec(..),
         ImpUserList(..), isDependOnlyImport,
         mkModDeps,
 
         -- Typechecker types
+        CoinductiveOrigin(..), isCodataDecl,
         TcTypeEnv, TcBinderStack, TcBinder(..),
         TcTyThing(..), tcTyThingTyCon_maybe,
         PromotionErr(..),
@@ -68,9 +76,10 @@ module GHC.Tc.Types(
 
         -- TcSigInfo
         TcSigFun,
+        LexicalGivens(..), emptyLexicalGivens,
         TcSigInfo(..), TcIdSig(..),
-        TcCompleteSig(..), TcPartialSig(..), TcPatSynSig(..),
-        TcIdSigInst(..),
+        TcCompleteSig(..), TcPartialSig(..), TcPatSynSig(..), TcPatSynLateItem(..),
+        TcIdSigInst(..), TcPendingTypeCall(..),
         isPartialSig, hasCompleteSig, tcSigInfoName, tcIdSigLoc,
         completeSigPolyId_maybe,
 
@@ -101,6 +110,14 @@ module GHC.Tc.Types(
         -- Defaulting plugin
         DefaultingPlugin(..), DefaultingProposal(..),
         FillDefaulting,
+
+        -- Open type-evaluation plugins
+        TypeEvalPlugin(..), TypeEvalCtx(..), TypeEvalResult(..),
+        TypeEvalStep,
+
+        -- Totality-checking plugins
+        TotalityCheckPlugin(..), TotalityCheckCtx(..),
+        TotalityBinding(..), TotalityPluginResult(..),
 
         -- Role annotations
         RoleAnnotEnv, emptyRoleAnnotEnv, mkRoleAnnotEnv,
@@ -140,14 +157,20 @@ import {-# SOURCE #-} GHC.Tc.Errors.Hole.Plugin ( HoleFitPlugin )
 import GHC.Tc.Errors.Types
 
 import GHC.Core.Reduction ( Reduction(..) )
+import GHC.Core.Coercion (LiftingContext)
+import GHC.Core.Coercion.Axiom (CoAxiomRule)
+import GHC.Core (CoreExpr)
+import GHC.Core.Map.Expr (CoreMap)
 import GHC.Core.Type
-import GHC.Core.TyCo.Rep ( UnivCoDeps )
+import GHC.Core.TyCo.Rep ( Coercion, UnivCoDeps )
 import GHC.Core.TyCon  ( TyCon )
 import GHC.Core.PatSyn ( PatSyn )
 import GHC.Core.Lint   ( lintAxioms )
 import GHC.Core.InstEnv
 import GHC.Core.FamInstEnv
 import GHC.Core.Predicate
+import GHC.Core.Rules ( RuleEnv )
+import GHC.Iface.Syntax ( IfaceIdDetails, IfaceInfoItem, IfaceTypeEvalBodies )
 
 import GHC.Types.DefaultEnv ( DefaultEnv )
 import GHC.Types.Fixity.Env
@@ -159,6 +182,9 @@ import GHC.Types.Name.Env
 import GHC.Types.Name.Set
 import GHC.Types.Avail
 import GHC.Types.Var
+import GHC.Types.Var.Env (VarEnv, emptyVarEnv)
+import GHC.Types.Var.Set (VarSet)
+import GHC.Types.Totality (ReasonKind, TotalityInfo, TotalityVerdict)
 import GHC.Types.TypeEnv
 import GHC.Types.SourceFile
 import GHC.Types.SrcLoc
@@ -173,7 +199,9 @@ import GHC.Data.List.SetOps
 import GHC.Unit
 import GHC.Unit.Module.Warnings
 import GHC.Unit.Module.Deps
+import GHC.Tc.Reuse.State ( ReuseState )
 import GHC.Unit.Module.ModDetails
+import GHC.Unit.Module.ModIface ( ModIface )
 
 import GHC.Utils.Error
 import GHC.Utils.Misc ( HasDebugCallStack )
@@ -295,6 +323,9 @@ type IfL        = IfM IfLclEnv                --    Nested
 -- | Historical "renaming monad" (now it's just 'TcRn').
 type RnM  = TcRn
 
+-- | Erased binders and their optional written kinds in enclosing value signatures.
+type LocalSignatureKinds = [(LocatedN Name, Maybe (LHsType GhcRn))]
+
 -- | Historical "type-checking monad" (now it's just 'TcRn').
 type TcM  = TcRn
 
@@ -337,6 +368,57 @@ instance ContainsModule gbl => ContainsModule (Env gbl lcl) where
 ************************************************************************
 -}
 
+-- | Per-rewrite counters and cached Given scope for type-evaluation plugins
+-- and ground uninterpreted term-family evaluation.
+-- See Note [Type-evaluation plugins and rewrite caching] and
+-- Note [Ground evaluation of uninterpreted term families] in GHC.Tc.Solver.Rewrite.
+data TypeEvalEvents = TypeEvalEvents
+  { tee_stuck       :: !Int
+  , tee_accepted    :: !Int
+  , tee_closed_eval :: !Int
+  , tee_given_scope :: !(Maybe VarSet)
+  }
+
+-- | Initial empty 'TypeEvalEvents' value.
+noTypeEvalEvents :: TypeEvalEvents
+noTypeEvalEvents = TypeEvalEvents 0 0 0 Nothing
+
+-- | Store the evidence policy in the ordinary rewrite environment slot.
+data RewriteCoercionPolicy
+  = ZapRewriteCoercions
+  | KeepRewriteCoercions
+  | TrackDependentRewrite !Bool !(TcRef TypeEvalEvents)
+  | TrackTypeEvalEvidence !Bool ![TypeEvalStep] !(TcRef TypeEvalEvents)
+
+-- | Can this rewrite discard the derivation of its coercion when no
+-- type-evaluation plugin step contributed to the reduction?
+re_zap_coercions :: RewriteEnv -> Bool
+re_zap_coercions env = not (re_keep_evidence env) && case re_coercion_policy env of
+  ZapRewriteCoercions                -> True
+  TrackDependentRewrite zap_flag _   -> zap_flag
+  TrackTypeEvalEvidence zap_flag _ _ -> zap_flag
+  KeepRewriteCoercions               -> False
+
+-- | The installed type-evaluation steps applicable to this rewrite.
+re_type_eval_plugins :: RewriteEnv -> [TypeEvalStep]
+re_type_eval_plugins env = case re_coercion_policy env of
+  TrackTypeEvalEvidence _ steps _ -> steps
+  _                               -> []
+
+-- | The per-rewrite event counter reference when @-XDependentTypes@ is enabled.
+re_closed_eval_ref :: RewriteEnv -> Maybe (TcRef TypeEvalEvents)
+re_closed_eval_ref env = case re_coercion_policy env of
+  TrackDependentRewrite _ ref   -> Just ref
+  TrackTypeEvalEvidence _ _ ref -> Just ref
+  _                             -> Nothing
+
+-- | Disable zapping and plugin dispatch while keeping stuck-family and
+-- closed-evaluation tracking.
+disableZapAndTypeEval :: RewriteCoercionPolicy -> RewriteCoercionPolicy
+disableZapAndTypeEval (TrackDependentRewrite _ ref)   = TrackDependentRewrite False ref
+disableZapAndTypeEval (TrackTypeEvalEvidence _ _ ref) = TrackTypeEvalEvidence False [] ref
+disableZapAndTypeEval _                               = KeepRewriteCoercions
+
 -- | A 'RewriteEnv' carries the necessary context for performing rewrites
 -- (i.e. type family reductions and following filled-in metavariables)
 -- in the solver.
@@ -369,10 +451,55 @@ data RewriteEnv
           --
           -- See Note [Computing coercion dependencies] in GHC.Tc.Solver.Rewrite.
 
-       , re_zap_coercions :: !Bool
-          -- ^ Whether to perform coercion zapping.
+       , re_source_proof :: !(Maybe (TcRef (Bool, [(CoAxiomRule, TcCoercion, Name, [SourceProofRule])])))
+          -- ^ Active source-proof tracking for nominal Wanteds when dependent
+          -- constructs are active; 'Nothing' during ordinary rewriting.
+          -- See Note [Committing checked source family branches]
+          -- in GHC.Tc.Solver.Rewrite.
+
+       , re_evidence_path :: ![(EqRel, TcType)]
+          -- ^ Family evidence already used on the current rewrite path.
+          -- See Note [Mixed-flavour family rewrite cycles]
+          -- in GHC.Tc.Solver.Rewrite.
+
+       , re_native_lifting :: !LiftingContext
+          -- ^ Source runtime binder relations in the common rewriting prefix.
+          -- See Note [Lifting runtime binder domains] in GHC.Core.Coercion.
+
+       , re_source_lets :: !(VarEnv CoVar)
+          -- ^ Selected source definitions in this implication.
+          -- See Note [Rewriting checked local indices] in GHC.Tc.Solver.Rewrite.
+
+       , re_index_expanding :: !VarSet
+          -- ^ Retained indices whose Given the rewriter is expanding now.
+          -- The rewriter does not expand them again on this path.
+          -- See Note [Rewriting with a Given on a retained index]
+          -- in GHC.Tc.Solver.Rewrite.
+
+       , re_native_binders :: !VarSet
+          -- ^ Retained runtime binders in scope during normalization.
+          -- Imported Given evidence must not depend on these Ids.
+          -- New evidence and cache effects remain disabled in this scope.
+          -- See Note [Rewriting retained dependent functions]
+          -- in GHC.Tc.Solver.Rewrite.
+
+       , re_fam_axioms_only :: !Bool
+          -- ^ Reduce family axioms without inert evidence, plugins or caches.
+          -- See Note [Solving retained function equalities]
+          -- in GHC.Tc.Solver.Equality.
+
+       , re_coercion_policy :: !RewriteCoercionPolicy
+          -- ^ Evidence required by this rewrite.
           --
           -- See Note [Coercion zapping] in GHC.Tc.Solver.Rewrite
+
+       , re_keep_evidence :: !Bool
+          -- ^ Never zap, also not for the family application cache.
+          -- See Note [Family steps in logical evidence] in GHC.Tc.Solver.Rewrite.
+
+       , re_class_givens :: !(TcRef (Maybe ([Id], [Id])))
+          -- ^ Lazy per-rewrite cache of zonked inert CDictCan Givens
+          -- @(all_given_ids, direct_given_ids)@ for 'ClassAppTy' rewriting.
        }
 -- RewriteEnv is mostly used in @GHC.Tc.Solver.Rewrite@, but it is defined
 -- here so that it can also be passed to rewriting plugins.
@@ -400,9 +527,15 @@ data IfGblEnv
         -- We need the module name so we can test when it's appropriate
         -- to look in this env.
         -- See Note [Tying the knot] in GHC.IfaceToCore
-        if_rec_types :: KnotVars (IfG TypeEnv)
+        if_rec_types :: KnotVars (IfG TypeEnv),
                 -- Allows a read effect, so it can be in a mutable
                 -- variable; c.f. handling the external package type env
+
+        if_has_dep_imports :: !(Maybe (TcRef Bool)),
+                -- Records whether any loaded interface contains dependent constructs.
+
+        if_has_logical_imports :: !(Maybe (TcRef Bool))
+                -- Records whether any loaded interface contains logical-mode constructs.
     }
 
 data IfLclEnv
@@ -436,7 +569,9 @@ data IfLclEnv
         if_implicits_env :: Maybe TypeEnv,
 
         if_tv_env  :: FastStringEnv TyVar,     -- Nested tyvar bindings
-        if_id_env  :: FastStringEnv Id         -- Nested id binding
+        if_id_env  :: FastStringEnv Id,        -- Nested id binding
+        if_track_logical :: !Bool,             -- Track finite logical values while decoding unfoldings
+        if_logical_values :: VarEnv Bool       -- Finite values in the current lexical scope
     }
 
 {-
@@ -502,6 +637,149 @@ data FrontendResult
 --        since that will actually say the specific interface you
 --        want to track (and recompile if it changes)
 
+-- | Rewrite dependencies from checked source applications and imported proofs.
+data SourceRuleUses = SourceRuleUses
+  { sourceRuleTypes :: NameEnv NameSet
+  , sourceProofSignature :: Maybe Name
+  , sourceProofDefinitions :: NameEnv [SourceProofRule]
+  , sourceProofOccurrences :: [(Name, SrcSpan, [SourceProofRule])]
+  , sourceProofClosedResults :: NameSet
+  }
+
+-- | No checked source applications or imported proof occurrences.
+emptySourceRuleUses :: SourceRuleUses
+emptySourceRuleUses = SourceRuleUses emptyNameEnv Nothing emptyNameEnv [] emptyNameSet
+
+-- | The types and proofs of both. The signature and the closed results come from the
+-- second argument.
+plusSourceRuleUses :: SourceRuleUses -> SourceRuleUses -> SourceRuleUses
+plusSourceRuleUses new old = old
+    { sourceRuleTypes        = plusNameEnv_C plusRuleTypes (sourceRuleTypes new) (sourceRuleTypes old)
+    , sourceProofDefinitions = plusNameEnv_C (++) (sourceProofDefinitions new) (sourceProofDefinitions old)
+    , sourceProofOccurrences = sourceProofOccurrences new ++ sourceProofOccurrences old }
+
+-- | No type means that any type is possible.
+plusRuleTypes :: NameSet -> NameSet -> NameSet
+plusRuleTypes a b | isEmptyNameSet a || isEmptyNameSet b = emptyNameSet
+                  | otherwise                            = unionNameSet a b
+
+-- | Accumulated source-equation, evaluated-term, and rewrite-rule dependencies
+-- for the module being typechecked.
+data SourceCheckState = SourceCheckState
+  { scs_table_uses     :: !NameSet
+    -- ^ Type Names record missing imported tables and tables used by retained
+    -- calls. A local table Name records an actual use. Term Names record the
+    -- DFun, selector and source target of a retained method application.
+    -- See Note [Source table usage fingerprints] in GHC.Unit.Module.ModIface.
+  , scs_evaluated_uses :: !NameSet
+    -- ^ Definitions and constructors used in compile-time type evaluation.
+  , scs_read_bodies    :: !NameSet
+    -- ^ Imported functions whose bodies GHC read for another reason.
+    -- See Note [Functions whose bodies GHC reads] in GHC.Tc.Gen.SourceTable.
+  , scs_closed_eval_units :: !(Set UnitId)
+    -- ^ External non-boot installed units whose compiled libraries were linked
+    -- by closed compile-time evaluation in types.
+    -- See Note [Installed proof dependencies] in GHC.Iface.Make.
+  , scs_rule_uses      :: !SourceRuleUses
+    -- ^ Known first type arguments to retained rule heads and proof occurrences.
+  , scs_home_rule_deps :: !(Map Module Fingerprint)
+    -- ^ Complete home interfaces inspected by accepted source proofs.
+  , scs_optional_uses  :: ![(TcEvBinds, CoVar, [Id], [(Id, Maybe Name)], [Name])]
+    -- ^ Deferred source dependencies: evidence, proof, term owners,
+    -- rule heads with known type arguments, and table Names.
+    -- See Note [Optional source dependencies] in GHC.Tc.Gen.SourceTable.
+  , scs_closed_reach   :: ![(SrcSpan, NameSet)]
+    -- ^ Each closed call in a type and the functions that its code reaches.
+    -- See Note [Rewrite rules and closed calls] in GHC.Tc.Gen.ClosedEval.
+  , scs_logical_rule_uses :: ![(SrcSpan, Name)]
+    -- ^ Imported functions whose published bodies justified logical arguments
+    -- under active rewrite rules.
+    -- See Note [Published logical constructor functions] in GHC.Core.Termination.
+  , scs_logical_bodies :: !(VarEnv CoreExpr)
+    -- ^ Published Core bodies read for imported logical-result functions so
+    -- Core Lint can recheck them independently.
+    -- See Note [Published logical constructor functions] in GHC.Core.Termination.
+  , scs_discarded :: !Bool
+    -- ^ Nothing reads this state after the current type checker run, so
+    -- the solver does not record source uses in it.
+    -- See Note [Source uses in discarded solver runs] in GHC.Tc.Gen.SourceTable.
+  , scs_unloaded_heads :: !(Maybe (Int, NameSet))
+    -- ^ The last result of 'unloadedSourceRuleHeads', with the number of
+    -- loaded external interfaces that it read.
+    -- See Note [Caching unloaded rule heads] in GHC.Tc.Gen.SourceTable.
+  , scs_type_heads :: !NameSet
+    -- ^ Imported functions that a type of this module calls, as the user
+    -- wrote them. See Note [Exporting function bodies] in
+    -- GHC.Tc.Gen.SourceTable.
+  , scs_closed_eval_cache :: !(Map (Int, Int) (CoreMap (Type, [SourceProofRule], [Name], [Name], [UnitId])))
+    -- ^ Per-module memo table of successful ground closed-call evaluations,
+    -- keyed by @(sizeNameEnv local_open_defs, length tcg_rules)@ and the call
+    -- CoreExpr, storing @(result_ty, proof_deps, reached_names, local_bco_names, eval_units)@.
+    -- See Note [ClosedEval ground-call memoization] in GHC.Tc.Gen.ClosedEval.
+  , scs_asked_rules :: !Bool
+    -- ^ Did a check ask which rules count? Then the result depends on the
+    -- modules of 'dep_rule_mods', also if the check failed.
+    -- See Note [Rules that count for a module] in GHC.Iface.RuleScope.
+  , scs_visible_rules :: !(Maybe (Int, RuleEnv))
+    -- ^ Cached result of 'visibleSourceMethodRules', keyed by the number of
+    -- loaded external interfaces in 'eps_PIT'.
+  , scs_type_eval_bodies :: !(Map Module (Maybe IfaceTypeEvalBodies))
+    -- ^ Per-module cache of decoded @ghc.type-eval-bodies.v1@ interface fields.
+  , scs_open_eval_ifaces :: !(Map Module (ModIface, NameEnv [(IfaceIdDetails, [IfaceInfoItem])]))
+    -- ^ Per-module cache of complete interfaces and indexed 'IfaceId'
+    -- declarations for 'GHC.Tc.Gen.OpenTypeEval'.
+  , scs_open_eval_defs :: !(VarEnv CoreExpr)
+    -- ^ Per-module cache of typechecked external open-type definitions for
+    -- 'GHC.Tc.Gen.OpenTypeEval'.
+  , scs_checked_source_uses :: !((Int, Int), NameEnv (Maybe Id, NameEnv Id))
+    -- ^ Per-module cache of verified 'tcLookupSourceTableIdAt' results, keyed
+    -- by @(sizeModuleEnv (eps_PIT eps), length (tcg_rules env))@ and
+    -- @(idName actual, first)@. Cleared by 'installSourceTables'.
+    -- See Note [Caching verified source table uses] in GHC.Tc.Gen.SourceTable.
+  , scs_checked_family_uses :: !((Int, Int), NameEnv (Bool, NameSet))
+    -- ^ Per-module cache of verified 'sourceTableFamilyUseAt' calls, keyed by
+    -- @(sizeModuleEnv (eps_PIT eps), length (tcg_rules env))@ and
+    -- @(tyConName table, first)@. Cleared by 'installSourceTables'.
+    -- See Note [Caching verified source table uses] in GHC.Tc.Gen.SourceTable.
+  }
+
+-- | Initial empty 'SourceCheckState'.
+emptySourceCheckState :: SourceCheckState
+emptySourceCheckState = SourceCheckState
+  { scs_table_uses     = emptyNameSet
+  , scs_evaluated_uses = emptyNameSet
+  , scs_read_bodies    = emptyNameSet
+  , scs_closed_eval_units = S.empty
+  , scs_rule_uses      = emptySourceRuleUses
+  , scs_home_rule_deps = M.empty
+  , scs_asked_rules    = False
+  , scs_optional_uses  = []
+  , scs_closed_reach   = []
+  , scs_logical_rule_uses = []
+  , scs_logical_bodies = emptyVarEnv
+  , scs_discarded = False
+  , scs_unloaded_heads = Nothing
+  , scs_type_heads = emptyNameSet
+  , scs_closed_eval_cache = M.empty
+  , scs_visible_rules = Nothing
+  , scs_type_eval_bodies = M.empty
+  , scs_open_eval_ifaces = M.empty
+  , scs_open_eval_defs = emptyVarEnv
+  , scs_checked_source_uses = ((0, 0), emptyNameEnv)
+  , scs_checked_family_uses = ((0, 0), emptyNameEnv)
+  }
+
+-- | How a local datatype acquired its coinductive mark.
+data CoinductiveOrigin
+  = CoinductivePragma
+  | CodataDeclaration [OccName] -- ^ Observation order for a named constructor.
+
+-- | Check for a codata declaration with observations and private storage.
+isCodataDecl :: NameEnv (Name, SrcSpan, CoinductiveOrigin) -> Name -> Bool
+isCodataDecl declarations name = case lookupNameEnv declarations name of
+  Just (_, _, CodataDeclaration{}) -> True
+  _ -> False
+
 -- | 'TcGblEnv' describes the top-level of the module at the
 -- point at which the typechecker is finished work.
 -- It is this structure that is handed on to the desugarer
@@ -557,6 +835,11 @@ data TcGblEnv
                 -- Nevertheless, it's convenient to accumulate them along
                 -- with the rest of the info from this module.
         tcg_exports :: [AvailInfo],     -- ^ What is exported
+        tcg_withheld_bodies :: Maybe NameSet,
+          -- ^ In a module with -XDependentTypes and an export list, the local
+          -- functions that the export list exports without their bodies.
+          -- 'Nothing' in other modules, which withhold no body.
+          -- See Note [Exporting function bodies] in "GHC.Tc.Gen.SourceTable".
         tcg_imports :: ImportAvails,
           -- ^ Information about what was imported from where, including
           -- things bound in this module. Also store Safe Haskell info
@@ -599,6 +882,77 @@ data TcGblEnv
           -- ^ INVARIANT: all these GREs were imported; that is,
           -- they all have a non-empty gre_imp field.
         tcg_keep      :: TcRef NameSet,
+
+        tcg_has_dep_imports :: !(TcRef Bool),
+          -- ^ @True@ once an imported interface with dependent constructs is loaded.
+
+        tcg_has_logical_imports :: !(TcRef Bool),
+          -- ^ @True@ once an imported interface with logical-mode constructs is loaded.
+
+        tcg_has_close_co :: !(TcRef Bool),
+          -- ^ @True@ once @closeCo@ or @closeCo#@ is referenced while typechecking.
+
+        tcg_source_check :: !(TcRef SourceCheckState),
+          -- ^ Accumulated source-equation, evaluated-term, and rewrite-rule
+          -- dependencies for this module.
+
+        tcg_terminating :: !(TcRef NameSet),
+          -- ^ The functions of this module with a TERMINATING pragma.
+          -- See Note [The TERMINATING pragma] in GHC.Tc.Gen.SourceTable.
+
+        tcg_total :: !(TcRef NameSet),
+          -- ^ The functions of this module with a TOTAL pragma.
+          -- See Note [The TOTAL and PARTIAL pragmas] in GHC.Tc.Gen.Totality.
+
+        tcg_partial :: !(TcRef NameSet),
+          -- ^ The functions of this module with a PARTIAL pragma.
+          -- See Note [The TOTAL and PARTIAL pragmas] in GHC.Tc.Gen.Totality.
+
+        tcg_programmatic :: !(TcRef NameSet),
+          -- ^ The values and datatypes of this module with a PROGRAMMATIC pragma, and the values
+          -- with the mode %P in their signature.
+
+        tcg_logical :: !(TcRef NameSet),
+          -- ^ The values of this module with the mode %L in their signature.
+          -- See Note [The mode of a declaration] in GHC.Tc.Utils.Monad.
+
+        tcg_funext_proofs :: !(TcRef [(Name, (Name, SrcSpan))]),
+          -- ^ The source declaration, proof Id and span of each funext call.
+          -- See Note [Function extensionality] in GHC.Tc.Gen.App.
+
+        tcg_coinductive :: !(TcRef (NameEnv (Name, SrcSpan, CoinductiveOrigin))),
+          -- ^ Local coinductive datatype declarations with their spans and origin.
+          -- See Note [Coinductive datatypes and future SizedTypes] in GHC.Tc.Gen.Totality.
+
+        tcg_coinductive_checked :: !(TcRef NameSet),
+          -- ^ Local coinductive datatype declarations that have been checked.
+
+        tcg_codata_result_spans :: !(NameEnv SrcSpan),
+          -- ^ Written result spans for generated codata observations.
+          -- See Note [Checking codata observation results] in GHC.Tc.Gen.Sig.
+
+        tcg_module_trusted :: !(Maybe SrcSpan),
+          -- ^ Location of a module-header @{-# TRUSTED #-}@ pragma, if present.
+          -- See Note [The TRUSTED pragma] in GHC.Tc.Gen.Totality.
+
+        tcg_trusted :: !(TcRef NameSet),
+          -- ^ The functions of this module with a per-binding TRUSTED pragma.
+          -- See Note [The TRUSTED pragma] in GHC.Tc.Gen.Totality.
+
+        tcg_trusted_tcs :: !(TcRef NameSet),
+          -- ^ The local datatypes of this module with a TRUSTED positivity
+          -- assumption (declared via per-datatype @{-# TRUSTED T #-}@ or
+          -- discovered as non-positive in a @{-# TRUSTED #-}@ module).
+          -- See Note [The TRUSTED pragma] in GHC.Tc.Gen.Totality.
+
+        tcg_local_open_demands :: Maybe (TcRef [(Name, SrcSpan)]),
+          -- ^ Record only the local term heads admitted by the source group renamer.
+
+        tcg_local_open_defs :: NameEnv (Id, CoreExpr),
+          -- ^ Solved local producers. Scope this map to the rest of their group.
+
+        tcg_local_open_owners :: NameEnv Id,
+          -- ^ Source owners of demanded monomorphic binders inside checked Core.
 
         tcg_th_used :: TcRef Bool,
           -- ^ @True@ \<=> Template Haskell syntax used.
@@ -643,6 +997,12 @@ data TcGblEnv
           -- ^ Renamed decls, maybe.  @Nothing@ \<=> Don't retain renamed
           -- decls.
 
+        tcg_rn_local_lambdas
+          :: Maybe (LocalSignatureKinds, LocalSignatureKinds -> HsDocContext
+                    -> LHsSigWcType GhcPs -> RnM (Maybe (LHsSigWcType GhcRn, FreeNames))),
+          -- ^ Scope and helper accumulator for local type lambdas.
+          -- Set only while renaming value bindings in one declaration group.
+
         tcg_dependent_files :: TcRef [FilePath], -- ^ dependencies from addDependentFile
         tcg_dependent_dirs  :: TcRef [FilePath], -- ^ dependencies from addDependentDirectory
 
@@ -666,6 +1026,14 @@ data TcGblEnv
         tcg_th_state :: TcRef (Map TypeRep Dynamic),
         tcg_th_remote_state :: TcRef (Maybe (ForeignRef (IORef QState))),
         -- ^ Template Haskell state
+
+        tcg_reuse :: !(Maybe ReuseState),
+        -- ^ The state for -freuse-definitions. Without the flag there is none.
+
+        tcg_synth_type_state :: !(TcRef SynthTypeState),
+        -- ^ Per-module state for synthesized closed type families, synonyms,
+        -- and retained function helpers. Template Haskell code cannot see it.
+        -- See Note [Type checker state and Template Haskell state].
 
         tcg_th_docs   :: TcRef THDocs,
         -- ^ Docs added in Template Haskell via @putDoc@.
@@ -729,6 +1097,40 @@ data TcGblEnv
         tcg_next_wrapper_num :: TcRef (ModuleEnv Int)
         -- ^ See Note [Generating fresh names for FFI wrappers]
     }
+
+-- | Per-module state for synthesized closed type families, synonyms, and
+-- retained function helpers, mirrored to 'tcg_type_env_var' so no global
+-- 'IORef's are used.
+data SynthTypeState = SynthTypeState
+  { sts_tycons          :: !(NameEnv TyCon)
+  , sts_source_funs     :: !(NameEnv (Id, LHsBind GhcTc, TyCon))
+  , sts_simple_funs     :: !(Maybe (NameEnv (Maybe (LocatedN Name), LHsExpr GhcRn)))
+  , sts_ordinals        :: !(OccEnv Int)
+    -- ^ See Note [Names of synthesized families] in GHC.Tc.Gen.HsType.
+  , sts_sig_cases       :: !(NameEnv [(Bool, [TyVar], Type, [([Name], LHsType GhcRn, LHsType GhcRn)], TyCon)])
+  , sts_pending_checks  :: ![TcM ()]
+  , sts_synth_fun_ids   :: ![Id]
+  , sts_uninterp_owners :: !(NameEnv (Name, TyCon))
+  }
+
+emptySynthTypeState :: SynthTypeState
+emptySynthTypeState =
+  SynthTypeState emptyNameEnv emptyNameEnv Nothing emptyOccEnv emptyNameEnv [] [] emptyNameEnv
+
+{- Note [Type checker state and Template Haskell state]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Template Haskell code reads and writes 'tcg_th_state' with getQ and putQ.
+When a Q computation in 'recover' fails, it keeps its putQ effects (#27022).
+'qRecover' uses 'tryTcDiscardingErrs', so this function must not restore
+'tcg_th_state'.
+
+The type checker keeps per-module dependent-type state in typed fields:
+'tcg_synth_type_state' and 'tcg_source_check' on 'TcGblEnv', and the lexically
+scoped 'tcl_read_only_final_zonk' and 'tcl_app_unpack_state' fields on
+'TcLclEnv'. A speculative check that fails must not leave mutations in the
+per-module refs, so 'tryTcDiscardingErrs' restores only 'tcg_synth_type_state'
+and 'tcg_source_check'.
+-}
 
 -- NB: topModIdentity, not topModSemantic!
 -- Definition sites of orphan identities will be identity modules, not semantic
@@ -957,6 +1359,7 @@ emptyImportAvails = ImportAvails { imp_mods          = M.empty,
                                    imp_trust_own_pkg = False,
                                    imp_boot_mods   = emptyInstalledModuleEnv,
                                    imp_orphs         = [],
+                                   imp_rule_mods     = [],
                                    imp_finsts        = [] }
 
 -- | Union two ImportAvails
@@ -972,14 +1375,14 @@ plusImportAvails
                   imp_boot_mods = srs1,
                   imp_sig_mods = sig_mods1,
                   imp_trust_pkgs = tpkgs1, imp_trust_own_pkg = tself1,
-                  imp_orphs = orphs1, imp_finsts = finsts1 })
+                  imp_orphs = orphs1, imp_rule_mods = rules1, imp_finsts = finsts1 })
   (ImportAvails { imp_mods = mods2,
                   imp_direct_dep_mods = ddmods2,
                   imp_dep_direct_pkgs = ddpkgs2,
                   imp_boot_mods = srcs2,
                   imp_sig_mods = sig_mods2,
                   imp_trust_pkgs = tpkgs2, imp_trust_own_pkg = tself2,
-                  imp_orphs = orphs2, imp_finsts = finsts2 })
+                  imp_orphs = orphs2, imp_rule_mods = rules2, imp_finsts = finsts2 })
   = ImportAvails { imp_mods          = M.unionWith (++) mods1 mods2,
                    imp_direct_dep_mods = ddmods1 `plusDirectModDeps` ddmods2,
                    imp_dep_direct_pkgs      = ddpkgs1 `S.union` ddpkgs2,
@@ -988,6 +1391,7 @@ plusImportAvails
                    imp_boot_mods   = srs1 `plusModDeps` srcs2,
                    imp_sig_mods      = unionListsOrd sig_mods1 sig_mods2,
                    imp_orphs         = unionListsOrd orphs1 orphs2,
+                   imp_rule_mods     = unionListsOrd rules1 rules2,
                    imp_finsts        = unionListsOrd finsts1 finsts2 }
 
 
@@ -1164,6 +1568,98 @@ data DefaultingPlugin = forall s. DefaultingPlugin
     -- ^ Clean up after the plugin, once done processing a module.
   }
 
+-- | Module and scope of a stuck open type application.
+-- See Note [Type-evaluation plugins] in GHC.Tc.Gen.OpenTypeEval.
+data TypeEvalCtx = TypeEvalCtx
+  { tec_hsc_env         :: !HscEnv
+    -- ^ Session containing the current module.
+  , tec_result_kind     :: !Kind
+    -- ^ Kind of the application passed to the step.
+  , tec_in_scope        :: !VarSet
+    -- ^ Local variables available to the evidence checker.
+  , tec_fuel            :: !IntWithInf
+    -- ^ Remaining step budget for the current rewrite path.
+  , tec_lookup_totality :: Name -> IO (Maybe TotalityInfo)
+    -- ^ Read the recorded verdict of a visible term identifier.
+  }
+
+-- | Outcome of a single 'typeEvalPluginStep' invocation.
+data TypeEvalResult
+  = TypeEvalNoRewrite
+    -- ^ The plugin does not rewrite this stuck type application.
+  | TypeEvalRewriteTo !Coercion !Type
+    -- ^ Rewrite @lhs@ to @rhs@ with nominal evidence @co :: lhs ~# rhs@.
+    -- GHC validates the role, endpoints, kind equality, scope, and fuel budget
+    -- before accepting the rewrite.
+
+-- | A started type-evaluation plugin step function.
+type TypeEvalStep = TypeEvalCtx -> Type -> IO TypeEvalResult
+
+-- | Supply nominal evidence when the rewriter cannot reduce a saturated
+-- type-family application.
+-- See Note [Type-evaluation plugins] in GHC.Tc.Gen.OpenTypeEval.
+data TypeEvalPlugin = forall s. TypeEvalPlugin
+  { typeEvalPluginInit :: HscEnv -> IO s
+    -- ^ Initialize plugin state once per module when starting typechecking.
+  , typeEvalPluginStep :: s -> TypeEvalStep
+    -- ^ Attempt one fallback reduction step on a stuck open type application.
+  , typeEvalPluginStop :: s -> IO ()
+    -- ^ Release plugin state when GHC shuts down the module's plugins.
+  }
+
+-- | One binding in a strongly connected component passed to a
+-- totality-checking plugin.
+-- See Note [Totality-checking plugins] in GHC.Tc.Gen.Totality.
+data TotalityBinding = TotalityBinding
+  { tbId          :: !Id
+    -- ^ Top-level binder for this member of the SCC.
+  , tbExpr        :: !CoreExpr
+    -- ^ Desugared Core right-hand side for this binding.
+  , tbSpan        :: !SrcSpan
+    -- ^ Source location of the binding.
+  , tbUserBinding :: !Bool
+    -- ^ 'True' for user-written top-level bindings; 'False' for compiler-generated evidence bindings.
+  }
+
+-- | Read-only context passed to a totality-checking plugin for one SCC.
+-- See Note [Totality-checking plugins] in GHC.Tc.Gen.Totality.
+data TotalityCheckCtx = TotalityCheckCtx
+  { tcc_hsc_env        :: !HscEnv
+    -- ^ Session containing the current module.
+  , tcc_tcg_env        :: !TcGblEnv
+    -- ^ Typechecked module environment.
+  , tcc_lookup_verdict :: Name -> Maybe TotalityVerdict
+    -- ^ Look up the recorded verdict of a previously classified local binding
+    -- or an imported binding.
+  , tcc_builtin_reason :: !(ReasonKind, SDoc)
+    -- ^ Structured reason kind and formatted message explaining why GHC's
+    -- built-in totality checker classified this SCC as unknown.
+  }
+
+-- | Outcome of a single 'totalityPluginCheck' invocation.
+-- See Note [Totality-checking plugins] in GHC.Tc.Gen.Totality.
+data TotalityPluginResult
+  = TotalityPluginTotal !String
+    -- ^ The plugin proved this SCC total under a non-empty provenance label.
+  | TotalityPluginNotTotal !String !SDoc
+    -- ^ The plugin refuted totality as definitely partial with a provenance
+    -- label and diagnostic explanation. Stops later plugins.
+  | TotalityPluginUnknown
+    -- ^ The plugin could not decide; defer to the next plugin or keep GHC's
+    -- unknown verdict.
+
+-- | Fallback hook for certifying or refuting strongly connected components
+-- that GHC's built-in totality checker classifies as unknown.
+-- See Note [Totality-checking plugins] in GHC.Tc.Gen.Totality.
+data TotalityCheckPlugin = forall s. TotalityCheckPlugin
+  { totalityPluginInit  :: HscEnv -> IO s
+    -- ^ Allocate per-module plugin state once before totality checking starts.
+  , totalityPluginCheck :: s -> TotalityCheckCtx -> [TotalityBinding] -> IO TotalityPluginResult
+    -- ^ Inspect one unverified SCC and return total, not total, or unknown.
+  , totalityPluginStop  :: s -> IO ()
+    -- ^ Release plugin state after totality checking finishes.
+  }
+
 {- *********************************************************************
 *                                                                      *
                         Role annotations
@@ -1237,6 +1733,8 @@ data TcMPluginsRun = TcMPluginsRun
     -- ^ Running defaulting plugins.
   , tcmp_hole_fits  :: [HoleFitPlugin]
     -- ^ Running hole-fit plugins.
+  , tcmp_type_eval  :: [TypeEvalStep]
+    -- ^ Running open type-evaluation plugins.
   }
 
 emptyTcMPluginsRun :: TcMPluginsRun
@@ -1245,11 +1743,12 @@ emptyTcMPluginsRun = TcMPluginsRun
   , tcmp_rewriters  = emptyUFM
   , tcmp_defaulters = []
   , tcmp_hole_fits  = []
+  , tcmp_type_eval  = []
   }
 
 -- | The "post-tc" actions for 'TcM' plugins.
 --
--- Includes typechecker plugins, defaulting plugins and hole fit plugins.
+-- Includes typechecker, defaulting and hole-fit plugins.
 data TcMPluginsPostTc =
   TcMPluginsPostTc
   { tcpt_tc_plugins         :: [TcPluginM ()]
@@ -1266,17 +1765,19 @@ emptyTcMPluginsPostTc = TcMPluginsPostTc
 
 -- | The "shutdown" actions for 'TcM' plugins.
 --
--- Includes typechecker plugins and defaulting plugins.
+-- Includes typechecker, defaulting and type-evaluation plugins.
 data TcMPluginsShutdown =
   TcMPluginsShutdown
   { tcps_tc_plugins         :: [IO ()]
   , tcps_defaulting_plugins :: [IO ()]
+  , tcps_type_eval_plugins  :: [IO ()]
   }
 
 emptyTcMPluginsShutdown :: TcMPluginsShutdown
 emptyTcMPluginsShutdown = TcMPluginsShutdown
   { tcps_tc_plugins         = []
   , tcps_defaulting_plugins = []
+  , tcps_type_eval_plugins  = []
   }
 
 -- | Plugins that run in the typechecker.

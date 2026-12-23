@@ -1,0 +1,25 @@
+SizedExtCloseCoFail.hs:20:17: error: [GHC-92855]
+    Invalid target family ‘(type lambda in a visible type argument)’ in call to 'closeCo'.
+    Target ‘SList
+              $extsize_arg
+              Int’ is not an application of a concrete COINDUCTIVE datatype.
+    'closeCo' requires a strictly positive, contravariant COINDUCTIVE datatype target.
+
+SizedExtCloseCoFail.hs:24:17: error: [GHC-92855]
+    Invalid target family ‘(type lambda in a visible type argument)’ in call to 'closeCo'.
+    Target ‘SList $extsize_arg Int
+            -> Int’ is not an application of a concrete COINDUCTIVE datatype.
+    'closeCo' requires a strictly positive, contravariant COINDUCTIVE datatype target.
+
+SizedExtCloseCoFail.hs:28:17: error: [GHC-92855]
+    Invalid target family ‘c’ in call to 'closeCo'.
+    Target ‘c $extsize_arg’ is not an application of a concrete COINDUCTIVE datatype.
+    'closeCo' requires a strictly positive, contravariant COINDUCTIVE datatype target.
+
+SizedExtCloseCoFail.hs:33:21: error: [GHC-92855]
+    Invalid target family ‘(type lambda in a visible type argument)’ in call to 'closeCo'.
+    Size argument ‘SList
+                     $extsize_arg
+                     Int’ in ‘Stream’ must occur directly in a contravariant ExtSize parameter position.
+    'closeCo' requires a strictly positive, contravariant COINDUCTIVE datatype target.
+

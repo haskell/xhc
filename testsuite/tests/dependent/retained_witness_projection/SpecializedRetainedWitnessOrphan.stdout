@@ -1,0 +1,4 @@
+PASS -O0: dependent use accepts without orphan rule
+PASS -O0: dependent use rejects the conflicting orphan rule
+PASS -O2: dependent use accepts without orphan rule
+PASS -O2: dependent use rejects the conflicting orphan rule

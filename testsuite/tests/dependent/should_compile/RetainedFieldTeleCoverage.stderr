@@ -1,0 +1,12 @@
+RetainedFieldTeleCoverage.hs:22:1: warning: [GHC-62161] [-Wincomplete-patterns (in -Wextra)]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘onlyPlain’:
+        Patterns of type ‘V m’ not matched:
+            Interior _ _
+            Late _ _
+
+RetainedFieldTeleCoverage.hs:26:1: warning: [GHC-62161] [-Wincomplete-patterns (in -Wextra)]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘zeroCase’:
+        Patterns of type ‘V Z’ not matched: Late _ _
+

@@ -13,6 +13,7 @@ module GHC.Runtime.Interpreter
   , abandonStmt
   , evalIO
   , evalString
+  , evalStringInterruptible
   , evalStringToIOString
   , mallocData
   , createBCOs
@@ -39,6 +40,7 @@ module GHC.Runtime.Interpreter
   , lookupSymbol
   , lookupSymbolInDLL
   , lookupClosure
+  , interpHasSymbol
   , loadDLLs
   , loadArchive
   , loadObj
@@ -50,8 +52,6 @@ module GHC.Runtime.Interpreter
   , findSystemLibrary
 
   , interpCmd
-  , withInterpCmdMasked
-  , interpUninterruptibleMask_
   , withExtInterp
   , withExtInterpStatus
   , withIServ
@@ -67,9 +67,6 @@ module GHC.Runtime.Interpreter
   -- * Reexport for convenience
   , Message (..)
   , module GHC.Runtime.Interpreter.Process
-
-  -- * High-level interface to the interpreter
-  , withInterp
   ) where
 
 import GHC.Prelude
@@ -107,25 +104,23 @@ import GHC.Unit.Env
 
 #if defined(HAVE_INTERNAL_INTERPRETER)
 import GHCi.Run
+import Control.DeepSeq (force)
+import Unsafe.Coerce (unsafeCoerce)
 import qualified GHCi.ObjLink as ObjLink
 #endif
 
 import Control.Concurrent
 import Control.Monad
 import Control.Monad.IO.Class
-import Control.Monad.Catch as MC (mask, handle, MonadThrow (..))
-import Control.Monad.STM
+import Control.Monad.Catch as MC (mask, mask_)
 import Data.Binary
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Short as SBS
-import Data.IORef
 import qualified GHC.Exts.Heap as Heap
 import GHC.Stack.CCS (CostCentre,CostCentreStack)
 import System.Directory
 import System.Process
-import System.Timeout (timeout)
 import qualified GHC.InfoProv as InfoProv
-import System.Exit
 
 import GHC.Builtin.Modules( gHC_PRIM, gHC_PRIMOPWRAPPERS )
 import GHC.Types.Name
@@ -209,41 +204,9 @@ interpCmd interp msg = case interpInstance interp of
   InternalInterp     -> run msg -- Just run it directly
 #endif
   ExternalInterp ext -> withExtInterp ext $ \inst ->
-    sendMessage inst msg
+    uninterruptibleMask_ $ -- Note [uninterruptibleMask_ and interpCmd]
+      sendMessage inst msg
 
--- | Calls `interpCmd` and the continuation while masked.
---
--- Should be used whenever the message reply contains resources that need a
--- finalizer or other cleanup.
-withInterpCmdMasked :: Binary a => Interp -> Message a -> (a -> IO b) -> IO b
-withInterpCmdMasked interp msg own = mask_ $ interpCmd interp msg >>= own
-
-interpUninterruptibleMask_ :: Interp -> IO a -> IO a
-interpUninterruptibleMask_ interp act = do
-  case interpInstance interp of
-#if defined(HAVE_INTERNAL_INTERPRETER)
-    InternalInterp     -> pure ()
-#endif
-    -- make sure the external interpreter process is running, so that the
-    -- interpreter is spawned outside the uninterruptibleMask
-    ExternalInterp ext -> withExtInterp ext $ \_ -> pure ()
-  uninterruptibleMask_ act
-
--- | Passes the `Interp` to the continuation while setting up a
---  'PipeClosedException' handler that calls 'stopInterp'.
---
---  Will take the 'interpLoader' lock on a 'PipeClosedException'.
-withInterp :: ExceptionMonad m => SafeInterp -> (Interp -> m a) -> m a
-withInterp interp0@(SafeInterp interp) k = stopInterpOnPipeClosed $ k interp
-  where
-    stopInterpOnPipeClosed = MC.handle $ \ (e :: PipeClosedException) -> do
-      mec <- liftIO $ stopInterpWhen (atomically . fmap not . isPipeOpen . interpPipe) interp0
-      maybe (MC.throwM e) (liftIO . throwInterpreterTerminated . Just) mec
-
-throwInterpreterTerminated :: Maybe ExitCode -> IO a
-throwInterpreterTerminated ec = do
-  throwIO $ InstallationError $ "External interpreter terminated"
-          ++ case ec of Just (ExitFailure n) -> " (" ++ show n ++ ")"; _ -> ""
 
 withExtInterp :: ExceptionMonad m => ExtInterp -> (forall d. ExtInterpInstance d -> m a) -> m a
 withExtInterp ext action = case ext of
@@ -256,6 +219,15 @@ withExtInterpStatus ext action = case ext of
   ExtJS    i -> action (interpStatus i)
   ExtWasm  i -> action $ interpStatus i
   ExtIServ i -> action (interpStatus i)
+
+-- Note [uninterruptibleMask_ and interpCmd]
+-- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-- If we receive an async exception, such as ^C, while communicating
+-- with the iserv process then we will be out-of-sync and not be able
+-- to recover.  Thus we use uninterruptibleMask_ during
+-- communication.  A ^C will be delivered to the iserv process (because
+-- signals get sent to the whole process group) which will interrupt
+-- the running computation and return an EvalException result.
 
 -- | Grab a lock on the 'IServ' and do something with it.
 -- Overloaded because this is used from TcM as well as IO.
@@ -287,32 +259,19 @@ withWasmInterp (ExtInterpState cfg mstate) action = do
 -- the JS one.
 spawnInterpMaybe :: ExceptionMonad m => cfg -> (cfg -> IO (ExtInterpInstance d)) -> ExtInterpStatusVar d -> m (ExtInterpInstance d)
 spawnInterpMaybe cfg spawn mstatus = do
-  inst <- liftIO $ do
-    -- readMVar first, so when the interp is running we don't take lock.
-    -- Removes an interruptible point for concurrent calls.
-    readMVar mstatus >>= \case
-      InterpStopped ec   -> throwInterpreterTerminated =<< liftIO (readIORef ec)
-      InterpRunning inst -> pure inst
-      InterpPending{}    -> modifyMVarMasked mstatus $ \case
-        -- start the external iserv process if we haven't done so yet
-        InterpPending -> do
-          inst <- spawn cfg
-          pure (InterpRunning inst, inst)
+  inst <- liftIO $ modifyMVarMasked mstatus $ \case
+    -- start the external iserv process if we haven't done so yet
+    InterpPending -> do
+      inst <- spawn cfg
+      pure (InterpRunning inst, inst)
 
-        InterpRunning inst -> do
-          pure (InterpRunning inst, inst)
-        InterpStopped ec -> throwInterpreterTerminated =<< liftIO (readIORef ec)
+    InterpRunning inst -> do
+      pure (InterpRunning inst, inst)
 
   -- free any ForeignRef that have been garbage collected.
-  -- or any other pending RemoteResource.
-  --
-  -- done concurrently so we don't risk interruptions.
-  void $ liftIO $ forkIO $ do
-    pending_frees <- swapMVar (instPendingFrees inst) []
-    -- assumes a failure means the ext. interp. is unrecoverable:
-    -- sending the same refs again would risk a double free.
-    unless (null pending_frees) $
-       sendMessage inst (FreeRemoteResources pending_frees)
+  pending_frees <- liftIO $ swapMVar (instPendingFrees inst) []
+  liftIO $ when (not (null (pending_frees))) $
+    sendMessage inst (FreeHValueRefs pending_frees)
 
   -- run the inner action
   pure inst
@@ -322,9 +281,8 @@ withExtInterpMaybe
   => ExtInterp -> (forall d. Maybe (ExtInterpInstance d) -> m a) -> m a
 withExtInterpMaybe ext action = withExtInterpStatus ext $ \mstate -> do
   liftIO (readMVar mstate) >>= \case
-    InterpPending {}   -> action Nothing
+    InterpPending {}   -> action Nothing -- already shut down or never launched
     InterpRunning inst -> action (Just inst)
-    InterpStopped {}   -> action Nothing
 
 -- -----------------------------------------------------------------------------
 -- Wrappers around messages
@@ -332,11 +290,11 @@ withExtInterpMaybe ext action = withExtInterpStatus ext $ \mstate -> do
 -- | Execute an action of type @IO [a]@, returning 'ForeignHValue's for
 -- each of the results.
 evalStmt
-  :: SafeInterp
+  :: Interp
   -> EvalOpts
   -> EvalExpr ForeignHValue
   -> IO (EvalStatus [ForeignHValue])
-evalStmt interp0 opts foreign_expr = withInterp interp0 $ \ interp -> do
+evalStmt interp opts foreign_expr = do
   status <- withExpr foreign_expr $ \expr ->
     interpCmd interp (EvalStmt opts expr)
   handleEvalStatus interp status
@@ -350,17 +308,17 @@ evalStmt interp0 opts foreign_expr = withInterp interp0 $ \ interp -> do
     cont (EvalApp fl' fr')
 
 resumeStmt
-  :: SafeInterp
+  :: Interp
   -> EvalOpts
   -> ForeignRef ThreadId
   -> IO (EvalStatus [ForeignHValue])
-resumeStmt interp0  opts resume_tid = withInterp interp0 $ \interp -> do
+resumeStmt interp opts resume_tid = do
   status <- withForeignRef resume_tid $ \rhv ->
     interpCmd interp (ResumeStmt opts rhv)
   handleEvalStatus interp status
 
-abandonStmt :: SafeInterp -> ForeignRef ThreadId -> IO ()
-abandonStmt interp0 resume_tid = withInterp interp0 $ \ interp ->
+abandonStmt :: Interp -> ForeignRef ThreadId -> IO ()
+abandonStmt interp resume_tid =
   withForeignRef resume_tid $ \rhv ->
     interpCmd interp (AbandonStmt rhv)
 
@@ -379,20 +337,81 @@ handleEvalStatus interp status =
     EvalSuccess <$> mapM (mkFinalizedHValue interp) rs
 
 -- | Execute an action of type @IO ()@
-evalIO :: SafeInterp -> ForeignHValue -> IO ()
-evalIO interp0 fhv = withInterp interp0 $ \ interp ->
+evalIO :: Interp -> ForeignHValue -> IO ()
+evalIO interp fhv =
   liftIO $ withForeignRef fhv $ \fhv ->
     interpCmd interp (EvalIO fhv) >>= fromEvalResult
 
 -- | Execute an action of type @IO String@
-evalString :: SafeInterp -> ForeignHValue -> IO String
-evalString interp0 fhv = withInterp interp0 $ \ interp ->
+evalString :: Interp -> ForeignHValue -> IO String
+evalString interp fhv =
   liftIO $ withForeignRef fhv $ \fhv ->
     interpCmd interp (EvalString fhv) >>= fromEvalResult
 
+-- | Execute an action of type @IO String@ that the caller can interrupt.
+-- Return 'Left' with the message of a synchronous exception that the action
+-- raises, in the format of 'toSerializableException' for both interpreters.
+-- Throw every other exception: an asynchronous exception (an interrupt, heap
+-- exhaustion, a killed thread) or a failure of the external interpreter
+-- process.
+--
+-- For the internal interpreter, run the action directly: 'evalString' catches
+-- asynchronous exceptions too and returns them as ordinary failures. For an
+-- external interpreter, run the blocking IPC call on a worker thread so the
+-- caller remains interruptible, and terminate and reset the external
+-- interpreter process if the caller is interrupted.
+evalStringInterruptible :: Interp -> ForeignHValue -> IO (Either String String)
+evalStringInterruptible interp fhv = case interpInstance interp of
+#if defined(HAVE_INTERNAL_INTERPRETER)
+  InternalInterp -> do
+    action <- wormhole interp fhv
+    res <- Ex.try $ do
+      str <- unsafeCoerce action :: IO String
+      evaluate (force str)
+    case res of
+      Left ex
+        | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
+        | otherwise -> pure (Left (failureMessage (toSerializableException ex)))
+      Right str -> pure (Right str)
+#endif
+  ExternalInterp ext ->
+    withForeignRef fhv $ \ref -> do
+      res_var <- newEmptyMVar
+      MC.mask $ \restore -> do
+        tid <- forkIOWithUnmask $ \unmask -> do
+          r <- Ex.try $ unmask $ withExtInterp ext $ \inst ->
+            uninterruptibleMask_ $ sendMessage inst (EvalString ref)
+          putMVar res_var r
+        let cancel_worker = do
+              abortExtInterp ext
+              killThread tid
+        res <- restore (takeMVar res_var) `Ex.onException` cancel_worker
+        case res of
+          Left (ex :: Ex.SomeException) -> Ex.throwIO ex
+          Right (EvalSuccess str) -> pure (Right str)
+          Right (EvalException EUserInterrupt) -> throwIO UserInterrupt
+          Right (EvalException ex) -> pure (Left (failureMessage ex))
+  where
+    failureMessage (EOtherException msg) = msg
+    failureMessage (EExitCode code) = show code
+    failureMessage EUserInterrupt = show UserInterrupt
+
+-- | Forcefully terminate a running external interpreter process and reset its
+-- status to 'InterpPending' so a subsequent operation spawns a fresh process.
+abortExtInterp :: ExtInterp -> IO ()
+abortExtInterp ext = withExtInterpStatus ext $ \mstate ->
+  MC.mask_ $ modifyMVar_ mstate $ \state -> case state of
+    InterpPending -> pure InterpPending
+    InterpRunning i -> do
+      let ph = interpHandle (instProcess i)
+      _ <- Ex.try @Ex.SomeException $ do
+        terminateProcess ph
+        void (waitForProcess ph)
+      pure InterpPending
+
 -- | Execute an action of type @String -> IO String@
-evalStringToIOString :: SafeInterp -> ForeignHValue -> String -> IO String
-evalStringToIOString interp0 fhv str = withInterp interp0 $ \ interp ->
+evalStringToIOString :: Interp -> ForeignHValue -> String -> IO String
+evalStringToIOString interp fhv str =
   liftIO $ withForeignRef fhv $ \fhv ->
     interpCmd interp (EvalStringToString fhv str) >>= fromEvalResult
 
@@ -430,44 +449,45 @@ addHpcModule :: Interp -> SBS.ShortByteString -> Int -> Int -> SBS.ShortByteStri
 addHpcModule interp modLabel tickNo hash tickboxes  =
   interpCmd interp (AddHpcModule modLabel tickNo hash tickboxes)
 
-costCentreStackInfo :: SafeInterp -> RemotePtr CostCentreStack -> IO [String]
-costCentreStackInfo interp0 ccs = withInterp interp0 $ \interp ->
+costCentreStackInfo :: Interp -> RemotePtr CostCentreStack -> IO [String]
+costCentreStackInfo interp ccs =
   interpCmd interp (CostCentreStackInfo ccs)
 
 newBreakArray :: Interp -> Int -> IO (ForeignRef BreakArray)
-newBreakArray interp size =
-  withInterpCmdMasked interp (NewBreakArray size) (mkFinalizedHValue interp)
+newBreakArray interp size = do
+  breakArray <- interpCmd interp (NewBreakArray size)
+  mkFinalizedHValue interp breakArray
 
-storeBreakpoint :: SafeInterp -> ForeignRef BreakArray -> Int -> Int -> IO ()
-storeBreakpoint interp0 ref ix cnt = withInterp interp0 $ \ interp -> do -- #19157
+storeBreakpoint :: Interp -> ForeignRef BreakArray -> Int -> Int -> IO ()
+storeBreakpoint interp ref ix cnt = do                               -- #19157
   withForeignRef ref $ \breakarray ->
     interpCmd interp (SetupBreakpoint breakarray ix cnt)
 
-breakpointStatus :: SafeInterp -> ForeignRef BreakArray -> Int -> IO Bool
-breakpointStatus interp0 ref ix = withInterp interp0 $ \ interp ->
+breakpointStatus :: Interp -> ForeignRef BreakArray -> Int -> IO Bool
+breakpointStatus interp ref ix =
   withForeignRef ref $ \breakarray ->
     interpCmd interp (BreakpointStatus breakarray ix)
 
-getBreakpointVar :: SafeInterp -> ForeignHValue -> Int -> IO (Maybe ForeignHValue)
-getBreakpointVar interp0 ref ix = withInterp interp0 $ \ interp ->
-  withForeignRef ref $ \apStack ->
-    withInterpCmdMasked interp (GetBreakpointVar apStack ix)
-                    (mapM (mkFinalizedHValue interp))
+getBreakpointVar :: Interp -> ForeignHValue -> Int -> IO (Maybe ForeignHValue)
+getBreakpointVar interp ref ix =
+  withForeignRef ref $ \apStack -> do
+    mb <- interpCmd interp (GetBreakpointVar apStack ix)
+    mapM (mkFinalizedHValue interp) mb
 
-getClosure :: SafeInterp -> ForeignHValue -> IO (Heap.GenClosure ForeignHValue)
-getClosure interp0 ref = withInterp interp0 $ \ interp ->
-  withForeignRef ref $ \hval ->
-    withInterpCmdMasked interp (GetClosure hval) $
-      mapM (mkFinalizedHValue interp)
+getClosure :: Interp -> ForeignHValue -> IO (Heap.GenClosure ForeignHValue)
+getClosure interp ref =
+  withForeignRef ref $ \hval -> do
+    mb <- interpCmd interp (GetClosure hval)
+    mapM (mkFinalizedHValue interp) mb
 
-whereFrom :: SafeInterp -> ForeignHValue -> IO (Maybe InfoProv.InfoProv)
-whereFrom interp0 ref = withInterp interp0 $ \ interp ->
+whereFrom :: Interp -> ForeignHValue -> IO (Maybe InfoProv.InfoProv)
+whereFrom interp ref =
   withForeignRef ref $ \hval -> do
     interpCmd interp (WhereFrom hval)
 
 -- | Send a Seq message to the iserv process to force a value      #2950
-seqHValue :: SafeInterp -> UnitEnv -> Logger -> ForeignHValue -> IO (EvalResult ())
-seqHValue interp0 unit_env logger ref = withInterp interp0 $ \ interp ->
+seqHValue :: Interp -> UnitEnv -> Logger -> ForeignHValue -> IO (EvalResult ())
+seqHValue interp unit_env logger ref =
   withForeignRef ref $ \hval -> do
     status <- interpCmd interp (Seq hval)
     handleSeqHValueStatus interp unit_env logger (clearEvalStatus status)
@@ -532,9 +552,11 @@ lookupSymbol interp str = withSymbolCache interp str $
 #endif
     ExternalInterp ext -> case ext of
       ExtIServ i -> withIServ i $ \inst -> do
+        uninterruptibleMask_ $
           sendMessage inst (LookupSymbol (fastStringToShortByteString (interpSymbolToCLabel str)))
       ExtJS {} -> pprPanic "lookupSymbol not supported by the JS interpreter" (ppr str)
       ExtWasm i -> withWasmInterp i $ \inst -> do
+        uninterruptibleMask_ $
           sendMessage inst (LookupSymbol (fastStringToShortByteString (interpSymbolToCLabel str)))
 
 lookupSymbolInDLL :: Interp -> RemotePtr LoadedDLL -> InterpSymbol s -> IO (Maybe (RemotePtr ()))
@@ -545,6 +567,7 @@ lookupSymbolInDLL interp dll str = withSymbolCache interp str $
 #endif
     ExternalInterp ext -> case ext of
       ExtIServ i -> withIServ i $ \inst -> do
+        uninterruptibleMask_ $
           sendMessage inst (LookupSymbolInDLL dll (fastStringToShortByteString (interpSymbolToCLabel str)))
       ExtJS {} -> pprPanic "lookupSymbol not supported by the JS interpreter" (ppr str)
       -- wasm dyld doesn't track which symbol comes from which .so
@@ -577,11 +600,22 @@ interpSymbolToCLabel s = eliminateInterpSymbol s interpretedInterpSymbol $ \is -
         ]
   in mkFastStringByteString label
 
-lookupClosure :: Interp -> InterpSymbol s -> IO (Maybe ForeignHValue)
+lookupClosure :: Interp -> InterpSymbol s -> IO (Maybe HValueRef)
 lookupClosure interp str =
-  withInterpCmdMasked interp
-    (LookupClosure (fastStringToShortByteString (interpSymbolToCLabel str)))
-    (mapM (mkFinalizedHValue interp))
+  interpCmd interp (LookupClosure (fastStringToShortByteString (interpSymbolToCLabel str)))
+
+-- | Look up an optional native symbol. Use the normal readback path when
+-- a custom server can use a different message protocol.
+interpHasSymbol :: Interp -> InterpSymbol s -> IO Bool
+interpHasSymbol interp sym = case interpInstance interp of
+#if defined(HAVE_INTERNAL_INTERPRETER)
+  InternalInterp -> query
+#endif
+  ExternalInterp (ExtIServ iserv)
+    | iservConfHasSymbol (interpConfig iserv) -> query
+  _ -> pure False
+  where
+    query = interpCmd interp (HasSymbol (fastStringToShortByteString (interpSymbolToCLabel sym)))
 
 -- | 'withSymbolCache' tries to find a symbol in the 'interpLookupSymbolCache'
 -- which maps symbols to the address where they are loaded.
@@ -720,9 +754,11 @@ spawnIServ conf = do
                                           []
                                           (iservConfOpts    conf)
   interpPipe <- mkPipeFromHandles rh wh
+  lock <- newMVar ()
   let process = InterpProcess
                   { interpHandle = ph
                   , interpPipe
+                  , interpLock   = lock
                   }
 
   pending_frees <- newMVar []
@@ -734,66 +770,21 @@ spawnIServ conf = do
   pure inst
 
 -- | Stop the interpreter
-stopInterp :: SafeInterp -> IO (Maybe ExitCode)
-stopInterp = stopInterpWhen (const $ pure True)
-
--- | Stop the interpreter if predicate returns 'True'.
-stopInterpWhen :: (InterpProcess -> IO Bool) -> SafeInterp -> IO (Maybe ExitCode)
-stopInterpWhen shouldStop (SafeInterp interp) = case interpInstance interp of
+stopInterp :: Interp -> IO ()
+stopInterp interp = case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
-    InternalInterp -> pure Nothing
+    InternalInterp -> pure ()
 #endif
-    ExternalInterp ext -> (either throwIO pure =<<) $ withExtInterpStatus ext $ \mstate -> MC.mask $ \restore -> do
-      -- takes interpLoader lock before ExternalInterp lock to avoid deadlocks.
-      -- commits emptied values before 'gracefulShutdown' so we don't hold locks
-      -- more than necessary.
-      mi <- modifyMVar (loader_state (interpLoader interp)) $ \l_st -> do
-       modifyMVar mstate $ \state -> do
+    ExternalInterp ext -> withExtInterpStatus ext $ \mstate -> do
+      MC.mask $ \_restore -> modifyMVar_ mstate $ \state -> do
         case state of
-          InterpStopped{}  -> pure (state, (l_st, Nothing)) -- already stopped
-          InterpPending    -> newIORef Nothing >>= \ec -> pure (InterpStopped ec, (l_st, Nothing))
-          InterpRunning i  -> shouldStop (instProcess i) >>= \case
-            False -> pure (state, (l_st, Nothing))
-            True  -> do
-              purgeInterpSymbolCache (interpSymbolCache interp)
-              modifyMVar_ (interpStringCache interp) (const $ pure emptyFsEnv)
-              ec <- newIORef Nothing
-              pure (InterpStopped ec,(Nothing,Just (i,ec)))
-      case mi of
-        Nothing -> pure $ Right Nothing
-        Just (i,ecRef) -> getProcessExitCode (interpHandle (instProcess i)) >>= \case
-          Just exitCode -> do
-            writeExitCode ecRef (Just exitCode)
-            closePipe (interpPipe (instProcess i))
-            pure (Right $ Just exitCode)
-          Nothing       -> gracefulShutdown i ecRef restore
-
-  where
-    writeExitCode _ref Nothing = pure ()
-    writeExitCode ref (Just ec) = atomicWriteIORef ref (Just ec)
-    gracefulShutdown :: ExtInterpInstance c -> IORef (Maybe ExitCode) -> (forall a. IO a -> IO a) -> IO (Either SomeException (Maybe ExitCode))
-    gracefulShutdown i ecRef restore = do
-      x <- try (liftM2 (>>) (timeLimited restore (sendMessage i Shutdown)) (timeLimited restore (closePipe (interpPipe (instProcess i)))))
-      let ph = interpHandle (instProcess i)
-      e <- case x of
-        -- happy path: ext. interp. should be shutting down of its own accord.
-        Right (Just ()) -> pure Nothing
-        -- timeout: ext. interp. couldn't handle Shutdown in time.
-        Right Nothing   -> do
-          terminateProcess ph
-          pure Nothing
-        -- something went wrong, probably Pipe already closed.
-        Left e -> do
-          terminateProcess ph
-          returnUnexpectedException e
-      mexitCode <- timeLimited restore $ waitForProcess ph
-      writeExitCode ecRef mexitCode
-      pure $ maybe (Right mexitCode) Left e
-    timeLimited restore m = timeout 1_000_000 (restore m)
-    returnUnexpectedException e
-      | Just (_ :: PipeClosedException) <- fromException e = return Nothing
-      | Just (_ :: IOException) <- fromException e = return Nothing
-      | otherwise = pure (Just e)
+          InterpPending    -> pure state -- already stopped
+          InterpRunning i  -> do
+            ex <- getProcessExitCode (interpHandle (instProcess i))
+            if isJust ex
+               then pure ()
+               else sendMessage i Shutdown
+            pure InterpPending
 
 -- -----------------------------------------------------------------------------
 {- Note [External GHCi pointers]
@@ -837,7 +828,7 @@ principle it would probably be ok, but it seems less hairy this way.
 
 -- | Creates a 'ForeignRef' that will automatically release the
 -- 'RemoteRef' when it is no longer referenced.
-mkFinalizedHValue :: HasInterpInstance i => i -> RemoteRef a -> IO (ForeignRef a)
+mkFinalizedHValue :: Interp -> RemoteRef a -> IO (ForeignRef a)
 mkFinalizedHValue interp rref = do
   case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
@@ -850,7 +841,7 @@ mkFinalizedHValue interp rref = do
 freeReallyRemoteRef :: ExtInterpInstance d -> RemoteRef a -> IO ()
 freeReallyRemoteRef inst rref =
   -- add to the list of HValues to free
-  modifyMVar_ (instPendingFrees inst) (\xs -> pure (RemoteHValueRef (castRemoteRef rref) : xs))
+  modifyMVar_ (instPendingFrees inst) (\xs -> pure (castRemoteRef rref : xs))
 
 
 freeHValueRefs :: Interp -> [HValueRef] -> IO ()
@@ -860,13 +851,13 @@ freeHValueRefs interp refs = interpCmd interp (FreeHValueRefs refs)
 -- | Convert a 'ForeignRef' to the value it references directly.  This
 -- only works when the interpreter is running in the same process as
 -- the compiler, so it fails when @-fexternal-interpreter@ is on.
-wormhole :: SafeInterp -> ForeignRef a -> IO a
+wormhole :: Interp -> ForeignRef a -> IO a
 wormhole interp r = wormholeRef interp (unsafeForeignRefToRemoteRef r)
 
 -- | Convert an 'RemoteRef' to the value it references directly.  This
 -- only works when the interpreter is running in the same process as
 -- the compiler, so it fails when @-fexternal-interpreter@ is on.
-wormholeRef :: SafeInterp -> RemoteRef a -> IO a
+wormholeRef :: Interp -> RemoteRef a -> IO a
 wormholeRef interp _r = case interpInstance interp of
 #if defined(HAVE_INTERNAL_INTERPRETER)
   InternalInterp -> localRef _r

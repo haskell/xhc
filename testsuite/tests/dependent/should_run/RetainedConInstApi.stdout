@@ -1,0 +1,4 @@
+LTNat: orig Just [Nat], rep Nothing
+MkD: orig Nothing, rep Nothing
+MkR1: orig Just [Nat, Int], rep Just [Nat, Int]
+MkR3: orig Nothing, rep Nothing

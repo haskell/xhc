@@ -1,0 +1,5 @@
+RetainedFieldReqArityFail.hs:13:7: error: [GHC-27346]
+    • The data constructor ‘MkW’ should have 3 arguments, but has been given 2
+    • In the pattern: MkW n _
+      In an equation for ‘size’: size (MkW n _) = n
+

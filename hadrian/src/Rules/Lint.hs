@@ -99,7 +99,8 @@ compiler = do
   let compilerDir    = "compiler"
   let ghcautoconf    = stage1RtsInc </> "ghcautoconf.h"
   let ghcplatform    = stage1RtsInc </> "ghcplatform.h"
-  need $ mconcat [[ghcautoconf, ghcplatform], hsIncls stage1Compiler, [machDeps]]
+  let ghcLlvmVersion = compilerDir </> "GHC/CmmToLlvm/Version/Bounds.hs"
+  need $ mconcat [[ghcautoconf, ghcplatform, ghcLlvmVersion], hsIncls stage1Compiler, [machDeps]]
   let includeDirs =
         [ stage1RtsInc
         , compilerDir
@@ -115,6 +116,7 @@ hsIncls path = [ path </> "primop-vector-tycons.hs-incl"
                , path </> "primop-code-size.hs-incl"
                , path </> "primop-vector-uniques.hs-incl"
                , path </> "primop-data-decl.hs-incl"
+               , path </> "primop-simd.hs-incl"
                , path </> "primop-tag.hs-incl"
                , path </> "primop-list.hs-incl"
                , path </> "primop-strictness.hs-incl"

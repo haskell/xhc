@@ -16,7 +16,8 @@ module GHC.Parser.PostProcess (
         mkRoleAnnotDecl,
         mkClassDecl,
         mkTyData, mkDataFamInst,
-        mkTySynonym, mkTyFamInstEqn,
+        mkTySynonym, mkLocalTySynonym, mkTyFamInstEqn,
+        whereTypeLet, whereSigType, whereConDecl, gadtTypeDecls,
         mkStandaloneKindSig,
         mkTyFamInst,
         mkFamDecl,
@@ -44,7 +45,7 @@ module GHC.Parser.PostProcess (
         parseCImport,
         mkExport,
         mkExtName,    -- RdrName -> CLabelString
-        mkGadtDecl,   -- [LocatedA RdrName] -> LHsType RdrName -> ConDecl RdrName
+        mkGadtDecl, mkObservationDecl,
         mkConDeclH98,
 
         -- Bunch of functions in the parser monad for
@@ -60,6 +61,7 @@ module GHC.Parser.PostProcess (
         checkMonadComp,
         checkValDef,          -- (SrcLoc, HsExp, HsRhs, [HsDecl]) -> P HsDecl
         checkValSigLhs,
+        checkValSigLhsWithHeader,
         LRuleTyTmVar, RuleTyTmVar(..),
         mkRuleBndrs,
         ruleBndrsOrDef,
@@ -96,6 +98,8 @@ module GHC.Parser.PostProcess (
         warnStarIsType,
         warnPrepositiveQualifiedModule,
         failOpFewArgs,
+        checkTypeRightSection,
+        checkDoAndIfThenElse,
         failNotEnabledImportQualifiedPost,
         failImportQualifiedTwice,
         failSpliceOrQuoteTwice,
@@ -122,7 +126,6 @@ module GHC.Parser.PostProcess (
         addUnpackednessP,
         dataConBuilderCon,
         dataConBuilderDetails,
-        mkUnboxedSumCon,
 
         -- ListTuplePuns related parsers
         mkTupleSyntaxTy,
@@ -135,6 +138,7 @@ module GHC.Parser.PostProcess (
 
 import GHC.Prelude
 import GHC.Hs           -- Lots of it
+import GHC.Hs.Type ( HsTypeGhcPsExt(HsTypeLet, HsTypeSumArm), HsTypeLetBind )
 import GHC.Core.TyCon          ( TyCon, isTupleTyCon, tyConSingleDataCon_maybe )
 import GHC.Core.DataCon        ( DataCon, dataConTyCon, dataConName )
 import GHC.Core.ConLike        ( ConLike(..) )
@@ -241,6 +245,12 @@ mkTyData loc' is_type_data new_or_data cType (L _ (mcxt, tycl_hdr))
          ksig data_cons (L _ maybe_deriv) annsIn
   = do { (tc, tparams, fixity, ops, cps, cs) <- checkTyClHdr False tycl_hdr
        ; tyvars <- checkTyVars (ppr new_or_data) equalsDots tc tparams
+       ; let observations = filter (isObservation . unLoc) data_cons
+       ; unless (null observations) $ do
+           when (length data_cons - length observations > 1) $
+             invalidObservationBlock loc' "A codata declaration can have only one explicitly named constructor."
+           when (new_or_data == NewType || is_type_data || isJust cType || isJust mcxt || not (null maybe_deriv)) $
+             invalidObservationBlock loc' "Codata requires a data declaration without a context, CTYPE, or deriving clauses."
        ; let anns = annsIn {andd_openp = ops, andd_closep = cps}
        ; data_cons <- checkNewOrData loc' (unLoc tc) is_type_data new_or_data data_cons
        ; defn <- mkDataDefn cType mcxt ksig data_cons maybe_deriv anns
@@ -283,6 +293,107 @@ mkTySynonym loc lhs rhs antype aneq
                                  , tcdLName = tc, tcdTyVars = tyvars
                                  , tcdFixity = fixity
                                  , tcdRhs = rhs })) }
+
+-- | Build a type synonym in a term-level @let@ or @where@ block. A bare type
+-- variable or wildcard on the left-hand side declares a lower-case or
+-- anonymous local synonym. See Note [Local type synonyms in let and where] in
+-- GHC.Rename.Bind.
+mkLocalTySynonym :: SrcSpan
+                 -> LHsType GhcPs  -- LHS
+                 -> LHsType GhcPs  -- RHS
+                 -> EpToken "type"
+                 -> EpToken "="
+                 -> P (LTyClDecl GhcPs)
+mkLocalTySynonym loc (L _ (HsTyVar _ NotPromoted tv)) rhs antype aneq
+  | isRdrTyVar (unLoc tv)
+  = return (L (EpAnn (spanAsAnchor loc) noAnn emptyComments)
+              (SynDecl { tcdSExt = AnnSynDecl [] [] antype aneq
+                       , tcdLName = tv, tcdTyVars = HsQTvs noExtField []
+                       , tcdFixity = Prefix
+                       , tcdRhs = rhs }))
+mkLocalTySynonym loc (L _ (HsWildCardTy (HoleVar (L hloc _)))) rhs antype aneq
+  = return (L (EpAnn (spanAsAnchor loc) noAnn emptyComments)
+              (SynDecl { tcdSExt = AnnSynDecl [] [] antype aneq
+                       , tcdLName = L hloc (mkUnqual tvName (fsLit "_"))
+                       , tcdTyVars = HsQTvs noExtField []
+                       , tcdFixity = Prefix
+                       , tcdRhs = rhs }))
+mkLocalTySynonym loc lhs rhs antype aneq = mkTySynonym loc lhs rhs antype aneq
+
+-- | Scope a @where@ block of type declarations over a type.
+-- See Note [Type declarations in where clauses].
+whereTypeLet :: NonEmpty (LocatedA HsTypeLetBind) -> LHsType GhcPs -> LHsType GhcPs
+whereTypeLet binds body@(L l _) = L l (XHsType (HsTypeLet noAnn Nothing Nothing binds body))
+
+-- | Scope a @where@ block of type declarations over the body of a signature.
+-- See Note [Type declarations in where clauses].
+whereSigType :: NonEmpty (LocatedA HsTypeLetBind) -> LHsSigType GhcPs -> LHsSigType GhcPs
+whereSigType binds (L l (HsSig x outer body)) = L l (HsSig x outer (whereTypeLet binds body))
+
+-- | Scope a @where@ block of type declarations over the field types of a
+-- constructor. See Note [Type declarations in where clauses].
+whereConDecl :: NonEmpty (LocatedA HsTypeLetBind) -> LConDecl GhcPs -> LConDecl GhcPs
+whereConDecl binds (L l con) = L l $ case con of
+    ConDeclH98 { con_args = args } -> con { con_args = wrap_args args }
+    ConDeclGADT { con_g_ext = AnnConDeclGADT { acdg_observation = True }, con_res_ty = body } ->
+      con { con_res_ty = whereTypeLet binds body }
+    ConDeclGADT { con_g_args = args } -> con { con_g_args = wrap_gadt_args args }
+  where
+    wrap_field fld = fld { cdf_type = whereTypeLet binds (cdf_type fld) }
+    wrap_args (PrefixCon x flds)     = PrefixCon x (map wrap_field flds)
+    wrap_args (InfixCon x a b)       = InfixCon x (wrap_field a) (wrap_field b)
+    wrap_args (RecCon x (L rl flds)) = RecCon x (L rl (map wrap_rec flds))
+    wrap_gadt_args (PrefixConGADT x flds)     = PrefixConGADT x (map wrap_field flds)
+    wrap_gadt_args (RecConGADT x (L rl flds)) = RecConGADT x (L rl (map wrap_rec flds))
+    wrap_rec (L fl rf@HsConDeclRecField { cdrf_spec = spec }) = L fl rf { cdrf_spec = wrap_field spec }
+
+-- | Scope the type declarations among GADT constructors over the argument
+-- types of every constructor in the block.
+-- See Note [Type declarations in where clauses].
+gadtTypeDecls :: [Either (LocatedA HsTypeLetBind) (LConDecl GhcPs)] -> [LConDecl GhcPs]
+gadtTypeDecls items = case [ b | Left b <- items ] of
+  []         -> cons
+  b : binds  -> map (whereConDecl (b :| binds)) cons
+  where
+    cons = [ c | Right c <- items ]
+
+{- Note [Type declarations in where clauses]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Draft proposal #523 (PR 523, head f7861dfa72, section "let in types",
+item 4) adds an optional where block of type declarations (tdecls) to
+
+  topdecl -> 'type' simpletype = type ['where' tdecls]
+           | 'data' [context '=>'] simpletype ['=' constrs] [deriving] ['where' tdecls]
+           | 'newtype' [context '=>'] simpletype '=' newconstr [deriving] ['where' tdecls]
+  gendecl -> vars '::' [context '=>'] type ['where' tdecls]
+
+The proposal is not accepted and can change. The parser lowers the block to
+a type-level let (HsTypeLet). The bindings thus have the scope, order and
+checks of a written `let tdecls in ...`:
+
+  * a type synonym gets `let tdecls in rhs` as its right-hand side;
+  * a signature gets `let tdecls in body` below its outermost binders;
+  * a data or newtype declaration gets `let tdecls in t` for each field type
+    t of each constructor.
+
+The draft does not say whether the declarations see the type variables of
+the declaration. Here they do: the parameters of a data type, the outermost
+binders of a signature and the existential variables of a constructor are in
+scope in each binding. A constructor context is outside the scope. Implicit
+quantification of a signature sees the let, so a name that the block binds
+is not quantified.
+
+A where block directly after the head of a data declaration is a GADT body,
+so a data declaration needs the '=' form for a block of type declarations.
+Only a signature for one name takes a block.
+
+The draft also allows a tdecl among GADT constructors: "it scopes over the
+entire where block, but not beyond it". The parser accepts the form
+`tyvar '=' type` in the block and lowers it to a let in each argument type
+of each constructor of the block. The result type and the context of a
+constructor are outside the scope. An upper-case tdecl in the block is not
+supported.
+-}
 
 mkStandaloneKindSig
   :: SrcSpan
@@ -338,6 +449,8 @@ mkDataFamInst :: SrcSpan
 mkDataFamInst loc new_or_data cType (mcxt, bndrs, tycl_hdr)
               ksig data_cons (L _ maybe_deriv) anns
   = do { (tc, tparams, fixity, ops, cps, cs) <- checkTyClHdr False tycl_hdr
+       ; when (any (isObservation . unLoc) data_cons) $
+           invalidObservationBlock loc "A data family instance cannot declare codata observations."
        ; data_cons <- checkNewOrData loc (unLoc tc) False new_or_data data_cons
        ; let anns' = anns {andd_openp = ops, andd_closep = cps}
        ; defn <- mkDataDefn cType mcxt ksig data_cons maybe_deriv anns'
@@ -455,8 +568,8 @@ fromSpecTyVarBndr (L loc (HsTvb xtv flag idp k)) = do
 
 -- | Add the annotation for a 'where' keyword to existing @HsLocalBinds@
 annBinds :: EpToken "where" -> EpAnnComments -> LHsLocalBinds GhcPs -> LHsLocalBinds GhcPs
-annBinds w cs (L l (HsValBinds _ bs))  = L (widen_where w l cs) (HsValBinds w bs)
-annBinds w cs (L l (HsIPBinds an bs))   = L (widen_where w l cs) (HsIPBinds  (fst an, w) bs)
+annBinds w cs (L l (HsValBinds an bs))  = L (widen_where w l cs) (HsValBinds (patchAnnlistLayout $ fst an, w) bs)
+annBinds w cs (L l (HsIPBinds an bs))   = L (widen_where w l cs) (HsIPBinds  (patchAnnlistLayout $ fst an, w) bs)
 annBinds w cs (L l (EmptyLocalBinds x)) = L (widen_where w l cs) (EmptyLocalBinds x)
 
 widen_where :: EpToken "where" -> EpAnn t -> EpAnnComments -> EpAnn t
@@ -509,10 +622,10 @@ cvTopDecls :: OrdList (LHsDecl GhcPs) -> [LHsDecl GhcPs]
 cvTopDecls decls = getMonoBindAll (fromOL decls)
 
 -- Declaration list may only contain value bindings and signatures.
-cvBindGroup :: AnnList -> OrdList (LHsDecl GhcPs) -> P (HsValBinds GhcPs)
-cvBindGroup ann binding
+cvBindGroup :: OrdList (LHsDecl GhcPs) -> P (HsValBinds GhcPs)
+cvBindGroup binding
   = do { binds <- cvBindsAndSigsOnly binding
-       ; return $ ValBinds (patchAnnlistLayout ann) binds }
+       ; return $ ValBinds noExtField binds }
 
 cvBindsAndSigsOnly :: OrdList (LHsDecl GhcPs)
   -> P [ValBind GhcPs GhcPs]
@@ -521,7 +634,28 @@ cvBindsAndSigsOnly :: OrdList (LHsDecl GhcPs)
 -- associated type declarations. They might also contain Haddock comments.
 cvBindsAndSigsOnly fb = do
   fb' <- cvBindsAndSigs fb
-  return (fmap wrapValBind fb')
+  return (fmap wrapValBindPs fb')
+
+-- | Wrap a parsed local declaration, encoding local @type@ synonyms under
+-- @-XExtendedLet@ as @tcClsName@-headed 'TypeSig' entries for 'GHC.Rename.Bind'.
+wrapValBindPs :: LHsDecl GhcPs -> ValBind GhcPs GhcPs
+wrapValBindPs (L l (TyClD _ (SynDecl { tcdLName = tc
+                                     , tcdTyVars = HsQTvs _ tvbs
+                                     , tcdFixity = fixity
+                                     , tcdRhs = rhs })))
+  = VbSig $ L l $ TypeSig (AnnSig noAnn fixity_tag Nothing, []) [] [tc]
+      (mkHsWildCardBndrs (L l (mkHsExplicitSigType noAnn spec_tvbs rhs)))
+  where
+    fixity_tag = case fixity of
+      Infix  -> Just (EpTok (EpaDelta noSrcSpan (SameLine 1) []))
+      Prefix -> Nothing
+    spec_tvbs =
+      [ L bl (HsTvb xb spec bvar bkind)
+      | L bl (HsTvb xb bvis bvar bkind) <- tvbs
+      , let spec = case bvis of
+              HsBndrRequired _  -> SpecifiedSpec
+              HsBndrInvisible _ -> InferredSpec ]
+wrapValBindPs d = wrapValBind d
 
 wrapValBind :: LHsDecl (GhcPass p) -> ValBind (GhcPass p) (GhcPass p)
 wrapValBind (L l (ValD _ b)) = VbBind (L l b)
@@ -543,7 +677,12 @@ cvBindsAndSigs fb = do
     drop_bad_decls (L l (SpliceD _ d) : ds) = do
       addError $ mkPlainErrorMsgEnvelope (locA l) $ PsErrDeclSpliceNotAtTopLevel d
       drop_bad_decls ds
+    drop_bad_decls (L l (ValD _ FunBind { fun_matches = MG { mg_alts = L _ matches } }) : _)
+      | any isCopattern matches = invalidObservationBlock (locA l) "Copattern equations must be top-level."
     drop_bad_decls (d:ds) = (d:) <$> drop_bad_decls ds
+
+    isCopattern (L _ Match { m_ctxt = FunRhs { mc_an = ann } }) = isJust (afr_copattern ann)
+    isCopattern _ = False
 
 -- | For a class decl, convert 'LSig GhcPs' to a class op
 cvClassDecls :: [LHsDecl GhcPs] -> [LHsDecl GhcPs]
@@ -704,6 +843,10 @@ context, so (C t1 t2) is a constraint and 'C' is a type constructor.
 As the result, in order to determine whether (C t1 t2) declares a data
 constructor, a type, or a context, we would need unlimited lookahead which
 'happy' is not so happy with.
+
+The built-in SumN# declarations and promoted sum arms share the syntax
+(# x | #). Parse both as an HsTypeSumArm in atype. tyToDataConBuilder
+then builds the data constructor declaration in the H98 context.
 -}
 
 -- | Reinterpret a type constructor, including type operators, as a data
@@ -777,20 +920,16 @@ recordPatSynErr loc pat =
     addFatalError $ mkPlainErrorMsgEnvelope loc $
       (PsErrRecordSyntaxInPatSynDecl pat)
 
-mkConDeclH98 :: (TokDarrow, (TokForall, EpToken ".")) -> [LHsModifier GhcPs]
-             -> LocatedN RdrName -> Maybe [LHsTyVarBndr Specificity GhcPs]
-                -> Maybe (LHsContext GhcPs) -> HsConDeclH98Details GhcPs
-                -> ConDecl GhcPs
-
-mkConDeclH98 (tdarrow, (tforall,tdot)) mods name mb_forall mb_cxt args
-  = ConDeclH98 { con_ext    = AnnConDeclH98 tforall tdot tdarrow
-               , con_name   = name
-               , con_forall = isJust mb_forall
-               , con_ex_tvs = mb_forall `orElse` []
-               , con_mb_cxt = mb_cxt
-               , con_args   = args
+mkConDeclH98 :: [LHsModifier GhcPs] -> LocatedN RdrName
+             -> [LHsGadtTelescope GhcPs] -> HsConDeclH98Details GhcPs
+             -> ConDecl GhcPs
+mkConDeclH98 mods name teles args
+  = ConDeclH98 { con_ext = noExtField
+               , con_name = name
+               , con_telescope = teles
+               , con_args = args
                , con_modifiers = mods
-               , con_doc    = Nothing }
+               , con_doc = Nothing }
 
 -- | Construct a GADT-style data constructor from the constructor names and
 -- their type. Some interesting aspects of this function:
@@ -825,20 +964,44 @@ mkGadtDecl loc mods names dcol ty = do
   let l = EpAnn (spanAsAnchor loc) noAnn csa
 
   pure $ L l ConDeclGADT
-                     { con_g_ext  = AnnConDeclGADT ops cps dcol
+                     { con_g_ext  = AnnConDeclGADT ops cps dcol False
                      , con_names  = names
                      , con_outer_bndrs = L outer_bndrs_loc outer_bndrs
-                     , con_inner_bndrs = inner_bndrs
-                     , con_cxts = cxts
+                     , con_telescope = inner_bndrs
                      , con_g_args = args
                      , con_res_ty = res_ty
                      , con_modifiers = mods
                      , con_doc    = Nothing }
   where
-    (outer_bndrs, inner_bndrs, cxts, body_ty) = splitLHsGadtTy ty
+    (outer_bndrs, inner_bndrs, body_ty) = splitLHsGadtTy ty
     outer_bndrs_loc = case outer_bndrs of
       HsOuterImplicit{} -> getLoc ty
-      HsOuterExplicit an _ -> EpAnn (entry an) noAnn emptyComments
+      HsOuterExplicit {hso_xexplicit = an} -> EpAnn (entry an) noAnn emptyComments
+
+-- | Parse a lowercase observation in a constructor-shaped declaration block.
+mkObservationDecl :: SrcSpan -> LocatedN RdrName -> TokDcolon
+                  -> LHsSigType GhcPs -> P (LConDecl GhcPs)
+mkObservationDecl loc name dcolon sig = do
+  enabled <- getBit GAcoDTsBit
+  unless enabled $ addFatalError $ mkPlainErrorMsgEnvelope loc PsErrGAcoDTsDisabled
+  comments <- getCommentsFor loc
+  pure $ L (EpAnn (spanAsAnchor loc) noAnn comments) ConDeclGADT
+    { con_g_ext = AnnConDeclGADT [] [] dcolon True
+    , con_modifiers = []
+    , con_names = fmap (`setRdrNameSpace` varName) name :| []
+    , con_outer_bndrs = L (getLoc sig) (sig_bndrs (unLoc sig))
+    , con_telescope = []
+    , con_g_args = PrefixConGADT noExtField []
+    , con_res_ty = sig_body (unLoc sig)
+    , con_doc = Nothing
+    }
+
+isObservation :: ConDecl GhcPs -> Bool
+isObservation = isJust . codataObservationSig
+
+invalidObservationBlock :: SrcSpan -> String -> P a
+invalidObservationBlock loc reason =
+  addFatalError $ mkPlainErrorMsgEnvelope loc (PsErrInvalidGAcoDT (text reason))
 
 
 setRdrNameSpace :: RdrName -> NameSpace -> RdrName
@@ -974,7 +1137,7 @@ checkTyVars pp_what equals_or_where tc tparms
                 an = (reverse ops) ++ cps
               in
                 return (L (widenLocatedAnL (l Semi.<> annt) (for_widening bvis:an))
-                       (HsTvb (AnnTyVarBndr (reverse ops) cps ann tok_dc) bvis bvar bkind))
+                       (HsTvb (AnnTyVarBndr (reverse ops) cps ann tok_dc []) bvis bvar bkind))
     chk ops cps bvis (L l t)
         | Just (ann, bvar) <- match_bndr_var t
             = let
@@ -982,7 +1145,7 @@ checkTyVars pp_what equals_or_where tc tparms
                 an = (reverse ops) ++ cps
               in
                 return (L (widenLocatedAnL l (for_widening bvis:an))
-                                     (HsTvb (AnnTyVarBndr (reverse ops) cps ann noAnn) bvis bvar bkind))
+                                     (HsTvb (AnnTyVarBndr (reverse ops) cps ann noAnn []) bvis bvar bkind))
     chk _ _ _ t@(L loc _)
         = addFatalError $ mkPlainErrorMsgEnvelope (locA loc) $
             (PsErrUnexpectedTypeInDecl t pp_what (unLoc tc) tparms equals_or_where)
@@ -1013,7 +1176,7 @@ checkDatatypeContext (Just c)
                                        (PsErrIllegalDataTypeContext c)
 
 type LRuleTyTmVar = LocatedAn NoEpAnns RuleTyTmVar
-data RuleTyTmVar = RuleTyTmVar AnnTyVarBndr (LocatedN RdrName) (Maybe (LHsType GhcPs))
+data RuleTyTmVar = RuleTyTmVar (AnnTyVarBndr 'Parsed) (LocatedN RdrName) (Maybe (LHsType GhcPs))
 -- ^ Essentially a wrapper for a @RuleBndr GhcPs@
 
 ruleBndrsOrDef :: Maybe (RuleBndrs GhcPs) -> RuleBndrs GhcPs
@@ -1041,10 +1204,13 @@ checkRuleTyVarBndrNames :: [LRuleTyTmVar] -> P ()
 checkRuleTyVarBndrNames bndrs
    = sequence_ [ check lname | L _ (RuleTyTmVar _ lname _) <- bndrs ]
   where
-    check (L loc (Unqual occ)) =
-          when (occNameFS occ `elem` [fsLit "family",fsLit "role"]) $
-          addFatalError $ mkPlainErrorMsgEnvelope (locA loc) $
-                          PsErrParseErrorOnInput occ
+    check (L loc (Unqual occ)) = do
+      dependent <- getBit DependentTypesBit
+      let name = occNameFS occ
+      when (name `elem` [fsLit "family",fsLit "role"]
+            || (dependent && name `elem` [fsLit "exists", fsLit "some"])) $
+        addFatalError $ mkPlainErrorMsgEnvelope (locA loc) $
+          PsErrParseErrorOnInput occ
     check _ = panic "checkRuleTyVarBndrNames"
 
 -- | Deal with both old-form and new-form specialise pragmas, using the new
@@ -1495,16 +1661,26 @@ checkValDef loc lhs Nothing grhss
        mb_fun <- isFunLhs lhs'
        case (mods, mb_fun) of
          ([], Just (fun, is_infix, pats, ops, cps)) -> do
-              let ann_fun = mk_ann_funrhs ops cps
-              let l = listLocation pats
-              checkFunBind loc ann_fun
-                           fun is_infix (L l pats) grhss
+              enabled <- getBit GAcoDTsBit
+              case (enabled, is_infix, ops, cps, pats) of
+                (True, Prefix, [], [], [L _ (PatBuilderPar open inner close)]) -> do
+                  producer <- isFunLhs inner
+                  case producer of
+                    Just (name, Prefix, args@(_:_), [], [])
+                      | isUnqual (unLoc name) ->
+                          let ann = noAnn { afr_copattern = Just (AnnCopattern fun open close) }
+                          in checkFunBind loc ann name Prefix (L (listLocation args) args) grhss
+                    _ -> ordinary fun is_infix pats ops cps
+                _ -> ordinary fun is_infix pats ops cps
          _ -> do
               lhs'' <- checkPattern lhs'
               checkPatBind loc lhs'' grhss mods
+  where
+    ordinary fun fixity pats opens closes =
+      checkFunBind loc (mk_ann_funrhs opens closes) fun fixity (L (listLocation pats) pats) grhss
 
 mk_ann_funrhs :: [EpToken "("] -> [EpToken ")"] -> AnnFunRhs
-mk_ann_funrhs ops cps = AnnFunRhs noEpTok ops cps
+mk_ann_funrhs ops cps = AnnFunRhs noEpTok ops cps Nothing
 
 checkFunBind :: SrcSpan
              -> AnnFunRhs
@@ -1558,7 +1734,7 @@ checkPatBind loc (L _ (BangPat an (L _ (VarPat _ v))))
                   , m_ctxt = FunRhs { mc_fun    = v
                                     , mc_fixity = Prefix
                                     , mc_strictness = SrcStrict
-                                    , mc_an = AnnFunRhs a [] [] }
+                                    , mc_an = AnnFunRhs a [] [] Nothing }
                   , m_pats = noLocA []
                  , m_grhss = grhss }
 
@@ -1580,11 +1756,54 @@ checkValSigLhs lhs@(L l lhs_expr) =
     make_err reason = addFatalError $
       mkPlainErrorMsgEnvelope (locA l) (PsErrInvalidTypeSignature reason lhs)
 
+-- | Like 'checkValSigLhs', but accepts a class method header
+-- (for example @bitSize b@ or @f @@b c @@a@) when @-XClassMethodHeaders@ is
+-- enabled. When @in_cls@ is 'True' and @-XClassMethodHeaders@ is disabled,
+-- report 'PsErrInvalidTypeSig_ClassMethodHeader'. Outside a class body, fall
+-- back to 'checkValSigLhs' so top-level and local signatures keep the standard
+-- invalid type signature error.
+checkValSigLhsWithHeader :: Bool
+                         -> LHsExpr GhcPs
+                         -> P (LocatedN RdrName, Maybe [HsClassMethodBndr 'Parsed])
+checkValSigLhsWithHeader in_cls lhs@(L l lhs_expr) =
+  case lhs_expr of
+    HsVar _ lrdr -> do { v <- checkValSigLhs (L l (HsVar noExtField lrdr))
+                       ; pure (v, Nothing) }
+    _ -> case split_hdr lhs [] of
+      Just (lrdr@(L _ v), bndrs@(_:_))
+        | isUnqual v
+        , not (isDataOcc (rdrNameOcc v))
+        , not (v `elem` reserved_heads) -> do
+            enabled <- getBit ClassMethodHeadersBit
+            if enabled
+              then pure (lrdr, Just bndrs)
+              else if in_cls
+                then addFatalError $
+                  mkPlainErrorMsgEnvelope (locA l)
+                    (PsErrInvalidTypeSignature PsErrInvalidTypeSig_ClassMethodHeader lhs)
+                else do { v' <- checkValSigLhs lhs; pure (v', Nothing) }
+      _ -> do { v <- checkValSigLhs lhs; pure (v, Nothing) }
+  where
+    reserved_heads =
+      [ mkUnqual varName (fsLit "foreign")
+      , mkUnqual varName (fsLit "default")
+      , mkUnqual varName (fsLit "pattern") ]
+
+    split_hdr (L _ (HsVar _ lrdr)) acc = Just (lrdr, acc)
+    split_hdr (L _ (HsApp _ fn (L _ (HsVar _ (L bl v))))) acc
+      | isUnqual v && not (isDataOcc (rdrNameOcc v))
+      = let tv = mkRdrUnqual (mkTyVarOccFS (occNameFS (rdrNameOcc v)))
+        in split_hdr fn (HsClassMethodBndr True (L bl tv) : acc)
+    split_hdr (L _ (HsAppType _ fn (HsWC _ (L _ (HsTyVar _ NotPromoted (L bl tv)))))) acc
+      | isRdrTyVar tv
+      = split_hdr fn (HsClassMethodBndr False (L bl tv) : acc)
+    split_hdr _ _ = Nothing
+
 
 checkDoAndIfThenElse
-  :: (Outputable a, Outputable b, Outputable c)
+  :: MonadP m
   => (a -> Bool -> b -> Bool -> c -> PsMessage)
-  -> LocatedA a -> Bool -> LocatedA b -> Bool -> LocatedA c -> PV ()
+  -> LocatedA a -> Bool -> LocatedA b -> Bool -> LocatedA c -> m ()
 checkDoAndIfThenElse err guardExpr semiThen thenExpr semiElse elseExpr
  | semiThen || semiElse = do
       doAndIfThenElse <- getBit DoAndIfThenElseBit
@@ -2356,8 +2575,8 @@ mkStarPV tok = do
 setTelescopeBndrsNameSpace :: NameSpace -> HsForAllTelescope GhcPs -> HsForAllTelescope GhcPs
 setTelescopeBndrsNameSpace ns forall_telescope =
   case forall_telescope of
-    HsForAllInvis x bndrs -> HsForAllInvis x (set_bndrs_ns bndrs)
-    HsForAllVis   x bndrs -> HsForAllVis   x (set_bndrs_ns bndrs)
+    HsForAllInvis x ma bndrs -> HsForAllInvis x ma (set_bndrs_ns bndrs)
+    HsForAllVis   x ma bndrs -> HsForAllVis   x ma (set_bndrs_ns bndrs)
   where
     set_bndrs_ns :: [LHsTyVarBndr flag GhcPs] -> [LHsTyVarBndr flag GhcPs]
     set_bndrs_ns = map (setLHsTyVarBndrNameSpace ns)
@@ -2520,6 +2739,11 @@ tyToDataConBuilder (L l (HsTupleTy _ HsBoxedOrConstraintTuple ts)) = do
 tyToDataConBuilder (L l (HsTupleTy _ HsUnboxedTuple ts)) = do
   let data_con = L (l2l l) (getRdrName (tupleDataCon Unboxed (length ts)))
   return $ L l (PrefixDataConBuilder (toOL ts) data_con)
+tyToDataConBuilder (L l (XHsType (HsTypeSumArm _ before payload after))) = do
+  let tag = length before + 1
+      arity = tag + length after
+      data_con = noLocA (getRdrName (sumDataCon tag arity))
+  return $ L l (PrefixDataConBuilder (unitOL payload) data_con)
 tyToDataConBuilder t =
   addFatalError $ mkPlainErrorMsgEnvelope (getLocA t) $
                     (PsErrInvalidDataCon (unLoc t))
@@ -2534,10 +2758,6 @@ checkNotPromotedDataCon _   NotPromoted _ = return ()
 checkNotPromotedDataCon loc IsPromoted (L _ name) =
   addError $ mkPlainErrorMsgEnvelope loc $
     PsErrIllegalPromotionQuoteDataCon name
-
-mkUnboxedSumCon :: LHsType GhcPs -> ConTag -> Arity -> (LocatedN RdrName, HsConDeclH98Details GhcPs)
-mkUnboxedSumCon t tag arity =
-  (noLocA (getRdrName (sumDataCon tag arity)), PrefixCon noExtField [hsPlainTypeField t])
 
 {- Note [Ambiguous syntactic categories]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -3314,7 +3534,11 @@ mkModuleImpExp ctx warning (top, tcp) (L l specname) subs = do
                            (L l (ieNameFromSpec specname)) Nothing
       | otherwise      -> IEThingAbs warning . L l <$> nameT <*> pure noExportDoc
     ImpExpAll m_kw tok -> do
-      newName <- nameT
+      -- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable
+      dependent <- getBit DependentTypesBit
+      newName <- if dependent && isNothing m_kw && isVarNameSpace (rdrNameSpace name)
+                   then return (ieNameFromSpec specname)
+                   else nameT
       let ns_spec = namespaceSpecifierFromKw m_kw
           x = IEThingAllExt warning top tok tcp
       return $ IEThingAll x ns_spec (L l newName) noExportDoc
@@ -3503,6 +3727,13 @@ failOpFewArgs (L _ (HsTyVar _ _ (L loc op))) =
 failOpFewArgs (L l (HsWildCardTy _)) =
   addFatalError $ mkPlainErrorMsgEnvelope (getHasLoc l) $ PsErrInvalidInfixHole
 failOpFewArgs op = pprPanic "failOpFewArgs: impossible type operator" (ppr op)
+
+-- | As in a term section, an unqualified minus cannot open a right section.
+checkTypeRightSection :: LHsType GhcPs -> P ()
+checkTypeRightSection op@(L _ (HsTyVar _ NotPromoted (L _ name)))
+  | isUnqual name
+  , occNameFS (rdrNameOcc name) == fsLit "-" = failOpFewArgs op
+checkTypeRightSection _ = pure ()
 
 requireExplicitNamespaces :: MonadP m => ExplicitNamespaceKeyword -> m ()
 requireExplicitNamespaces kw = do
@@ -3802,9 +4033,12 @@ punsIfElse enabled disabled = do
 -- This is used in Parser.y to guard rules that require punning.
 requireLTPuns :: PsErrPunDetails -> Located a -> Located b -> P ()
 requireLTPuns err start end =
-  unlessM punsAllowed $ do
+  unlessM allowed $ do
     addError (mkPlainErrorMsgEnvelope loc (PsErrInvalidPun err))
   where
+    allowed = case err of
+      PEP_TupleSyntaxType -> (||) <$> punsAllowed <*> getBit DependentTypesBit
+      _                   -> punsAllowed
     loc = (combineSrcSpans (getLoc start) (getLoc end))
 
 -- | Call a parser with a span and its comments given by a start and end token.
@@ -3930,6 +4164,12 @@ addModifiersToDecl (L lMods mods') semis (L (EpAnn lDecl anns1 cs1) topDecl) = d
       SpecInstSig{}      -> forbidden decl
       MinimalSig{}       -> forbidden decl
       SCCFunSig{}        -> forbidden decl
+      TerminatingSig{}   -> forbidden decl
+      TotalSig{}         -> forbidden decl
+      PartialSig{}       -> forbidden decl
+      CoinductiveSig{}   -> forbidden decl
+      TrustedSig{}       -> forbidden decl
+      ProgrammaticSig{}  -> forbidden decl
       CompleteMatchSig{} -> forbidden decl
     DefD x d@(DefaultDecl{defd_modifiers = mods'}) ->
       pure $ DefD x (d { defd_modifiers = mods ++ mods' })

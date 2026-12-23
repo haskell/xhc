@@ -1,0 +1,11 @@
+NativeRetainedLinearBangEarly.hs:8:9: error: [GHC-83605]
+    This retained clause cannot preserve a bang on a linear argument.
+    Use an exhaustive constructor case to force the argument in the required order.
+
+NativeRetainedLinearBangEarly.hs:14:10: error: [GHC-83605]
+    This retained clause cannot preserve a bang on a linear argument.
+    Use an exhaustive constructor case to force the argument in the required order.
+
+NativeRetainedLinearBangEarly.hs:19:14: error: [GHC-83605]
+    This retained clause cannot preserve a bang on a linear argument.
+    Use an exhaustive constructor case to force the argument in the required order.

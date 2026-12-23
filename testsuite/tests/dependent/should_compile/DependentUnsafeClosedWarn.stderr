@@ -1,0 +1,7 @@
+on the commandline: warning: [-Wunsafe]
+    ‘DependentUnsafeClosedWarn’ has been inferred as unsafe!
+    Reason:
+        DependentUnsafeClosedWarn.hs:9:18: error: [GHC-70565]
+            Cannot evaluate ‘DependentUnsafeClosedWarn.inc’ in a type.
+              Safe Haskell disallows executing functions in types.
+

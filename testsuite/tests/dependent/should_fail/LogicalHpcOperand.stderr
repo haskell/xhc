@@ -1,0 +1,2 @@
+LogicalHpcOperand.hs:8:15: error: [GHC-55837]
+    Coverage instrumentation (-fhpc) is not supported on a logical argument.

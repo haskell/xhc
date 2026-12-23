@@ -1,0 +1,4 @@
+ModeDiagnostic.hs:6:15: error: [GHC-94386]
+ModeDiagnostic.hs:6:19: error: [GHC-43986]
+ModeDiagnostic.hs:6:48: error: [GHC-76832]
+ModeDiagnostic.hs:6:18: error: [GHC-43988]

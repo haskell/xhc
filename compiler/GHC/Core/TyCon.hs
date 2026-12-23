@@ -1,3 +1,5 @@
+{-# LANGUAGE PatternSynonyms #-}
+
 {-
 (c) The University of Glasgow 2006
 (c) The GRASP/AQUA Project, Glasgow University, 1992-1998
@@ -11,11 +13,13 @@ module GHC.Core.TyCon(
         TyCon,
         AlgTyConRhs(..), visibleDataCons,
         AlgTyConFlav(..), isNoParent,
+        DataFixpoint(..), SizeVariance(..),
         FamTyConFlav(..), Role(..), Injectivity(..),
         PromDataConInfo(..), TyConFlavour(..),
 
         -- * TyConBinder
-        TyConBinder, TyConBndrVis(..),
+        TyConBinder, TyConBndrVis(NamedTCB, AnonTCBWith, AnonTCB),
+        mkLogicalAnonTyConBinder,
         mkNamedTyConBinder, mkNamedTyConBinders,
         mkRequiredTyConBinder,
         mkAnonTyConBinder, mkAnonTyConBinders,
@@ -29,6 +33,8 @@ module GHC.Core.TyCon(
 
         -- ** Constructing TyCons
         mkAlgTyCon,
+        mkAlgTyConWithFixpoint,
+        mkAlgTyConWithSizeInfo,
         mkClassTyCon,
         mkPrimTyCon,
         mkTupleTyCon,
@@ -58,16 +64,25 @@ module GHC.Core.TyCon(
 
         isBoxedDataTyCon,
         isTypeDataTyCon,
+        tyConNativeIndex_maybe,
+        tyConNativeClosedIndex_maybe,
+        tyConNativeIndexGeneric_maybe,
         isEnumerationTyCon,
         isNewTyCon, isAbstractTyCon,
         isFamilyTyCon, isOpenFamilyTyCon, famTyConHasInjectivity,
         isTypeFamilyTyCon, isDataFamilyTyCon,
-        isOpenTypeFamilyTyCon,
+        isOpenTypeFamilyTyCon, isConstrainedFamilyTyCon,
+        standaloneFamilyConstrainedKind_maybe,
         closedTypeFamily_maybe,
         builtInClosedTyFamTyCon_maybe,
-        closedFamilyTyConCoAxiom_maybe,
+        closedFamilyTyConCoAxiom_maybe, closedFamilyScope_maybe,
         tyConInjectivityInfo,
-        isGadtSyntaxTyCon, isInjectiveTyCon, isGenerativeTyCon,
+        isGadtSyntaxTyCon, isAssumedTrustedTyCon, setAlgTyConAssumedTrusted,
+        isLogicalResultTyCon, setFamilyTyConLogicalResult,
+        isInjectiveTyCon, isGenerativeTyCon,
+        isCoinductiveTyCon, tyConFixpoint,
+        tyConNamedCodataObservations, setNamedCodataObservations,
+        tyConSizeVariances, tyConSizeVariance, isSizedTyCon,
         isTyConAssoc, tyConAssoc_maybe, tyConFlavourAssoc_maybe,
         isImplicitTyCon,
         isTyConWithSrcDataCons,
@@ -89,12 +104,14 @@ module GHC.Core.TyCon(
         tyConStupidTheta,
         tyConArity,
         tyConNullaryTy, mkTyConTy,
+        NativeDomainShape(..), tyConNativeDomainShape, setTyConNativeDomainShape,
         tyConRoles,
         tyConFlavour,
         tyConTuple_maybe, tyConClass_maybe, tyConATs,
         tyConDataFamInst_maybe, tyConDataFamInstSig_maybe, tyConDataFamCoercion_maybe,
         tyConFamilyResVar_maybe,
-        synTyConDefn_maybe, synTyConRhs_maybe,
+        synTyConDefn_maybe, synTyConRhs_maybe, partialSynTyConDefn_maybe,
+        synTyConSourceProofRules, setSynTyConSourceProofRules,
         famTyConFlav_maybe,
         algTyConRhs,
         newTyConRhs, newTyConEtadArity, newTyConEtadRhs,
@@ -112,7 +129,8 @@ module GHC.Core.TyCon(
         ExpandSynResult(..),
         expandSynTyCon_maybe,
         newTyConCo, newTyConCo_maybe,
-        pprPromotionQuote, mkTyConKind,
+        pprPromotionQuote, mkTyConKind, mkTyConKindWithMatchability,
+        tyConFlavourMatchability,
 
         -- ** Predicated on TyConFlavours
         tcFlavourIsOpen,
@@ -148,14 +166,16 @@ import {-# SOURCE #-} GHC.Core.TyCo.Ppr
    ( pprType )
 import {-# SOURCE #-} GHC.Builtin.WiredIn.Types
    ( runtimeRepTyCon, constraintKind, levityTyCon
-   , multiplicityTyCon
+   , multiplicityTyCon, matchabilityTyCon, matchableDataConTy, unmatchableDataConTy
    , vecCountTyCon, vecElemTyCon )
 import {-# SOURCE #-} GHC.Core.DataCon
    ( DataCon, dataConFieldLabels
    , dataConTyCon, dataConFullSig
    , isUnboxedSumDataCon, isTypeDataCon )
 import {-# SOURCE #-} GHC.Core.Type
-   ( isLiftedTypeKind )
+   ( isLiftedTypeKind, hasConstraintPremise
+   , isNativeIndexTyConUncached, isNativeClosedIndexTyConUncached
+   , isNativeIndexGenericTyConUncached )
 import GHC.Builtin.Uniques
   ( tyConRepNameUnique
   , dataConTyRepNameUnique )
@@ -350,6 +370,14 @@ Note [Associated families and their parent class]
 that they have a famTcParent field of (Just cls_tc), which identifies the
 parent class.
 
+The parent class TyCon is knot-tied while GHC type-checks the class
+declaration. Thus functions such as tyConFlavour and isImplicitTyCon must
+look only at the Maybe, and must not inspect cls_tc. For example, an error
+in an associated type default prints the flavour of the family in its
+context; if that inspects cls_tc, the compiler loops. For the same reason,
+a standalone family with a constraint premise keeps its user-written kind
+in the separate field famTcConstrainedKind, and not in famTcParent.
+
 However there is an important sharing relationship between
   * the tyConTyVars of the parent Class
   * the tyConTyVars of the associated TyCon
@@ -463,11 +491,23 @@ type TyConBinder     = VarBndr TyVar   TyConBndrVis
 
 data TyConBndrVis
   = NamedTCB ForAllTyFlag  -- ^ A named, forall-bound variable (invisible or not)
-  | AnonTCB                -- ^ an ordinary, visible type argument
+  | AnonTCBWith !FunTyFlag
+    -- ^ A visible type argument. The flag is the arrow of the binder in
+    -- the kind: 'FTF_T_T', or 'FTF_Logical' for a logical arrow kind.
+    -- See Note [Logical arrow kinds] in GHC.Tc.Gen.HsType.
+
+-- | An ordinary, visible type argument. As a pattern it also matches a
+-- logical binder: both are anonymous and visible.
+pattern AnonTCB :: TyConBndrVis
+pattern AnonTCB <- AnonTCBWith _
+  where AnonTCB = AnonTCBWith FTF_T_T
+
+{-# COMPLETE NamedTCB, AnonTCB #-}
 
 instance Outputable TyConBndrVis where
-  ppr (NamedTCB flag) = ppr flag
-  ppr AnonTCB         = text "AnonTCB"
+  ppr (NamedTCB flag)            = ppr flag
+  ppr (AnonTCBWith FTF_Logical)  = text "AnonTCB %L"
+  ppr AnonTCB                    = text "AnonTCB"
 
 mkAnonTyConBinder :: TyVar -> TyConBinder
 -- Make a visible anonymous TyCon binder
@@ -476,6 +516,12 @@ mkAnonTyConBinder tv = assert (isTyVar tv) $
 
 mkAnonTyConBinders :: [TyVar] -> [TyConBinder]
 mkAnonTyConBinders tvs = map mkAnonTyConBinder tvs
+
+-- | Make a visible anonymous binder at a logical arrow.
+-- See Note [Logical arrow kinds] in GHC.Tc.Gen.HsType.
+mkLogicalAnonTyConBinder :: TyVar -> TyConBinder
+mkLogicalAnonTyConBinder tv = assert (isTyVar tv) $
+                              Bndr tv (AnonTCBWith FTF_Logical)
 
 mkNamedTyConBinder :: ForAllTyFlag -> TyVar -> TyConBinder
 -- The odd argument order supports currying
@@ -518,12 +564,12 @@ isVisibleTcbVis (NamedTCB vis) = isVisibleForAllTyFlag vis
 isVisibleTcbVis AnonTCB        = True
 
 isInvisSpecTcbVis :: TyConBndrVis -> Bool
-isInvisSpecTcbVis (NamedTCB Specified) = True
-isInvisSpecTcbVis _                    = False
+isInvisSpecTcbVis (NamedTCB vis) = isSpecifiedForAllTyFlag vis
+isInvisSpecTcbVis AnonTCB        = False
 
 isInvisInferTcbVis :: TyConBndrVis -> Bool
-isInvisInferTcbVis (NamedTCB Inferred) = True
-isInvisInferTcbVis _                   = False
+isInvisInferTcbVis (NamedTCB vis) = isInferredForAllTyFlag vis
+isInvisInferTcbVis AnonTCB        = False
 
 isInvisSpecTyConBinder :: VarBndr tv TyConBndrVis -> Bool
 -- Works for IfaceTyConBinder too
@@ -539,13 +585,25 @@ isInferredTyConBinder (Bndr _ tcb_vis) = isInvisInferTcbVis tcb_vis
 
 -- Build the 'tyConKind' from the binders and the result kind.
 -- Keep in sync with 'mkTyConKind' in GHC.Iface.Type.
+-- See Note [Declared arrow matchability].
 mkTyConKind :: [TyConBinder] -> Kind -> Kind
-mkTyConKind bndrs res_kind = foldr mk res_kind bndrs
+mkTyConKind = mkTyConKindWithMatchability matchableDataConTy
+
+-- | Build a constructor kind with the supplied prefix matchability.
+mkTyConKindWithMatchability :: Type -> [TyConBinder] -> Kind -> Kind
+mkTyConKindWithMatchability ma bndrs res_kind = foldr mk res_kind bndrs
   where
     mk :: TyConBinder -> Kind -> Kind
-    mk (Bndr tv (NamedTCB vis)) k = mkForAllTy (Bndr tv vis) k
-    mk (Bndr tv AnonTCB)        k = mkNakedFunTy FTF_T_T (varType tv) k
+    mk (Bndr tv (NamedTCB vis)) k = mkForAllTy ma (Bndr tv vis) k
+    mk (Bndr tv (AnonTCBWith af)) k = mkNakedFunTy ma af (varType tv) k
     -- mkNakedFunTy: see Note [Naked FunTy] in GHC.Builtin.WiredIn.Types
+
+-- | Matchability of the anonymous binders in a declaration's argument prefix.
+-- See Note [Declared arrow matchability].
+tyConFlavourMatchability :: TyConFlavour tc -> Type
+tyConFlavourMatchability flav
+  | tcFlavourMustBeSaturated flav = unmatchableDataConTy
+  | otherwise = matchableDataConTy
 
 -- | (mkTyConTy tc) returns (TyConApp tc [])
 -- but arranges to share that TyConApp among all calls
@@ -560,12 +618,11 @@ tyConInvisTVBinders :: [TyConBinder]   -- From the TyCon
 tyConInvisTVBinders tc_bndrs
  = map mk_binder tc_bndrs
  where
-   mk_binder (Bndr tv tc_vis) = mkTyVarBinder vis tv
-      where
-        vis = case tc_vis of
-                AnonTCB                  -> SpecifiedSpec
-                NamedTCB Required        -> SpecifiedSpec
-                NamedTCB (Invisible vis) -> vis
+   mk_binder (Bndr tv AnonTCB) = mkTyVarBinder SpecifiedSpec tv
+   mk_binder (Bndr tv (NamedTCB (RequiredForAll mode))) =
+     mkTyVarBinder SpecifiedSpec (setVarTermMode mode tv)
+   mk_binder (Bndr tv (NamedTCB (InvisibleForAll mode spec))) =
+     mkTyVarBinder spec (setVarTermMode mode tv)
 
 -- Returns only tyvars, as covars are always inferred
 tyConVisibleTyVars :: TyCon -> [TyVar]
@@ -636,7 +693,7 @@ All TyCons have this group of fields
                               --   NB: Currently (Aug 2018), TyCons that own this
                               --   field really only contain TyVars. So it is
                               --   [TyVar] instead of [TyCoVar].
-  tyConKind      :: Kind      -- Equal to 'mkTyConKind tyConBinders tyConResKind' up to type synonym expansion
+  tyConKind      :: Kind      -- Full supplied kind, including arrow metadata
                               -- See Note [Preserve user-written TyCon kind]
   tyConArity     :: Arity     -- Cached = length tyConBinders
 
@@ -676,8 +733,9 @@ They fit together like so:
 
   tyConKind is the full kind of the TyCon, not just the result kind
 
-  Note that 'mkTyConKind tyConBinders tyConResKind' is only equal to 'tyConKind'
-  up to type synonym expansion, as explained in Note [Preserve user-written TyCon kind].
+  Reconstruct the prefix with the declaration's matchability. The supplied
+  kind can retain synonyms and computed metadata. See
+  Note [Preserve user-written TyCon kind] and Note [Declared arrow matchability].
 
 * For type families, tyConArity is the arguments this TyCon must be
   applied to, to be considered saturated.  Here we mean "applied to in
@@ -734,17 +792,19 @@ instance OutputableBndr tv => Outputable (VarBndr tv TyConBndrVis) where
   ppr (Bndr v bi) = ppr bi <+> parens (pprBndr LetBind v)
 
 instance Binary TyConBndrVis where
+  put_ bh (AnonTCBWith FTF_Logical) = do { putByte bh 2 }
   put_ bh AnonTCB        = do { putByte bh 0 }
   put_ bh (NamedTCB vis) = do { putByte bh 1; put_ bh vis }
 
   get bh = do { h <- getByte bh
               ; case h of
                   0 -> return AnonTCB
+                  2 -> return (AnonTCBWith FTF_Logical)
                   _ -> do { vis <- get bh; return (NamedTCB vis) } }
 
 instance NFData TyConBndrVis where
-  rnf AnonTCB        = ()
-  rnf (NamedTCB vis) = rnf vis
+  rnf (AnonTCBWith af) = rnf af
+  rnf (NamedTCB vis)   = rnf vis
 
 
 
@@ -788,8 +848,8 @@ data TyCon = TyCon {
         tyConKind             :: Kind,
           -- ^ Kind of this TyCon
           --
-          -- Equal to @mkTyConKind tyConBinders tyConResKind@ only up to
-          -- type synonym expansion, see Note [Preserve user-written TyCon kind]
+          -- Preserve the supplied kind and its arrow metadata.
+          -- See Note [Preserve user-written TyCon kind].
         tyConHasClosedResKind :: Bool,
         tyConEtaBinders :: Int,
           -- ^ How many of the binders were introduced by eta expansion?
@@ -803,11 +863,55 @@ data TyCon = TyCon {
         tyConArity     :: Arity,         -- ^ Arity
         tyConNullaryTy :: Type,          -- ^ A pre-allocated @TyConApp tycon []@
 
+        tyConNativeDomainShape :: Maybe NativeDomainShape,
+          -- ^ Lazy interface information. See Note [Native interface domain shapes].
+
         tyConRoles :: [Role],  -- ^ The role for each type variable
                                -- This list has length = tyConArity
                                -- See also Note [TyCon Role signatures]
 
         tyConDetails :: !TyConDetails }
+
+-- | Independent shapes for native interface domain prechecks.
+-- See Note [Native interface domain shapes].
+data NativeDomainShape
+  = NativeUnknownDomain
+  | NativeInvalidDomain
+  | NativeDataDomain [(NativeDomainShape, NativeDomainShape)]
+  | NativeSynonymDomain NativeDomainShape
+  | NativeTyConDomain TyCon
+  | NativeFunctionDomain NativeDomainShape NativeDomainShape NativeDomainShape NativeDomainShape
+  | NativePiDomain NativeDomainShape NativeDomainShape NativeDomainShape
+
+-- | Attach a derived interface view and update the cached nullary type.
+-- See Note [Native interface domain shapes].
+setTyConNativeDomainShape :: TyCon -> NativeDomainShape -> TyCon
+setTyConNativeDomainShape tc shape = tc'
+  where
+    tc' = tc { tyConNativeDomainShape = Just shape
+             , tyConNullaryTy = mkNakedTyConTy tc' }
+
+{- Note [Native interface domain shapes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An imported constructor field can contain a retained Pi whose domain is its
+own parent. The typed domain checker then needs the field Type before its
+decoder has returned. A visited-TyCon set cannot supply that missing Type.
+
+IfaceToCore derives this small view from raw declarations before it forces
+their fields. References use the existing lazy interface environment. The
+view has no decoded field Types, trusted wire flag, or global name cache.
+Its fields must stay lazy. Existing TyCon builders default to no view.
+
+The view permits early rejection only. The typed checks remain mandatory.
+Unknown includes forms whose normalization is not represented here. In
+contrast, a raw Pi retains endpoint shapes for the ordinary arrow that it can
+become when its binder is vacuous.
+An absent view is not evidence that a domain is valid or empty.
+
+Keep each view on its reconstructed TyCon. When attaching it, rebuild
+tyConNullaryTy so that mkTyConTy refers to that same TyCon and its view.
+See Note [Checking native domain shapes] in GHC.IfaceToCore.
+-}
 
 data TyConDetails =
   -- | Algebraic data types, from
@@ -843,6 +947,23 @@ data TyConDetails =
                                     -- was used.  This field is used only to
                                     -- guide pretty-printing
 
+        algTcFixpoint    :: !DataFixpoint,
+                                    -- ^ Least ('InductiveData') or greatest
+                                    -- ('CoinductiveData') fixed-point flavour.
+                                    -- See Note [Coinductive datatypes and future SizedTypes]
+                                    -- in GHC.Tc.Gen.Totality.
+
+        algTcSizeVariances :: [SizeVariance],
+                                    -- ^ Polarized size variance for each
+                                    -- 'tyConTyVars' entry. Empty when the
+                                    -- datatype has no @Size@ parameters.
+                                    -- Kept lazy for knot-tying, like 'tcRoles'.
+
+        algTcAssumedTrusted :: Bool,
+                                    -- ^ True when the datatype carries a
+                                    -- @TRUSTED@ positivity assumption under
+                                    -- @-XDependentTypes@.
+
         algTcStupidTheta :: [PredType], -- ^ The \"stupid theta\" for the data
                                         -- type (always empty for GADTs).  A
                                         -- \"stupid theta\" is the context to
@@ -858,10 +979,16 @@ data TyConDetails =
         algTcFields :: FieldLabelEnv, -- ^ Maps a label to information
                                       -- about the field
 
-        algTcFlavour :: AlgTyConFlav   -- ^ The flavour of this algebraic tycon.
+        algTcFlavour :: AlgTyConFlav,  -- ^ The flavour of this algebraic tycon.
                                        -- Gives the class or family declaration
                                        -- 'TyCon' for derived 'TyCon's representing
                                        -- class or family instances, respectively.
+
+        -- Lazy caches for algebraic index-domain predicates.
+        -- See Note [Cached native index domain checks] in "GHC.Core.Type".
+        algTcNativeIndex :: Bool,
+        algTcNativeClosedIndex :: Bool,
+        algTcNativeIndexGeneric :: Bool
 
     }
 
@@ -871,6 +998,9 @@ data TyConDetails =
 
         synTcRhs     :: Type,    -- ^ Contains information about the expansion
                                  -- of the synonym
+
+        -- See Note [Eta reduction of partial synonyms] in GHC.Core.Type.
+        synEtaRhs :: Maybe ([TyVar], Type),
 
         synIsTau     :: Bool,   -- True <=> the RHS of this synonym does not
                                  --          have any foralls, after expanding any
@@ -888,9 +1018,11 @@ data TyConDetails =
                                  -- forgetfulness. False conveys definite information
                                  -- (definitely not forgetful); True is always safe.
 
-        synIsConcrete :: Bool    -- True <= If 'tys' are concrete then the expansion
+        synIsConcrete :: Bool,   -- True <= If 'tys' are concrete then the expansion
                                  --         of (S tys) is definitely concrete
                                  -- But False is always safe
+
+        synSourceProofRules :: [SourceProofRule]
     }
 
   -- | Represents families (both type and data)
@@ -912,9 +1044,17 @@ data TyConDetails =
                                       -- The class tycon in which the family is declared
                                       -- See Note [Associated families and their parent class]
 
-        famTcInj     :: Injectivity   -- ^ is this a type family injective in
+        famTcConstrainedKind :: Maybe Kind,
+                                      -- ^ For a standalone family with a constraint
+                                      -- premise: its kind as the user wrote it.
+                                      -- See Note [Associated families and their parent class]
+
+        famTcInj     :: Injectivity,  -- ^ is this a type family injective in
                                       -- its type variables? Nothing if no
                                       -- injectivity annotation was given
+
+        famTcLogicalResult :: !Bool   -- ^ True <=> certified logical-result source family.
+                                      -- See Note [Certified logical return values] in GHC.Core.Termination.
     }
 
   -- | Primitive types; cannot be defined in Haskell. This includes
@@ -1074,6 +1214,10 @@ data AlgTyConRhs
                           -- tag (see the tag assignment in mkTyConTagMap)
         data_cons_size :: Int,
                           -- ^ Cached value: length data_cons
+        data_codata_observations :: [OccName],
+                          -- ^ Ordered fields of an explicitly named codata
+                          -- constructor. See Note [Imported copatterns] in
+                          -- GHC.Rename.Codata.
         is_enum :: Bool,  -- ^ Cached value: is this an enumeration type?
                           --   See Note [Enumeration types]
         is_type_data :: Bool,
@@ -1173,6 +1317,7 @@ mkLevPolyDataTyConRhs fixed_lev type_data cons
   = DataTyCon {
         data_cons = cons,
         data_cons_size = length cons,
+        data_codata_observations = [],
         is_enum = not (null cons) && all is_enum_con cons,
                   -- See Note [Enumeration types] in GHC.Core.TyCon
         is_type_data = type_data,
@@ -1301,6 +1446,34 @@ isNoParent _                   = False
 
 --------------------
 
+-- | Whether an algebraic datatype denotes a least fixed point (inductive)
+-- or a greatest fixed point (coinductive).
+-- See Note [Coinductive datatypes and future SizedTypes] in GHC.Tc.Gen.Totality.
+data DataFixpoint
+  = InductiveData
+  | CoinductiveData
+  deriving (Eq, Ord, Enum, Bounded, Data.Data)
+
+instance Outputable DataFixpoint where
+  ppr InductiveData   = text "inductive"
+  ppr CoinductiveData = text "coinductive"
+
+-- | Polarized size variance of a datatype parameter under @-XSizedTypes@.
+-- Covariant (@+@) allows size widening on inductive datatypes; contravariant
+-- (@-@) allows size narrowing on coinductive datatypes.
+data SizeVariance
+  = SizeCovariant
+  | SizeContravariant
+  | SizeInvariant
+  | SizeIrrelevant
+  deriving (Eq, Ord, Enum, Bounded, Show, Data.Data)
+
+instance Outputable SizeVariance where
+  ppr SizeCovariant     = char '+'
+  ppr SizeContravariant = char '-'
+  ppr SizeInvariant     = text "inv"
+  ppr SizeIrrelevant    = text "irr"
+
 data Injectivity
   = NotInjective
   | Injective [Bool]   -- 1-1 with tyConTyVars (incl kind vars)
@@ -1331,14 +1504,19 @@ data FamTyConFlav
    -- | A closed type family 'TyCon'. See Note [Closed type families].
    | ClosedTypeFamilyTyCon ClosedTyFam -- ^ the equations for this closed type family
 
+   -- | An associated type family guarded by its owning class predicate.
+   | ConstrainedTypeFamilyTyCon
+
 instance Outputable FamTyConFlav where
     ppr (DataFamilyTyCon n) = text "data family" <+> ppr n
     ppr OpenTypeFamilyTyCon = text "open type family"
+    ppr ConstrainedTypeFamilyTyCon = text "constrained type family"
     ppr (ClosedTypeFamilyTyCon ctf) =
       case ctf of
         CTF mb_coax    -> text "closed type family" <+> maybe empty ppr mb_coax
         CTF_Abstract   -> text "abstract closed type family"
         CTF_BuiltIn {} -> text "built-in closed type family"
+        CTF_Scoped _ _ ax -> text "scoped closed type family" <+> ppr ax
 
 {- Note [Closed type families]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2063,8 +2241,24 @@ mkTyCon name kind binders nb_eta_bndrs res_kind roles details
                  -- Cached things
                , tyConArity            = length binders
                , tyConNullaryTy        = mkNakedTyConTy tc
+               , tyConNativeDomainShape = Nothing
                , tyConHasClosedResKind = noFreeVarsOfType res_kind
                , tyConTyVars           = binderVars binders }
+
+{- Note [Declared arrow matchability]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A type family or synonym has U anonymous arrows in its declared argument
+prefix. Data type constructors, promoted constructors and data families
+have M arrows in that prefix.
+The independent result kind can contain either classification. Do not rewrite
+its arrows. Named binders retain the implicit-M invariant in this stage.
+
+The general mkTyCon maker receives full user-written kinds. Preserve these
+kinds. The source checker must reject incompatible explicit metadata before
+it calls this maker. Generated kinds must use the declaration's classification.
+See Note [Checked declaration-kind matchability] in GHC.Tc.Gen.HsType.
+Runtime data-constructor workers use U arrows separately.
+-}
 
 {- Note [Preserve user-written TyCon kind]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2100,14 +2294,65 @@ mkAlgTyCon :: Name
            -> Bool                -- ^ Was the 'TyCon' declared with GADT syntax?
            -> TyCon
 mkAlgTyCon name kind binders nb_eta_bndrs res_kind roles cType stupid rhs parent gadt_syn
-  = mkTyCon name kind binders nb_eta_bndrs res_kind roles $
-    AlgTyCon { tyConCType       = cType
-             , algTcStupidTheta = stupid
-             , algTcRhs         = rhs
-             , algTcFields      = fieldsOfAlgTcRhs rhs
-             , algTcFlavour     = assertPpr (okParent name parent)
-                                            (ppr name $$ ppr parent) parent
-             , algTcGadtSyntax  = gadt_syn }
+  = mkAlgTyConWithFixpoint name kind binders nb_eta_bndrs res_kind roles cType stupid rhs parent gadt_syn InductiveData
+
+-- | Construct an algebraic 'TyCon' with an explicit 'DataFixpoint' flavour.
+-- See Note [Coinductive datatypes and future SizedTypes] in GHC.Tc.Gen.Totality.
+mkAlgTyConWithFixpoint
+           :: Name
+           -> Kind                -- ^ TyCon kind
+           -> [TyConBinder]       -- ^ Binders of the 'TyCon'
+           -> Int                 -- ^ Number of binders introduced by eta expansion
+           -> Kind                -- ^ Result kind
+           -> [Role]              -- ^ The roles for each TyVar
+           -> Maybe (CType GhcTc) -- ^ The C type this type corresponds to
+                                  --   when using the CAPI FFI
+           -> [PredType]          -- ^ Stupid theta: see 'algTcStupidTheta'
+           -> AlgTyConRhs         -- ^ Information about data constructors
+           -> AlgTyConFlav        -- ^ What flavour is it?
+                                  -- (e.g. vanilla, type family)
+           -> Bool                -- ^ Was the 'TyCon' declared with GADT syntax?
+           -> DataFixpoint        -- ^ Least or greatest fixed-point flavour
+           -> TyCon
+mkAlgTyConWithFixpoint name kind binders nb_eta_bndrs res_kind roles cType stupid rhs parent gadt_syn fixpoint
+  = mkAlgTyConWithSizeInfo name kind binders nb_eta_bndrs res_kind roles cType stupid rhs parent gadt_syn fixpoint []
+
+-- | Construct an algebraic 'TyCon' with an explicit 'DataFixpoint' flavour and
+-- polarized 'SizeVariance' list (empty when unsized).
+mkAlgTyConWithSizeInfo
+           :: Name
+           -> Kind                -- ^ TyCon kind
+           -> [TyConBinder]       -- ^ Binders of the 'TyCon'
+           -> Int                 -- ^ Number of binders introduced by eta expansion
+           -> Kind                -- ^ Result kind
+           -> [Role]              -- ^ The roles for each TyVar
+           -> Maybe (CType GhcTc) -- ^ The C type this type corresponds to
+                                  --   when using the CAPI FFI
+           -> [PredType]          -- ^ Stupid theta: see 'algTcStupidTheta'
+           -> AlgTyConRhs         -- ^ Information about data constructors
+           -> AlgTyConFlav        -- ^ What flavour is it?
+                                  -- (e.g. vanilla, type family)
+           -> Bool                -- ^ Was the 'TyCon' declared with GADT syntax?
+           -> DataFixpoint        -- ^ Least or greatest fixed-point flavour
+           -> [SizeVariance]      -- ^ Polarized size variances (empty when unsized)
+           -> TyCon
+mkAlgTyConWithSizeInfo name kind binders nb_eta_bndrs res_kind roles cType stupid rhs parent gadt_syn fixpoint size_vars
+  = tc
+  where
+    tc = mkTyCon name kind binders nb_eta_bndrs res_kind roles $
+         AlgTyCon { tyConCType              = cType
+                  , algTcStupidTheta        = stupid
+                  , algTcRhs                = rhs
+                  , algTcFields             = fieldsOfAlgTcRhs rhs
+                  , algTcFlavour            = assertPpr (okParent name parent)
+                                                        (ppr name $$ ppr parent) parent
+                  , algTcGadtSyntax         = gadt_syn
+                  , algTcFixpoint           = fixpoint
+                  , algTcSizeVariances      = size_vars
+                  , algTcAssumedTrusted     = False
+                  , algTcNativeIndex        = null binders && isNativeIndexTyConUncached tc
+                  , algTcNativeClosedIndex  = null binders && isNativeClosedIndexTyConUncached tc
+                  , algTcNativeIndexGeneric = isNativeIndexGenericTyConUncached tc }
 
 -- | Simpler specialization of 'mkAlgTyCon' for classes
 mkClassTyCon :: Name
@@ -2130,15 +2375,23 @@ mkTupleTyCon :: Name
              -> AlgTyConFlav
              -> TyCon
 mkTupleTyCon name binders res_kind con sort parent
-  = mkTyCon name (mkTyConKind binders res_kind) binders 0 res_kind
-            (constRoles binders Representational) $
-    AlgTyCon { tyConCType       = Nothing
-             , algTcGadtSyntax  = False
-             , algTcStupidTheta = []
-             , algTcRhs         = TupleTyCon { data_con = con
-                                             , tup_sort = sort }
-             , algTcFields      = M.empty
-             , algTcFlavour     = parent }
+  = tc
+  where
+    tc = mkTyCon name (mkTyConKind binders res_kind) binders 0 res_kind
+                 (constRoles binders Representational) $
+         AlgTyCon { tyConCType              = Nothing
+                  , algTcGadtSyntax         = False
+                  , algTcFixpoint           = InductiveData
+                  , algTcSizeVariances      = []
+                  , algTcAssumedTrusted     = False
+                  , algTcStupidTheta        = []
+                  , algTcRhs                = TupleTyCon { data_con = con
+                                                         , tup_sort = sort }
+                  , algTcFields             = M.empty
+                  , algTcFlavour            = parent
+                  , algTcNativeIndex        = null binders && isNativeIndexTyConUncached tc
+                  , algTcNativeClosedIndex  = null binders && isNativeClosedIndexTyConUncached tc
+                  , algTcNativeIndexGeneric = isNativeIndexGenericTyConUncached tc }
 
 constRoles :: [TyConBinder] -> Role -> [Role]
 constRoles bndrs role = [role | _ <- bndrs]
@@ -2152,12 +2405,18 @@ mkSumTyCon :: Name
 mkSumTyCon name binders res_kind cons parent
   = mkTyCon name (mkTyConKind binders res_kind) binders 0 res_kind
             (constRoles binders Representational) $
-    AlgTyCon { tyConCType       = Nothing
-             , algTcGadtSyntax  = False
-             , algTcStupidTheta = []
-             , algTcRhs         = mkSumTyConRhs cons
-             , algTcFields      = M.empty
-             , algTcFlavour     = parent }
+    AlgTyCon { tyConCType              = Nothing
+             , algTcGadtSyntax         = False
+             , algTcFixpoint           = InductiveData
+             , algTcSizeVariances      = []
+             , algTcAssumedTrusted     = False
+             , algTcStupidTheta        = []
+             , algTcRhs                = mkSumTyConRhs cons
+             , algTcFields             = M.empty
+             , algTcFlavour            = parent
+             , algTcNativeIndex        = False
+             , algTcNativeClosedIndex  = False
+             , algTcNativeIndexGeneric = False }
 
 -- | Makes a tycon suitable for use during type-checking. It stores
 -- a variety of details about the definition of the TyCon, but no
@@ -2206,16 +2465,35 @@ mkSynonymTyCon :: Name
                -> Kind   -- ^ /result/ kind
                -> [Role]
                -> Type
+               -> Maybe ([TyVar], Type)
                -> Bool -> Bool -> Bool -> Bool
                -> TyCon
-mkSynonymTyCon name kind binders res_kind roles rhs is_tau
+mkSynonymTyCon name kind binders res_kind roles rhs eta_rhs is_tau
                is_fam_free is_forgetful is_concrete
   = mkTyCon name kind binders 0 res_kind roles $
     SynonymTyCon { synTcRhs       = rhs
+                 , synEtaRhs      = eta_rhs
                  , synIsTau       = is_tau
                  , synIsFamFree   = is_fam_free
                  , synIsForgetful = is_forgetful
-                 , synIsConcrete  = is_concrete }
+                 , synIsConcrete  = is_concrete
+                 , synSourceProofRules = [] }
+
+-- | Source method rule dependencies retained when a synonym RHS reduces.
+synTyConSourceProofRules :: TyCon -> [SourceProofRule]
+synTyConSourceProofRules TyCon{tyConDetails = SynonymTyCon{synSourceProofRules = deps}} = deps
+synTyConSourceProofRules _ = []
+
+-- | Attach checked rule dependencies without rebuilding an ordinary synonym.
+setSynTyConSourceProofRules :: TyCon -> [SourceProofRule] -> TyCon
+setSynTyConSourceProofRules tc [] = tc
+setSynTyConSourceProofRules tc@TyCon{tyConDetails = details@SynonymTyCon{}} deps =
+  tc'
+  where
+    -- A nullary application must refer to this same TyCon and its dependencies.
+    tc' = tc { tyConDetails = details { synSourceProofRules = deps }
+             , tyConNullaryTy = mkNakedTyConTy tc' }
+setSynTyConSourceProofRules tc _ = pprPanic "setSynTyConSourceProofRules" (ppr tc)
 
 -- | Create a type family or data family 'TyCon'
 mkFamilyTyCon :: Name
@@ -2226,11 +2504,24 @@ mkFamilyTyCon :: Name
               -> Maybe Name -> FamTyConFlav
               -> Maybe Class -> Injectivity -> TyCon
 mkFamilyTyCon name kind binders nb_eta res_kind resVar flav parent inj
-  = mkTyCon name kind binders nb_eta res_kind (constRoles binders Nominal) $
-    FamilyTyCon { famTcResVar  = resVar
-                , famTcFlav    = flav
-                , famTcParent  = classTyCon <$> parent
-                , famTcInj     = inj }
+  = mkTyCon name effective_kind binders nb_eta res_kind (constRoles binders Nominal) $
+    FamilyTyCon { famTcResVar = resVar
+                , famTcFlav   = flav
+                , famTcParent = classTyCon <$> parent
+                , famTcConstrainedKind = if is_standalone_constrained then Just kind else Nothing
+                , famTcInj    = inj
+                , famTcLogicalResult = False }
+  where
+    -- Do not force flav here because forkM axiom knots in GHC.IfaceToCore
+    -- inspect tyConKind before flav is ready.
+    is_standalone_constrained =
+      isNothing parent && hasConstraintPremise kind
+
+    effective_kind
+      | is_standalone_constrained
+      = mkTyConKindWithMatchability unmatchableDataConTy binders res_kind
+      | otherwise
+      = kind
 
 -- | Create a promoted data constructor 'TyCon'
 -- Somewhat dodgily, we give it the same Name
@@ -2316,6 +2607,25 @@ isTypeDataTyCon (TyCon { tyConDetails = details })
   | AlgTyCon {algTcRhs = DataTyCon {is_type_data = type_data }} <- details
               = type_data
   | otherwise = False
+
+-- | Return the cached structural index eligibility of a nullary algebraic 'TyCon'.
+-- See Note [Cached native index domain checks] in "GHC.Core.Type".
+tyConNativeIndex_maybe :: TyCon -> Maybe Bool
+tyConNativeIndex_maybe (TyCon { tyConDetails = AlgTyCon { algTcNativeIndex = r } }) = Just r
+tyConNativeIndex_maybe _ = Nothing
+
+-- | Return the cached closed index eligibility of a nullary algebraic 'TyCon'.
+-- See Note [Cached native index domain checks] in "GHC.Core.Type".
+tyConNativeClosedIndex_maybe :: TyCon -> Maybe Bool
+tyConNativeClosedIndex_maybe (TyCon { tyConDetails = AlgTyCon { algTcNativeClosedIndex = r } }) = Just r
+tyConNativeClosedIndex_maybe _ = Nothing
+
+-- | Return the cached structural index eligibility of an algebraic 'TyCon'
+-- applied to its own universal type variables.
+-- See Note [Cached native index domain checks] in "GHC.Core.Type".
+tyConNativeIndexGeneric_maybe :: TyCon -> Maybe Bool
+tyConNativeIndexGeneric_maybe (TyCon { tyConDetails = AlgTyCon { algTcNativeIndexGeneric = r } }) = Just r
+tyConNativeIndexGeneric_maybe _ = Nothing
 
 -- | 'isInjectiveTyCon' is true of 'TyCon's for which this property holds
 -- (where r is the role passed in):
@@ -2479,6 +2789,89 @@ isGadtSyntaxTyCon (TyCon { tyConDetails = details })
   | AlgTyCon { algTcGadtSyntax = res } <- details = res
   | otherwise                                     = False
 
+-- | Return the fixed-point flavour of a 'TyCon' ('InductiveData' for
+-- non-algebraic or ordinary datatypes, 'CoinductiveData' for datatypes
+-- carrying @{-# COINDUCTIVE T #-}@).
+tyConFixpoint :: TyCon -> DataFixpoint
+tyConFixpoint (TyCon { tyConDetails = details })
+  | AlgTyCon { algTcFixpoint = fp } <- details = fp
+  | otherwise                                  = InductiveData
+
+-- | Return 'True' when the 'TyCon' is an algebraic datatype marked with
+-- @{-# COINDUCTIVE T #-}@.
+isCoinductiveTyCon :: TyCon -> Bool
+isCoinductiveTyCon tc = tyConFixpoint tc == CoinductiveData
+
+-- | Return the observation order of a named codata constructor.
+tyConNamedCodataObservations :: TyCon -> [OccName]
+tyConNamedCodataObservations (TyCon { tyConDetails = details })
+  | AlgTyCon { algTcRhs = DataTyCon { data_codata_observations = observations } } <- details
+  = observations
+  | otherwise = []
+
+-- | Attach a named codata layout to a checked data declaration.
+setNamedCodataObservations :: [OccName] -> AlgTyConRhs -> AlgTyConRhs
+setNamedCodataObservations [] rhs = rhs
+setNamedCodataObservations observations rhs@DataTyCon{} =
+  rhs { data_codata_observations = observations }
+setNamedCodataObservations _ _ = panic "setNamedCodataObservations"
+
+-- | Return the polarized size variances of an algebraic 'TyCon', 1-to-1 with
+-- 'tyConTyVars', or @[]@ when the 'TyCon' has no @Size@ parameters.
+tyConSizeVariances :: TyCon -> [SizeVariance]
+tyConSizeVariances (TyCon { tyConDetails = details })
+  | AlgTyCon { algTcSizeVariances = svs } <- details = svs
+  | otherwise                                        = []
+
+-- | Return the polarized size variance of parameter index @k@ of @tc@,
+-- failing closed to 'SizeInvariant' when unsized or out of range.
+tyConSizeVariance :: TyCon -> Int -> SizeVariance
+tyConSizeVariance tc k
+  | k >= 0, v : _ <- drop k (tyConSizeVariances tc) = v
+  | otherwise                                       = SizeInvariant
+
+-- | Return 'True' when the 'TyCon' carries polarized size-variance metadata
+-- (that is, has one or more @Size@ parameters).
+isSizedTyCon :: TyCon -> Bool
+isSizedTyCon = not . null . tyConSizeVariances
+
+-- | Does this algebraic 'TyCon' carry a @TRUSTED@ positivity assumption?
+isAssumedTrustedTyCon :: TyCon -> Bool
+isAssumedTrustedTyCon (TyCon { tyConDetails = details })
+  | AlgTyCon { algTcAssumedTrusted = res } <- details = res
+  | otherwise                                         = False
+
+-- | Mark an algebraic 'TyCon' as carrying a @TRUSTED@ positivity assumption.
+-- Call only while tying the 'TyCon'/'DataCon' knot (for example in
+-- "GHC.IfaceToCore") so that 'DataCon' back-pointers match.
+setAlgTyConAssumedTrusted :: Bool -> TyCon -> TyCon
+setAlgTyConAssumedTrusted flag tc@(TyCon { tyConDetails = d@(AlgTyCon {}) })
+  | flag == algTcAssumedTrusted d = tc
+  | otherwise = tc'
+  where
+    tc' = tc { tyConDetails   = d { algTcAssumedTrusted = flag }
+             , tyConNullaryTy = mkNakedTyConTy tc' }
+setAlgTyConAssumedTrusted _ tc = tc
+
+-- | Report whether this family 'TyCon' represents a certified logical-result
+-- source function.
+-- See Note [Certified logical return values] in GHC.Core.Termination.
+isLogicalResultTyCon :: TyCon -> Bool
+isLogicalResultTyCon (TyCon { tyConDetails = details })
+  | FamilyTyCon { famTcLogicalResult = res } <- details = res
+  | otherwise                                           = False
+
+-- | Mark a family 'TyCon' as a certified logical-result source function.
+-- See Note [Certified logical return values] in GHC.Core.Termination.
+setFamilyTyConLogicalResult :: Bool -> TyCon -> TyCon
+setFamilyTyConLogicalResult flag tc@(TyCon { tyConDetails = d@(FamilyTyCon {}) })
+  | flag == famTcLogicalResult d = tc
+  | otherwise = tc'
+  where
+    tc' = tc { tyConDetails   = d { famTcLogicalResult = flag }
+             , tyConNullaryTy = mkNakedTyConTy tc' }
+setFamilyTyConLogicalResult _ tc = tc
+
 -- | Is this an algebraic 'TyCon' which is just an enumeration of values?
 isEnumerationTyCon :: TyCon -> Bool
 -- See Note [Enumeration types] in GHC.Core.TyCon
@@ -2505,6 +2898,7 @@ isOpenFamilyTyCon (TyCon { tyConDetails = details })
   | FamilyTyCon {famTcFlav = flav } <- details
               = case flav of
                   OpenTypeFamilyTyCon      -> True
+                  ConstrainedTypeFamilyTyCon -> True
                   DataFamilyTyCon {}       -> True
                   ClosedTypeFamilyTyCon {} -> False
   | otherwise = False
@@ -2525,7 +2919,21 @@ isDataFamilyTyCon (TyCon { tyConDetails = details })
 isOpenTypeFamilyTyCon :: TyCon -> Bool
 isOpenTypeFamilyTyCon (TyCon { tyConDetails = details })
   | FamilyTyCon {famTcFlav = OpenTypeFamilyTyCon } <- details = True
+  | FamilyTyCon {famTcFlav = ConstrainedTypeFamilyTyCon } <- details = True
   | otherwise                                                 = False
+
+-- | Return the canonical constrained kind of a standalone constrained type
+-- family, if any.
+standaloneFamilyConstrainedKind_maybe :: TyCon -> Maybe Kind
+standaloneFamilyConstrainedKind_maybe (TyCon { tyConDetails = FamilyTyCon { famTcConstrainedKind = mb_kind } })
+  = mb_kind
+standaloneFamilyConstrainedKind_maybe _ = Nothing
+
+isConstrainedFamilyTyCon :: TyCon -> Bool
+isConstrainedFamilyTyCon tc
+  | Just ConstrainedTypeFamilyTyCon <- famTyConFlav_maybe tc = True
+  | isJust (standaloneFamilyConstrainedKind_maybe tc) = True
+  | otherwise = False
 
 -- | Is this the 'TyCon' of a closed type family?
 closedTypeFamily_maybe :: TyCon -> Maybe ClosedTyFam
@@ -2547,11 +2955,15 @@ closedTypeFamily_maybe (TyCon { tyConDetails = details })
 -- Only use this function if you are /sure/ you do not need to handle built-in
 -- closed type families.
 closedFamilyTyConCoAxiom_maybe :: TyCon -> Maybe (CoAxiom Branched)
-closedFamilyTyConCoAxiom_maybe tc
-  | Just (CTF mb_coax) <- closedTypeFamily_maybe tc
-  = mb_coax
-  | otherwise
-  = Nothing
+closedFamilyTyConCoAxiom_maybe tc =
+  closedTypeFamily_maybe tc >>= closedTyFamCoAxiom_maybe
+
+-- | The lexical owner and source-codomain flag of a checked private family.
+closedFamilyScope_maybe :: TyCon -> Maybe (Name, Bool)
+closedFamilyScope_maybe tc
+  | Just (CTF_Scoped owner is_sum _) <- closedTypeFamily_maybe tc
+  = Just (owner, is_sum)
+  | otherwise = Nothing
 
 builtInClosedTyFamTyCon_maybe :: TyCon -> Maybe BuiltinClosedTyFam
 builtInClosedTyFamTyCon_maybe tc
@@ -2581,6 +2993,7 @@ famTyConHasInjectivity (TyCon { tyConDetails = details })
         ClosedTypeFamilyTyCon ctf ->
           case ctf of
             CTF (Just {}) -> True
+            CTF_Scoped {}  -> True
             CTF_BuiltIn {} -> True
             _ -> False
         _ -> False
@@ -2725,7 +3138,7 @@ kindTyConKeys = fromListUniqueSet $
   --   of these can successfully be used without DataKinds.
   [ liftedTypeKindTyConKey, liftedRepTyConKey, constraintKindTyConKey, tYPETyConKey, cONSTRAINTTyConKey ]
   ++ concatMap tycon_with_datacons [ runtimeRepTyCon, levityTyCon
-                                   , multiplicityTyCon
+                                   , multiplicityTyCon, matchabilityTyCon
                                    , vecCountTyCon, vecElemTyCon ]
   where
     tycon_with_datacons tc = getUnique tc : map getUnique (tyConDataCons tc)
@@ -2878,7 +3291,7 @@ expandSynTyCon_maybe
 -- ^ Expand a type synonym application
 -- Return Nothing if the TyCon is not a synonym,
 -- or if not enough arguments are supplied
-expandSynTyCon_maybe (TyCon { tyConTyVars = tvs, tyConArity = arity
+expandSynTyCon_maybe tc@(TyCon { tyConTyVars = tvs, tyConArity = arity
                             , tyConDetails = details }) tys
   | SynonymTyCon { synTcRhs = rhs } <- details
   = if arity == 0
@@ -2886,7 +3299,9 @@ expandSynTyCon_maybe (TyCon { tyConTyVars = tvs, tyConArity = arity
     else case tys `listLengthCmp` arity of
               GT -> ExpandsSyn (tvs `zip` tys) rhs (drop arity tys)
               EQ -> ExpandsSyn (tvs `zip` tys) rhs []
-              LT -> NoExpansion
+              LT | Just (eta_tvs, eta_rhs) <- partialSynTyConDefn_maybe tc tys
+                 -> ExpandsSyn (zip eta_tvs tys) eta_rhs (dropList eta_tvs tys)
+                 | otherwise -> NoExpansion
    | otherwise
    = NoExpansion
 
@@ -3040,6 +3455,13 @@ synTyConDefn_maybe (TyCon { tyConTyVars = tyvars, tyConDetails = details })
   = Just (tyvars, ty)
   | otherwise
   = Nothing
+
+-- | Return the shorter definition when its binders have all been supplied.
+-- See Note [Eta reduction of partial synonyms] in GHC.Core.Type.
+partialSynTyConDefn_maybe :: TyCon -> [a] -> Maybe ([TyVar], Type)
+partialSynTyConDefn_maybe (TyCon { tyConDetails = SynonymTyCon { synEtaRhs = Just def@(tvs, _) } }) args
+  | tvs `leLength` args = Just def
+partialSynTyConDefn_maybe _ _ = Nothing
 
 -- | Extract the information pertaining to the right hand side of a type synonym
 -- (@type@) declaration.
@@ -3200,9 +3622,10 @@ tyConFlavour (TyCon { tyConDetails = details })
 
   | FamilyTyCon { famTcFlav = flav, famTcParent = parent } <- details
   = case flav of
-      DataFamilyTyCon{}       -> OpenFamilyFlavour (IAmData DataType) parent
-      OpenTypeFamilyTyCon     -> OpenFamilyFlavour IAmType parent
-      ClosedTypeFamilyTyCon{} -> ClosedTypeFamilyFlavour
+      DataFamilyTyCon{}          -> OpenFamilyFlavour (IAmData DataType) parent
+      OpenTypeFamilyTyCon        -> OpenFamilyFlavour IAmType parent
+      ConstrainedTypeFamilyTyCon -> OpenFamilyFlavour IAmType parent
+      ClosedTypeFamilyTyCon{}    -> ClosedTypeFamilyFlavour
 
   | SynonymTyCon {} <- details                  = TypeSynonymFlavour
   | PrimTyCon {} <- details                     = BuiltInTypeFlavour
@@ -3257,6 +3680,38 @@ instance Data.Data TyCon where
     toConstr _   = abstractConstr "TyCon"
     gunfold _ _  = error "gunfold"
     dataTypeOf _ = mkNoRepType "TyCon"
+
+instance Binary DataFixpoint where
+    put_ bh InductiveData   = putByte bh 0
+    put_ bh CoinductiveData = putByte bh 1
+    get bh = do { h <- getByte bh
+                ; case h of
+                    0 -> return InductiveData
+                    1 -> return CoinductiveData
+                    _ -> fail "Invalid DataFixpoint tag" }
+
+instance NFData DataFixpoint where
+  rnf InductiveData   = ()
+  rnf CoinductiveData = ()
+
+instance Binary SizeVariance where
+    put_ bh SizeCovariant     = putByte bh 0
+    put_ bh SizeContravariant = putByte bh 1
+    put_ bh SizeInvariant     = putByte bh 2
+    put_ bh SizeIrrelevant    = putByte bh 3
+    get bh = do { h <- getByte bh
+                ; case h of
+                    0 -> return SizeCovariant
+                    1 -> return SizeContravariant
+                    2 -> return SizeInvariant
+                    3 -> return SizeIrrelevant
+                    _ -> fail "Invalid SizeVariance tag" }
+
+instance NFData SizeVariance where
+  rnf SizeCovariant     = ()
+  rnf SizeContravariant = ()
+  rnf SizeInvariant     = ()
+  rnf SizeIrrelevant    = ()
 
 instance Binary Injectivity where
     put_ bh NotInjective   = putByte bh 0

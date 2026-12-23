@@ -1,0 +1,10 @@
+PASS mirror uses both child hypotheses
+REJECT wrong mirror motive
+REJECT unbound index
+REJECT programmatic index
+REJECT no base constructor
+PASS right identity of addition
+REJECT prior theorem is necessary
+PASS lemma at a total family operand
+REJECT lemma at a partial family operand
+REJECT lemma at a cyclic family operand

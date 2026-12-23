@@ -1,0 +1,6 @@
+TotalityBootCycleCFail.hs:11:1: error: [GHC-92844]
+    Binding ‘clientCallLoop’ has a TOTAL pragma, but could not be verified as total: calls ‘callLoop’, which is not total (calls ‘callLoop’, which is not total) at 11:20.
+
+TotalityBootCycleCFail.hs:15:1: error: [GHC-92844]
+    Binding ‘clientBootLoop’ has a TOTAL pragma, but could not be verified as total: calls ‘bootLoop’, which is not total (calls ‘callLoop’, which is not total) at 15:20.
+

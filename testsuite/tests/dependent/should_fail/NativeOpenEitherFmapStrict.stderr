@@ -1,0 +1,14 @@
+NativeOpenEitherFmapStrict.hs:20:25: error: [GHC-68947]
+    • No checked equations are available for ‘translate’ in a type.
+      Match a constructor-valued argument with one clause per constructor, using variables or wildcards for its fields.
+      Build the result from constructors, bound variables, or fully applied functions with checked equations.
+      In a recursive call, pass a field of the matched argument directly.
+      Bind any other arguments with variables. A recursive call can pass new values for them.
+    • In the first argument of ‘(:~:)’, namely
+        ‘translate f ('Failed x :: Result e a)’
+      In the type signature:
+        fmapLeft :: forall e a b (f :: a %U -> b) (x :: e). Proxy f
+                                                            -> Proxy x
+                                                               -> translate f ('Failed x :: Result e a)
+                                                                  :~: ('Failed x :: Result e b)
+

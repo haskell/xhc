@@ -1,5 +1,5 @@
 TYPE SIGNATURES
-  f :: forall {a}. a -> (a, Integer)
+  f :: forall {p}. p -> (p, Integer)
   x :: Integer
 Dependent modules: []
-Dependent packages: [(normal, base-4.21.0.0)]
+Dependent packages: [(normal, base-4.23.0.0)]

@@ -1902,6 +1902,9 @@ async def do_test(name: TestName,
             makefile = src_makefile.read_text(encoding='UTF-8')
             makefile = re.sub('TOP=.*', 'TOP=%s' % config.top, makefile, count=1)
             dst_makefile.write_text(makefile, encoding='UTF-8')
+            # This Makefile is new in a fresh test directory. A fixed timestamp
+            # (2000-01-01 UTC) avoids make warnings from filesystem clock skew.
+            os.utime(dst_makefile, (946684800, 946684800))
 
     if opts.pre_cmd:
         stdout_path = in_testdir(name, 'pre_cmd_stdout')

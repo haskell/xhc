@@ -1,0 +1,5 @@
+NativeBodyImportWarn.hs:7:50: warning: [GHC-52962] [-Wmissing-body-imports (in -Wdefault)]
+    ‘pr’ is imported without ‘(..)’, but this module uses its body:
+      ‘pr (Succ n)’ reduces by the equations of ‘pr’.
+    Import ‘pr (..)’.
+

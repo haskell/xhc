@@ -1,0 +1,104 @@
+SystemDELogicalSoundnessBypassesFail.hs:30:13: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘Bad’.
+    • In the expression:
+        reflectEq (Refl :: Bad 'False () :~: Bad 'False ()) x
+      In an equation for ‘reflBad’:
+          reflBad x = reflectEq (Refl :: Bad 'False () :~: Bad 'False ()) x
+
+SystemDELogicalSoundnessBypassesFail.hs:37:18: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘BadTheta’.
+    • In the expression:
+        reflectEq (Refl :: BadTheta Int :~: BadTheta Int) x
+      In an equation for ‘reflBadTheta’:
+          reflBadTheta x
+            = reflectEq (Refl :: BadTheta Int :~: BadTheta Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:44:21: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘a
+                                                                  ~ (forall b. b -> b)’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: ImpredTheta Int :~: ImpredTheta Int) x
+      In an equation for ‘reflImpredTheta’:
+          reflImpredTheta x
+            = reflectEq (Refl :: ImpredTheta Int :~: ImpredTheta Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:52:20: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘BadOpenFam’.
+    • In the expression:
+        reflectEq (Refl :: BadOpenFam :~: BadOpenFam) x
+      In an equation for ‘reflBadOpenFam’:
+          reflBadOpenFam x = reflectEq (Refl :: BadOpenFam :~: BadOpenFam) x
+
+SystemDELogicalSoundnessBypassesFail.hs:55:15: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘OpenF
+                                                                    Int’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression: reflectEq (Refl :: OpenF Int :~: OpenF Int) x
+      In an equation for ‘reflOpenF’:
+          reflOpenF x = reflectEq (Refl :: OpenF Int :~: OpenF Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:63:17: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘BadOver’.
+    • In the expression: reflectEq (Refl :: BadOver :~: BadOver) x
+      In an equation for ‘reflBadOver’:
+          reflBadOver x = reflectEq (Refl :: BadOver :~: BadOver) x
+
+SystemDELogicalSoundnessBypassesFail.hs:70:19: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘BadEqSpec’.
+    • In the expression:
+        reflectEq (Refl :: BadEqSpec Int :~: BadEqSpec Int) x
+      In an equation for ‘reflBadEqSpec’:
+          reflBadEqSpec x
+            = reflectEq (Refl :: BadEqSpec Int :~: BadEqSpec Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:76:22: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘BadCoercible’.
+    • In the expression:
+        reflectEq (Refl :: BadCoercible Int :~: BadCoercible Int) x
+      In an equation for ‘reflBadCoercible’:
+          reflBadCoercible x
+            = reflectEq (Refl :: BadCoercible Int :~: BadCoercible Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:83:22: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘a
+                                                                  ~ *’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: ImpredEqSpec Int :~: ImpredEqSpec Int) x
+      In an equation for ‘reflImpredEqSpec’:
+          reflImpredEqSpec x
+            = reflectEq (Refl :: ImpredEqSpec Int :~: ImpredEqSpec Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:89:19: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘a
+                                                                  ~ (forall b. b -> b)’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: ImpredHet Int :~: ImpredHet Int) x
+      In an equation for ‘reflImpredHet’:
+          reflImpredHet x
+            = reflectEq (Refl :: ImpredHet Int :~: ImpredHet Int) x
+
+SystemDELogicalSoundnessBypassesFail.hs:95:17: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘BadKind’.
+    • In the expression: reflectEq (Refl :: BadKind x :~: BadKind x) x
+      In an equation for ‘reflBadKind’:
+          reflBadKind x = reflectEq (Refl :: BadKind x :~: BadKind x) x
+
+SystemDELogicalSoundnessBypassesFail.hs:105:18: error: [GHC-93017]
+    • Logical types cannot use the non-strictly-positive datatype ‘EvilData’.
+    • In the expression: reflectEq (Refl :: EvilData :~: EvilData) x
+      In an equation for ‘reflEvilData’:
+          reflEvilData x = reflectEq (Refl :: EvilData :~: EvilData) x
+
+SystemDELogicalSoundnessBypassesFail.hs:113:24: error: [GHC-93017]
+    • Logical type violates predicative universe stratification: ‘SneakyClosed
+                                                                    b’.
+      Type :: Type and impredicative quantification are not permitted in %L.
+    • In the expression:
+        reflectEq (Refl :: SneakyClosed b :~: SneakyClosed b) x
+      In an equation for ‘reflSneakyClosed’:
+          reflSneakyClosed _ x
+            = reflectEq (Refl :: SneakyClosed b :~: SneakyClosed b) x
+

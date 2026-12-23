@@ -1,0 +1,5 @@
+Binding ‘badWrapId’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badWrapIdLet’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badSame’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badRebuild’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badCoind’ has a TOTAL pragma, but could not be verified as total

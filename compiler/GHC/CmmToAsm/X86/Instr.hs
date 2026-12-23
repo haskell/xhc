@@ -61,6 +61,7 @@ import GHC.CmmToAsm.Config
 import GHC.Cmm.BlockId
 import GHC.Cmm.Dataflow.Label
 import GHC.Cmm
+import qualified GHC.Cmm.MachOp as M
 import GHC.Utils.Constants ( debugIsOn )
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
@@ -76,6 +77,7 @@ import GHC.Cmm.DebugBlock (UnwindTable)
 import GHC.Utils.Misc ( HasDebugCallStack )
 
 import GHC.Data.Maybe
+import Data.Word (Word8)
 
 -- Format of an x86/x86_64 memory address, in bytes.
 --
@@ -139,6 +141,7 @@ data Instr
            -- neither format fully determines the other, as either might be
            -- a vector format, and we need to know the exact format in order to
            -- correctly spill/unspill. See #25659.
+        | VMOVD Format Format Reg Reg -- VEX-encoded MOVD or MOVQ between registers
         | CMOV   Cond Format Operand Reg
         | MOVZxL      Format Operand Operand
               -- ^ The format argument is the size of operand 1 (the number of bits we keep)
@@ -266,6 +269,7 @@ data Instr
         -- | X86 call instruction
         | CALL        (Either Imm Reg) -- ^ Jump target
                       [RegWithFormat]  -- ^ Arguments (required for register allocation)
+                      !Bool            -- ^ Can YMM or ZMM registers be live?
 
         -- Other things.
         | CLTD Format            -- sign extend %eax into %edx:%eax
@@ -305,12 +309,18 @@ data Instr
         -- NOTE: Instructions follow the AT&T syntax
         -- Constructors and deconstructors
         | VBROADCAST  Format Operand Reg
+        | VSPLAT      Format Reg Reg -- Register broadcast with AVX
         | VPBROADCAST Format Format Operand Reg -- scalar format, vector format, source, destination
         | VEXTRACT    Format Imm Reg Operand
         | INSERTPS    Format Imm Operand Reg
         | VINSERTPS   Format Imm Operand Reg Reg
+        | VINSERTFP   Format Int Reg Reg Reg -- XMM format, element index, scalar, XMM, result
         | PINSR       Format Format Imm Operand Reg -- scalar format, vector format, offset, scalar src, vector
         | PEXTR       Format Format Imm Reg Operand -- scalar format, vector format, offset, vector src, scalar dst
+        | VPINSR      Format Format Imm Reg Reg Reg
+        | VPEXTR      Format Format Imm Reg Reg
+        | VINSERTI32X4  Format Format Imm Reg Reg Reg -- XMM format, YMM/ZMM format, part, XMM, src, dst
+        | VEXTRACTI32X4 Format Format Imm Reg Reg     -- XMM format, YMM/ZMM format, part, src, XMM
 
         -- move operations
 
@@ -345,13 +355,18 @@ data Instr
         | VDIV       Format Operand Reg Reg
         | PADD       Format Operand Reg
         | PSUB       Format Operand Reg
+        | VPADD      Format Operand Reg Reg
+        | VPSUB      Format Operand Reg Reg
         | PMULL      Format Operand Reg
         | VPMULL     Format Operand Reg Reg
+        | VPSRLV     Format Operand Reg Reg
+        | VPSLLV     Format Operand Reg Reg
+        | VPOPCNT    Format Operand Reg
         | PMULUDQ    Format Operand Reg
 
         -- Absolute value and square root
         | PABS       Format Operand Reg -- SSE2
-        | VPABS      Format Operand Reg -- AVX512F Int64
+        | VPABS      Format Operand Reg
         | VSQRT      Format Operand Reg -- AVX
 
         -- SIMD compare
@@ -360,6 +375,9 @@ data Instr
         -- Shuffle
         | SHUF       Format Imm Operand Reg
         | VSHUF      Format Imm Operand Reg Reg
+        | VPERMI2    Format Reg Reg Reg -- second table, first table, indices and result
+        | VECMEM VecMemOp Reg Reg Reg   -- base, indices, values
+        | VPRORV     Format Operand Reg Reg
         | PSHUFB     Format Operand Reg
         | PSHUFLW    Format Imm Operand Reg
         | PSHUFHW    Format Imm Operand Reg
@@ -393,6 +411,8 @@ data Instr
         | PACKUSWB   Format Operand Reg
 
         -- Shift
+        | VPSLL      Format Imm Reg Reg
+        | VPSRL      Format Imm Reg Reg
         | PSLL       Format Operand Reg
         | PSLLDQ     Format Imm Reg
         | PSRA       Format Operand Reg
@@ -403,6 +423,10 @@ data Instr
         -- min/max
         | MINMAX  MinOrMax MinMaxType Format Operand Reg
         | VMINMAX MinOrMax MinMaxType Format Operand Reg Reg
+
+        -- See Note [AVX-512 register operands] in GHC.CmmToAsm.X86.CodeGen.
+        | AVX512 M.SimdOp (Maybe Word8) [RegWithFormat] RegWithFormat
+        | VSHUFI32X4 Format Imm Reg Reg  -- Same vector in both source positions
 
 data PrefetchVariant = NTA | Lvl0 | Lvl1 | Lvl2
 
@@ -458,6 +482,7 @@ regUsageOfInstr platform instr
       -- NB: MOVD and MOVQ always zero any remaining upper part of destination,
       -- so the destination is "written" not "modified".
       readOp fmt1 src <.> writeOp fmt2 dst
+    VMOVD fmt1 fmt2 src dst        -> readReg fmt1 src <.> writeReg fmt2 dst
     CMOV _ fmt src dst             -> readOp fmt src <.> modifyReg fmt dst
     MOVZxL fmt src dst             -> readOp fmt src <.> writeOp fmt dst
     MOVSxL fmt src dst             -> readOp fmt src <.> writeOp fmt dst
@@ -522,8 +547,8 @@ regUsageOfInstr platform instr
     JXX_GBL _ _                    -> mempty
     JMP     op regs                -> atAddrFmt (\fmt -> readOp fmt op) <.> readRegs regs
     JMP_TBL op _ _ _ _             -> atAddrFmt (\fmt -> readOp fmt op)
-    CALL (Left _)  params          -> readRegs params <.> clobbered
-    CALL (Right reg) params        -> atAddrFmt (\fmt -> readReg fmt reg) <.> readRegs params <.> clobbered
+    CALL (Left _)  params wide     -> readRegs params <.> clobbered wide
+    CALL (Right reg) params wide   -> atAddrFmt (\fmt -> readReg fmt reg) <.> readRegs params <.> clobbered wide
     CLTD   fmt                     -> readReg fmt eax <.> writeReg fmt edx
     NOP                            -> mempty
 
@@ -568,7 +593,12 @@ regUsageOfInstr platform instr
     MFENCE                         -> mempty
 
     -- vector instructions
-    VBROADCAST fmt src dst         -> readOp fmt src <.> writeReg fmt dst
+    VBROADCAST fmt@(VecFormat _ sFmt) src dst
+      -> readOp (scalarFormatFormat sFmt) src <.> writeReg fmt dst
+    VBROADCAST {} -> panic "VBROADCAST: expected vector format"
+    VSPLAT fmt@(VecFormat _ sFmt) src dst
+      -> readReg (scalarFormatFormat sFmt) src <.> writeReg fmt dst
+    VSPLAT {} -> panic "VSPLAT: expected vector format"
     VPBROADCAST sFmt vFmt src dst  -> readOp sFmt src <.> writeReg vFmt dst
     VEXTRACT     fmt _off src dst  -> readReg fmt src <.> writeOp fmt dst
     INSERTPS     fmt (ImmInt off) src dst
@@ -584,10 +614,21 @@ regUsageOfInstr platform instr
       -> readOp fmt src <.> modifyReg fmt dst
     VINSERTPS fmt _imm src2 src1 dst
       -> readOp fmt src2 <.> readReg fmt src1 <.> writeReg fmt dst
+    VINSERTFP fmt@(VecFormat _ sFmt) _index scalar src dst
+      -> readReg (scalarFormatFormat sFmt) scalar <.> readReg fmt src <.> writeReg fmt dst
+    VINSERTFP {} -> panic "VINSERTFP: expected vector format"
     PINSR sFmt vFmt _off src dst
       -> readOp sFmt src <.> modifyReg vFmt dst
     PEXTR sFmt vFmt _off src dst
       -> readReg vFmt src <.> writeOp sFmt dst
+    VPINSR sFmt vFmt _off val src dst
+      -> readReg sFmt val <.> readReg vFmt src <.> writeReg vFmt dst
+    VPEXTR sFmt vFmt _off src dst
+      -> readReg vFmt src <.> writeReg sFmt dst
+    VINSERTI32X4 xFmt zFmt _off part src dst
+      -> readReg xFmt part <.> readReg zFmt src <.> writeReg zFmt dst
+    VEXTRACTI32X4 xFmt zFmt _off src dst
+      -> readReg zFmt src <.> writeReg xFmt dst
 
     VMOVU        fmt src dst       -> readOp fmt src <.> writeOp fmt dst
     MOVU         fmt src dst       -> readOp fmt src <.> writeOp fmt dst
@@ -621,10 +662,15 @@ regUsageOfInstr platform instr
     VSUB         fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
     VMUL         fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
     VDIV         fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
+    VPADD        fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
+    VPSUB        fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
     PADD         fmt src dst       -> readOp fmt src <.> modifyReg fmt dst
     PSUB         fmt src dst       -> readOp fmt src <.> modifyReg fmt dst
     PMULL        fmt src dst       -> readOp fmt src <.> modifyReg fmt dst
     VPMULL       fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
+    VPSRLV       fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
+    VPSLLV       fmt s1 s2 dst     -> readOp fmt s1 <.> readReg fmt s2 <.> writeReg fmt dst
+    VPOPCNT      fmt src dst       -> readOp fmt src <.> writeReg fmt dst
     PMULUDQ      fmt src dst       -> readOp fmt src <.> modifyReg fmt dst
     PABS         fmt src dst       -> readOp fmt src <.> writeReg fmt dst
     VPABS        fmt src dst       -> readOp fmt src <.> writeReg fmt dst
@@ -636,6 +682,17 @@ regUsageOfInstr platform instr
       -> readOp fmt src <.> modifyReg fmt dst
     VSHUF fmt _mask src1 src2 dst
       -> readOp fmt src1 <.> readReg fmt src2 <.> writeReg fmt dst
+    VPERMI2 fmt src2 src1 dst
+      -> readReg fmt src2 <.> readReg fmt src1 <.> modifyReg fmt dst
+    -- See Note [AVX-512 gather registers] in GHC.CmmToAsm.X86.CodeGen.
+    VECMEM op base idx val
+      -> readReg II64 base <.> readReg (cmmTypeFormat ixTy) idx
+                           <.> useValue (cmmTypeFormat valTy) val
+      where
+        (ixTy, valTy) = vecMemTypes op
+        useValue = if isVecScatter op then readReg else modifyReg
+    VPRORV fmt counts src dst
+      -> readOp fmt counts <.> readReg fmt src <.> writeReg fmt dst
     PSHUFB fmt mask dst
       -> readOp fmt mask <.> modifyReg fmt dst
     PSHUFLW fmt _mask src dst
@@ -653,6 +710,8 @@ regUsageOfInstr platform instr
     PBLENDW fmt _mask src dst
       -> readOp fmt src <.> modifyReg fmt dst
 
+    VPSLL  fmt _off src dst        -> readReg fmt src <.> writeReg fmt dst
+    VPSRL  fmt _off src dst        -> readReg fmt src <.> writeReg fmt dst
     PSLL   fmt off dst             -> readOp fmt off <.> modifyReg fmt dst
     PSLLDQ fmt _off dst            -> modifyReg fmt dst
     PSRL   fmt off dst             -> readOp fmt off <.> modifyReg fmt dst
@@ -707,6 +766,10 @@ regUsageOfInstr platform instr
       -> readOp fmt src <.> modifyReg fmt dst
     VMINMAX _ _ fmt src1 src2 dst
       -> readOp fmt src1 <.> readReg fmt src2 <.> writeReg fmt dst
+    AVX512 _ _ srcs (RegWithFormat dst fmt)
+      -> readRegs srcs <.> writeReg fmt dst
+    VSHUFI32X4 fmt _ src dst
+      -> readReg fmt src <.> writeReg fmt dst
 
 -- Helpers for regUsageOfInstr. See Note [Register usage DSL] in
 -- GHC.CmmToAsm.RegUsage.
@@ -773,9 +836,9 @@ readModifyModify fmt src (OpAddr ea) reg = readAddr ea <.> readOp fmt src <.> mo
 readModifyModify fmt src dst         reg = readOp fmt src <.> modifyOp fmt dst <.> modifyOp fmt reg
 
 -- | Registers clobbered by a call.
-clobbered :: Usage
-clobbered = withPlatform $ \platform ->
-  writeRegs [ RegWithFormat r (fmtOfReg platform r) | r <- callClobberedRegs platform ]
+clobbered :: Bool -> Usage
+clobbered wide = withPlatform $ \platform ->
+  writeRegs [ RegWithFormat r (fmtOfReg platform r) | r <- callClobberedRegs platform wide ]
 {-# NOINLINE clobbered #-}
 
 -- | Format of a real register whose use has no format of its own.
@@ -791,6 +854,7 @@ patchRegsOfInstr platform instr env
   = case instr of
     MOV fmt src dst      -> MOV fmt (patchOp src) (patchOp dst)
     MOVD fmt1 fmt2 src dst -> patch2 (MOVD fmt1 fmt2) src dst
+    VMOVD fmt1 fmt2 src dst -> VMOVD fmt1 fmt2 (env src) (env dst)
     CMOV cc fmt src dst  -> CMOV cc fmt (patchOp src) (env dst)
     MOVZxL fmt src dst   -> patch2 (MOVZxL fmt) src dst
     MOVSxL fmt src dst   -> patch2 (MOVSxL fmt) src dst
@@ -847,8 +911,8 @@ patchRegsOfInstr platform instr env
     FDIV fmt src dst     -> FDIV fmt (patchOp src) (env dst)
     SQRT fmt src dst    -> SQRT fmt (patchOp src) (env dst)
 
-    CALL (Left _)  _    -> instr
-    CALL (Right reg) p  -> CALL (Right (env reg)) p
+    CALL (Left _)  _ _      -> instr
+    CALL (Right reg) p wide -> CALL (Right (env reg)) p wide
 
     FETCHGOT reg        -> FETCHGOT (env reg)
     FETCHPC  reg        -> FETCHPC  (env reg)
@@ -883,6 +947,7 @@ patchRegsOfInstr platform instr env
 
     -- vector instructions
     VBROADCAST   fmt src dst   -> VBROADCAST fmt (patchOp src) (env dst)
+    VSPLAT       fmt src dst   -> VSPLAT fmt (env src) (env dst)
     VPBROADCAST  fmt1 fmt2 src dst
       -> VPBROADCAST fmt1 fmt2 (patchOp src) (env dst)
     VEXTRACT     fmt off src dst
@@ -891,10 +956,20 @@ patchRegsOfInstr platform instr env
       -> INSERTPS fmt off (patchOp src) (env dst)
     VINSERTPS   fmt off src2 src1 dst
       -> VINSERTPS fmt off (patchOp src2) (env src1) (env dst)
+    VINSERTFP fmt index scalar src dst
+      -> VINSERTFP fmt index (env scalar) (env src) (env dst)
     PINSR       fmt1 fmt2 off src dst
       -> PINSR fmt1 fmt2 off (patchOp src) (env dst)
     PEXTR       fmt1 fmt2 off src dst
       -> PEXTR fmt1 fmt2 off (env src) (patchOp dst)
+    VPINSR fmt1 fmt2 off val src dst
+      -> VPINSR fmt1 fmt2 off (env val) (env src) (env dst)
+    VPEXTR fmt1 fmt2 off src dst
+      -> VPEXTR fmt1 fmt2 off (env src) (env dst)
+    VINSERTI32X4 fmt1 fmt2 off part src dst
+      -> VINSERTI32X4 fmt1 fmt2 off (env part) (env src) (env dst)
+    VEXTRACTI32X4 fmt1 fmt2 off src dst
+      -> VEXTRACTI32X4 fmt1 fmt2 off (env src) (env dst)
 
     VMOVU      fmt src dst   -> VMOVU fmt (patchOp src) (patchOp dst)
     MOVU       fmt src dst   -> MOVU  fmt (patchOp src) (patchOp dst)
@@ -916,10 +991,15 @@ patchRegsOfInstr platform instr env
     VSUB       fmt s1 s2 dst -> VSUB fmt (patchOp s1) (env s2) (env dst)
     VMUL       fmt s1 s2 dst -> VMUL fmt (patchOp s1) (env s2) (env dst)
     VDIV       fmt s1 s2 dst -> VDIV fmt (patchOp s1) (env s2) (env dst)
+    VPADD      fmt s1 s2 dst -> patch3 (VPADD fmt) s1 s2 dst
+    VPSUB      fmt s1 s2 dst -> patch3 (VPSUB fmt) s1 s2 dst
     PADD       fmt src dst   -> PADD fmt (patchOp src) (env dst)
     PSUB       fmt src dst   -> PSUB fmt (patchOp src) (env dst)
     PMULL      fmt src dst   -> PMULL fmt (patchOp src) (env dst)
     VPMULL     fmt s1 s2 dst -> VPMULL fmt (patchOp s1) (env s2) (env dst)
+    VPSRLV     fmt s1 s2 dst -> VPSRLV fmt (patchOp s1) (env s2) (env dst)
+    VPSLLV     fmt s1 s2 dst -> VPSLLV fmt (patchOp s1) (env s2) (env dst)
+    VPOPCNT    fmt src dst   -> VPOPCNT fmt (patchOp src) (env dst)
     PMULUDQ    fmt src dst   -> PMULUDQ fmt (patchOp src) (env dst)
     PABS       fmt src dst   -> PABS fmt (patchOp src) (env dst)
     VPABS      fmt src dst   -> VPABS fmt (patchOp src) (env dst)
@@ -931,6 +1011,12 @@ patchRegsOfInstr platform instr env
       -> SHUF fmt off (patchOp src) (env dst)
     VSHUF      fmt off src1 src2 dst
       -> VSHUF fmt off (patchOp src1) (env src2) (env dst)
+    VPERMI2 fmt src2 src1 dst
+      -> VPERMI2 fmt (env src2) (env src1) (env dst)
+    VECMEM op base idx val
+      -> VECMEM op (env base) (env idx) (env val)
+    VPRORV fmt counts src dst
+      -> VPRORV fmt (patchOp counts) (env src) (env dst)
     PSHUFB       fmt mask dst
       -> PSHUFB fmt (patchOp mask) (env dst)
     PSHUFLW      fmt off src dst
@@ -948,6 +1034,8 @@ patchRegsOfInstr platform instr env
     PBLENDW      fmt mask src dst
       -> PBLENDW fmt mask (patchOp src) (env dst)
 
+    VPSLL        fmt off src dst -> VPSLL fmt off (env src) (env dst)
+    VPSRL        fmt off src dst -> VPSRL fmt off (env src) (env dst)
     PSLL         fmt off dst
       -> PSLL    fmt (patchOp off) (env dst)
     PSRA         fmt off dst
@@ -1000,6 +1088,11 @@ patchRegsOfInstr platform instr env
       -> MINMAX minMax ty fmt (patchOp src) (env dst)
     VMINMAX minMax ty fmt src1 src2 dst
       -> VMINMAX minMax ty fmt (patchOp src1) (env src2) (env dst)
+    AVX512 op imm srcs dst
+      -> AVX512 op imm (map patch srcs) (patch dst)
+      where patch (RegWithFormat r fmt) = RegWithFormat (env r) fmt
+    VSHUFI32X4 fmt imm src dst
+      -> VSHUFI32X4 fmt imm (env src) (env dst)
 
   where
     patch1 :: (Operand -> a) -> Operand -> a
@@ -1098,7 +1191,7 @@ mkSpillInstr config (RegWithFormat reg fmt) delta slot =
       = scalarMoveFormat platform fmt
       -- Spill the platform word size, at a minimum
     platform = ncgPlatform config
-    off = spillSlotToOffset platform slot - delta
+    off = spillSlotToOffset config slot - delta
 
 -- | Make a spill reload instruction.
 mkLoadInstr
@@ -1119,7 +1212,7 @@ mkLoadInstr config (RegWithFormat reg fmt) delta slot =
       = scalarMoveFormat platform fmt
         -- Load the platform word size, at a minimum
     platform = ncgPlatform config
-    off = spillSlotToOffset platform slot - delta
+    off = spillSlotToOffset config slot - delta
 
 -- | A move instruction for moving the entire contents of an operand
 -- at the given 'Format'.
@@ -1132,10 +1225,14 @@ movInstr config fmt =
           if avx512f
           then avx_move sFmt
           else sorry "512-bit wide vectors require -mavx512f"
-        W256 ->
-          if avx2
-          then avx_move sFmt
-          else sorry "256-bit wide vectors require -mavx2"
+        W256
+          | isFloatScalarFormat sFmt, target32Bit plat, avx, not avx2 ->
+              sorry "256-bit floating-point vectors with AVX but without AVX2 require the x86-64 native code generator."
+          | isFloatScalarFormat sFmt ->
+              if avx then avx_move sFmt
+              else sorry "256-bit floating-point vectors require -mavx"
+          | avx2 -> avx_move sFmt
+          | otherwise -> sorry "256-bit integer vectors require -mavx2"
         W128 ->
           if avx
             -- Prefer AVX instructions over SSE when available
@@ -1185,14 +1282,39 @@ movInstr config fmt =
     -- (Ben Gamari told me that using MOVA instead of MOVU does not make a
     -- difference in practice when moving between registers.)
 
-spillSlotSize :: Platform -> Int
-spillSlotSize platform
-   | target32Bit platform = 12
-   | otherwise            = 8
+{- Note [Preserving wide vector registers]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+AVX permits 256-bit floating-point moves; it does not require AVX2.
+The graph and iterative allocators assign one spill slot per register.
+Reserve 32 bytes for AVX targets and 64 bytes for AVX-512 targets so
+that a spill cannot overwrite the next slot. The linear allocator
+reserves consecutive slots for a wide value instead.
+
+The new AVX-only 256-bit floating-point path is limited to x86-64.
+The i386 spill layout has not been extended. Refuse this path in
+checkVecCompatibility and movInstr. Leave the existing AVX2 and
+128-bit paths unchanged, as well as LLVM support.
+
+Win64 preserves only the low 128 bits of XMM6 through XMM15. A C call
+can overwrite their upper bits even with AVX alone. genCCall64 must
+therefore mark calls as clobbering the wide registers whenever AVX
+is enabled. See callClobberedRegs in GHC.CmmToAsm.X86.Regs.
+-}
+
+-- | Size of one spill slot. See Note [Preserving wide vector registers].
+spillSlotSize :: NCGConfig -> Int
+spillSlotSize config
+   | target32Bit (ncgPlatform config) = 12
+   | graph, x86Avx512FEnabled feats = 64
+   | graph, x86AvxEnabled feats = 32
+   | otherwise = 8
+   where
+     graph = ncgRegsGraph config || ncgRegsIterative config
+     feats = ncgX86Features config
 
 maxSpillSlots :: NCGConfig -> Int
 maxSpillSlots config
-    = ((ncgSpillPreallocSize config - 64) `div` spillSlotSize (ncgPlatform config)) - 1
+    = ((ncgSpillPreallocSize config - 64) `div` spillSlotSize config) - 1
 --  = 0 -- useful for testing allocMoreStack
 
 -- number of bytes that the stack pointer should be aligned to
@@ -1202,9 +1324,9 @@ stackAlign = 16
 -- convert a spill slot number to a *byte* offset, with no sign:
 -- decide on a per arch basis whether you are spilling above or below
 -- the C stack pointer.
-spillSlotToOffset :: Platform -> Int -> Int
-spillSlotToOffset platform slot
-   = 64 + spillSlotSize platform * slot
+spillSlotToOffset :: NCGConfig -> Int -> Int
+spillSlotToOffset config slot
+   = 64 + spillSlotSize config * slot
 
 --------------------------------------------------------------------------------
 
@@ -1392,7 +1514,7 @@ mkStackAllocInstr platform amount
         case platformArch platform of
             ArchX86_64 | needs_probe_call platform amount ->
                            [ MOV II64 (OpImm (ImmInt amount)) (OpReg rax)
-                           , CALL (Left $ strImmLit (fsLit "___chkstk_ms")) [RegWithFormat rax II64]
+                           , CALL (Left $ strImmLit (fsLit "___chkstk_ms")) [RegWithFormat rax II64] True
                            , SUB II64 (OpReg rax) (OpReg rsp)
                            ]
                        | otherwise ->
@@ -1460,20 +1582,21 @@ mkStackDeallocInstr platform amount
 -- the CFG in the same way (see addPreentryBlock in GHC.CmmToAsm.CFG).
 --
 allocMoreStack
-  :: Platform
+  :: NCGConfig
   -> Int
   -> NatCmmDecl statics GHC.CmmToAsm.X86.Instr.Instr
   -> UniqDSM (NatCmmDecl statics GHC.CmmToAsm.X86.Instr.Instr, [(BlockId,BlockId)])
 
 allocMoreStack _ _ top@(CmmData _ _) = return (top,[])
-allocMoreStack platform slots proc@(CmmProc info lbl live (ListGraph code)) = do
+allocMoreStack config slots proc@(CmmProc info lbl live (ListGraph code)) = do
     let entries = entryBlocks proc
+        platform = ncgPlatform config
 
     retargetList <- mapM (\e -> (e,) <$> newBlockId) entries
 
     let
       delta = ((x + stackAlign - 1) `quot` stackAlign) * stackAlign -- round up
-        where x = slots * spillSlotSize platform -- sp delta
+        where x = slots * spillSlotSize config -- sp delta
 
       alloc   = mkStackAllocInstr   platform delta
       dealloc = mkStackDeallocInstr platform delta

@@ -1,0 +1,23 @@
+NativeMillerExistentialGivenFail.hs:37:34: error: [GHC-83865]
+    • Couldn't match type ‘w0’ with ‘w’
+      Expected: relH v w r'
+        Actual: relH v0 w0 r
+      ‘w0’ is untouchable
+        inside the constraints: ()
+        bound by a retained application
+        at NativeMillerExistentialGivenFail.hs:37:34-35
+    • In the fourth argument of ‘h’, namely ‘rh’
+      In the expression: h v w r' rh
+      In a case alternative: Reveal r' Refl -> h v w r' rh
+    • Relevant bindings include
+        rh :: relH v0 w0 r
+          (bound at NativeMillerExistentialGivenFail.hs:35:49)
+        w :: y (bound at NativeMillerExistentialGivenFail.hs:35:27)
+        h :: foreach (v :: x)
+             -> foreach (w :: y) -> foreach (r :: a) -> relH v w r -> Int
+          (bound at NativeMillerExistentialGivenFail.hs:34:17)
+        badGivenEq :: (foreach (r :: a) -> Inspect r)
+                      -> (foreach (v :: x)
+                          -> foreach (w :: y) -> foreach (r :: a) -> relH v w r -> Int)
+                      -> Int
+          (bound at NativeMillerExistentialGivenFail.hs:34:1)

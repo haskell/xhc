@@ -1,0 +1,77 @@
+GadtFixedIndexWrapperFail.hs:11:11: error: [GHC-83865]
+    • Couldn't match type: mkS y
+                     with: SVar y
+      Expected: mkS y :~: SVar y
+        Actual: SVar y :~: SVar y
+    • In the expression: Refl
+      In an equation for ‘mkSRefl’: mkSRefl = Refl
+    • Relevant bindings include
+        mkSRefl :: mkS y :~: SVar y
+          (bound at GadtFixedIndexWrapperFail.hs:11:1)
+
+GadtFixedIndexWrapperFail.hs:14:15: error: [GHC-83865]
+    • Couldn't match type: mkTwice (S y)
+                     with: SVar y
+      Expected: mkTwice (S y) :~: SVar y
+        Actual: SVar y :~: SVar y
+    • In the expression: Refl
+      In an equation for ‘mkTwiceRefl’: mkTwiceRefl = Refl
+    • Relevant bindings include
+        mkTwiceRefl :: mkTwice (S y) :~: SVar y
+          (bound at GadtFixedIndexWrapperFail.hs:14:1)
+
+GadtFixedIndexWrapperFail.hs:17:18: error: [GHC-83865]
+    • Couldn't match type: mkTwiceApp (S y)
+                     with: SVar y
+      Expected: mkTwiceApp (S y) :~: SVar y
+        Actual: SVar y :~: SVar y
+    • In the expression: Refl
+      In an equation for ‘mkTwiceAppRefl’: mkTwiceAppRefl = Refl
+    • Relevant bindings include
+        mkTwiceAppRefl :: mkTwiceApp (S y) :~: SVar y
+          (bound at GadtFixedIndexWrapperFail.hs:17:1)
+
+GadtFixedIndexWrapperFail.hs:20:11: error: [GHC-83865]
+    • Couldn't match type: mkU p
+                     with: UVar p
+      Expected: mkU p :~: UVar p
+        Actual: UVar p :~: UVar p
+    • In the expression: Refl
+      In an equation for ‘mkURefl’: mkURefl = Refl
+    • Relevant bindings include
+        mkURefl :: mkU p :~: UVar p
+          (bound at GadtFixedIndexWrapperFail.hs:20:1)
+
+GadtFixedIndexWrapperFail.hs:23:14: error: [GHC-83865]
+    • Couldn't match type: mkUEta p
+                     with: UVar p
+      Expected: mkUEta p :~: UVar p
+        Actual: UVar p :~: UVar p
+    • In the expression: Refl
+      In an equation for ‘mkUEtaRefl’: mkUEtaRefl = Refl
+    • Relevant bindings include
+        mkUEtaRefl :: mkUEta p :~: UVar p
+          (bound at GadtFixedIndexWrapperFail.hs:23:1)
+
+GadtFixedIndexWrapperFail.hs:26:12: error: [GHC-83865]
+    • Couldn't match type: mkSN b
+                     with: SNVar b
+      Expected: mkSN b :~: SNVar b
+        Actual: SNVar b :~: SNVar b
+    • In the expression: Refl
+      In an equation for ‘mkSNRefl’: mkSNRefl = Refl
+    • Relevant bindings include
+        mkSNRefl :: mkSN b :~: SNVar b
+          (bound at GadtFixedIndexWrapperFail.hs:26:1)
+
+GadtFixedIndexWrapperFail.hs:29:15: error: [GHC-83865]
+    • Couldn't match type: mkWrapS y
+                     with: MkWrapS (SVar y)
+      Expected: mkWrapS y :~: MkWrapS (SVar y)
+        Actual: MkWrapS (SVar y) :~: MkWrapS (SVar y)
+    • In the expression: Refl
+      In an equation for ‘mkWrapSRefl’: mkWrapSRefl = Refl
+    • Relevant bindings include
+        mkWrapSRefl :: mkWrapS y :~: MkWrapS (SVar y)
+          (bound at GadtFixedIndexWrapperFail.hs:29:1)
+

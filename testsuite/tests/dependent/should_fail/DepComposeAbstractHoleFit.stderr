@@ -1,0 +1,11 @@
+DepComposeAbstractHoleFit.hs:22:13: error: [GHC-88464]
+    • Found hole: _ :: foreach (x :: Bool) -> from (to x) :~: x
+    • In an equation for ‘p’: p to from = _
+    • Relevant bindings include
+        from :: Bool -> Bool (bound at DepComposeAbstractHoleFit.hs:22:6)
+        to :: Bool -> Bool (bound at DepComposeAbstractHoleFit.hs:22:3)
+        p :: foreach (to :: Bool -> Bool)
+             -> foreach (from :: Bool -> Bool)
+                -> foreach (x :: Bool) -> from (to x) :~: x
+          (bound at DepComposeAbstractHoleFit.hs:22:1)
+

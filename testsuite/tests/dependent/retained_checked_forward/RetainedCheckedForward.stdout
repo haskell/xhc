@@ -1,0 +1,2 @@
+PASS checked retained forwarding at -O0
+PASS checked retained forwarding at -O2

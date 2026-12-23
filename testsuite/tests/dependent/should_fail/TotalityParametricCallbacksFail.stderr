@@ -1,0 +1,11 @@
+Binding ‘badEndo’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badProducer’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badNewtypeLoop’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badFreshList’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badGadtSneaky’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badTypeable’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badPartialComb’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badTrulyPartialComb’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badScanLike’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badNonTotalComb’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badUnderAppliedCb’ has a TOTAL pragma, but could not be verified as total

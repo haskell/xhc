@@ -1,0 +1,3 @@
+    • The data constructor ‘Just’ cannot be used in a type let pattern.
+    • The data constructor ‘MkPair2’ should have 2 arguments, but has been given 1
+    • Expected kind ‘Pair2 a0 b0’, but ‘'True’ has kind ‘Bool’

@@ -1,0 +1,10 @@
+NativeNestedRetainedMissing.hs:9:1: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In an equation for ‘upToOne’:
+        Patterns of type ‘Nat’ not matched: Succ (Succ _)
+
+NativeNestedRetainedMissing.hs:13:17: error: [GHC-62161] [-Wincomplete-patterns (in -Wextra), Werror=incomplete-patterns]
+    Pattern match(es) are non-exhaustive
+    In a case alternative:
+        Patterns of type ‘Nat’ not matched: Succ (Succ _)
+

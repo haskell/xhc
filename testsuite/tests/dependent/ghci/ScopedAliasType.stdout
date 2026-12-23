@@ -1,0 +1,3 @@
+direct @Bool @Int
+  :: ($dConvert :: Convert Bool Int) =>
+     foreach (x :: Bool) -> Marked (convert @Bool @Int $dConvert x)

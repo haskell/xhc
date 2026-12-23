@@ -1,0 +1,14 @@
+NativeOpenConstructorStrictFieldFail.hs:7:12: error: [GHC-25897]
+    • Couldn't match expected type ‘W.pick (W.LeftFields a b)’
+                  with actual type ‘b’
+      ‘b’ is a rigid type variable bound by
+        the type signature for:
+          left :: forall a b. a -> b -> W.pick (W.LeftFields a b)
+        at NativeOpenConstructorStrictFieldFail.hs:6:1-56
+    • In the expression: y
+      In an equation for ‘left’: left _ y = y
+    • Relevant bindings include
+        y :: b (bound at NativeOpenConstructorStrictFieldFail.hs:7:8)
+        left :: a -> b -> W.pick (W.LeftFields a b)
+          (bound at NativeOpenConstructorStrictFieldFail.hs:7:1)
+

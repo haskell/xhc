@@ -255,6 +255,50 @@ as such you shouldn't need to set any of them explicitly. A flag
     to their usage sites. It also inlines simple expressions like
     literals or registers.
 
+.. ghc-flag:: -fcmm-vectorise
+    :shortdesc: Vectorise counted Cmm loops. Implied by :ghc-flag:`-O2`.
+    :type: dynamic
+    :reverse: -fno-cmm-vectorise
+    :category:
+
+    :default: off but enabled by :ghc-flag:`-O2`.
+
+    On x86-64, the native code generator can use AVX-512F to sum
+    consecutive 32-bit or 64-bit integers in a byte array. The accumulator
+    must have the same width as the elements. The loop can multiply each
+    element by a constant before adding it. It must increment the index by
+    one and have no other effects.
+
+    For example, compile this module with
+    ``ghc -O2 -fasm -mavx512f -S Sum.hs`` and look for ``vpaddd`` with
+    ZMM registers in ``Sum.s``. The caller must supply a valid element count.
+
+    .. code-block:: haskell
+
+        {-# LANGUAGE MagicHash #-}
+        module Sum where
+        import GHC.Exts
+
+        sum32 :: ByteArray# -> Int# -> Int32#
+        sum32 a n = go 0# (intToInt32# 0#)
+          where
+            go i s
+              | isTrue# (i >=# n) = s
+              | otherwise = go (i +# 1#) (plusInt32# s (indexInt32Array# a i))
+
+    The vector loop starts only if at least 64 elements remain. It reads
+    16 elements of 32 bits or 8 elements of 64 bits per iteration. The
+    scalar loop handles short inputs and the tail. Integer addition wraps,
+    so GHC can sum the lanes in any order. For a constant factor, GHC
+    multiplies the reduced sum before adding the initial accumulator.
+
+    GHC recognises this loop after Cmm sinking. Boxed arrays, widening
+    sums and loops with calls or stores do not match. ThreadSanitizer
+    disables this optimisation. It requires :ghc-flag:`-mavx512f` or a
+    target feature that implies it. GHC does not check the CPU at run time.
+    Use ``-O2 -fno-cmm-vectorise`` to disable the transformation while
+    keeping the same target features for explicit SIMD operations.
+
 .. ghc-flag:: -fcmm-static-pred
     :shortdesc: Enable static control flow prediction. Implied by :ghc-flag:`-O`.
     :type: dynamic

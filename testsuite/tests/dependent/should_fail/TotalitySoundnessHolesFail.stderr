@@ -1,0 +1,5 @@
+Binding ‘defaultPartialBypass’ has a TOTAL pragma, but could not be verified as total
+Binding ‘aliasBypass’ has a TOTAL pragma, but could not be verified as total
+Binding ‘addrPrimBypass’ has a TOTAL pragma, but could not be verified as total
+Binding ‘ruleClassOpBypass’ has a TOTAL pragma, but could not be verified as total
+Binding ‘largeElimCallBypass’ has a TOTAL pragma, but could not be verified as total

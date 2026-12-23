@@ -1,0 +1,8 @@
+NativeClosedListsBottom.hs:8:7: error: [GHC-83865]
+    • Couldn't match type: Lib.badElement '[1]
+                     with: [1, 2]
+      Expected: Lib.badElement '[1] :~: [1, 2]
+        Actual: [1, 2] :~: [1, 2]
+    • In the expression: Refl
+      In an equation for ‘bad’: bad = Refl
+

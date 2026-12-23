@@ -43,11 +43,12 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as Text.Encoding
 import GHC hiding (HsTypeGhcPsExt (..))
-import GHC.Builtin.WiredIn.Types (liftedRepTy)
+import GHC.Builtin.WiredIn.Types (liftedRepTy, matchableDataConTy)
+import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.TyCo.FVs (deepDetTypesFV)
 import GHC.Core.TyCo.Rep (Type (..))
 import GHC.Core.Type (isRuntimeRepVar)
-import GHC.Data.FastString (FastString, bytesFS)
+import GHC.Data.FastString (FastString, bytesFS, unpackFS)
 import GHC.Data.StringBuffer (StringBuffer)
 import qualified GHC.Data.StringBuffer as S
 import GHC.Driver.Session
@@ -63,8 +64,9 @@ import GHC.Utils.Outputable (Outputable, SDocContext, ppr)
 import GHC.Utils.EndoOS
 import qualified GHC.Utils.Outputable as Outputable
 import GHC.Utils.Panic (panic)
+import Language.Haskell.Syntax.Text (unpackHText)
 
-import Haddock.Types (DocName, DocNameI, ExportInfo, XRecCond, HsTypeDocNameIExt(..))
+import Haddock.Types (DocName, DocNameI, ExportInfo, MapHsExists(..), XRecCond, HsTypeDocNameIExt(..))
 
 moduleString :: Module -> String
 moduleString = moduleNameString . moduleName
@@ -101,10 +103,10 @@ filterSigNames p (TypeSig _ mods ns ty) =
   case filter (p . unLoc) ns of
     [] -> Nothing
     filtered -> Just (TypeSig noAnn mods filtered ty)
-filterSigNames p (ClassOpSig _ is_default ns ty) =
+filterSigNames p (ClassOpSig ann is_default ns ty) =
   case filter (p . unLoc) ns of
     [] -> Nothing
-    filtered -> Just (ClassOpSig noAnn is_default filtered ty)
+    filtered -> Just (ClassOpSig ann is_default filtered ty)
 filterSigNames p (PatSynSig _ ns ty) =
   case filter (p . unLoc) ns of
     [] -> Nothing
@@ -167,7 +169,7 @@ mkEmptySigType :: LHsType GhcRn -> LHsSigType GhcRn
 -- though the type might have free variables
 mkEmptySigType lty@(L loc ty) = L loc $ case ty of
   HsForAllTy
-    { hst_tele = HsForAllInvis{hsf_invis_bndrs = bndrs}
+    { hst_tele = HsForAllInvis{hsf_matchability = ma, hsf_invis_bndrs = bndrs}
     , hst_body = body
     } ->
       HsSig
@@ -175,6 +177,7 @@ mkEmptySigType lty@(L loc ty) = L loc $ case ty of
         , sig_bndrs =
             HsOuterExplicit
               { hso_xexplicit = noExtField
+              , hso_matchability = ma
               , hso_bndrs = bndrs
               }
         , sig_body = body
@@ -189,7 +192,7 @@ mkEmptySigType lty@(L loc ty) = L loc $ case ty of
 mkHsForAllInvisTeleI
   :: [LHsTyVarBndr Specificity DocNameI] -> HsForAllTelescope DocNameI
 mkHsForAllInvisTeleI invis_bndrs =
-  HsForAllInvis{hsf_xinvis = noExtField, hsf_invis_bndrs = invis_bndrs}
+  HsForAllInvis{hsf_xinvis = noExtField, hsf_matchability = Nothing, hsf_invis_bndrs = invis_bndrs}
 
 mkHsImplicitSigTypeI :: LHsType DocNameI -> HsSigType DocNameI
 mkHsImplicitSigTypeI body =
@@ -219,8 +222,7 @@ getGADTConType :: ConDecl DocNameI -> LHsSigType DocNameI
 getGADTConType
   ( ConDeclGADT
       { con_outer_bndrs = outer_bndrs
-      , con_inner_bndrs = inner_bndrs
-      , con_cxts = cxts
+      , con_telescope = telescope
       , con_g_args = args
       , con_res_ty = res_ty
       }
@@ -229,13 +231,10 @@ getGADTConType
       ( HsSig
           { sig_ext = noExtField
           , sig_bndrs = unLoc outer_bndrs
-          , sig_body = mkGadtArgTys inner_bndrs phi_ty
+          , sig_body = mkGadtArgTys telescope tau_ty
           }
       )
     where
-      phi_ty :: LHsType DocNameI
-      phi_ty = foldr mkQualTy tau_ty cxts
-
       tau_ty :: LHsType DocNameI
       tau_ty = case args of
         RecConGADT _ flds -> mkFunTy (noLocA (XHsType (HsRecTy (unLoc flds)))) res_ty
@@ -254,6 +253,7 @@ getGADTConType
         L l (HsForAllTy { hst_xforall = noAnn
                            , hst_tele = tele, hst_body = body })
       mkGadtArgTy (L l HsGadtPar{}) body = L l (HsParTy noAnn body)
+      mkGadtArgTy (L _ (HsGadtContext ctxt)) body = mkQualTy ctxt body
 
       mkGadtArgTys :: [LHsGadtTelescope DocNameI] -> LHsType DocNameI -> LHsType DocNameI
       mkGadtArgTys = flip (foldr mkGadtArgTy)
@@ -286,19 +286,36 @@ tcdNameI :: TyClDecl DocNameI -> DocName
 tcdNameI = unLoc . tyClDeclLNameI
 
 addClassContext :: Name -> LHsQTyVars GhcRn -> LSig GhcRn -> LSig GhcRn
--- Add the class context to a class-op signature
-addClassContext cls tvs0 (L pos (ClassOpSig _ _ lname ltype)) =
+-- Add the class context (and any explicit class method header quantifiers) to a class-op signature
+addClassContext cls tvs0 (L pos (ClassOpSig (ClassOpSigAnn _ mb_hdr) _ lname ltype)) =
   L pos (TypeSig noAnn [] lname (mkEmptyWildCardBndrs (go_sig_ty ltype)))
   where
     go_sig_ty (L loc (HsSig{sig_bndrs = bndrs, sig_body = ty})) =
-      L
-        loc
-        ( HsSig
-            { sig_ext = noExtField
-            , sig_bndrs = bndrs
-            , sig_body = go_ty ty
-            }
-        )
+      case mb_hdr of
+        Nothing ->
+          L loc (HsSig { sig_ext = noExtField, sig_bndrs = bndrs, sig_body = go_ty ty })
+        Just hdr ->
+          let inner_ty = case bndrs of
+                HsOuterExplicit _ ma exp_bndrs ->
+                  L loc (HsForAllTy noExtField (HsForAllInvis noAnn ma exp_bndrs) ty)
+                HsOuterImplicit{} -> ty
+              body' = foldr wrap_hdr_group (go_ty inner_ty)
+                        (List.groupBy (\a b -> hcmb_vis a == hcmb_vis b) hdr)
+           in L loc (HsSig { sig_ext = noExtField, sig_bndrs = HsOuterImplicit [], sig_body = body' })
+
+    wrap_hdr_group grp body
+      | HsClassMethodBndr True _ : _ <- grp =
+          noLocA $ HsForAllTy noExtField
+            (HsForAllVis noAnn Nothing
+              [ noLocA (HsTvb noAnn () (HsBndrVar noExtField ln) (HsBndrNoKind noExtField))
+              | HsClassMethodBndr _ ln <- grp ])
+            body
+      | otherwise =
+          noLocA $ HsForAllTy noExtField
+            (HsForAllInvis noAnn Nothing
+              [ noLocA (HsTvb noAnn SpecifiedSpec (HsBndrVar noExtField ln) (HsBndrNoKind noExtField))
+              | HsClassMethodBndr _ ln <- grp ])
+            body
 
     go_ty (L loc (HsForAllTy{hst_tele = tele, hst_body = ty})) =
       L
@@ -318,6 +335,7 @@ addClassContext cls tvs0 (L pos (ClassOpSig _ _ lname ltype)) =
             , hst_body = ty
             }
         )
+    -- Put the class context before value arguments, including retained binders.
     go_ty (L loc ty) =
       L
         loc
@@ -461,6 +479,8 @@ reparenTypePrec = go
       paren p PREC_SIG $ HsIParamTy x n (reparenLType ty)
     go p (HsForAllTy x tele ty) =
       paren p PREC_CTX $ HsForAllTy x (reparenHsForAllTelescope tele) (reparenLType ty)
+    go p (HsForEachTy x bndrs ty) =
+      paren p PREC_CTX $ HsForEachTy x (map (mapXRec @a reparenTyVar) bndrs) (reparenLType ty)
     go p (HsQualTy x ctxt ty) =
       let p' [_] = PREC_CTX
           p' _ = PREC_TOP -- parens will get added anyways later...
@@ -483,7 +503,10 @@ reparenTypePrec = go
     go _ t@HsSpliceTy{} = t
     go _ t@HsTyLit{} = t
     go _ t@HsWildCardTy{} = t
-    go _ t@XHsType{} = t
+    go p t@XHsType{}
+      | Just exists <- mapHsExists (mapXRec @a reparenTyVar) reparenLType t =
+          paren p PREC_CTX exists
+      | otherwise = t
 
     -- Located variant of 'go'
     goL :: Precedence -> LHsType a -> LHsType a
@@ -524,8 +547,9 @@ reparenOuterTyVarBndrs
   => HsOuterTyVarBndrs flag a
   -> HsOuterTyVarBndrs flag a
 reparenOuterTyVarBndrs imp@HsOuterImplicit{} = imp
-reparenOuterTyVarBndrs (HsOuterExplicit x exp_bndrs) =
-  HsOuterExplicit x (map (mapXRec @(NoGhcTc a) reparenTyVar) exp_bndrs)
+reparenOuterTyVarBndrs (HsOuterExplicit x ma exp_bndrs) =
+  HsOuterExplicit x (fmap (mapXRec @(NoGhcTc a) reparenType) ma)
+    (map (mapXRec @(NoGhcTc a) reparenTyVar) exp_bndrs)
 reparenOuterTyVarBndrs v@XHsOuterTyVarBndrs{} = v
 
 -- | Add parentheses around the types in an 'HsForAllTelescope' (see 'reparenTypePrec')
@@ -534,10 +558,10 @@ reparenHsForAllTelescope
    . XRecCond a
   => HsForAllTelescope a
   -> HsForAllTelescope a
-reparenHsForAllTelescope (HsForAllVis x bndrs) =
-  HsForAllVis x (map (mapXRec @a reparenTyVar) bndrs)
-reparenHsForAllTelescope (HsForAllInvis x bndrs) =
-  HsForAllInvis x (map (mapXRec @a reparenTyVar) bndrs)
+reparenHsForAllTelescope (HsForAllVis x ma bndrs) =
+  HsForAllVis x (fmap (mapXRec @a reparenType) ma) (map (mapXRec @a reparenTyVar) bndrs)
+reparenHsForAllTelescope (HsForAllInvis x ma bndrs) =
+  HsForAllInvis x (fmap (mapXRec @a reparenType) ma) (map (mapXRec @a reparenTyVar) bndrs)
 reparenHsForAllTelescope v@XHsForAllTelescope{} = v
 
 -- | Add parenthesis around the types in a 'HsTyVarBndr' (see 'reparenTypePrec')
@@ -790,10 +814,18 @@ typeNames ty = go ty Set.empty
     go t acc =
       case t of
         TyVarTy{} -> acc
+        TermVarTy v -> go (varType v) acc
+        TermAppTy fun arg -> go arg $ go (varType fun) acc
+        DepFunTy _ b body -> go body $ go (varType b) $ go (idMult b) acc
+        DepDictTy b body -> go body $ go (varType b) acc
+        ClassAppTy sel insts dict arg kind ->
+          go kind $ go arg $ go dict $ List.foldl' (\s t' -> go t' s) (Set.insert (getName sel) acc) insts
         AppTy t1 t2 -> go t2 $ go t1 acc
-        FunTy _ _ t1 t2 -> go t2 $ go t1 acc
+        -- See Note [Arrow matchability in Haddock] in Haddock.Convert.
+        FunTy _ ma w t1 t2 -> go t2 $ go t1 $ go w $ go ma acc
         TyConApp tcon args -> List.foldl' (\s t' -> go t' s) (Set.insert (getName tcon) acc) args
-        ForAllTy bndr t' -> go t' $ go (tyVarKind (binderVar bndr)) acc
+        ForAllTy ma bndr t' -> go t' $ go (tyVarKind (binderVar bndr)) $ go ma acc
+        ExistsTy _ tv t' -> go t' $ go (tyVarKind tv) acc
         LitTy _ -> acc
         CastTy t' _ -> go t' acc
         CoercionTy{} -> acc
@@ -851,14 +883,16 @@ defaultRuntimeRepVars = go True emptyVarEnv
     go :: Bool -> TyVarEnv () -> Type -> Type
     -- See Wrinkle (W1) in Note [Defaulting RuntimeRep variables] in GHC.Iface.Type
     -- for why we have the 'rank1' parameter.
-    go rank1 subs (ForAllTy (Bndr var flg) ty)
+    go rank1 subs (ForAllTy ma (Bndr var flg) ty)
       | rank1
       , isRuntimeRepVar var
-      , isInvisibleForAllTyFlag flg =
+      , isInvisibleForAllTyFlag flg
+      , ma `eqType` matchableDataConTy =
           let subs' = extendVarEnv subs var ()
            in go rank1 subs' ty
       | otherwise =
           ForAllTy
+            (go False subs ma)
             (Bndr (updateTyVarKind (go False subs) var) flg)
             (go rank1 subs ty)
     go _ subs (TyVarTy tv)
@@ -866,10 +900,23 @@ defaultRuntimeRepVars = go True emptyVarEnv
           liftedRepTy
       | otherwise =
           TyVarTy (updateTyVarKind (go False subs) tv)
+    go _ subs (TermVarTy var) = TermVarTy (go_id subs var)
+    go rank1 subs (TermAppTy fun arg) = TermAppTy (go_id subs fun) (go rank1 subs arg)
+    go rank1 subs (DepFunTy vis binder body) =
+      -- See Note [Retained types in Haddock] in Haddock.Convert.
+      DepFunTy vis (go_id subs binder) (go rank1 subs body)
+    go rank1 subs (DepDictTy binder body) =
+      DepDictTy (go_id subs binder) (go rank1 subs body)
+    go rank1 subs (ClassAppTy sel insts dict arg kind) =
+      ClassAppTy (go_id subs sel) (map (go rank1 subs) insts) (go False subs dict)
+                 (go False subs arg) (go False subs kind)
+    go rank1 subs (ExistsTy flag binder body) =
+      ExistsTy flag (updateTyVarKind (go False subs) binder) (go rank1 subs body)
     go _ subs (TyConApp tc tc_args) =
       TyConApp tc (map (go False subs) tc_args)
-    go rank1 subs (FunTy af w arg res) =
-      FunTy af (go False subs w) (go False subs arg) (go rank1 subs res)
+    go rank1 subs (FunTy af ma w arg res) =
+      -- See Note [Arrow matchability in Haddock] in Haddock.Convert.
+      FunTy af (go False subs ma) (go False subs w) (go False subs arg) (go rank1 subs res)
     go _ subs (AppTy t u) =
       AppTy (go False subs t) (go False subs u)
     go rank1 subs (CastTy x co) =
@@ -877,6 +924,46 @@ defaultRuntimeRepVars = go True emptyVarEnv
     go _ _ ty@(LitTy{}) = ty
     go _ _ ty@(CoercionTy{}) = ty
 
+    go_id subs var =
+      setIdMult (setVarType var (go False subs $ varType var)) (go False subs $ idMult var)
+
 fromMaybeContext :: Maybe (LHsContext DocNameI) -> HsContext DocNameI
 fromMaybeContext Nothing = HsContext noExtField []
 fromMaybeContext (Just ctxt) = unLoc ctxt
+
+-- | Render a type-level literal in Haskell surface syntax.
+showTyLit :: HsLit DocNameI -> String
+showTyLit = \case
+  HsNatural    _ n  -> show (il_value n)
+  HsInt        _ n  -> show (il_value n)
+  HsString     _ s  -> show (unpackHText s)
+  HsStringPrim _ bs ->
+    Outputable.renderWithContext Outputable.defaultSDocContext (Outputable.pprHsBytes bs)
+  HsChar       _ c  -> show c
+  HsCharPrim   _ c  -> show c ++ "#"
+  HsDouble     _ fl -> showFractionalLit False fl
+  HsIntPrim    _ n  -> show n ++ "#"
+  HsWordPrim   _ n  -> show n ++ "##"
+  HsInt8Prim   _ n  -> show n ++ "#Int8"
+  HsInt16Prim  _ n  -> show n ++ "#Int16"
+  HsInt32Prim  _ n  -> show n ++ "#Int32"
+  HsInt64Prim  _ n  -> show n ++ "#Int64"
+  HsWord8Prim  _ n  -> show n ++ "#Word8"
+  HsWord16Prim _ n  -> show n ++ "#Word16"
+  HsWord32Prim _ n  -> show n ++ "#Word32"
+  HsWord64Prim _ n  -> show n ++ "#Word64"
+  HsFloatPrim  _ fl -> showFractionalLit True fl ++ "#"
+  HsDoublePrim _ fl -> showFractionalLit False fl ++ "##"
+  where
+    showFractionalLit :: Bool -> FractionalLit DocNameI -> String
+    showFractionalLit _ (FL { fl_text = SourceText src }) = unpackFS src
+    showFractionalLit is_float (FL { fl_neg = neg, fl_signi = signi, fl_exp = expn, fl_exp_base = base })
+      | neg && signi == 0 = "-0.0"
+      | otherwise =
+          let radix = case base of
+                Base2  -> 2 :: Rational
+                Base10 -> 10
+              rat = signi * (radix ^^ expn)
+          in if is_float
+               then show (fromRational rat :: Float)
+               else show (fromRational rat :: Double)

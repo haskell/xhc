@@ -11,6 +11,7 @@ module GHC.Iface.Binary (
         -- * Public API for interface file serialisation
         writeBinIface,
         readBinIface,
+        readBinIfaceWith,
         readBinIfaceHeader,
         CompressionIFace(..),
         getSymtabName,
@@ -18,6 +19,9 @@ module GHC.Iface.Binary (
         TraceBinIFace(..),
         getIfaceWithExtFields,
         putIfaceWithExtFields,
+        sourceTableLocations,
+        installedProofDeps,
+        installedProofUnits,
         getWithUserData,
         putWithUserData,
 
@@ -44,14 +48,28 @@ import GHC.Types.Unique
 import GHC.Types.SrcLoc
 import GHC.Types.Name.Cache
 import GHC.Types.Unique.FM
+import GHC.Types.Id.Info (LogicalResultStatus(..))
+import GHC.Types.Totality (TotalityInfo(..))
 
 import GHC.Unit
 import GHC.Unit.Module.ModIface
+import GHC.Unit.Module.Deps (Dependencies, Usage(..), dep_rule_mods, dep_rule_mods_update)
+import GHC.Core.Coercion.Axiom (BranchIndex)
 
 import GHC.Platform.Profile
 import GHC.Platform
 import GHC.Settings.Constants
-import GHC.Iface.Type (IfaceType(..), getIfaceType, putIfaceType, ifaceTypeSharedByte)
+import GHC.Iface.Ext.Fields ( ExtensibleFields(..), readFieldWith, writeFieldWith, deleteField
+                            , definitionStampsField, sourceRuleHeadsField
+                            , ReadDefinitions(..), getIfaceFields, reusableDefinitionsField
+                            , charTablesField, installedProofDepsField, installedProofUnitsField )
+import GHC.Utils.Fingerprint (Fingerprint, fingerprint0, fingerprintData, fingerprintFingerprints)
+import GHC.Iface.Syntax ( IfaceAxBranch(..), IfaceCharTable(..), IfaceCharTableKind(..)
+                        , IfaceDecl(..), IfaceClassBody(..), IfaceAT(..), IfaceSourceProofRule )
+import GHC.Iface.Type ( IfaceAppArgs(..), IfaceForAllTyFlag(..), IfaceTyLit(..), IfaceType(..),
+                        getIfaceType, putIfaceType, ifaceTypeSharedByte )
+import GHC.Types.Var ( ForAllTyFlag(Required) )
+import GHC.Utils.Misc ( lengthAtLeast, withAtomicRename )
 
 import GHC.Data.FastMutInt
 import GHC.Data.Maybe( orElse )
@@ -60,9 +78,13 @@ import Control.Monad
 import Data.Array
 import Data.Array.IO
 import Data.Array.Unsafe
+import qualified Data.ByteString as BS
 import Data.Char
 import Data.IORef
+import Data.Functor.Identity (Identity(..))
+import Foreign.ForeignPtr (withForeignPtr)
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Word
 import System.IO.Unsafe
 import Data.Typeable (Typeable)
@@ -110,9 +132,22 @@ data CompressionIFace
 instance Outputable CompressionIFace where
   ppr = text . show
 
+-- | Read the installed body dependencies of this interface and its imports.
+-- See Note [Installed proof dependencies] in GHC.Iface.Make.
+installedProofDeps :: NameCache -> ModIface_ phase -> IO [(Module, Fingerprint)]
+installedProofDeps nc iface =
+    maybe [] id <$> readFieldWith installedProofDepsField (getWithUserData nc) (mi_ext_fields iface)
+
+-- | Read the installed unit library hashes recorded for closed-call proofs
+-- in this interface and its imports.
+-- See Note [Installed proof dependencies] in GHC.Iface.Make.
+installedProofUnits :: NameCache -> ModIface_ phase -> IO [(UnitId, Fingerprint)]
+installedProofUnits nc iface =
+    maybe [] id <$> readFieldWith installedProofUnitsField (getWithUserData nc) (mi_ext_fields iface)
+
 -- | Read an interface file header, checking the magic number, version, and
--- way. Returns the hash of the source file and a BinHandle which points at the
--- start of the rest of the interface file data.
+-- way. Returns a BinHandle which points at the start of the rest of the
+-- interface file data.
 readBinIfaceHeader
   :: Profile
   -> NameCache
@@ -161,7 +196,7 @@ readBinIfaceHeader profile _name_cache checkHiWay traceBinIFace hi_path = do
     when (checkHiWay == CheckHiWay) $
         errorOnMismatch "mismatched interface file profile tag" tag check_tag
 
-    pure bh
+    return bh
 
 -- | Read an interface file.
 --
@@ -173,31 +208,87 @@ readBinIface
   -> TraceBinIFace
   -> FilePath
   -> IO ModIface
-readBinIface profile name_cache checkHiWay traceBinIface hi_path = do
+readBinIface = readBinIfaceWith ReadDefinitions
+
+-- | Read an interface. Importers can omit the local definition cache.
+readBinIfaceWith
+  :: ReadDefinitions -> Profile -> NameCache -> CheckHiWay -> TraceBinIFace
+  -> FilePath -> IO ModIface
+readBinIfaceWith mode profile name_cache checkHiWay traceBinIface hi_path = do
     bh <- readBinIfaceHeader profile name_cache checkHiWay traceBinIface hi_path
+    getIfaceFieldsAndBody mode name_cache bh
 
-    mod_iface <- getIfaceWithExtFields name_cache bh
+{- Note [Reading stored definitions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The interface reader reads the file once. It must not reopen the file to
+fetch a cache that could now belong to another compilation.
 
-    return $ mod_iface
+Read the field directory first. Each ordinary field has its own buffer.
+On import, skip the local definition cache entirely. If the file contains
+one, copy only the main interface before we decode any lazy declarations.
+This releases the original buffer, including the cache. Discard the saved
+serialisation too. Its directory still refers to the omitted field.
 
+For inspection or for the previous compilation of this module, keep a
+bounded view of the cache in the existing buffer. Only the reuse check
+decodes the field. See Note [Stored definitions] in GHC.Tc.Reuse.File.
+-}
 
 getIfaceWithExtFields :: NameCache -> ReadBinHandle -> IO ModIface
-getIfaceWithExtFields name_cache bh = do
+getIfaceWithExtFields = getIfaceFieldsAndBody ReadDefinitions
+
+-- | See Note [Reading stored definitions].
+getIfaceFieldsAndBody :: ReadDefinitions -> NameCache -> ReadBinHandle -> IO ModIface
+getIfaceFieldsAndBody mode name_cache bh = do
   -- Start offset for the byte array that contains the serialised 'ModIface'.
   start <- tellBinReader bh
   extFields_p_rel <- getRelBin bh
+  evidence_hash <- get bh
 
-  mod_iface <- getWithUserData name_cache bh
-
+  body <- tellBinReader bh
   seekBinReaderRel bh extFields_p_rel
-  extFields <- get bh
+  (extFields, skipped) <- getIfaceFields mode bh
+  (reader, saved) <- if skipped
+    then do
+      seekBinReaderRel bh extFields_p_rel
+      prefix <- copyBinPrefix bh
+      pure (prefix, Strict.Nothing)
+    else do
+      bytes <- freezeBinHandle bh start
+      reader <- thawBinHandle bytes
+      pure (reader, Strict.Just bytes)
+  seekBinReader reader body
+  bare_iface <- getWithUserData name_cache reader
+  mod_iface <- readEvidence name_cache evidence_hash extFields bare_iface
+  stored_chars <- readFieldWith charTablesField (getWithUserData name_cache) extFields
+  let char_restored_iface = case stored_chars of
+        Nothing -> mod_iface
+        Just entries ->
+          let char_tables = mkOccEnv (entries :: [(OccName, IfaceCharTable)])
+              restore_char (fp, decl@IfaceAxiom{ifName = name, ifAxBranches = []})
+                | Just tbl <- lookupOccEnv char_tables (nameOccName name)
+                = (fp, decl { ifAxBranches = decompressCharAxiom tbl })
+              restore_char other = other
+          in set_mi_decls (map restore_char (mi_decls mod_iface)) mod_iface
+  stored <- readFieldWith sourceTableField (getWithUserData name_cache) extFields
+  let located_iface = case stored of
+        Nothing -> char_restored_iface
+        Just entries ->
+          let locations = mkOccEnv (entries :: [(OccName, [BinSrcSpan])])
+              restore (fp, decl@IfaceAxiom{ifName = name, ifAxBranches = branches})
+                | Just locs <- lookupOccEnv locations (nameOccName name)
+                = let spans = case locs of
+                        [single] -> replicate (length branches) (unBinSrcSpan single)
+                        _        -> map unBinSrcSpan locs
+                  in (fp, decl { ifAxSourceSpans = spans })
+              restore other = other
+          in set_mi_decls (map restore (mi_decls char_restored_iface)) char_restored_iface
   -- Store the 'ModIface' byte array, so that we can avoid serialisation if
   -- the 'ModIface' isn't modified.
   -- See Note [Sharing of ModIface]
-  modIfaceBinData <- freezeBinHandle bh start
-  pure $ mod_iface
+  pure $ located_iface
     & set_mi_ext_fields extFields
-    & set_mi_hi_bytes (FullIfaceBinHandle $ Strict.Just modIfaceBinData)
+    & set_mi_hi_bytes (FullIfaceBinHandle saved)
 
 -- | This performs a get action after reading the dictionary and symbol
 -- table. It is necessary to run this before trying to deserialise any
@@ -251,22 +342,17 @@ writeBinIface :: Profile -> TraceBinIFace -> CompressionIFace -> FilePath -> Mod
 writeBinIface profile traceBinIface compressionLevel hi_path mod_iface = do
     case traceBinIface of
       QuietBinIFace -> pure ()
-      TraceBinIFace printer -> do
+      TraceBinIFace printer ->
         printer (text "writeBinIface compression level:" <+> ppr compressionLevel)
 
     bh <- openBinMem initBinMemSize
-    let platform = profilePlatform profile
-    put_ bh (binaryInterfaceMagic platform)
-
-    -- The version, profile tag, and source hash go next
+    put_ bh (binaryInterfaceMagic (profilePlatform profile))
     put_ bh (show hiVersion)
-    let tag = profileBuildTag profile
-    put_  bh tag
-
+    put_ bh (profileBuildTag profile)
     putIfaceWithExtFields traceBinIface compressionLevel bh mod_iface
-
-    -- And send the result to the file
-    writeBinMem bh hi_path
+    if Map.member reusableDefinitionsField (getExtensibleFields (mi_ext_fields mod_iface))
+      then withAtomicRename hi_path (\tmp -> withBinBuffer bh (BS.writeFile tmp))
+      else writeBinMem bh hi_path
 
 -- | Puts the 'ModIface' to the 'WriteBinHandle'.
 --
@@ -277,9 +363,388 @@ putIfaceWithExtFields :: TraceBinIFace -> CompressionIFace -> WriteBinHandle -> 
 putIfaceWithExtFields traceBinIface compressionLevel bh mod_iface =
   case mi_hi_bytes mod_iface of
     FullIfaceBinHandle Strict.Nothing -> do
-      forwardPutRel_ bh (\_ -> put_ bh (mi_ext_fields mod_iface)) $ do
-        putWithUserData traceBinIface compressionLevel bh mod_iface
-    FullIfaceBinHandle (Strict.Just binData) -> putFullBinData bh binData
+      let fields = mi_ext_fields mod_iface
+          (stripped_decls, char_tables) = compressCharAxioms (mi_decls mod_iface)
+          compact_iface
+            | null char_tables = mod_iface
+            | otherwise        = set_mi_decls stripped_decls mod_iface
+          (iface_to_write, evidence) = splitEvidence compact_iface
+      fields1 <- case sourceTableLocations (mi_decls mod_iface) of
+        []   -> pure (deleteField sourceTableField fields)
+        locs -> writeFieldWith sourceTableField
+                    (\h -> putWithUserData QuietBinIFace NormalCompression h locs) fields
+      fields2 <- case char_tables of
+        [] -> pure (deleteField charTablesField fields1)
+        ts -> writeFieldWith charTablesField
+                    (\h -> putWithUserData QuietBinIFace NormalCompression h ts) fields1
+      fields' <- if noEvidence evidence
+        then pure (deleteField evidenceField fields2)
+        else writeFieldWith evidenceField
+               (\h -> putWithUserData QuietBinIFace NormalCompression h evidence) fields2
+      evidence_hash <- evidenceFingerprint fields'
+      forwardPutRel_ bh (\_ -> put_ bh fields') $ do
+        put_ bh evidence_hash
+        putWithUserData traceBinIface compressionLevel bh iface_to_write
+    FullIfaceBinHandle (Strict.Just binData) ->
+      putFullBinData bh binData
+
+{- Note [Declaration evidence in interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Compute fingerprints on the full declarations, dependencies and usages.
+The ordinary and full fingerprints must still distinguish the same changes.
+Only split out the evidence when writing a complete interface. Keep the
+Binary instances used for fingerprinting unchanged. In particular, compress
+character axioms before removing their proof rules. Otherwise an axiom
+with rules could incorrectly qualify for compression.
+
+A missing proof rule, trust assumption or usage can invalidate a proof.
+Record a fingerprint of the proof fields in the main stream. Include
+the rule heads, installed proofs and definition stamps in fixed slots.
+Keep the field directory pointer first, then write this fingerprint.
+The optional definition cache has its own checksum. An importer skips
+that field. See Note [Reading stored definitions]. Check the fingerprint
+of the proof fields before exposing the interface, even if the caller
+needs no declarations.
+This check reads bytes only. Decode the field with its own name tables
+and the same NameCache on demand. A declaration lookup reads the index
+but leaves each payload lazy until the caller asks for its evidence.
+
+Keep ordinary fingerprint overrides in the same declaration order as
+'mi_decls'. Restore the cache with them. Preserve the order of the usage
+list, including full-interface checks interspersed with ordinary imports.
+An installed interface can omit the whole self-recompilation record.
+Keep installed proof dependencies independent of that record. See
+Note [Installed proof dependencies] in GHC.Iface.Make.
+-}
+
+-- | The field for proof information and fingerprint overrides.
+evidenceField :: String
+evidenceField = "ghc.declaration-evidence.v1"
+
+-- | Each section is independent. A recompilation check need not load
+-- the declaration evidence.
+data IfaceEvidence = IfaceEvidence
+  { evidenceDecls    :: [(OccName, DeclEvidence)]
+  , evidenceHashes   :: [(Int, Fingerprint)]
+  , evidenceRuleMods :: [Module]
+  , evidenceUsages   :: [(Int, Maybe (Module, Fingerprint))]
+  }
+
+instance Binary IfaceEvidence where
+  put_ bh (IfaceEvidence decls hashes mods usages) = do
+    lazyPut bh decls
+    lazyPut bh hashes
+    lazyPut bh mods
+    lazyPut bh usages
+  get bh = IfaceEvidence <$> lazyGet bh <*> lazyGet bh <*> lazyGet bh <*> lazyGet bh
+
+-- | Omit the field for an interface with no proof information.
+noEvidence :: IfaceEvidence -> Bool
+noEvidence (IfaceEvidence decls hashes mods usages) =
+  null decls && null hashes && null mods && null usages
+
+-- | Information that the checker needs from a single declaration.
+data DeclEvidence
+  = IdEvidence [IfaceSourceProofRule] TotalityInfo LogicalResultStatus
+  | SynonymEvidence [IfaceSourceProofRule]
+  | AxiomEvidence [(BranchIndex, [IfaceSourceProofRule])]
+  | LogicalFamily
+  | TrustedData
+
+instance Binary DeclEvidence where
+  put_ = lazyPut' putEvidence
+    where
+      putEvidence bh (IdEvidence rules verdict result) = do
+        putByte bh $ case result of
+          NoLogicalResult        -> 0
+          FiniteArgumentsResult  -> 1
+          DeclaredPremisesResult -> 2
+        put_ bh rules
+        put_ bh verdict
+      putEvidence bh (SynonymEvidence rules) = putByte bh 3 >> put_ bh rules
+      putEvidence bh (AxiomEvidence rules)   = putByte bh 4 >> put_ bh rules
+      putEvidence bh LogicalFamily           = putByte bh 5
+      putEvidence bh TrustedData             = putByte bh 6
+  get = lazyGet' $ \bh -> do
+    let getId result = IdEvidence <$> get bh <*> get bh <*> pure result
+    tag <- getByte bh
+    case tag of
+      0 -> getId NoLogicalResult
+      1 -> getId FiniteArgumentsResult
+      2 -> getId DeclaredPremisesResult
+      3 -> SynonymEvidence <$> get bh
+      4 -> AxiomEvidence <$> get bh
+      5 -> pure LogicalFamily
+      6 -> pure TrustedData
+      _ -> fail "Invalid declaration evidence tag"
+
+-- | Check the proof fields without decoding any name tables.
+evidenceFingerprint :: ExtensibleFields -> IO (Maybe Fingerprint)
+evidenceFingerprint fields
+  | all isNothing entries = pure Nothing
+  | otherwise = Just . fingerprintFingerprints <$> mapM (maybe (pure fingerprint0) hash) entries
+  where
+    entries = [ Map.lookup key (getExtensibleFields fields)
+              | key <- [evidenceField, sourceRuleHeadsField, installedProofDepsField,
+                        installedProofUnitsField, definitionStampsField] ]
+    hash (BinData size bytes) = withForeignPtr bytes (\ptr -> fingerprintData ptr size)
+
+-- | Separate the evidence after semantic fingerprinting.
+splitEvidence :: ModIface -> (ModIface, IfaceEvidence)
+splitEvidence iface =
+  ( iface & set_mi_decls decls
+          & set_mi_ordinary_hashes []
+          & set_mi_deps (withRuleMods [] (mi_deps iface))
+          & set_mi_self_recomp (fmap (\sr -> sr { mi_sr_usages = usages }) (mi_self_recomp_info iface))
+  , IfaceEvidence (concat entries) (mi_abi_ordinary_hashes (mi_abi_hashes iface))
+                  (dep_rule_mods (mi_deps iface)) changes )
+  where
+    (decls, entries) = unzip [ ((fp, bare), es)
+                             | (fp, d) <- mi_decls iface
+                             , let (bare, es) = splitDecl d ]
+    (usages, changes) = foldr split ([], []) (zip [0..] (fromMaybe [] (mi_usages iface)))
+    split (i, UsageHomeModuleInterface m h) ~(us, cs) = (us, (i, Just (m, h)) : cs)
+    split (i, u@UsageHomeModule{usg_ordinary = True}) ~(us, cs) =
+      (u { usg_ordinary = False } : us, (i, Nothing) : cs)
+    split (_, u) ~(us, cs) = (u : us, cs)
+
+-- | Include associated families. Their names share the module namespace.
+splitDecl :: IfaceDecl -> (IfaceDecl, [(OccName, DeclEvidence)])
+splitDecl d = case d of
+  IfaceId{ifIdTotality = tot, ifIdLogicalResult = lr, ifIdSourceProofRules = rules}
+    | tot /= TotalityUnchecked || lr /= NoLogicalResult || not (null rules) ->
+      ( d { ifIdTotality = TotalityUnchecked, ifIdLogicalResult = NoLogicalResult
+          , ifIdSourceProofRules = [] }, entry (IdEvidence rules tot lr) )
+  IfaceSynonym{ifSynSourceProofRules = rules@(_:_)} ->
+    (d { ifSynSourceProofRules = [] }, entry (SynonymEvidence rules))
+  IfaceAxiom{ifAxSourceProofRules = rules@(_:_)} ->
+    (d { ifAxSourceProofRules = [] }, entry (AxiomEvidence rules))
+  IfaceData{ifAssumedTrusted = True} ->
+    (d { ifAssumedTrusted = False }, entry TrustedData)
+  IfaceFamily{ifFamLogicalResult = True} ->
+    (d { ifFamLogicalResult = False }, entry LogicalFamily)
+  IfaceClass{ifBody = body@IfConcreteClass{ifATs = ats@(_:_)} } ->
+    let (bare, entries) = unzip [ (IfaceAT decl def, es)
+                                | IfaceAT at def <- ats
+                                , let (decl, es) = splitDecl at ]
+    in (d { ifBody = body { ifATs = bare } }, concat entries)
+  _ -> (d, [])
+  where
+    entry e = [(getOccName d, e)]
+
+-- | Set the cross-module rule dependencies in canonical order.
+withRuleMods :: [Module] -> Dependencies -> Dependencies
+withRuleMods mods deps = runIdentity (dep_rule_mods_update deps (const (Identity mods)))
+
+-- | Check presence and integrity before installing lazy evidence.
+readEvidence :: NameCache -> Maybe Fingerprint -> ExtensibleFields -> ModIface -> IO ModIface
+readEvidence nc expected fields iface = do
+  actual <- evidenceFingerprint fields
+  when (actual /= expected) $
+    throwGhcExceptionIO (ProgramError "Missing or inconsistent declaration evidence. Rebuild the module.")
+  stored <- readFieldWith evidenceField (\h -> unsafeInterleaveIO (getWithUserData nc h)) fields
+  pure $ case stored of
+    Nothing -> iface
+    Just evidence ->
+      let table = mkOccEnv (evidenceDecls evidence)
+          decls = [ (fp, restoreDecl table d) | (fp, d) <- mi_decls iface ]
+          restore sr = sr { mi_sr_usages = restoreUsages 0 (evidenceUsages evidence) (mi_sr_usages sr) }
+      in iface & set_mi_decls decls
+               & set_mi_ordinary_hashes (evidenceHashes evidence)
+               & set_mi_deps (withRuleMods (evidenceRuleMods evidence) (mi_deps iface))
+               & set_mi_self_recomp (fmap restore (mi_self_recomp_info iface))
+
+-- | Read a row only when the corresponding metadata is needed.
+restoreDecl :: OccEnv DeclEvidence -> IfaceDecl -> IfaceDecl
+restoreDecl table d@IfaceClass{ifBody = body@IfConcreteClass{ifATs = ats}} =
+  d { ifBody = body { ifATs = [ IfaceAT (restoreDecl table at) def | IfaceAT at def <- ats ] } }
+restoreDecl table d = case lookupOccEnv table (getOccName d) of
+  Nothing -> d
+  Just row -> case d of
+    IfaceId{} ->
+      let (rules, tot, lr) = case row of
+            IdEvidence rs t l -> (rs, t, l)
+            _ -> invalid
+      in d { ifIdSourceProofRules = rules, ifIdTotality = tot, ifIdLogicalResult = lr }
+    IfaceSynonym{} -> d { ifSynSourceProofRules = case row of SynonymEvidence rs -> rs; _ -> invalid }
+    IfaceAxiom{} -> d { ifAxSourceProofRules = case row of AxiomEvidence rs -> rs; _ -> invalid }
+    IfaceFamily{} -> d { ifFamLogicalResult = case row of LogicalFamily -> True; _ -> invalid }
+    IfaceData{} -> d { ifAssumedTrusted = case row of TrustedData -> True; _ -> invalid }
+    _ -> invalid
+  where
+    invalid = throwGhcException (ProgramError "Declaration evidence does not match the declaration.")
+
+-- | A position either inserts a full-interface check or marks a home usage
+-- as ordinary. Positions refer to the original, complete list.
+restoreUsages :: Int -> [(Int, Maybe (Module, Fingerprint))] -> [Usage] -> [Usage]
+restoreUsages _ [] us = us
+restoreUsages i changes@((j, change) : rest) us
+  | i == j, Just (m, h) <- change =
+      UsageHomeModuleInterface m h : restoreUsages (i+1) rest us
+  | i == j, Nothing <- change, u@UsageHomeModule{} : more <- us =
+      u { usg_ordinary = True } : restoreUsages (i+1) rest more
+  | i < j, u : more <- us = u : restoreUsages (i+1) changes more
+  | otherwise = throwGhcException (ProgramError "Invalid position in interface usage evidence.")
+
+{- Note [Source table locations in interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A source table supplies a checked equation for each constructor clause.
+Keep its producer location for diagnostics in a separately compiled client.
+Source coordinates do not affect type equality. IfaceAxiom's Binary instance
+therefore excludes ifAxSourceSpans from the declaration and its ABI hash.
+Store them in an optional field keyed by the local axiom name, in branch order.
+This also keeps the interface format compatible with compilers without this
+field. Use the ordinary interface dictionary within the field to share file
+names as recorded in the source spans.
+
+Include these locations in the full interface hash. This allows the producer
+to rewrite its interface when a clause moves, even with -fno-write-if-self-recomp.
+A client still checks the unchanged ABI of the equations. See addFingerprints
+in GHC.Iface.Recomp.
+-}
+
+sourceTableField :: String
+sourceTableField = "ghc.source-table-locations.v1"
+
+-- | Collect locations from the interface declarations, which are in OccName order.
+-- Collapse uniform span lists (for example character tables where every branch
+-- shares the owner span) to a single entry.
+sourceTableLocations :: [(a, IfaceDecl)] -> [(OccName, [BinSrcSpan])]
+sourceTableLocations decls =
+    [ (nameOccName name, compress spans)
+    | (_, IfaceAxiom{ifName = name, ifAxSourceSpans = spans}) <- decls, not (null spans) ]
+  where
+    compress (s : ss) | all (== s) ss = [BinSrcSpan s]
+    compress ss = map BinSrcSpan ss
+
+{- Note [Compact character tables in interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Large unary character mappings (such as Unicode case-mapping tables with ~1,500
+equations) otherwise serialise ~1,500 full `IfaceAxBranch` ASTs into `mi_decls`,
+consuming ~60 KB per module.
+
+When writing an interface, `compressCharAxioms` detects any `IfaceAxiom` with
+more than 64 literal unary `Char` branches followed by a unary variable default
+branch (and no source proof rules):
+
+* It replaces `ifAxBranches` with `[]` in the written `IfaceAxiom` and stores a
+  compact delta/run-length encoded `IfaceCharTable` in the optional
+  `charTablesField` (`"ghc.char-tables.v1"`) extensible field.
+* `IfaceCharToCharRuns` encodes contiguous code-point runs with a constant
+  delta (`(start, len, delta)`). `IfaceCharToEnumRuns` encodes runs over a
+  palette of up to 64 distinct RHS `IfaceType`s (for `Char -> Bool` or enum
+  mappings).
+* The trailing default branch drops its redundant `ifaxbIncomps` list (which
+  `GHC.IfaceToCore` recomputes in `computeAxiomIncomps` anyway).
+* On read (`getIfaceWithExtFields`), `decompressCharAxiom` restores
+  `ifAxBranches` lazily, so runtime-only importers never allocate the expanded
+  branch list, while nominal type-family equality, forwarding aliases, and
+  `-fno-code` work unchanged.
+-}
+
+-- | Extract compact character tables from large unary Char axioms before
+-- serialising `mi_decls`.
+compressCharAxioms :: [(a, IfaceDecl)] -> ([(a, IfaceDecl)], [(OccName, IfaceCharTable)])
+compressCharAxioms decls = foldr step ([], []) decls
+  where
+    step entry@(fp, decl@IfaceAxiom{ ifName = name
+                                   , ifAxBranches = brs
+                                   , ifAxSourceProofRules = [] }) (ds, ts)
+      | Just tbl <- compressCharAxiom brs
+      = ((fp, decl { ifAxBranches = [] }) : ds, (nameOccName name, tbl) : ts)
+    step entry (ds, ts) = (entry : ds, ts)
+
+-- | Delta/run-length encode a large unary Char closed-family axiom (> 64
+-- literal branches plus one trailing variable default branch).
+compressCharAxiom :: [IfaceAxBranch] -> Maybe IfaceCharTable
+compressCharAxiom brs
+  | lengthAtLeast brs 65
+  , Just (lit_brs, def_br) <- splitLast brs
+  , is_unary_var_default def_br
+  , Just pairs <- traverse extract_char_row lit_brs
+  = let def_clean = def_br { ifaxbIncomps = [] }
+    in case traverse extract_char_rhs pairs of
+         Just char_pairs ->
+           Just (IfaceCharTable (IfaceCharToCharRuns (encode_runs char_pairs)) def_clean)
+         Nothing ->
+           case encode_enum_palette pairs of
+             Just (pal, idx_pairs) ->
+               Just (IfaceCharTable (IfaceCharToEnumRuns pal (encode_runs idx_pairs)) def_clean)
+             Nothing -> Nothing
+  | otherwise = Nothing
+  where
+    splitLast []     = Nothing
+    splitLast [x]    = Just ([], x)
+    splitLast (x:xs) = do { (ys, z) <- splitLast xs; Just (x : ys, z) }
+
+    is_unary_var_default IfaceAxBranch{ ifaxbTyVars = [_]
+                                      , ifaxbEtaTyVars = []
+                                      , ifaxbCoVars = []
+                                      , ifaxbLHS = IA_Arg (IfaceTyVar _) (IfaceForAllTyFlag Required) IA_Nil }
+      = True
+    is_unary_var_default _ = False
+
+    extract_char_row IfaceAxBranch{ ifaxbTyVars = []
+                                  , ifaxbEtaTyVars = []
+                                  , ifaxbCoVars = []
+                                  , ifaxbRoles = []
+                                  , ifaxbIncomps = []
+                                  , ifaxbLHS = IA_Arg (IfaceLitTy (IfaceCharTyLit c)) (IfaceForAllTyFlag Required) IA_Nil
+                                  , ifaxbRHS = rhs }
+      = Just (ord c, rhs)
+    extract_char_row _ = Nothing
+
+    extract_char_rhs (cp, IfaceLitTy (IfaceCharTyLit c_out)) = Just (cp, ord c_out - cp)
+    extract_char_rhs _ = Nothing
+
+    encode_runs :: [(Int, Int)] -> [(Int, Int, Int)]
+    encode_runs [] = []
+    encode_runs ((cp0, val0) : rest) = go cp0 1 val0 rest
+      where
+        go !start !len !val [] = [(start, len, val)]
+        go !start !len !val ((cp, v) : xs)
+          | cp == start + len && v == val = go start (len + 1) val xs
+          | otherwise                     = (start, len, val) : go cp 1 v xs
+
+    encode_enum_palette :: [(Int, IfaceType)] -> Maybe ([IfaceType], [(Int, Int)])
+    encode_enum_palette = go Map.empty [] 0 []
+      where
+        go _ rev_pal _ rev_pairs [] = Just (reverse rev_pal, reverse rev_pairs)
+        go !pal_map rev_pal !next_idx rev_pairs ((cp, rhs) : xs) =
+          case Map.lookup rhs pal_map of
+            Just idx -> go pal_map rev_pal next_idx ((cp, idx) : rev_pairs) xs
+            Nothing
+              | next_idx >= 64 -> Nothing
+              | otherwise ->
+                  go (Map.insert rhs next_idx pal_map)
+                     (rhs : rev_pal)
+                     (next_idx + 1)
+                     ((cp, next_idx) : rev_pairs)
+                     xs
+
+-- | Expand a compact 'IfaceCharTable' back into its ordered 'IfaceAxBranch' list.
+decompressCharAxiom :: IfaceCharTable -> [IfaceAxBranch]
+decompressCharAxiom (IfaceCharTable kind def_br) = lit_branches ++ [def_br]
+  where
+    mk_br !cp rhs = IfaceAxBranch
+      { ifaxbTyVars    = []
+      , ifaxbEtaTyVars = []
+      , ifaxbCoVars    = []
+      , ifaxbLHS       = IA_Arg (IfaceLitTy (IfaceCharTyLit (chr cp))) (IfaceForAllTyFlag Required) IA_Nil
+      , ifaxbRoles     = []
+      , ifaxbRHS       = rhs
+      , ifaxbIncomps   = []
+      }
+    lit_branches = case kind of
+      IfaceCharToCharRuns runs ->
+        [ mk_br cp (IfaceLitTy (IfaceCharTyLit (chr (cp + delta))))
+        | (start, len, delta) <- runs
+        , cp <- [start .. start + len - 1] ]
+      IfaceCharToEnumRuns pal runs ->
+        let pal_arr = listArray (0, length pal - 1) pal
+        in [ mk_br cp (pal_arr ! idx)
+           | (start, len, idx) <- runs
+           , cp <- [start .. start + len - 1] ]
 
 -- | Put a piece of data with an initialised `UserData` field. This
 -- is necessary if you want to serialise Names or FastStrings.

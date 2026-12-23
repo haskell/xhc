@@ -4,15 +4,19 @@ module GHC.Tc.Solver(
        InferMode(..), simplifyInfer, findInferredDiff,
        growThetaTyVars,
        simplifyAmbiguityCheck,
-       simplifyTop, simplifyTopImplic,
+       simplifyTop, simplifyTopNoDefaulting, simplifyTopImplic, simplifyGroup,
        simplifyInteractive,
        solveEqualities,
        pushLevelAndSolveEqualities, pushLevelAndSolveEqualitiesX,
+       pushLevelAndSolveKindArrows, pushLevelAndSolveKindArrowsX,
+       inferSynonymMatchabilities,
        reportUnsolvedEqualities,
        simplifyWantedsTcM,
        tcCheckGivens,
        tcCheckWanteds,
        tcNormalise,
+       tcNormaliseWithGivens,
+       tcRewriteFamilyAxioms,
        approximateWC,    -- Exported for plugins to use
 
        captureTopConstraints, emitResidualConstraints,
@@ -26,6 +30,7 @@ module GHC.Tc.Solver(
 import GHC.Prelude
 
 import GHC.Tc.Errors
+import {-# SOURCE #-} GHC.Tc.Gen.Splice (tcRunClosedCall, tcDecodeClosedCallOperand)
 import GHC.Tc.Errors.Types
 import GHC.Tc.Types.Evidence
 import GHC.Tc.Solver.Solve   ( solveSimpleGivens, solveSimpleWanteds
@@ -33,28 +38,35 @@ import GHC.Tc.Solver.Solve   ( solveSimpleGivens, solveSimpleWanteds
 import GHC.Tc.Solver.Default ( tryDefaulting, tryDefaultingForAmbiguityCheck
                              , isInteractiveClass )
 import GHC.Tc.Solver.Dict    ( makeSuperClasses )
-import GHC.Tc.Solver.Rewrite ( rewriteType )
+import GHC.Tc.Solver.Rewrite ( rewriteType, rewriteFamilyAxioms )
 import GHC.Tc.Utils.Unify
 import GHC.Tc.Utils.TcMType as TcM
 import GHC.Tc.Utils.Monad   as TcM
 import GHC.Tc.Zonk.TcType     as TcM
 import GHC.Tc.Solver.InertSet
 import GHC.Tc.Solver.Monad  as TcS
+import GHC.Tc.Types.LclEnv (tcl_kind_arrow_defaults)
 import GHC.Tc.Types.Constraint
-import GHC.Tc.Types.CtLoc( mkGivenLoc )
+import GHC.Tc.Types.CtLoc( CtLoc, ctLocEnv, ctLocLevel, mkGivenLoc )
 import GHC.Tc.Instance.FunDeps
 import GHC.Tc.Types.Origin
 import GHC.Tc.Utils.TcType
 
+import GHC.Builtin.WiredIn.Types (matchabilityTy, matchableDataConTy, unmatchableDataConTy)
 import GHC.Core.Predicate
+import GHC.Core.Reduction ( Reduction, reductionReducedType )
+import GHC.Core.TyCo.FVs ( coHolesOfTypes, tyCoVarsOfCo, tyCoVarsOfCoHoles, tyCoVarsOfCos, tyCoVarsOfType )
+import qualified GHC.Core.TyCo.Subst as Subst
 import GHC.Core.Type
 import GHC.Core.Ppr
-import GHC.Core.TyCon    ( TyConBinder )
+import GHC.Driver.Ppr (showPpr)
+import GHC.Core.TyCon    ( TyConBinder, isTypeFamilyTyCon, isInferredTyConBinder, tyConArity, tyConBinders )
 
 import GHC.Types.Name
 import GHC.Types.Id
 
 import GHC.Types.Var
+import GHC.Types.Var.Env ( VarEnv, elemVarEnv, emptyVarEnv, extendVarEnv, lookupVarEnv, mkInScopeSet )
 import GHC.Types.Var.Set
 import GHC.Types.Basic
 import GHC.Types.Error
@@ -71,7 +83,7 @@ import qualified GHC.LanguageExtensions as LangExt
 
 import Control.Monad
 import Data.List          ( partition )
-import GHC.Data.Maybe     ( mapMaybe )
+import GHC.Data.Maybe     ( isJust, mapMaybe )
 
 {-
 *********************************************************************************
@@ -79,6 +91,31 @@ import GHC.Data.Maybe     ( mapMaybe )
 *                           External interface                                  *
 *                                                                               *
 *********************************************************************************
+-}
+
+-- | Reduce family axioms with nominal evidence and the solver depth limit.
+-- See Note [Bounded frontend family views].
+tcRewriteFamilyAxioms :: CtLoc -> TcType -> TcM Reduction
+tcRewriteFamilyAxioms loc ty
+  = runTcSEqualities (rewriteFamilyAxioms loc ty)
+
+{- Note [Bounded frontend family views]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Native shape matching and cached argument selection need a nominal family
+view before ordinary unification. The pure family normalizer has no solver
+reduction-depth state. Use the existing family-only rewrite instead.
+Its proof relates the original type to the reduced type. It uses no ambient
+Given equality, plugin rewrite or family-cache evidence.
+
+Create the location inside the original source context. The depth diagnostic
+restores that location, including its span and error context. In particular,
+cached argument selection must restore addArgCtxt before creating the location.
+runRewrite starts each view at depth zero. Family RHS reduction increments
+that same location. This is a per-view limit, not a global work budget.
+
+Keep the wrapper in TcM. GHC.Tc.Utils.Unify SOURCE-imports its narrow boot
+signature because the solver normally imports the unifier. Do not expose TcS
+internals through two boot interfaces for this frontend operation.
 -}
 
 captureTopConstraints :: TcM a -> TcM (a, WantedConstraints)
@@ -130,17 +167,47 @@ simplifyTop :: WantedConstraints -> TcM (Bag EvBind)
 -- Usually these will be implications,
 -- but when there is nothing to quantify we don't wrap
 -- in a degenerate implication, so we do that here instead
-simplifyTop wanteds
+simplifyTop = simplifyTopWith simplifyTopWanteds
+
+-- | Solve compile-time dictionary requirements without choosing default types.
+simplifyTopNoDefaulting :: WantedConstraints -> TcM (Bag EvBind)
+simplifyTopNoDefaulting = simplifyTopWith (nestTcS . solveWanteds)
+
+-- | Solve top-level constraints and report unsolved or unsafe instance uses.
+simplifyTopWith :: (WantedConstraints -> TcS WantedConstraints)
+                -> WantedConstraints -> TcM (Bag EvBind)
+simplifyTopWith solve wanteds
   = do { traceTc "simplifyTop {" $ text "wanted = " <+> ppr wanteds
        ; ((final_wc, unsafe_ol), binds1) <- runTcS $
-            do { final_wc <- simplifyTopWanteds wanteds
+            do { final_wc <- solve wanteds
                ; unsafe_ol <- getSafeOverlapFailures
                ; return (final_wc, unsafe_ol) }
        ; traceTc "End simplifyTop }" empty
 
        ; binds2 <- reportUnsolved final_wc
 
-       ; traceTc "reportUnsolved (unsafe overlapping) {" empty
+       ; reportUnsafeOverlaps unsafe_ol
+       ; return (evBindMapBinds binds1 `unionBags` binds2) }
+
+-- | Solve the constraints of one binding group before the rest of the module. Give
+-- back the constraints that are left. This reports no error, so that the module
+-- reports all of them together.
+-- See Note [Solving the constraints of a group with the group] in GHC.Tc.Gen.Bind.
+simplifyGroup :: WantedConstraints -> TcM (Bag EvBind, WantedConstraints)
+simplifyGroup wanteds
+  = do { traceTc "simplifyGroup {" $ text "wanted = " <+> ppr wanteds
+       ; ((final_wc, unsafe_ol), binds) <- runTcS $
+            do { final_wc <- simplifyTopWanteds wanteds
+               ; unsafe_ol <- getSafeOverlapFailures
+               ; return (final_wc, unsafe_ol) }
+       ; traceTc "End simplifyGroup }" (ppr final_wc)
+       ; reportUnsafeOverlaps unsafe_ol
+       ; return (evBindMapBinds binds, final_wc) }
+
+-- | Tell Safe Haskell inference about the overlapping instances that GHC used.
+reportUnsafeOverlaps :: Bag DictCt -> TcM ()
+reportUnsafeOverlaps unsafe_ol
+  = do { traceTc "reportUnsolved (unsafe overlapping) {" empty
        ; unless (isEmptyBag unsafe_ol) $ do {
            -- grab current error messages and clear, warnAllUnsolved will
            -- update error messages which we'll grab and then restore saved
@@ -155,9 +222,7 @@ simplifyTop wanteds
            ; TcM.writeTcRef errs_var saved_msg
            ; recordUnsafeInfer (mkMessages whyUnsafe)
            }
-       ; traceTc "reportUnsolved (unsafe overlapping) }" empty
-
-       ; return (evBindMapBinds binds1 `unionBags` binds2) }
+       ; traceTc "reportUnsolved (unsafe overlapping) }" empty }
 
 pushLevelAndSolveEqualities :: SkolemInfoAnon -> [TyConBinder] -> TcM a -> TcM a
 -- Push level, and solve all resulting equalities
@@ -180,16 +245,208 @@ pushLevelAndSolveEqualitiesX :: String -> TcM a
 --
 -- Panics if we solve any non-equality constraints.  (In runTCSEqualities
 -- we use an error thunk for the evidence bindings.)
-pushLevelAndSolveEqualitiesX callsite thing_inside
+pushLevelAndSolveEqualitiesX = solveEqualitiesAtLevel False
+
+-- | Own omitted matchability in kind-valued arguments in a complete declaration.
+pushLevelAndSolveKindArrows :: SkolemInfoAnon -> [TyConBinder] -> TcM a -> TcM a
+pushLevelAndSolveKindArrows skol_info tcbs action =
+  do { (level, wanted, result) <- pushLevelAndSolveKindArrowsX "kind-valued arguments" action
+     ; report_unsolved_equalities skol_info (binderVars tcbs) level wanted
+     ; return result }
+
+-- | Leave residual equalities to the declaration's normal reporting path.
+pushLevelAndSolveKindArrowsX :: String -> TcM a -> TcM (TcLevel, WantedConstraints, a)
+pushLevelAndSolveKindArrowsX = solveEqualitiesAtLevel True
+
+-- | Solve justified metadata choices while leaving undetermined slots for
+-- synonym generalization.
+inferSynonymMatchabilities :: TcM a -> TcM a
+inferSynonymMatchabilities action = do
+  (_, wanted, result) <- solveEqualitiesSelectingMetadata True False "synonym metadata" action
+  emitConstraints wanted
+  return result
+
+solveEqualitiesAtLevel :: Bool -> String -> TcM a -> TcM (TcLevel, WantedConstraints, a)
+solveEqualitiesAtLevel infer_arrows = solveEqualitiesSelectingMetadata infer_arrows True
+
+solveEqualitiesSelectingMetadata :: Bool -> Bool -> String -> TcM a -> TcM (TcLevel, WantedConstraints, a)
+solveEqualitiesSelectingMetadata infer_arrows default_unresolved callsite thing_inside
   = do { traceTc "pushLevelAndSolveEqualitiesX {" (text "Called from" <+> text callsite)
        ; (tclvl, (wanted, res))
             <- pushTcLevelM $
-               do { (res, wanted) <- captureConstraints thing_inside
-                  ; wanted <- runTcSEqualities (simplifyTopWanteds wanted)
-                  ; return (wanted,res) }
+               do { owner <- TcM.getTcLevel
+                  ; defaults <- if infer_arrows
+                                then Just <$> ((,) <$> TcM.newTcRef [] <*> TcM.newTcRef [])
+                                else pure Nothing
+                  ; (mb_res, wanted) <- TcM.tryCaptureConstraints $
+                      TcM.updLclEnv (setDefaults defaults) thing_inside
+                  ; let run_settle w = case defaults of
+                          Nothing -> return w
+                          Just (ref, indices_ref) -> do
+                            arrows <- TcM.readTcRef ref
+                            indices <- TcM.readTcRef indices_ref
+                            settleArrows owner arrows indices w
+                  ; case mb_res of
+                      Nothing -> do
+                        wanted <- run_settle wanted
+                        TcM.emitConstraints wanted
+                        TcM.failM
+                      Just res -> do
+                        wanted <- runTcSEqualities (simplifyTopWanteds wanted)
+                        wanted <- run_settle wanted
+                        return (wanted, res) }
        ; traceTc "pushLevelAndSolveEqualitiesX }" (vcat [ text "Residual:" <+> ppr wanted
                                                        , text "Level:" <+> ppr tclvl ])
        ; return (tclvl, wanted, res) }
+
+  where
+    setDefaults Nothing env | Nothing <- tcl_kind_arrow_defaults env = env
+    setDefaults defaults env = env { tcl_kind_arrow_defaults = defaults }
+
+    settleArrows _ [] [] wanted = return wanted
+    settleArrows owner arrows indices wanted = do
+      residual <- TcM.liftZonkM $ mapM TcM.zonkTcType (residualPredicates wanted)
+      owned <- familyIndexRoots owner indices
+      let keep = mkVarSet owned
+          vars = map fst arrows
+      chosen <- or <$> mapM (chooseArrow Nothing owner residual) (vars ++ owned)
+      linked <- if chosen || null owned then pure False else do
+        defaults <- familyIndexRoots owner vars
+        linkFamilyIndices keep (mkVarSet defaults) residual
+      if chosen || linked
+        then solveAgain wanted >>= settleArrows owner arrows indices
+        else if default_unresolved
+          then do
+            defaulted <- or <$> mapM (\(v,lvl) -> chooseArrow (Just (keep,lvl)) owner [] v) arrows
+            if defaulted then solveAgain wanted else return wanted
+          else return wanted
+
+    solveAgain wanted
+      | isSolvedWC wanted = return wanted
+      | otherwise = runTcSEqualities (simplifyTopWanteds wanted)
+
+    chooseArrow fallback owner residual original = do
+      current <- TcM.liftZonkM (TcM.zonkTcType (mkTyVarTy original))
+      case getTyVar_maybe current of
+        Just tv | isPromotableMetaTyVar tv, not (isTyVarTyVar tv)
+                , not (owner `strictlyDeeperThan` tcTyVarLevel tv) -> do
+          let candidates = concatMap (familyArrowChoices tv) residual
+              wants_m = any (`tcEqType` matchableDataConTy) candidates
+              wants_u = any (`tcEqType` unmatchableDataConTy) candidates
+              choice | wants_m && not wants_u = Just matchableDataConTy
+                     | wants_u && not wants_m = Just unmatchableDataConTy
+                     | Just (keep, lvl) <- fallback, not (tv `elemVarSet` keep)
+                               = Just (defaultForAllMatchability lvl)
+                     | otherwise = Nothing
+          case choice of
+            Just ma -> TcM.liftZonkM (TcM.writeMetaTyVar tv ma) >> return True
+            Nothing -> return False
+        _ -> return False
+
+-- | Inspect residual wanteds under explicit skolems too. The only value
+-- this check can select is a closed metadata constructor.
+residualPredicates :: WantedConstraints -> [PredType]
+residualPredicates wanted =
+  map ctPred (bagToList (wc_simple wanted)) ++
+  concatMap (residualPredicates . ic_wanted) (bagToList (wc_impl wanted))
+
+-- | Keep only representatives allocated by this declaration.
+familyIndexRoots :: TcLevel -> [TcTyVar] -> TcM [TcTyVar]
+familyIndexRoots owner indices = do
+  roots <- TcM.liftZonkM $ mapM (TcM.zonkTcType . mkTyVarTy) indices
+  let registered = mkVarSet indices
+  pure [tv | Just tv <- map getTyVar_maybe roots
+           , tv `elemVarSet` registered
+           , isPromotableMetaTyVar tv, not (isTyVarTyVar tv)
+           , tcTyVarLevel tv `sameDepthAs` owner]
+
+-- | Share a choice only when both fresh indices belong to this declaration.
+linkFamilyIndices :: TyVarSet -> TyVarSet -> [PredType] -> TcM Bool
+linkFamilyIndices owned defaults residual =
+  case [(a, b) | pred_ty <- residual
+               , Just (lhs, rhs) <- [familyArrowPair pred_ty]
+               , Just x <- [getTyVar_maybe lhs]
+               , Just y <- [getTyVar_maybe rhs]
+               , (a,b) <- [(x,y), (y,x)]
+               , b `elemVarSet` owned
+               , a `elemVarSet` owned || a `elemVarSet` defaults] of
+    (a, b) : _ -> TcM.liftZonkM (TcM.writeMetaTyVar a (mkTyVarTy b)) >> pure True
+    [] -> pure False
+
+-- | Find a default that makes a residual nominal family equality reflexive.
+-- The ordinary solver must still check the whole wanted after defaulting.
+familyArrowChoices :: TcTyVar -> PredType -> [Type]
+familyArrowChoices tv pred_ty
+  | Just (a, b) <- familyArrowPair pred_ty
+  = [concrete | (var, concrete) <- [(a,b), (b,a)]
+              , getTyVar_maybe var == Just tv
+              , tcEqType concrete matchableDataConTy || tcEqType concrete unmatchableDataConTy]
+  | otherwise = []
+
+-- | Compare saturated applications with exactly one differing inferred index.
+familyArrowPair :: PredType -> Maybe (Type, Type)
+familyArrowPair pred_ty
+  | Just (Nominal, lhs, rhs) <- getEqPredTys_maybe pred_ty
+  , Just (f, as) <- tcSplitTyConApp_maybe lhs
+  , Just (g, bs) <- tcSplitTyConApp_maybe rhs
+  , f == g, isTypeFamilyTyCon f
+  , length as == tyConArity f, length as == length bs
+  , [(binder, a, b)] <- filter (\(_, a, b) -> not (tcEqType a b))
+                                (zip3 (tyConBinders f) as bs)
+  , isInferredTyConBinder binder
+  , varType (binderVar binder) `tcEqType` matchabilityTy
+  = Just (a, b)
+  | otherwise = Nothing
+
+{- Note [Owning omitted arrows in kind-valued arguments]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A complete kind check of a declaration owns the arrows recorded in its local
+environment. First solve the whole declaration, including later arguments,
+so that an equality can choose M or U. Keep the previous U default for an
+occurrence without enough information to infer M. Default variables owned by
+this scope, then re-solve any residual obligations. A metavariable already
+promoted out to an outer scope belongs to that scope. Do not fix its value
+here. Nested complete checks replace the owner. Nested solveEqualities calls
+can float constraints to it. An application spine has neither the expected
+kind of its enclosing context nor the rest of the declaration's constraints.
+It must not default on its own.
+
+Family telescope kinds record a separate set of choices. An occurrence
+of a dependent family may leave a wanted such as K ?m b ~ K ?n b.
+When the saturated heads and all other arguments already agree, and
+both representatives are still registered at this level, we can give
+the two fresh choices one representative. Recheck the entire wanted.
+Do not identify specified or rigid indices. In particular, zonking a
+registered metavariable to an unregistered one does not transfer
+ownership. Do not apply the U fallback to a telescope index. A remaining
+index may become an inferred binder.
+
+The left side of a family instance also owns its telescope indices. An
+application on its right side may create a defaultable index. Link that
+index to the left side when the other family arguments agree. Preserve
+the left-side representative during defaulting so the equation can
+quantify it. Recheck the unchanged wanted after each link.
+
+When checking an application against TYPE r, its result must classify
+values. Prefer M for an unresolved selector in the family's telescope.
+For example, zero's result I a in KindEqualities2 needs the constructor
+Maybe. During kind inference there is no such expected sort. Keep the
+ordinary U default there. In T15346 the kind of PFrom a at a visible
+type argument must agree with Rep k in the SDecide constraint. Both
+refer to the same unknown kind. Selectors that describe the result
+type itself keep their type-level default. Explicit choices and solved
+constraints take precedence.
+
+Repeat constrained choices and identifications before the fallback.
+Each successful pass either fills an owned metavariable with concrete
+metadata or reduces the number of distinct owned representatives.
+
+A stuck wanted can still select an owned default. For K ?m b ~ K M b,
+choosing M makes the application reflexive when its other arguments
+already agree. Recheck the unchanged wanted after defaulting. This rule
+does not justify an inverse conclusion from equality of two families.
+It only selects an unfilled variable's default while checking a wanted.
+-}
 
 -- | Type-check a thing that emits only equality constraints, solving any
 -- constraints we can and re-emitting constraints that we can't.
@@ -250,31 +507,44 @@ floatKindEqualities :: WantedConstraints -> Maybe (Bag Ct, Bag DelayedError)
 -- Precondition 2: the 'wanteds' are zonked, since floatKindEqualities
 --    is not monadic
 -- See Note [floatKindEqualities vs approximateWC]
-floatKindEqualities wc = float_wc emptyVarSet wc
+floatKindEqualities wc = float_wc emptyVarSet Nothing wc
   where
-    float_wc :: TcTyCoVarSet -> WantedConstraints -> Maybe (Bag Ct, Bag DelayedError)
-    float_wc trapping_tvs (WC { wc_simple = simples
-                              , wc_impl = implics
-                              , wc_errors = errs })
+    float_wc :: TcTyCoVarSet -> Maybe (TermScopeDepth, VarEnv TermScopeDepth)
+             -> WantedConstraints -> Maybe (Bag Ct, Bag DelayedError)
+    float_wc trapping_tvs mb_outer (WC { wc_simple = simples
+                                       , wc_impl = implics
+                                       , wc_errors = errs })
+      -- Keep the dictionary choice in its original evidence scope.
+      -- See Note [Checked source method evidence] in GHC.Tc.Solver.Solve.
+      | anyBag is_source_method errs = Nothing
       | all is_floatable simples
       = do { (inner_simples, inner_errs)
-                <- flatMapBagPairM (float_implic trapping_tvs) implics
+                <- flatMapBagPairM (float_implic trapping_tvs mb_outer) implics
            ; return ( simples `unionBags` inner_simples
                     , errs `unionBags` inner_errs) }
       | otherwise
       = Nothing
       where
+        is_source_method DE_SourceMethod {} = True
+        is_source_method DE_SourceSuper {} = True
+        is_source_method _ = False
         is_floatable ct
            | insolubleCt ct = False
+           | Just (max_d, id_ds) <- mb_outer
+           , anyFreeVarsOfType (\v -> isNonCoVarId v
+                                   && maybe True (> max_d) (lookupIdTermDepth id_ds v))
+                               (ctPred ct)
+           = False
            | otherwise      = tyCoVarsOfCt ct `disjointVarSet` trapping_tvs
 
-    float_implic :: TcTyCoVarSet -> Implication -> Maybe (Bag Ct, Bag DelayedError)
-    float_implic trapping_tvs (Implic { ic_wanted = wanted, ic_given_eqs = given_eqs
-                                      , ic_skols = skols, ic_status = status })
+    float_implic :: TcTyCoVarSet -> Maybe (TermScopeDepth, VarEnv TermScopeDepth)
+                 -> Implication -> Maybe (Bag Ct, Bag DelayedError)
+    float_implic trapping_tvs mb_outer (Implic { ic_wanted = wanted, ic_given_eqs = given_eqs
+                                               , ic_skols = skols, ic_env = env, ic_status = status })
       | isInsolubleStatus status
       = Nothing   -- A short cut /plus/ we must keep track of IC_BadTelescope
       | otherwise
-      = do { (simples, holes) <- float_wc new_trapping_tvs wanted
+      = do { (simples, holes) <- float_wc new_trapping_tvs new_outer wanted
            ; when (not (isEmptyBag simples) && given_eqs == MaybeGivenEqs) $
              Nothing
                  -- If there are some constraints to float out, but we can't
@@ -283,6 +553,9 @@ floatKindEqualities wc = float_wc emptyVarSet wc
            ; return (simples, holes) }
       where
         new_trapping_tvs = trapping_tvs `extendVarSetList` skols
+        new_outer = Just $ case mb_outer of
+          Nothing    -> (ctl_term_depth env, ctl_id_depths env)
+          Just outer -> outer
 
 
 {- Note [Failure in local type signatures]
@@ -799,6 +1072,92 @@ tcNormalise inerts ty
             ; traceTcS "tcNormalise }" (ppr ty')
             ; pure ty' } }
 
+-- | Normalise a type under lexical Given constraints, inlining pure temporary
+-- coercion 'EvBind's produced by Given decomposition. Returns 'Nothing' if
+-- @expand_scs@ is 'True' and the Givens are contradictory, if solving fails,
+-- or if an uninlinable temporary evidence binder escapes into the result type.
+-- See Note [Inlining temporary Given coercion bindings].
+tcNormaliseWithGivens :: CtOrigin -> Maybe TypeOrKind -> Bool -> [EvVar] -> Type -> TcM (Maybe Type)
+tcNormaliseWithGivens orig mb_tok expand_scs givens ty
+  = do { norm_loc <- getCtLocM orig mb_tok
+       ; let given_loc = mkGivenLoc (ctLocLevel norm_loc) (getSkolemInfo unkSkol) (ctLocEnv norm_loc)
+             given_cts = mkGivens given_loc givens
+       ; mb_res <- tryM $ discardErrs $ runTcS $
+           do { unless (null given_cts) $
+                  do { solveSimpleGivens given_cts
+                     ; when expand_scs $
+                         do { insols0 <- getInertInsols
+                            ; when (isEmptyBag insols0) $
+                                do { pending   <- getPendingGivenScs
+                                   ; new_given <- makeSuperClasses pending
+                                   ; solveSimpleGivens new_given } } }
+              ; insols <- getInertInsols
+              ; if expand_scs && not (isEmptyBag insols)
+                then pure Nothing
+                else Just <$> rewriteType norm_loc ty }
+       ; pure $ case mb_res of
+           Right (Just refined, ev_binds) -> inline_ty_ev_binds ev_binds refined
+           _                              -> Nothing }
+  where
+    inline_ty_ev_binds :: EvBindsMap -> Type -> Maybe Type
+    inline_ty_ev_binds ev_binds ty0
+      | isEmptyVarSet top_pending = Just ty0
+      | otherwise = do
+          memo <- foldM (resolve_cv emptyVarSet) emptyVarEnv (nonDetVarSetElems top_pending)
+          pure (apply_memo memo ty0)
+      where
+        local_evs   = evBindMapToVarSet ev_binds
+        top_pending = tyCoVarsOfType ty0 `intersectVarSet` local_evs
+
+        mk_co_subst fvs memo =
+          let pending = nonDetVarSetElems (fvs `intersectVarSet` local_evs)
+              pairs   = [ (cv, co) | cv <- pending, Just co <- [lookupVarEnv memo cv] ]
+              in_scope = mkInScopeSet (fvs
+                                       `unionVarSet` local_evs
+                                       `unionVarSet` tyCoVarsOfCos (map snd pairs))
+          in foldl' (\s (cv, c) -> Subst.extendCvSubst s cv c)
+                    (Subst.mkEmptySubst in_scope) pairs
+
+        apply_memo :: VarEnv TcCoercion -> Type -> Type
+        apply_memo memo ty = Subst.substTy (mk_co_subst (tyCoVarsOfType ty) memo) ty
+
+        apply_memo_co :: VarEnv TcCoercion -> TcCoercion -> TcCoercion
+        apply_memo_co memo co = Subst.substCo (mk_co_subst (tyCoVarsOfCo co) memo) co
+
+        resolve_cv :: VarSet -> VarEnv TcCoercion -> Var -> Maybe (VarEnv TcCoercion)
+        resolve_cv stack memo cv
+          | cv `elemVarEnv` memo  = Just memo
+          | cv `elemVarSet` stack = Nothing
+          | otherwise = do
+              guard (isCoVar cv)
+              EvBind { eb_rhs = rhs } <- lookupEvBind ev_binds cv
+              rhs_co <- evTermCoercion_maybe rhs
+              let deps   = nonDetVarSetElems (tyCoVarsOfCo rhs_co `intersectVarSet` local_evs)
+                  stack' = extendVarSet stack cv
+              memo' <- foldM (resolve_cv stack') memo deps
+              let resolved = if null deps then rhs_co else apply_memo_co memo' rhs_co
+              pure (extendVarEnv memo' cv resolved)
+
+{- Note [Inlining temporary Given coercion bindings]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+'tcNormaliseWithGivens' runs a temporary 'TcS' session with 'runTcS' to
+normalise a type under lexical Givens, for example when refining an empty-case
+scrutinee domain ('tcEmptyRetainedScrutinee') or a retained constructor domain
+('refine_expected_domain').
+
+Decomposing a nominal Given such as @MkBounds a b ~# MkBounds d n@ creates
+local 'EvBind' coercion variables (such as @co = Nth 1 co_b@) in the session's
+'EvBindsMap'. If 'rewriteType' places such a local 'CoVar' in a 'CastTy' inside
+the returned type, discarding the 'EvBindsMap' leaks an out-of-scope 'CoVar'
+into the outer type and into Core.
+
+Before returning the normalised type, 'inline_ty_ev_binds' substitutes every
+referenced pure coercion binding from the local 'EvBindsMap' into the type.
+If any non-coercion temporary evidence binder still occurs free in the result,
+'tcNormaliseWithGivens' returns 'Nothing' so callers fall back to the original
+type without leaking an unbound variable.
+-}
+
 {- Note [Superclasses and satisfiability]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Expand superclasses before starting, because (Int ~ Bool), has
@@ -942,11 +1301,12 @@ simplifyInfer :: TopLevelFlag          -- Syntactically top-level
                       Bool)         -- True <=> the residual constraints are insoluble
 
 simplifyInfer top_lvl rhs_tclvl infer_mode sigs name_taus wanteds
-  | isEmptyWC wanteds
+  | null pending, isEmptyWC wanteds
    = do { -- When quantifying, we want to preserve any order of variables as they
           -- appear in partial signatures. cf. decideQuantifiedTyVars
-          let psig_tv_tys = [ mkTyVarTy tv | sig <- partial_sigs
-                                           , (_,Bndr tv _) <- sig_inst_skols sig ]
+          let psig_tv_tys = [ ty | sig <- partial_sigs
+                                , (_, (ma, Bndr tv _)) <- sig_inst_skols sig
+                                , ty <- [ma, mkTyVarTy tv] ]
               psig_theta  = [ pred | sig <- partial_sigs
                                    , pred <- sig_inst_theta sig ]
 
@@ -992,6 +1352,7 @@ simplifyInfer top_lvl rhs_tclvl infer_mode sigs name_taus wanteds
        --      the psig_theta; it's just the extra bit
        -- NB2: We do not do any defaulting when inferring a type, this can lead
        --      to less polymorphic types, see Note [Default while Inferring]
+       ; wanted_transformed <- retryTypeCalls rhs_tclvl ev_binds_var pending wanted_transformed
        ; wanted_transformed <- TcM.liftZonkM $ TcM.zonkWC wanted_transformed
        ; let definite_error = insolubleWC wanted_transformed
                               -- See Note [Quantification with errors]
@@ -1005,10 +1366,10 @@ simplifyInfer top_lvl rhs_tclvl infer_mode sigs name_taus wanteds
        -- NB: bound_theta are fully zonked
        -- rec {..}: see Note [Keeping SkolemInfo inside a SkolemTv]
        --           in GHC.Tc.Utils.TcType
-       ; rec { (qtvs, bound_theta, co_vars) <- decideQuantification
-                                                     top_lvl rhs_tclvl infer_mode
-                                                     skol_info name_taus partial_sigs
-                                                     wanted_dq
+       ; rec { (qtvs, bound_theta, co_vars, co_holes) <- decideQuantification
+                                                            top_lvl rhs_tclvl infer_mode
+                                                            skol_info name_taus partial_sigs
+                                                            wanted_dq
 
              ; bound_theta_vars <- mapM TcM.newEvVar bound_theta
 
@@ -1023,7 +1384,7 @@ simplifyInfer top_lvl rhs_tclvl infer_mode sigs name_taus wanteds
 
        -- Now emit the residual constraint
        ; emitResidualConstraints rhs_tclvl skol_info ev_binds_var
-                                 co_vars qtvs bound_theta_vars
+                                 co_vars co_holes qtvs bound_theta_vars
                                  wanted_transformed
 
          -- All done!
@@ -1038,25 +1399,98 @@ simplifyInfer top_lvl rhs_tclvl infer_mode sigs name_taus wanteds
          -- NB: bound_theta_vars must be fully zonked
   where
     partial_sigs = filter isPartialSig sigs
+    pending = concatMap sig_inst_calls partial_sigs
+
+{- Note [Pending calls in partial signatures]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A pattern or expression can fix a signature wildcard after the signature
+is checked. When a checked imported call consumes that wildcard, put an
+ordinary result metavariable at the owner level in the signature. Keep
+the computation obligation on that signature instance. Only named
+wildcards owned by the signature and calls in its unqualified body are
+eligible. Existing staging checks apply before recording the obligation.
+
+Solve the owner's ordinary constraints first. Evaluate a call only when
+its operand is a checked literal. Its result can constrain a later input
+through ordinary equality. Each successful step removes one obligation.
+If none of the remaining operands is ready, report the first blocked
+call. Never infer an operand by reversing its own call.
+
+Use an ordinary nominal equality between the result metavariable and
+the decoded literal. Verify that its solve completed and that the
+metavariable zonks to the literal. Resume the remaining ordinary
+constraints with the same evidence bindings. No application endpoint
+or unfinished computation enters an inferred type, even when the
+caller requested deferred type errors.
+-}
+
+-- | Finish the admitted calls before generalizing the owners. No
+-- application type survives this checkpoint. The same evidence environment
+-- handles the original constraints and the new literal equalities.
+retryTypeCalls :: TcLevel -> EvBindsVar -> [TcPendingTypeCall]
+               -> WantedConstraints -> TcM WantedConstraints
+retryTypeCalls _ _ [] wanteds = pure wanteds
+retryTypeCalls lvl binds calls wanteds = TcM.setTcLevel lvl (go calls wanteds)
+  where
+    go [] residual = pure residual
+    go remaining@(TcPendingTypeCall call_span fun _ _ : _) residual = do
+      ready <- findReady [] remaining
+      case ready of
+        Nothing -> TcM.setSrcSpan call_span $ failWithTc (TcRnClosedTypeEval (idName fun)
+          "The type call is blocked because inference did not determine a literal argument.")
+        Just (TcPendingTypeCall location function _ result, argument, rest) -> do
+          TcM.setSrcSpan location $ checkResult function argument result
+          residual' <- solve residual
+          go rest residual'
+
+    findReady _ [] = pure Nothing
+    findReady skipped (call@(TcPendingTypeCall location fun input _) : rest) = do
+      checked0 <- TcM.liftZonkM (TcM.zonkTcType input)
+      checked <- if noFreeVarsOfType checked0 && not (isTyFamFree checked0)
+        then TcM.setSrcSpan location $ do
+          norm_loc <- getCtLocM AnnOrigin Nothing
+          reductionReducedType <$> tcRewriteFamilyAxioms norm_loc checked0
+        else pure checked0
+      argument <- TcM.setSrcSpan location (tcDecodeClosedCallOperand (idName fun) checked)
+      case argument of
+        Just value -> pure (Just (call, value, reverse skipped ++ rest))
+        Nothing -> findReady (call : skipped) rest
+
+    checkResult fun argument result = do
+      value <- tcRunClosedCall fun argument (typeKind result)
+      (_, equality) <- captureConstraints $
+        TcM.emitWantedEq AnnOrigin TypeLevel Nominal result value
+      residual <- solve equality
+      inferred <- TcM.liftZonkM (TcM.zonkTcType result)
+      unless (isEmptyWC residual && inferred `tcEqType` value) $ do
+        dflags <- getDynFlags
+        failWithTc (TcRnClosedTypeEval (idName fun)
+          ("The call returned " ++ showPpr dflags value ++
+           ". The binding requires " ++ showPpr dflags inferred ++ "."))
+
+    solve wanted = runTcSWithEvBinds binds $
+      setTcLevelTcS lvl $ solveWanteds wanted
 
 --------------------
 emitResidualConstraints :: TcLevel -> SkolemInfoAnon -> EvBindsVar
-                        -> CoVarSet -> [TcTyVar] -> [EvVar]
+                        -> CoVarSet -> CoHoleSet -> [TcTyVar] -> [EvVar]
                         -> WantedConstraints -> TcM ()
 -- Emit the remaining constraints from the RHS.
 emitResidualConstraints rhs_tclvl skol_info ev_binds_var
-                        co_vars qtvs full_theta_vars wanteds
+                        co_vars co_holes qtvs full_theta_vars wanteds
   | isEmptyWC wanteds
   = return ()
 
   | otherwise
   = do { wanted_simple <- TcM.liftZonkM $ TcM.zonkSimples (wc_simple wanteds)
        ; let (outer_simple, inner_simple) = partitionBag is_mono wanted_simple
-             is_mono ct
-               | Just ct_ev_id <- wantedEvId_maybe ct
-               = ct_ev_id `elemVarSet` co_vars
-               | otherwise
-               = False
+             is_mono ct = case ctEvidence ct of
+               CtWanted (WantedCt { ctev_dest = EvVarDest ct_ev_id })
+                 -> ct_ev_id `elemVarSet` co_vars
+               CtWanted (WantedCt { ctev_dest = HoleDest hole })
+                 -> hole `elemCoHoleSet` co_holes
+               CtGiven {}
+                 -> False
              -- Reason for the partition:
              -- see Note [Emitting the residual implication in simplifyInfer]
 
@@ -1103,17 +1537,13 @@ findInferredDiff annotated_theta inferred_theta
          -- because we have either promoted them or unified them
          -- See `Note [Quantification and partial signatures]` Wrinkle 2
 
-       ; return (map (box_pred . ctPred) $
+       ; return (mapMaybe box_ct $
                  bagToList (wc_simple residual_wc)) }
   where
-     box_pred :: PredType -> PredType
-     box_pred pred = case classifyPredType pred of
-                        EqPred rel ty1 ty2
-                          | Just (cls,tys) <- boxEqPred rel ty1 ty2
-                          -> mkClassPred cls tys
-                          | otherwise
-                          -> pprPanic "findInferredDiff" (ppr pred)
-                        _other -> pred
+     box_ct :: Ct -> Maybe PredType
+     box_ct ct = case classifyCtEvidence (ctEvidence ct) of
+                   EqPred rel ty1 ty2 -> uncurry mkClassPred <$> boxEqPred rel ty1 ty2
+                   _other             -> Just (ctPred ct)
 
 {- Note [Emitting the residual implication in simplifyInfer]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1331,11 +1761,12 @@ decideQuantification
   -> WantedConstraints     -- Candidate theta; already zonked
   -> TcM ( [TcTyVar]       -- Quantify over these (skolems)
          , [PredType]      -- and this context (fully zonked)
-         , CoVarSet)
+         , CoVarSet
+         , CoHoleSet )
 -- See Note [Deciding quantification]
 decideQuantification top_lvl rhs_tclvl infer_mode skol_info name_taus psigs wanted
   = do { -- Step 1: find the mono_tvs
-       ; (candidates, co_vars)
+       ; (candidates, co_vars, co_holes)
              <- decideAndPromoteTyVars top_lvl rhs_tclvl infer_mode name_taus psigs wanted
 
        -- Step 2: default any non-mono tyvars, and re-simplify
@@ -1371,9 +1802,10 @@ decideQuantification top_lvl rhs_tclvl infer_mode skol_info name_taus psigs want
                  , text "candidates:" <+> ppr candidates
                  , text "psig_theta:" <+> ppr psig_theta
                  , text "co_vars:"    <+> ppr co_vars
+                 , text "co_holes:"   <+> ppr co_holes
                  , text "qtvs:"       <+> ppr qtvs
                  , text "theta:"      <+> ppr theta ])
-       ; return (qtvs, theta, co_vars) }
+       ; return (qtvs, theta, co_vars, co_holes) }
 
   where
     has_extra_constraints_wildcard (TISI { sig_inst_wcx = Just {} }) = True
@@ -1471,7 +1903,7 @@ decideAndPromoteTyVars :: TopLevelFlag -> TcLevel
                        -> [(Name,TcType)]
                        -> [TcIdSigInst]
                        -> WantedConstraints
-                       -> TcM ([PredType], CoVarSet)
+                       -> TcM ([PredType], CoVarSet, CoHoleSet)
 -- See Note [decideAndPromoteTyVars]
 decideAndPromoteTyVars top_lvl rhs_tclvl infer_mode name_taus psigs wanted
   = do { dflags <- getDynFlags
@@ -1486,7 +1918,7 @@ decideAndPromoteTyVars top_lvl rhs_tclvl infer_mode name_taus psigs wanted
              -- Get candidate constraints, decide which we can potentially quantify
              -- The `no_quant_tvs` are free in constraints we can't quantify.
              (can_quant_cts, no_quant_tvs) = approximateWCX False wanted
-             can_quant = ctsPreds can_quant_cts
+             can_quant = mapMaybe ctQuantPred_maybe (bagToList can_quant_cts)
              can_quant_tvs = tyCoVarsOfTypes can_quant
 
              -- Step 2 of Note [decideAndPromoteTyVars]
@@ -1495,14 +1927,14 @@ decideAndPromoteTyVars top_lvl rhs_tclvl infer_mode name_taus psigs wanted
              mr_no_quant_tvs              = tyCoVarsOfTypes mr_no_quant
 
              -- The co_var_tvs are tvs mentioned in the types of covars or
-             -- coercion holes. We can't quantify over these covars, so we
-             -- must include the variable in their types in the mono_tvs.
+             -- coercion holes. We can't quantify over these covars or holes, so
+             -- we must include the variables in their types in the mono_tvs.
              -- E.g.  If we can't quantify over co :: k~Type, then we can't
              --       quantify over k either!  Hence closeOverKinds
-             -- Recall that coVarsOfTypes also returns coercion holes
-             co_vars    = coVarsOfTypes (mkTyVarTys psig_qtvs ++ psig_theta
-                                         ++ tau_tys ++ post_mr_quant)
-             co_var_tvs = closeOverKinds co_vars
+             seed_tys   = mkTyVarTys psig_qtvs ++ psig_theta ++ tau_tys ++ post_mr_quant
+             co_vars    = coVarsOfTypes seed_tys
+             co_holes   = coHolesOfTypes seed_tys
+             co_var_tvs = closeOverKinds co_vars `unionVarSet` tyCoVarsOfCoHoles co_holes
 
              -- outer_tvs are mentioned in `wanted`, and belong to some outer level.
              -- We definitely can't quantify over them
@@ -1580,9 +2012,10 @@ decideAndPromoteTyVars top_lvl rhs_tclvl infer_mode name_taus psigs wanted
            , text "no_quant_tvs =" <+> ppr no_quant_tvs
            , text "mr_no_quant =" <+> ppr mr_no_quant
            , text "final_quant =" <+> ppr final_quant
-           , text "co_vars =" <+> ppr co_vars ]
+           , text "co_vars =" <+> ppr co_vars
+           , text "co_holes =" <+> ppr co_holes ]
 
-       ; return (final_quant, co_vars) }
+       ; return (final_quant, co_vars, co_holes) }
           -- We return `co_vars` that appear free in the final quantified types
           -- we can't quantify over these, and we must make sure they are in scope
 
@@ -1874,11 +2307,23 @@ defaultTyVarsAndSimplify rhs_tclvl candidates
                                            simplifyWantedsTcM clone_wanteds
               -- Discard evidence; simples is fully zonked
 
-           ; let new_candidates = ctsPreds simples
+           ; let new_candidates = mapMaybe ctQuantPred_maybe (bagToList simples)
            ; traceTc "Simplified after defaulting" $
                       vcat [ text "Before:" <+> ppr candidates
                            , text "After:"  <+> ppr new_candidates ]
            ; return new_candidates }
+
+-- | Extract a quantifiable predicate from a candidate 'Ct'.
+-- Inspect structured equality evidence ('HoleDest' and 'EvVarDest') with
+-- 'classifyCtEvidence' and drop equalities that 'boxEqPred' cannot box,
+-- instead of falling back to '(~~)' via 'ctPred' (#17368).
+ctQuantPred_maybe :: Ct -> Maybe PredType
+ctQuantPred_maybe ct
+  = case classifyCtEvidence (ctEvidence ct) of
+      EqPred eq_rel ty1 ty2
+        | isJust (boxEqPred eq_rel ty1 ty2) -> Just (ctPred ct)
+        | otherwise                         -> Nothing
+      _ -> Just (ctPred ct)
 
 ------------------
 decideQuantifiedTyVars
@@ -1927,17 +2372,19 @@ getSeedTys :: [(Name,TcType)]    -- The type of each RHS in the group
            -> [TcIdSigInst]      -- Any partial type signatures
            -> TcM ( [TcTyVar]    -- Zonked partial-sig quantified tyvars
                   , ThetaType    -- Zonked partial signature thetas
-                  , [TcType] )   -- Zonked tau-tys from the bindings
+                  , [TcType] )   -- Zonked tau-types and forall metadata
 getSeedTys name_taus psigs
   = TcM.liftZonkM $
     do { psig_tv_tys <- mapM TcM.zonkTcTyVar [ tv | TISI{ sig_inst_skols = skols } <- psigs
-                                                  , (_, Bndr tv _) <- skols ]
+                                                  , (_, (_, Bndr tv _)) <- skols ]
+       ; psig_mas <- mapM TcM.zonkTcType [ ma | TISI{ sig_inst_skols = skols } <- psigs
+                                            , (_, (ma, _)) <- skols ]
        ; psig_theta  <- mapM TcM.zonkTcType [ pred | TISI{ sig_inst_theta = theta } <- psigs
                                                    , pred <- theta ]
        ; tau_tys     <- mapM (TcM.zonkTcType . snd) name_taus
        ; return ( map getTyVar psig_tv_tys
                 , psig_theta
-                , tau_tys ) }
+                , psig_mas ++ tau_tys ) }
 
 ------------------
 predMentions :: TcTyVarSet -> TcPredType -> Bool

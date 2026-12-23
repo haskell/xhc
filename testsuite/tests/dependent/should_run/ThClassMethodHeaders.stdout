@@ -1,0 +1,15 @@
+64
+42
+11
+99
+15
+42
+32
+42
+17
+88
+16
+[([(BndrReq,"b")],"ClassMethodHeaderD"),([(BndrReq,"b"),(BndrInvis,"a")],"ClassMethodHeaderD"),([(BndrReq,"a")],"ClassMethodHeaderD"),([(BndrReq,"a")],"ClassMethodHeaderD"),([(BndrInvis,"k"),(BndrReq,"a")],"ClassMethodHeaderD"),([(BndrReq,"a")],"ClassMethodHeaderD")]
+LIFT_OK
+m b @a :: GHC.Internal.Types.Int
+[("SrcBits",[("SigD",[(BndrReq,"b")])]),("SrcMix",[("SigD",[(BndrReq,"b"),(BndrInvis,"a")])]),("SrcShowDef",[("SigD",[(BndrReq,"a")]),("DefaultSigD",[(BndrReq,"a")])]),("SrcPolyTag",[("SigD",[(BndrInvis,"k"),(BndrReq,"a")])]),("SrcInferredPoly",[("SigD",[(BndrInvis,"k"),(BndrReq,"a")])])]

@@ -1,0 +1,34 @@
+SizedMultiParamVarianceFail.hs:16:1: error: [GHC-92851]
+    Size parameter ‘i6’ of inductive datatype ‘Shift6’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMultiParamVarianceFail.hs:16:1: error: [GHC-92851]
+    Size parameter ‘i5’ of inductive datatype ‘Shift6’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMultiParamVarianceFail.hs:16:1: error: [GHC-92851]
+    Size parameter ‘i4’ of inductive datatype ‘Shift6’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMultiParamVarianceFail.hs:16:1: error: [GHC-92851]
+    Size parameter ‘i3’ of inductive datatype ‘Shift6’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMultiParamVarianceFail.hs:16:1: error: [GHC-92851]
+    Size parameter ‘i2’ of inductive datatype ‘Shift6’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMultiParamVarianceFail.hs:16:1: error: [GHC-92851]
+    Size parameter ‘i1’ of inductive datatype ‘Shift6’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMultiParamVarianceFail.hs:18:5: error: [GHC-92852]
+    Recursive occurrence ‘Shift6
+                            i2
+                            i3
+                            i4
+                            i5
+                            i6
+                            i1’ in constructor ‘Step6’ of sized datatype ‘Shift6’ must use a strictly smaller Size.
+    Bind an existential size 'j' with '(j <# i) =>' and pass 'j' to the recursive occurrence.
+

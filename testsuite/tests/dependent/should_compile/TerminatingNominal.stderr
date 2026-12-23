@@ -1,0 +1,6 @@
+TerminatingNominal.hs:20:1: warning: [GHC-92843] [-Wterminating-pragmas (in -Wtotality-pragmas)]
+    Binding ‘log2’ is total assuming TERMINATING (‘log2’).
+
+TerminatingNominal.hs:33:1: warning: [GHC-92843] [-Wterminating-pragmas (in -Wtotality-pragmas)]
+    Binding ‘retained’ is total assuming TERMINATING (‘log2’).
+

@@ -1808,6 +1808,7 @@ genCCall (PrimTarget mop) dest_regs arg_regs = do
     MO_I64X2_Max -> unsupported mop
     MO_W64X2_Min -> unsupported mop
     MO_W64X2_Max -> unsupported mop
+    MO_VecMem{}  -> unsupported mop
     -- Memory Ordering
     -- The related C functions are:
     -- #include <stdatomic.h>

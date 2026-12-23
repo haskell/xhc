@@ -1,0 +1,15 @@
+NativeBinaryEnumStrictModFail.hs:9:18: error: [GHC-25897]
+    • Couldn't match type ‘b’ with ‘IS.choose False b’
+      Expected: IS.choose False b :~: b
+        Actual: b :~: b
+      ‘b’ is a rigid type variable bound by
+        the type signature for:
+          badStrictMod :: forall (b :: Bool).
+                          Proxy b -> IS.choose False b :~: b
+        at NativeBinaryEnumStrictModFail.hs:8:1-51
+    • In the expression: Refl
+      In an equation for ‘badStrictMod’: badStrictMod _ = Refl
+    • Relevant bindings include
+        badStrictMod :: Proxy b -> IS.choose False b :~: b
+          (bound at NativeBinaryEnumStrictModFail.hs:9:1)
+

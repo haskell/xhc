@@ -1,0 +1,11 @@
+TotalityLawfulInstancesFail.hs:29:1: error: [GHC-92844]
+    Binding ‘bad1’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘TotalityLawfulInstancesFail.$lambda:Fun1:0’.
+
+TotalityLawfulInstancesFail.hs:50:1: error: [GHC-92844]
+    Binding ‘bad2’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityLawfulInstancesFail.$fC2TYPEUnit’, which is not total (uses the non-positive type ‘C2’).
+
+TotalityLawfulInstancesFail.hs:69:1: error: [GHC-92844]
+    Binding ‘stuck3’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityLawfulInstancesFail.$fK3Int’, which is not total (uses the non-positive type ‘K3’).
+
+TotalityLawfulInstancesFail.hs:86:1: error: [GHC-92844]
+    Binding ‘stuck4’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityLawfulInstancesFail.$fC4Int’, which is not total (uses the non-positive type ‘K3’).

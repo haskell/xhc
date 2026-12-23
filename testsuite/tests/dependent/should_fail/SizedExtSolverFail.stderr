@@ -1,0 +1,27 @@
+SizedExtSolverFail.hs:21:17: error: [GHC-05617]
+    • Could not solve: Infty <=# Fin i
+        arising from a use of ‘needInftyLeFin’
+    • In the expression: needInftyLeFin @i
+      In an equation for ‘badInftyLeFin’:
+          badInftyLeFin = needInftyLeFin @i
+
+SizedExtSolverFail.hs:25:21: error: [GHC-05617]
+    • Could not solve: SizeSub# (SList Infty a) (SList (Fin i) a)
+        arising from a use of ‘xs’
+    • In the expression: xs
+      In an equation for ‘badNarrowSList’: badNarrowSList xs = xs
+    • Relevant bindings include
+        xs :: SList Infty a (bound at SizedExtSolverFail.hs:25:16)
+        badNarrowSList :: SList Infty a -> SList (Fin i) a
+          (bound at SizedExtSolverFail.hs:25:1)
+
+SizedExtSolverFail.hs:29:20: error: [GHC-05617]
+    • Could not solve: SizeSub# (Stream (Fin i) a) (Stream Infty a)
+        arising from a use of ‘s’
+    • In the expression: s
+      In an equation for ‘badWidenStream’: badWidenStream s = s
+    • Relevant bindings include
+        s :: Stream (Fin i) a (bound at SizedExtSolverFail.hs:29:16)
+        badWidenStream :: Stream (Fin i) a -> Stream Infty a
+          (bound at SizedExtSolverFail.hs:29:1)
+

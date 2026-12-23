@@ -15,6 +15,7 @@ module GHC.Plugins
    , module GHC.Types.Var
    , module GHC.Types.Id
    , module GHC.Types.Id.Info
+   , module GHC.Types.Totality
    , module GHC.Types.PkgQual
    , module GHC.Core.Opt.Monad
    , module GHC.Core.Opt.Pipeline.Types
@@ -56,6 +57,8 @@ module GHC.Plugins
    , module GHC.Data.FastString
    , module GHC.Tc.Errors.Hole.FitTypes   -- for hole-fit plugins
    , module GHC.Tc.Errors.Hole.Plugin   -- for hole-fit plugins
+   , tcCheckExprHoleFit
+   , tcCheckPsExprHoleFit
    , module GHC.Unit.Module.ModGuts
    , module GHC.Unit.Module.ModSummary
    , module GHC.Unit.Module.ModIface
@@ -82,6 +85,7 @@ import GHC.Types.Name     hiding  ( varName {- reexport from OccName, conflicts 
 import GHC.Types.Var
 import GHC.Types.Id       hiding  ( lazySetIdInfo, setIdExported, setIdNotExported {- all three conflict with Var -} )
 import GHC.Types.Id.Info
+import GHC.Types.Totality
 
 -- Core
 import GHC.Core.Opt.Monad
@@ -148,6 +152,7 @@ import GHC.Types.Name.Cache ( NameCache )
 
 import GHC.Tc.Errors.Hole.FitTypes
 import GHC.Tc.Errors.Hole.Plugin
+import {-# SOURCE #-} GHC.Tc.Errors.Hole ( tcCheckExprHoleFit, tcCheckPsExprHoleFit )
 
 -- For parse result plugins
 import GHC.Parser.Errors.Types ( PsWarning, PsError )

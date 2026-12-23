@@ -1,0 +1,6 @@
+EarlyClosureHelperRule.hs:31:11: error: [GHC-83605]
+    • A rewrite rule can change the result of ‘helper’, which GHC uses to check a dependent type.
+    • In the first argument of ‘MkD’, namely ‘Refl’
+      In the expression: MkD Refl
+      In an equation for ‘mkD’: mkD = MkD Refl
+

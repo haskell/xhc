@@ -1,0 +1,4 @@
+CoinductiveStrictDataFail.hs:6:27: error: [GHC-92847]
+    Recursive field 2 of constructor ‘SCons’ of coinductive datatype ‘StrictDataStream’ must be lazy.
+    Field type: StrictDataStream a
+    Remove '!' or add '~' on the recursive field under StrictData.

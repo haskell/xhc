@@ -1,0 +1,3 @@
+TotalityBootCycleSelfFail.hs:10:1: error: [GHC-92844]
+    Binding ‘bootLoop’ has a TOTAL pragma, but could not be verified as total: calls ‘callLoop’, which is not total (calls ‘bootLoop’ through a {-# SOURCE #-} import) at 10:14.
+

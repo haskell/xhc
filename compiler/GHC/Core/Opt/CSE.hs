@@ -4,28 +4,39 @@
 \section{Common subexpression}
 -}
 
-module GHC.Core.Opt.CSE (cseProgram, cseOneExpr) where
+module GHC.Core.Opt.CSE
+    ( cseProgram, cseOneExpr
+    , cseProgramWithMode, cseLogicalProgramWithMode
+    ) where
 
 import GHC.Prelude
 
+import GHC.Core.Dependent ( hasScopedDictionaryExpr, hasScopedDictionaryProgram
+                          , mayHaveNativeDepOrLogicalFunType )
 import GHC.Core.Subst
+import GHC.Core.Termination ( isCoreTotalLogicalFn, isPublishedLogicalConstructorFn )
+import GHC.Core.Opt.OccurAnal ( SimplCoreMode(..) )
+import GHC.Core.TyCo.Rep ( Type(DepDictTy, DepFunTy, FunTy, TermVarTy) )
 import GHC.Types.Var.Env ( mkInScopeSet, mkInScopeSetList )
 import GHC.Types.Id
-import GHC.Core.Utils   ( mkAltExpr
+import GHC.Core.Utils   ( applyTypeToArgs, exprType, mkAltExpr
                         , exprIsTickedString
                         , stripTicksE, stripTicksT, mkTicks )
 import GHC.Core.FVs     ( exprFreeVars )
-import GHC.Core.Type    ( tyConAppArgs )
+import GHC.Core.Type    ( coreFullView, tyConAppArgs, isNativeOpaqueValueId, isNativeClassDictionaryId
+                        , isNativeClosedIndexType, isNativeIndexFunctionId )
 import GHC.Core
 import GHC.Utils.Outputable
 import GHC.Types.Basic
 import GHC.Types.InlinePragma
 import GHC.Types.Tickish
+import GHC.Types.Var ( FunTyFlag(FTF_Logical) )
 import GHC.Core.Map.Expr
 import GHC.Utils.Misc   ( filterOut, equalLength )
 import GHC.Utils.Panic
 import Data.Functor.Identity ( Identity (..) )
 import Data.List        ( mapAccumL )
+import Data.Maybe       ( isJust )
 
 {-
                         Simple common sub-expression
@@ -379,11 +390,25 @@ body/rest of the module.
 ************************************************************************
 -}
 
+-- | Eliminate common subexpressions in Core that may have retained or logical arguments.
 cseProgram :: CoreProgram -> CoreProgram
-cseProgram binds
+cseProgram = cseLogicalProgramWithMode RetainedCore
+
+-- | Use the pipeline's Core mode when the module has no logical constructs.
+cseProgramWithMode :: SimplCoreMode -> CoreProgram -> CoreProgram
+cseProgramWithMode mode = cseProgramWithLogicalProtection mode False
+
+-- | Protect logical operands even when the program uses 'OrdinaryCore'.
+cseLogicalProgramWithMode :: SimplCoreMode -> CoreProgram -> CoreProgram
+cseLogicalProgramWithMode mode = cseProgramWithLogicalProtection mode True
+
+-- | Configure whether CSE needs to preserve logical facts across bindings.
+cseProgramWithLogicalProtection :: SimplCoreMode -> Bool -> CoreProgram -> CoreProgram
+cseProgramWithLogicalProtection mode protect_logical binds
   = snd (mapAccumL (cseBind TopLevel) init_env binds)
   where
-    init_env  = emptyCSEnv $
+    init_env  = emptyCSEnv mode protect_logical
+                  (mode == RetainedCore && hasScopedDictionaryProgram binds) $
                 mkInScopeSetList (bindersOfBinds binds)
                 -- Put all top-level binders into scope; it is possible to have
                 -- forward references.  See Note [Glomming] in GHC.Core.Opt.OccurAnal
@@ -398,7 +423,7 @@ cseBind toplevel env (NonRec b e)
     (env2, (b2, e2)) = cse_bind toplevel env env1 (b,e) b1
 
 cseBind toplevel env (Rec [(in_id, rhs)])
-  | noCSE in_id
+  | noCSE in_id || (isTopLevel toplevel && isCoreTotalLogicalFn in_id)
   = (env1, Rec [(out_id, rhs')])
 
   -- See Note [CSE for recursive bindings]
@@ -446,6 +471,15 @@ cse_bind toplevel env_rhs env_body (in_id, in_rhs) out_id
         (env', params') = addBinders env_rhs params
         out_body = tryForCSE env' in_body
     in (env_body , (out_id, mkLams params' out_body))
+
+  | isTopLevel toplevel
+  , (cs_mode env_rhs == RetainedCore && isPublishedLogicalConstructorFn out_id)
+    || isCoreTotalLogicalFn out_id
+      -- See Note [CSE for published logical constructor functions] and
+      -- Note [Totality-certified logical return values] in GHC.Core.Termination.
+  = let out_rhs = cseExpr env_rhs in_rhs
+        (env_body', out_id') = extendCSEnvWithBinding env_body in_id out_id out_rhs False
+    in (env_body', (out_id', out_rhs))
 
   | otherwise
   = (env_body', (out_id'', out_rhs))
@@ -516,6 +550,7 @@ noCSE id
   | isJoinId id                = no_cse  -- See Note [CSE for join points?]
   | isStableUserUnfolding  unf = no_cse  -- See Note [CSE for stable unfoldings]
   | user_activation_control    = no_cse  -- See Note [CSE for INLINE and NOINLINE]
+  | isWithheldBodyId id        = no_cse  -- See Note [CSE for published logical constructor functions]
   | otherwise = yes_cse
    where
      unf = idUnfolding id
@@ -523,6 +558,19 @@ noCSE id
                             && not (noUserInlineSpec (inlinePragmaSpec (idInlinePragma id)))
      yes_cse = False
      no_cse  = True
+
+{- Note [CSE for published logical constructor functions]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In RetainedCore mode, CSE must not replace the entire top-level right-hand side
+of a published logical constructor function with a reference to another binding.
+Otherwise two published functions with identical constructor bodies (for
+example, a NOINLINE function and an inlineable copy) collapse to an alias whose
+exported body calls another named function, which
+'isFiniteLogicalFunctionBody' rejects.
+
+Also keep withheld bindings out of the CSE map so CSE never replaces a
+published body or subexpression with an abstraction-barrier binding.
+-}
 
 {- Note [Take care with literal strings]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -704,14 +752,29 @@ try_for_cse env expr
 cseOneExpr :: InExpr -> OutExpr
 cseOneExpr e = cseExpr env e
   where
-    env = emptyCSEnv (mkInScopeSet (exprFreeVars e))
+    env = emptyCSEnv RetainedCore True (hasScopedDictionaryExpr e)
+            (mkInScopeSet (exprFreeVars e))
 
 cseExpr :: CSEnv -> InExpr -> OutExpr
 cseExpr env (Type t)              = Type (substTyUnchecked (csEnvSubst env) t)
 cseExpr env (Coercion c)          = Coercion (substCo (csEnvSubst env) c)
 cseExpr _   (Lit lit)             = Lit lit
 cseExpr env (Var v)               = lookupSubst env v
-cseExpr env (App f a)             = App (cseExpr env f) (tryForCSE env a)
+cseExpr env app@(App f a)
+  | cs_protect_args env
+  = cseProtectedApp env app
+    -- See Note [CSE for retained operands and case evidence]
+    -- and Note [Fast spine check for retained dependent functions] in GHC.Core.Dependent.
+  | otherwise
+  = App (cseExpr env f) (tryForCSE env a)
+cseExpr env (Pack schema witness payload)
+  = Pack (substTyUnchecked subst schema) (substTyUnchecked subst witness) (tryForCSE env payload)
+  where subst = csEnvSubst env
+cseExpr env (Unpack witness payload package body)
+  = Unpack witness' payload' (tryForCSE env package) (cseExpr body_env body)
+  where
+    (witness_env, witness') = addBinder env witness
+    (body_env, payload') = addBinder witness_env payload
 cseExpr env (Tick t e)            = Tick t (cseExpr env e)
 cseExpr env (Cast e co)           = Cast (tryForCSE env e) (substCo (csEnvSubst env) co)
 cseExpr env (Lam b e)             = let (env', b') = addBinder env b
@@ -720,8 +783,53 @@ cseExpr env (Let bind e)          = let (env', bind') = cseBind NotTopLevel env 
                                     in Let bind' (cseExpr env' e)
 cseExpr env (Case e bndr ty alts) = cseCase env e bndr ty alts
 
+-- | Walk a collected application spine once so retained and logical operands
+-- skip CSE without calling 'exprType' at each 'App' node.
+cseProtectedApp :: CSEnv -> InExpr -> OutExpr
+cseProtectedApp env app
+  | not (mayHaveNativeDepOrLogicalFunType fun_ty)
+  = foldl' (\acc arg -> App acc (tryForCSE env arg)) fun' args
+  | otherwise
+  = go fun' fun_ty args
+  where
+    (fun, args) = collectArgs app
+    fun'        = cseExpr env fun
+    fun_ty      = exprType fun
+
+    go acc _ [] = acc
+    go acc ty (arg : rest)
+      | isTypeArg arg
+      , let (ty_args, rest') = span isTypeArg rest
+            all_ty_args = arg : ty_args
+            acc' = foldl' (\e a -> App e (cseExpr env a)) acc all_ty_args
+      = case rest' of
+          [] -> acc'
+          _  -> let ty' = applyTypeToArgs ty all_ty_args in
+                if mayHaveNativeDepOrLogicalFunType ty'
+                then go acc' ty' rest'
+                else foldl' (\e a -> App e (tryForCSE env a)) acc' rest'
+      | otherwise = case coreFullView ty of
+          DepFunTy{} ->
+            step (App acc (substExpr (csEnvSubst env) arg)) (applyTypeToArgs ty [arg]) rest
+          DepDictTy{} ->
+            step (App acc (substExpr (csEnvSubst env) arg)) (applyTypeToArgs ty [arg]) rest
+          FunTy FTF_Logical _ _ _ res_ty ->
+            go (App acc (substExpr (csEnvSubst env) arg)) res_ty rest
+          FunTy _ _ _ _ res_ty ->
+            go (App acc (tryForCSE env arg)) res_ty rest
+          _ ->
+            step (App acc (tryForCSE env arg)) (applyTypeToArgs ty [arg]) rest
+      where
+        step acc' _   [] = acc'
+        step acc' ty' rs = go acc' ty' rs
+
 cseCase :: CSEnv -> InExpr -> InId -> InType -> [InAlt] -> OutExpr
 cseCase env scrut bndr ty alts
+  | cs_mode env == RetainedCore
+  , any (\alt -> isNativeIndexAliasAlt alt || isNativeIndexAlt alt) alts
+  = Case (substExpr (csEnvSubst env) scrut) bndr2 ty' (map (cse_rhs env1) alts)
+    -- See Note [CSE for retained operands and case evidence]
+  | otherwise
   = Case scrut1 bndr3 ty' $
     combineAlts (map cse_alt alts)
   where
@@ -742,18 +850,82 @@ cseCase env scrut bndr ty alts
     arg_tys :: [OutType]
     arg_tys = tyConAppArgs (idType bndr3)
 
+    protect_case = cs_protect_logical env && isNativeClosedIndexType (idType bndr3)
+      -- See Note [CSE for retained operands and case evidence].
+
     -- See Note [CSE for case alternatives]
     cse_alt (Alt (DataAlt con) args rhs)
         = Alt (DataAlt con) args' (tryForCSE new_env rhs)
         where
           (env', args') = addBinders alt_env args
-          new_env       = extendCSEnv env' con_expr con_target
+          new_env
+            | protect_case = env'
+            | otherwise = extendCSEnv env' con_expr con_target
           con_expr      = mkAltExpr (DataAlt con) args' arg_tys
 
-    cse_alt (Alt con args rhs)
+    cse_alt alt = cse_rhs alt_env alt
+
+    cse_rhs rhs_env (Alt con args rhs)
         = Alt con args' (tryForCSE env' rhs)
         where
-          (env', args') = addBinders alt_env args
+          (env', args') = addBinders rhs_env args
+
+{- Note [CSE for retained operands and case evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Suppose use takes a retained n followed by a Vec Int n. Given x = S Z,
+CSE can usually replace S Z with x. In use (S Z) xs this replacement
+makes the second argument require Vec Int x. A binding for x does not
+supply the nominal equality x ~# S Z. Apply the current substitution
+to the retained operand and keep its index expression.
+
+For a logical application, a constructor operand also proves that the
+value is finite. A case alternative can add a reverse map from the
+constructor to the scrutinee. That map does not prove that the scrutinee
+is finite. Apply only the current substitution to the logical operand.
+Use the module's logical marker to do this in OrdinaryCore as well as in
+RetainedCore.
+
+The constructor can also supply finiteness through a binding. In
+`case b of { True -> let x = True in k x; ... }`, rewriting the RHS of
+`x` to `b` loses that fact before CSE reaches the logical argument of `k`.
+When protecting logical operands, omit the reverse entry from a matched
+constructor of a closed structural type to the scrutinee. Keep the entry
+for the scrutinee expression itself, which has the same finite-value fact
+as its case binder.
+
+The forward substitution must also preserve an index. For example, given
+let pair = importedPair in second pair, the local pair can occur in the
+result type of second. An imported value has no local index identity.
+Keep the local binding when its replacement cannot occur in that type.
+A variable used as an index function needs another eligible function head.
+A top-level identifier with a source or uninterpreted table owns its own
+type-level family (`T:f` or `U:f`). Do not substitute it to a different
+identifier, because a retained call to `f` expects `T:f` rather than `T:g`.
+
+A scoped class selector stores its receiver as a variable. In a module
+with such a selector, keep a local variable if its replacement denotes
+a constructor index. For example, replacing x by True in ordering x
+would discard the variable required by the selector. Apply the forward
+substitution to a scoped dictionary argument, as for a retained operand.
+The evidence must also be a local dictionary variable. For a concrete
+instance imported from another module, keep the local binding that
+refers to its global dictionary.
+
+The same constraint applies to a nested case on the same call:
+
+    case f n of x { DEFAULT (co1 :: x ~# f n) ->
+    case f n of y { DEFAULT (co2 :: y ~# f n) -> ... } }
+
+Replacing the inner scrutinee with x changes the proof required at co2
+to y ~# x. The reverse CSE map supplies a value, but no coercion to
+transport co2. Apply the in-scope substitution to the scrutinee and the
+branch binders together. Run CSE on each RHS in that scope.
+
+A constructor alternative can also bind a virtual proof after the
+constructor fields. Keep its telescope intact: mkAltExpr expects only
+constructor arguments, and combineAlts can discard the proof binder.
+See Note [Native index alias evidence] in GHC.Core.Lint.
+-}
 
 combineAlts :: [OutAlt] -> [OutAlt]
 -- See Note [Combine case alternatives]
@@ -855,7 +1027,11 @@ the case binder is alive; see Note [DataAlt occ info] in GHC.Core.Opt.Simplify.
 -}
 
 data CSEnv
-  = CS { cs_subst :: Subst  -- Maps InBndrs to OutExprs
+  = CS { cs_mode :: !SimplCoreMode
+       , cs_protect_args :: !Bool
+       , cs_protect_logical :: !Bool
+       , cs_scoped_dicts :: Bool
+       , cs_subst :: Subst  -- Maps InBndrs to OutExprs
             -- The substitution variables to
             -- /trivial/ OutExprs, not arbitrary expressions
 
@@ -870,9 +1046,13 @@ data CSEnv
             -- See Note [CSE for recursive bindings]
        }
 
-emptyCSEnv :: InScopeSet -> CSEnv
-emptyCSEnv in_scope
-    = CS { cs_map     = emptyCoreMap
+emptyCSEnv :: SimplCoreMode -> Bool -> Bool -> InScopeSet -> CSEnv
+emptyCSEnv mode protect_logical scoped_dicts in_scope
+    = CS { cs_mode    = mode
+         , cs_protect_args = protect_logical || mode == RetainedCore
+         , cs_protect_logical = protect_logical
+         , cs_scoped_dicts = scoped_dicts
+         , cs_map     = emptyCoreMap
          , cs_rec_map = emptyCoreMap
          , cs_subst   = mkEmptySubst in_scope }
 
@@ -904,7 +1084,23 @@ lookupSubst :: CSEnv -> Id -> OutExpr
 lookupSubst (CS { cs_subst = sub}) x = lookupIdSubst sub x
 
 extendCSSubst :: CSEnv -> Id  -> CoreExpr -> CSEnv
-extendCSSubst cse x rhs = cse { cs_subst = extendSubst (cs_subst cse) x rhs }
+extendCSSubst cse x rhs
+  | RetainedCore <- cs_mode cse
+  , isId x, not preserves_index
+  = cse  -- See Note [CSE for retained operands and case evidence]
+  | otherwise = cse { cs_subst = extendSubst (cs_subst cse) x rhs }
+  where
+    preserves_index
+      | isJust (sourceTableId_maybe x) || isJust (uninterpTableId_maybe x)
+      = termVar_maybe rhs == Just x
+      | cs_scoped_dicts cse, isNativeClassDictionaryId x
+      = maybe False isNativeClassDictionaryId (termVar_maybe rhs)
+      | not (isNativeOpaqueValueId x) = True
+      | isNativeIndexFunctionId x = isJust (nativeIndexFunctionVar_maybe rhs)
+      | cs_scoped_dicts cse = case retainedArgIndex rhs of
+          Just TermVarTy{} -> True
+          _ -> False
+      | otherwise = isJust (retainedArgIndex rhs)
 
 -- | Add clones to the substitution to deal with shadowing.  See
 -- Note [Shadowing in CSE] for more details.  You should call this whenever

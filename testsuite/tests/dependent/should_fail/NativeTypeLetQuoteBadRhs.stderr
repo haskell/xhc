@@ -1,0 +1,20 @@
+NativeTypeLetQuoteBadRhs.hs:4:16: error: [GHC-83865]
+    • Expected kind ‘* -> k0’, but ‘Int’ has kind ‘*’
+    • In the type ‘(let b_a1sb = Int Bool in Int)’
+      In the type synonym declaration for ‘BadRhs’
+
+NativeTypeLetQuoteBadRhs.hs:5:17: error: [GHC-83865]
+    • Expected kind ‘(a0, b0)’, but ‘pair_a1rg’ has kind ‘*’
+    • In the first argument of ‘ghc-internal-10.100.0:GHC.Internal.TupleProjection.PairFirst’, namely
+        ‘pair_a1rg’
+      In the type ‘(let pair_a1rg = Bool in let __a1rh = ghc-internal-10.100.0:GHC.Internal.TupleProjection.PairFirst pair_a1rg in Int)’
+      In the type synonym declaration for ‘NonPair’
+
+NativeTypeLetQuoteBadRhs.hs:6:23: error: [GHC-83865]
+    • Expected kind ‘(a1, b1)’, but ‘pair_a1qp’ has kind ‘*’
+    • In the first argument of ‘ghc-internal-10.100.0:GHC.Internal.TupleProjection.PairFirst’, namely
+        ‘pair_a1qp’
+      In the type ‘(let pair_a1qo = '(Bool,
+                                      Char) in let pair_a1qp = ghc-internal-10.100.0:GHC.Internal.TupleProjection.PairFirst pair_a1qo in let __a1qq = ghc-internal-10.100.0:GHC.Internal.TupleProjection.PairFirst pair_a1qp in Int)’
+      In the type synonym declaration for ‘NonNestedPair’
+

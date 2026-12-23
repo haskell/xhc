@@ -31,6 +31,7 @@ import GHC.Utils.Logger
 import GHC.Utils.TmpFs
 import GHC.Utils.Panic
 
+import Data.Char (toUpper)
 import Data.Version
 import Data.Maybe
 
@@ -168,12 +169,9 @@ doCpp logger tmpfs dflags unit_env opts input_fn output_fn = do
                  [ "-D__AVX__"      | x86AvxEnabled feats ] ++
                  [ "-D__AVX2__"     | x86Avx2Enabled feats ] ++
                  [ "-D__AVX512F__"  | isJust avx512 ] ++
-                 [ "-D__AVX512BW__" | maybe False avx512bw avx512 ] ++
-                 [ "-D__AVX512CD__" | maybe False avx512cd avx512 ] ++
-                 [ "-D__AVX512DQ__" | maybe False avx512dq avx512 ] ++
-                 [ "-D__AVX512ER__" | maybe False avx512er avx512 ] ++
-                 [ "-D__AVX512PF__" | maybe False avx512pf avx512 ] ++
-                 [ "-D__AVX512VL__" | maybe False avx512vl avx512 ] ++
+                 [ "-D__" ++ map toUpper (fst (cpuFeatureFlag f)) ++ "__"
+                 | f <- maybe [] avx512Features avx512 ] ++
+                 [ "-D__VPCLMULQDQ__" | x86Vpclmulqdq feats ] ++
                  [ "-D__GFNI__"     | gfni ]
             GenericCpuFeatures {} -> []
 

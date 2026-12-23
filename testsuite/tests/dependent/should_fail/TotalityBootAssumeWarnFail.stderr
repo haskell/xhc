@@ -1,0 +1,6 @@
+TotalityBootAssumeWarnFail.hs:11:1: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Binding ‘warnTrusted’ is total assuming TRUSTED (‘TotalityBootAssumeB.bootTrusted’).
+
+TotalityBootAssumeWarnFail.hs:14:1: error: [GHC-92843] [-Wterminating-pragmas (in -Wtotality-pragmas), Werror=terminating-pragmas]
+    Binding ‘warnTerm’ is total assuming TERMINATING (‘TotalityBootAssumeB.bootTerm’).
+

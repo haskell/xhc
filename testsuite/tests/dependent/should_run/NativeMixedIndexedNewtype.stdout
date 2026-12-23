@@ -1,0 +1,8 @@
+A newtype-field-bottom
+B newtype-field-bottom
+finite A True
+finite B False
+plain A True
+plain B False
+end False
+discarded True

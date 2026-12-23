@@ -1,0 +1,3 @@
+TotalityTrustedModSelfTotalFail.hs:8:1: error: [GHC-92844]
+    Binding ‘insideTrusted’ has a TOTAL pragma, but could not be verified as total: relies on TRUSTED (‘insideTrusted’).
+

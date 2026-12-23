@@ -1,0 +1,12 @@
+ForAllBinderMode:
+  Logical InstCo in interface requires a finite constructor index: b
+ForAllBinderMode:
+  Logical InstCo in interface requires a finite constructor index: leftIndex
+ForAllBinderMode:
+  Logical InstCo in interface requires a finite constructor index: rightIndex
+ForAllBinderMode:
+  Logical InstCo in interface requires a finite constructor index: b
+ForAllBinderMode:
+  Expected two forall type-variable endpoints and a nominal argument in Logical InstCo in interface
+ForAllBinderMode:
+  Kind mismatch in Logical InstCo in interface

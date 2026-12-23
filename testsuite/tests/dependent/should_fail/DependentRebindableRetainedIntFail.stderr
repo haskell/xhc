@@ -1,0 +1,6 @@
+DependentRebindableRetainedIntFail.hs:15:14: error: [GHC-83605]
+    • Cannot use this numeral as a retained index of type ‘Int’.
+      Conversion ‘fromInteger’ has no checked zero and successor equations.
+    • In the expression: useInt 5 (Proxy @5)
+      In an equation for ‘bad’: bad = useInt 5 (Proxy @5)
+

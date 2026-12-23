@@ -204,9 +204,9 @@ module GHC.Essentials
     -- Template Haskell
     , Lift, Quote  -- The Lift and Quote classeso
     , Q, DecsQ, ExpQ, TypeQ, PatQ
-    , Name, Decs, TH.Type, FunDep
+    , Name, Decs, TH.Type, TypeCaseAlt, FunDep
     , Pred, Code, InjectivityAnn, ModName
-    , Con, BangType, VarBangType, RuleBndr, TySynEqn, Role, DerivClause
+    , Con, RetainedGadtArg, BangType, VarBangType, RuleBndr, TySynEqn, Role, DerivClause
     , Kind, TyVarBndrUnit, TyVarBndrSpec, TyVarBndrVis, DerivStrategy
     , sequenceQ, newName, mkName, mkNameG_v, mkNameG_d, mkNameG_tc, mkNameG_fld, mkNameL
     , mkNameQ, mkNameS, mkModName, unType, unTypeCode, unsafeCodeCoerce
@@ -219,15 +219,17 @@ module GHC.Essentials
          , pragSCCFunNamedD, dataInstD, newtypeInstD, tySynInstD, openTypeFamilyD
          , closedTypeFamilyD, dataFamilyD, infixLWithSpecD, infixRWithSpecD, infixNWithSpecD
          , roleAnnotD, patSynD, patSynSigD, implicitParamBindD
+         , classMethodHeaderD, modifiedD
     , Lit, charL, stringL, integerL, intPrimL, wordPrimL, floatPrimL
          , doublePrimL, rationalL, stringPrimL, charPrimL
     , Pat, litP, varP, tupP, unboxedTupP, unboxedSumP, conP, infixP, tildeP
          , bangP, asP, wildP, recP, listP, sigP, viewP, orP, typeP, invisP
+         , modifiedP
     , Exp, varE, conE, litE, appE, appTypeE, infixE, infixApp, sectionL, sectionR
          , lamE, lamCaseE, lamCasesE, tupE, unboxedTupE, unboxedSumE, condE, multiIfE
          , letE, caseE, doE, mdoE, compE, fromE, fromThenE, fromToE, fromThenToE
          , listE, sigE, recConE, recUpdE, staticE, unboundVarE, labelE, implicitParamVarE
-         , getFieldE, projectionE, typeE, forallE, forallVisE, constrainedE
+         , getFieldE, projectionE, typeE, forallE, forallVisE, forallMatchE, constrainedE
     , TH.cxt
     , TH.noSourceUnpackedness, TH.sourceNoUnpack, TH.sourceUnpack
     , TH.noSourceStrictness, TH.sourceLazy, TH.sourceStrict
@@ -238,11 +240,16 @@ module GHC.Essentials
     , Stmt, bindS, letS, noBindS, parS, recS
     , Body, normalB, guardedB
     , Guard, normalGE, patGE
-    , normalC, recC, infixC, forallC, gadtC, recGadtC
+    , normalC, recC, infixC, forallC, forallMatchC, gadtC, recGadtC
+    , retainedGadtC, gadtValueArg, gadtIndexArg
+    , gadtInvisibleArgs, gadtRequiredArgs, gadtContextArgs
+    , modifiedC
     , TH.bang, TH.bangType, TH.varBangType
     , TH.unidir, TH.implBidir, TH.explBidir
     , TH.prefixPatSyn, TH.recordPatSyn, TH.infixPatSyn
-    , forallT, forallVisT, varT, conT, infixT, tupleT
+    , forallT, forallVisT, forallMatchT, forEachT, forEachWithT, varT, indexVarT, conT, infixT, tupleT
+    , parensT
+    , caseT, typeCaseAlt, letT, lamT
     , unboxedTupleT, unboxedSumT, arrowT, mulArrowT, listT
     , appT, appKindT, sigT, equalityT, litT, promotedT
     , promotedTupleT, promotedNilT, promotedConsT

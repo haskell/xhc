@@ -5,6 +5,7 @@ module GHC.Driver.Config.Core.Opt.Simplify
   , initGentleSimplMode
   ) where
 
+import GHC.Core.Opt.OccurAnal (SimplCoreMode(..))
 import GHC.Prelude
 
 import GHC.Core.Rules ( RuleBase )
@@ -17,16 +18,19 @@ import GHC.Driver.Config ( initOptCoercionOpts )
 import GHC.Driver.Config.Core.Lint ( initLintPassResultConfig )
 import GHC.Driver.Config.Core.Rules ( initRuleOpts )
 import GHC.Driver.Config.Core.Opt.Arity ( initArityOpts )
-import GHC.Driver.DynFlags ( DynFlags(..), GeneralFlag(..), gopt )
+import GHC.Driver.DynFlags ( DynFlags(..), GeneralFlag(..), gopt, optLevelFlags, xopt )
+import qualified GHC.LanguageExtensions as LangExt
 
 import GHC.Runtime.Context ( InteractiveContext(..) )
 
 import GHC.Types.InlinePragma ( CompilerPhase(..) )
 import GHC.Types.Var ( Var )
+import GHC.Types.Var.Set ( emptyVarSet )
 
 initSimplifyExprOpts :: DynFlags -> InteractiveContext -> SimplifyExprOpts
 initSimplifyExprOpts dflags ic = SimplifyExprOpts
   { se_fam_inst = snd $ ic_instances ic
+  , se_in_scope = emptyVarSet
   , se_mode = (initSimplMode dflags InitialPhase "GHCi")
     { sm_inline = False
       -- Do not do any inlining, in case we expose some
@@ -58,14 +62,20 @@ initSimplifyOpts dflags extra_vars iterations mode hpt_rule_base = let
 
 initSimplMode :: DynFlags -> CompilerPhase -> String -> SimplMode
 initSimplMode dflags phase name = SimplMode
-  { sm_names = [name]
+  { sm_core_mode = OrdinaryCore
+  , sm_names = [name]
   , sm_phase = SimplPhase phase
   , sm_rules = gopt Opt_EnableRewriteRules dflags
   , sm_eta_expand = gopt Opt_DoLambdaEtaExpansion dflags
   , sm_cast_swizzle = True
   , sm_inline = True
+  , sm_preserve_logical_results = xopt LangExt.LogicalTypes dflags
   , sm_uf_opts = unfoldingOpts dflags
-  , sm_case_case = True
+  -- At -O0 under -XDependentTypes, keep case-of-case disabled (matching
+  -- initGentleSimplMode) so Core unfoldings of source-table functions stay
+  -- aligned with their pre-simplifier source equations.
+  , sm_case_case = not (xopt LangExt.DependentTypes dflags)
+                   || any (\(levels, flag) -> 0 `notElem` levels && gopt flag dflags) optLevelFlags
   , sm_pre_inline = gopt Opt_SimplPreInlining dflags
   , sm_float_enable = floatEnable dflags
   , sm_do_eta_reduction = gopt Opt_DoEtaReduction dflags

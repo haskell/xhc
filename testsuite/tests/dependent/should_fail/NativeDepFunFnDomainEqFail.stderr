@@ -1,0 +1,29 @@
+NativeDepFunFnDomainEqFail.hs:18:15: error: [GHC-83865]
+    • Couldn't match type ‘Bool’ with ‘Nat’
+      Expected: Nat -> Nat
+        Actual: Nat -> Id Bool
+    • In the expression: h
+      In an equation for ‘badResult’: badResult h = h
+
+NativeDepFunFnDomainEqFail.hs:23:12: error: [GHC-83865]
+    • Couldn't match type ‘Bool’ with ‘Nat’
+      Expected: Nat -> Nat
+        Actual: Bool -> Id Nat
+    • In the expression: h
+      In an equation for ‘badArg’: badArg h = h
+
+NativeDepFunFnDomainEqFail.hs:28:19: error: [GHC-83865]
+    • Couldn't match type ‘WrapNat’ with ‘Nat’
+      Expected: Nat -> Nat
+        Actual: Nat -> WrapNat
+    • In the expression: h
+      In an equation for ‘badNewtypeNom’: badNewtypeNom h = h
+
+NativeDepFunFnDomainEqFail.hs:33:20: error: [GHC-18872]
+    • Couldn't match representation of type: foreach (g :: Nat
+                                                           -> WrapNat)
+                                             -> Proxy' g -> Int
+                               with that of: foreach (g :: Nat -> Nat) -> Proxy' g -> Int
+        arising from a use of ‘coerce’
+    • In the expression: coerce h
+      In an equation for ‘badNewtypeRepr’: badNewtypeRepr h = coerce h

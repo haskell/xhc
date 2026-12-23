@@ -1,0 +1,4 @@
+Binding ‘badMissingFS’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badForEachType’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badTypeData’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badPartialApp’ has a TOTAL pragma, but could not be verified as total

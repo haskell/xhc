@@ -1,0 +1,15 @@
+SizedNonUniformFail.hs:9:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadGadt’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedNonUniformFail.hs:10:3: error: [GHC-92849]
+    Constructor ‘BadZero’ of sized datatype ‘BadGadt’ must keep all Size parameters uniform.
+    Use an existential constraint such as '(j <# i) =>' instead of refining a Size parameter in the result type.
+
+SizedNonUniformFail.hs:17:18: error: [GHC-39999]
+    • No instance for ‘Typeable Size’
+        arising from a use of ‘badTypeable’
+    • In the expression: badTypeable (Proxy @Size)
+      In an equation for ‘useBadTypeable’:
+          useBadTypeable = badTypeable (Proxy @Size)
+

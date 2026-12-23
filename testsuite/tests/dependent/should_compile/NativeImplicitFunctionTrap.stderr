@@ -1,0 +1,6 @@
+NativeImplicitFunctionTrap.hs:12:1: warning: [GHC-52963] [-Wimplicit-function-quantification (in -Wdefault)]
+    The signature quantifies ‘double’ as a type variable, because no function of this name is in scope.
+    Its kind is ‘N -> N’.
+    A variable of this kind usually stands for a function that this module does not import.
+    Import the function, or quantify ‘double’ with an explicit ‘forall’.
+

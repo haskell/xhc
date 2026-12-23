@@ -1,0 +1,2 @@
+H98NestedForallStock.hs:7:20: error: [GHC-58481]
+    parse error on input ‘forall’

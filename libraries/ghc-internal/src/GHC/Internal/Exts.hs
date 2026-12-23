@@ -185,6 +185,7 @@ import GHC.Internal.Magic.Dict (WithDict(..))
 import GHC.Internal.Types
   hiding ( IO   -- Exported from "GHC.IO"
          , Type -- Exported from "Data.Kind"
+         , TerminationMode(..) -- Exported from "GHC.TerminationMode"
 
            -- GHC's internal representation of 'TyCon's, for 'Typeable'
          , Module, TrName, TyCon, TypeLitSort, KindRep, KindBndr,

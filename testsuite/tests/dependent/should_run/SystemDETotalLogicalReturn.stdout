@@ -1,0 +1,6 @@
+((True,True,False,False,False,False,False,False),(False,False,True,False,False,False,False,True),Proxy,Proxy,Proxy,Proxy,Proxy,Proxy)
+PASS totality-certified logical return values (O0)
+((True,True,False,False,False,False,False,False),(False,False,True,False,False,False,False,True),Proxy,Proxy,Proxy,Proxy,Proxy,Proxy)
+PASS totality-certified logical return values (O2)
+PASS totality body-only recompilation invalidation (O0)
+PASS totality body-only recompilation invalidation (O2)

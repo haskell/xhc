@@ -1,0 +1,8 @@
+Datatype ‘BadDirect’ is not strictly positive
+Datatype ‘BadEqLink’ is not strictly positive
+Datatype ‘BadHKGrow’ is not strictly positive
+Datatype ‘BadHKWrap’ is not strictly positive
+Datatype ‘BadEraseFam’ is not strictly positive
+Datatype ‘BadUnbounded’ is not strictly positive
+Datatype ‘WrapHC’ is not strictly positive
+Datatype ‘WrapSwap’ is not strictly positive

@@ -1,4 +1,5 @@
-
-T10516.hs:8:6: error: [GHC-27346]
+T10516.hs:8:16: error: [GHC-27346]
     • The type synonym ‘App’ should have 2 arguments, but has been given 1
-    • In the type signature: f :: f a -> X (App f) a
+    • In the first argument of ‘X’, namely ‘(App f)’
+      In the type signature: f :: f a -> X (App f) a
+

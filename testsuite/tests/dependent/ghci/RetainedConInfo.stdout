@@ -1,0 +1,18 @@
+type Ix :: *
+data Ix where
+  MkIx :: foreach (n :: Nat) -> forall (t :: Tag n). Q n t -> Ix
+  	-- Defined at RetainedConInfoDefs.hs:14:3
+type W :: *
+data W where
+  MkW :: foreach (n :: Nat) -> forall b -> b -> Int -> W
+  	-- Defined at RetainedConInfoDefs.hs:17:3
+type role E nominal
+type E :: Nat -> *
+data E m where
+  MkE :: foreach (n :: Nat) -> (m ~ S n) => Int -> E m
+  	-- Defined at RetainedConInfoDefs.hs:20:3
+type role T2 nominal
+type T2 :: Nat -> *
+data T2 m where
+  MkT2 :: foreach (n :: Nat) -> Int -> (m ~ S n) => T2 m
+  	-- Defined at RetainedConInfoDefs.hs:23:3

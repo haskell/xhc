@@ -1,0 +1,7 @@
+NativeProposal378BadInferredAppLocal.hs:7:7: error: [GHC-95781]
+    • Cannot apply expression of type ‘foreach {k :: Nat}.
+                                       Vec Char k -> Nat’
+      to a visible type argument ‘Zero’
+    • In the expression: localInf @Zero VNil
+      In an equation for ‘bad’: bad = localInf @Zero VNil
+

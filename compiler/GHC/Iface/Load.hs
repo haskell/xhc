@@ -14,9 +14,10 @@
 -- | Loading interface files
 module GHC.Iface.Load (
         -- Importing one thing
-        importDecl,
+        importDecl, noteDependentConstructs, noteLogicalConstructs,
         checkWiredInTyCon, ifCheckWiredInThing,
         loadGlobalName,
+        synthUninterpretedFamilySpec,
 
         -- Known-occ things
         KnownEntitySource(..),
@@ -33,7 +34,8 @@ module GHC.Iface.Load (
         -- IfM functions
         loadInterface,
         loadSysInterface, loadUserInterface, loadPluginInterface,
-        findAndReadIface, readIface, writeIface,
+        findAndReadIface, findAndReadIfaceRaw, readIface, readIfaceWith, writeIface,
+        checkInstalledProofDeps, installedUnitCodeFingerprint,
         flagsToIfCompression,
         moduleFreeHolesPrecise,
         needWiredInHomeIface, loadWiredInHomeIface,
@@ -51,12 +53,15 @@ module GHC.Iface.Load (
 
 import GHC.Prelude
 
+import GHC.Platform ( OS(OSMinGW32), platformHsSOName, platformOS, platformSOName )
 import GHC.Platform.Profile
-import GHC.Data.FastString (fastStringToShortText)
+import GHC.Data.FastString (fastStringToShortText, fsLit, mkFastString)
+import qualified GHC.Data.ShortText as ST
 
 import {-# SOURCE #-} GHC.IfaceToCore
-   ( tcIfaceDecls, tcIfaceRules, tcIfaceInst, tcIfaceFamInst
+   ( tcIfaceDeclsFromIface, tcIfaceRules, tcIfaceInst, tcIfaceFamInst
    , tcIfaceAnnotations, tcIfaceCompleteMatches, tcIfaceDefaults)
+import {-# SOURCE #-} GHC.Iface.StoredProof (staleStoredProof)
 
 import GHC.Hs.Extension (GhcPass)
 import GHC.Hs.Doc
@@ -84,12 +89,15 @@ import GHC.Tc.Utils.Monad
 
 import GHC.Utils.Binary   ( BinData(..) )
 import GHC.Utils.Error
+import GHC.Utils.Exception ( handleIO )
+import GHC.Utils.Fingerprint ( Fingerprint, fingerprintFingerprints, fingerprintString )
 import GHC.Utils.Outputable as Outputable
 import GHC.Utils.Panic
 import GHC.Utils.Constants (debugIsOn)
 import GHC.Utils.Logger
-import GHC.Utils.Misc( HasDebugCallStack )
+import GHC.Utils.Misc( HasDebugCallStack, count )
 
+import GHC.Settings ( bytecodeLibSuffix, dynLibSuffix )
 import GHC.Settings.Constants
 
 import GHC.Builtin
@@ -98,10 +106,21 @@ import GHC.Builtin.Modules( rEBINDABLE_MOD_NAME, eSSENTIALS_NAME, gHC_PRIM, isWi
 import GHC.Builtin.PrimOps
 import GHC.Builtin.PrimOps.Ids
 import GHC.Builtin.WiredIn.Prim
+import GHC.Builtin.WiredIn.Types
+  ( liftedRepTy, liftedDataConTy, runtimeRepTy, levityTy, unmatchableDataConTy )
 import GHC.Builtin.WiredIn.Ids( seqId )
 
 import GHC.Core.Rules
 import GHC.Core.TyCon
+import GHC.Core.Type
+  ( Type, Kind, coreFullView, tcIsLiftedTypeKind, typeKind
+  , isTyVarTy, isManyTy, replaceTermVarInType
+  , mkTyVarTy, mkForAllTy, mkVisFunTyManyU )
+import GHC.Core.TyCo.Rep ( Type(FunTy, ForAllTy, DepFunTy, DepDictTy), FunTyFlag(..) )
+import GHC.Core.TyCo.Compare ( eqType )
+import GHC.Core.TyCo.FVs ( tyCoVarsOfType )
+import qualified GHC.Core.TyCo.Subst as Subst
+import GHC.Core.Coercion.Axiom ( CoAxiom, ClosedTyFam(CTF) )
 import GHC.Core.InstEnv
 import GHC.Core.FamInstEnv
 
@@ -109,6 +128,11 @@ import GHC.Parser.Annotation( noLocA, noAnn )
 
 import GHC.Types.Annotations
 import GHC.Types.Id
+import GHC.Types.Id.Info ( IdDetails(UninterpTableId, VanillaId, WithheldBodyId) )
+import GHC.Types.Var ( TyVar, VarBndr(..), Specificity(..), ForAllTyFlag(..), DepFunTyFlag(..), TerminationMode(..), depFunTermMode, mkTyVar, isTyVar, tyVarKind, varType, setIdDetails )
+import GHC.Types.Var.Env ( mkInScopeSet )
+import GHC.Types.Var.Set ( elemVarSet, delVarSet, unionVarSet )
+import GHC.Types.Unique.Supply ( MonadUnique, getUniqueM )
 import GHC.Types.Name
 import GHC.Types.Name.Cache
 import GHC.Types.Name.Env
@@ -147,6 +171,10 @@ import GHC.Data.Maybe
 import Language.Haskell.Syntax.Lit (StringLiteral(..))
 
 import Control.Monad
+import Control.Monad.Trans.Class ( lift )
+import Control.Monad.Trans.Maybe ( MaybeT(..), runMaybeT )
+import Data.Containers.ListUtils ( nubOrd )
+import Data.List ( sort, stripPrefix )
 import qualified Data.Foldable as Foldable
 import Data.Function ((&))
 import Data.Map ( toList )
@@ -497,6 +525,38 @@ also turn out to be needed by the code that e2 expands to.
 -}
 
 
+-- | Record that the module uses an interface with dependent constructs, or with logical constructs.
+-- See Note [Constructs of an interface that is already loaded].
+noteDependentConstructs, noteLogicalConstructs :: ModIface -> IfM lcl ()
+noteDependentConstructs = noteConstructs if_has_dep_imports mi_has_dep_constructs
+noteLogicalConstructs   = noteConstructs if_has_logical_imports mi_has_logical_constructs
+
+noteConstructs :: (IfGblEnv -> Maybe (TcRef Bool)) -> (ModIface -> Bool) -> ModIface -> IfM lcl ()
+noteConstructs flag has_constructs iface = do
+    gbl_env <- getGblEnv
+    forM_ (flag gbl_env) $ \ref -> when (has_constructs iface) $ writeTcRef ref True
+
+{- Note [Constructs of an interface that is already loaded]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+tcg_has_dep_imports and tcg_has_logical_imports tell the type checker and the optimiser that a
+module can contain dependent or logical code. For example, the Simplifier handles the type of
+wrap :: foreach (a %L :: One) -> .. only in its mode for dependent code.
+
+loadInterface sets them. But a module can use a function after another part of GHC has loaded the
+interface. Suppose package r exports a function of package p again, and the client imports r:
+
+  import Re          -- exports wrap, from p
+  client a = wrap a ..
+
+The renamer asks for the kind of entity that wrap is (GHC.Rename.Env.lookupGREInfo). This loads the
+interface of p outside of the type checker. Then tcLookupGlobal finds wrap in the type environment
+and does not call loadInterface. With --make, an earlier module can also have loaded p.
+
+So tcLookupImported_maybe records the constructs in the interface of each imported name that it
+finds. It looks only at loaded interfaces and never loads one. The mandatory Lint of logical
+evidence also depends on this: it runs only in a module with logical code.
+-}
+
 importDecl :: HasDebugCallStack => Name -> IfM lcl (MaybeErr IfaceMessage TyThing)
 -- Get the TyThing for this Name from an interface file
 -- It's not a wired-in thing -- the caller caught that
@@ -517,13 +577,199 @@ importDecl name
         { eps <- getEps
         ; case lookupTypeEnv (eps_PTE eps) name of
             Just thing -> return $ Succeeded thing
-            Nothing    -> return $ Failed $
-              Can'tFindNameInInterface name
-              (filter is_interesting $ nonDetNameEnvElts $ eps_PTE eps)
+            Nothing    -> do
+              mb_synth <- synthImportedUninterpretedTyCon name
+              mb_table <- maybe (importedSourceTable name) (pure . Just . ATyCon) mb_synth
+              case mb_table of
+                Just thing -> return $ Succeeded thing
+                Nothing -> return $ Failed $
+                  Can'tFindNameInInterface name
+                  (filter is_interesting $ nonDetNameEnvElts $ eps_PTE eps)
     }}}
   where
     nd_doc = text "Need decl for" <+> ppr name
     is_interesting thing = nameModule name == nameModule (getName thing)
+
+-- | Certify the source tables of the module of a name that its interface
+-- does not declare, and look the name up again. See Note [Source tables of
+-- imported functions] in "GHC.Tc.Gen.ImportedTable".
+importedSourceTable :: Name -> IfM lcl (Maybe TyThing)
+importedSourceTable name = do
+  hsc_env <- getTopEnv
+  case importedSourceTablesHook (hsc_hooks hsc_env) of
+    Just certify -> do
+      liftIO (certify hsc_env (nameModule name))
+      eps <- getEps
+      pure (lookupTypeEnv (eps_PTE eps) name)
+    Nothing -> pure Nothing
+
+-- | Binder peeled from a function signature while synthesizing an
+-- uninterpreted closed type family @U:f@.
+data PeeledUninterpBndr
+  = PeeledInvis !TyVar !Specificity
+    -- ^ Invisible binder from erased @forall@ or invisible @foreach@.
+  | PeeledVis !TyVar !Bool
+    -- ^ Visible binder: 'True' for a named dependent binder (@DepFunTy@ or
+    -- required @ForAllTy@) that becomes 'Required' if referenced later,
+    -- 'False' for an ordinary function arrow argument ('AnonTCB').
+
+{- Note [Synthesizing uninterpreted families with DepFunTy]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An uninterpreted closed type family @U:f@ mirrors the term signature of @f@ as
+a type-level family kind so calls to @f@ in types can be kind-checked without
+equations.
+
+Walk the signature left-to-right across erased 'ForAllTy', retained
+'DepFunTy', and ordinary 'FunTy' arrows:
+
+- Invisible 'ForAllTy' binders with kind 'RuntimeRep' or 'Levity' are
+  instantiated to 'LiftedRep' and 'Lifted'. Other invisible 'ForAllTy' binders
+  become @NamedTCB (Invisible spec)@.
+- Required 'ForAllTy' binders become visible named binders.
+- Retained 'DepFunTy' binders (visible or invisible) allocate a fresh 'TyVar'
+  of the substituted domain kind, replace occurrences of the runtime 'Id' with
+  that 'TyVar' in the remainder via 'replaceTermVarInType', and become
+  @NamedTCB (Invisible spec)@ (for 'DepFunInvisibleSpec') or a visible named
+  binder (for 'DepFunVisible').
+- Ordinary unrestricted 'FunTy' arrows (@FTF_T_T@ with 'ManyTy') allocate
+  anonymous visible 'TyVar's (@AnonTCB@).
+- Constraint arrows (@FTF_C_T@, @FTF_C_C@, and 'DepDictTy') fail synthesis
+  because a closed 'FamilyTyCon' cannot take dictionary arguments in its kind.
+
+Finally, mark each visible named binder as @NamedTCB Required@ if it occurs
+free in any subsequent binder kind or in the result kind, and @AnonTCB@
+otherwise. Both 'getOrCreateUninterpretedTyCon' in "GHC.Tc.Gen.HsType" and
+'synthImportedUninterpretedTyCon' in "GHC.Iface.Load" call
+'synthUninterpretedFamilySpec', guaranteeing identical 'TyConBinder's across
+same-module compilation and cross-module on-demand synthesis.
+-}
+
+-- | Build the 'TyConBinder' telescope and result kind for an uninterpreted
+-- closed type family @U:f@ from the type of @f@.
+-- See Note [Synthesizing uninterpreted families with DepFunTy].
+synthUninterpretedFamilySpec :: MonadUnique m => Type -> m (Maybe ([TyConBinder], Kind))
+synthUninterpretedFamilySpec fun_ty = runMaybeT $ do
+  let init_subst = Subst.mkEmptySubst (mkInScopeSet (tyCoVarsOfType fun_ty))
+  (peeled, res_kind) <- peel init_subst fun_ty
+  let tc_binders = build_tcbs peeled res_kind
+      vis_count  = count isVisibleTyConBinder tc_binders
+  guard (not (vis_count == 0 && isTyVarTy res_kind)
+         && tcIsLiftedTypeKind (typeKind res_kind))
+  pure (tc_binders, res_kind)
+  where
+    peel :: MonadUnique m => Subst.Subst -> Type -> MaybeT m ([PeeledUninterpBndr], Kind)
+    peel subst ty = case coreFullView ty of
+      ForAllTy _ (Bndr tv0 vis) rest
+        | isTyVar tv0 -> do
+            let ki0 = Subst.substTy subst (tyVarKind tv0)
+            case vis of
+              Invisible spec
+                | ki0 `eqType` runtimeRepTy ->
+                    peel (Subst.extendTvSubstAndInScope subst tv0 liftedRepTy) rest
+                | ki0 `eqType` levityTy ->
+                    peel (Subst.extendTvSubstAndInScope subst tv0 liftedDataConTy) rest
+                | tcIsLiftedTypeKind ki0 || tcIsLiftedTypeKind (typeKind ki0) -> do
+                    u <- lift getUniqueM
+                    let nm  = mkSystemName u (mkTyVarOccFS (occNameFS (nameOccName (getName tv0))))
+                        tv' = mkTyVar nm ki0
+                    (bs, res) <- peel (Subst.extendTvSubstAndInScope subst tv0 (mkTyVarTy tv')) rest
+                    pure (PeeledInvis tv' spec : bs, res)
+                | otherwise -> mzero
+              Required
+                | tcIsLiftedTypeKind ki0 || tcIsLiftedTypeKind (typeKind ki0) -> do
+                    u <- lift getUniqueM
+                    let nm  = mkSystemName u (mkTyVarOccFS (occNameFS (nameOccName (getName tv0))))
+                        tv' = mkTyVar nm ki0
+                    (bs, res) <- peel (Subst.extendTvSubstAndInScope subst tv0 (mkTyVarTy tv')) rest
+                    pure (PeeledVis tv' True : bs, res)
+                | otherwise -> mzero
+              -- The synthetic family telescope has no logical argument check.
+              _ -> mzero
+        | otherwise -> mzero
+
+      DepFunTy vis b rest
+        | ProgrammaticMode <- depFunTermMode vis
+        , isManyTy (Subst.substTy subst (idMult b)) -> do
+            let ki0 = Subst.substTy subst (varType b)
+            guard (tcIsLiftedTypeKind (typeKind ki0))
+            u <- lift getUniqueM
+            let nm    = mkSystemName u (mkTyVarOccFS (occNameFS (nameOccName (getName b))))
+                tv'   = mkTyVar nm ki0
+                rest' = replaceTermVarInType b (mkTyVarTy tv') rest
+                bndr  = case vis of
+                          VisibleDepFun _        -> PeeledVis tv' True
+                          InvisibleDepFun _ sp   -> PeeledInvis tv' sp
+            (bs, res) <- peel (Subst.extendSubstInScope subst tv') rest'
+            pure (bndr : bs, res)
+        | otherwise -> mzero
+
+      DepDictTy{} -> mzero
+
+      FunTy af _ mult dom rest -> case af of
+        FTF_T_T | isManyTy (Subst.substTy subst mult) -> do
+          let dom' = Subst.substTy subst dom
+          guard (tcIsLiftedTypeKind (typeKind dom'))
+          u <- lift getUniqueM
+          let tv' = mkTyVar (mkSystemName u (mkTyVarOccFS (fsLit "z"))) dom'
+          (bs, res) <- peel (Subst.extendSubstInScope subst tv') rest
+          pure (PeeledVis tv' False : bs, res)
+        FTF_T_T -> pure ([], Subst.substTy subst ty)
+        _       -> mzero
+
+      _ -> pure ([], Subst.substTy subst ty)
+
+    build_tcbs :: [PeeledUninterpBndr] -> Kind -> [TyConBinder]
+    build_tcbs raw res_kind = fst (go raw)
+      where
+        go [] = ([], tyCoVarsOfType res_kind)
+        go (b : rest) =
+          let (rest_tcbs, later_fvs) = go rest
+              (tv, tcb) = case b of
+                PeeledInvis v sp -> (v, Bndr v (NamedTCB (Invisible sp)))
+                PeeledVis v is_named
+                  | is_named && v `elemVarSet` later_fvs -> (v, Bndr v (NamedTCB Required))
+                  | otherwise                            -> (v, Bndr v AnonTCB)
+              fvs' = (later_fvs `delVarSet` tv) `unionVarSet` tyCoVarsOfType (tyVarKind tv)
+          in (tcb : rest_tcbs, fvs')
+
+-- | Synthesize the canonical equationless closed type family @M.U:f@ on demand
+-- from @M.f@ when @M@ was compiled without a solver plugin, ensuring diamond
+-- imports across separate downstream modules resolve the identical 'TyCon'.
+-- See Note [Synthesizing uninterpreted families with DepFunTy].
+synthImportedUninterpretedTyCon :: Name -> IfM lcl (Maybe TyCon)
+synthImportedUninterpretedTyCon name
+  | isExternalName name
+  , isTcClsNameSpace (nameNameSpace name)
+  , let mod = nameModule name
+  , not (isInteractiveModule mod)
+  , Just term_str <- stripPrefix "U:" (occNameString (nameOccName name))
+  , not (null term_str)
+  = runMaybeT $ do
+      hsc_env   <- lift getTopEnv
+      term_name <- lift (lookupOrig mod (mkVarOcc term_str))
+      mb_thing  <- liftIO (lookupType hsc_env term_name)
+      fun <- case mb_thing of
+        Just (AnId v) -> pure v
+        _             -> mzero
+      (tc_binders, res_kind) <- MaybeT (synthUninterpretedFamilySpec (fst (recordSelectorTypeAtMany fun)))
+      let mk_bndr_ki (Bndr tv (NamedTCB vis)) k = mkForAllTy unmatchableDataConTy (Bndr tv vis) k
+          mk_bndr_ki (Bndr tv AnonTCB)        k = mkVisFunTyManyU (tyVarKind tv) k
+          tc_kind = foldr mk_bndr_ki res_kind tc_binders
+          no_ax :: Maybe (CoAxiom a)
+          no_ax = Nothing
+          fam_tc = mkFamilyTyCon name tc_kind tc_binders 0 res_kind Nothing
+                     (ClosedTypeFamilyTyCon (CTF no_ax)) Nothing NotInjective
+      lift $ updateEps $ \e ->
+        let (tc_out, pte1) = case lookupTypeEnv (eps_PTE e) name of
+              Just (ATyCon existing) -> (existing, eps_PTE e)
+              _ -> (fam_tc, extendTypeEnv (eps_PTE e) (ATyCon fam_tc))
+            pte2 = case lookupTypeEnv pte1 term_name of
+              Just (AnId v)
+                | case idDetails v of { VanillaId -> True; WithheldBodyId -> True; _ -> False } ->
+                    extendTypeEnv pte1 (AnId (setIdDetails v (UninterpTableId term_name tc_out (isWithheldBodyId v))))
+              _ -> pte1
+        in (e { eps_PTE = pte2 }, tc_out)
+  | otherwise = pure Nothing
 
 
 {-
@@ -786,7 +1032,9 @@ loadInterface doc_str mod from
         ; let mhome_unit = ue_homeUnit (hsc_unit_env hsc_env)
         ; liftIO (lookupIfaceByModule hug (eps_PIT eps) mod) >>= \case {
             Just iface
-                -> return (Succeeded iface) ;   -- Already loaded
+                -> do { noteDependentConstructs iface
+                      ; noteLogicalConstructs iface
+                      ; return (Succeeded iface) } ;   -- Already loaded
             _ -> do {
 
         -- READ THE MODULE IN
@@ -797,9 +1045,12 @@ loadInterface doc_str mod from
                              liftIO $ computeInterface hsc_env doc_str hi_boot_file mod
         ; case read_result of {
             Failed err -> do
-                { let fake_iface = emptyFullModIface mod
-
-                ; updateEps_ $ \eps ->
+                { -- See Note [Do not cache stale proof interfaces].
+                  case err of
+                    StaleProofDependency {} -> pure ()
+                    _ -> do
+                      let fake_iface = emptyFullModIface mod
+                      updateEps_ $ \eps ->
                         eps { eps_PIT = extendModuleEnv (eps_PIT eps) (mi_module fake_iface) fake_iface }
                         -- Not found, so add an empty iface to
                         -- the EPS map so that we don't look again
@@ -820,8 +1071,11 @@ loadInterface doc_str mod from
             loc_doc = text (ml_hi_file loc)
         in
         initIfaceLcl (mi_semantic_module iface) loc_doc (mi_boot iface) $
+        withIfaceTrackLogical (mi_has_logical_constructs iface) $
 
         dontLeakTheHUG $ do
+        ; noteDependentConstructs iface
+        ; noteLogicalConstructs iface
 
         --      Load the new ModIface into the External Package State
         -- Even home-package interfaces loaded by loadInterface
@@ -848,7 +1102,7 @@ loadInterface doc_str mod from
                 || mod == gHC_PRIM)
                 (text "Attempting to load home package interface into the EPS" $$ ppr (HUG.allUnits hug) $$ doc_str $$ ppr mod $$ ppr (moduleUnitId mod))
         ; ignore_prags      <- goptM Opt_IgnoreInterfacePragmas
-        ; new_eps_decls     <- tcIfaceDecls ignore_prags (mi_decls iface)
+        ; new_eps_decls     <- tcIfaceDeclsFromIface ignore_prags iface
         ; new_eps_insts     <- mapM tcIfaceInst (mi_insts iface)
         ; new_eps_defaults  <- tcIfaceDefaults mod (mi_defaults iface)
         ; new_eps_fam_insts <- mapM tcIfaceFamInst (mi_fam_insts iface)
@@ -1227,6 +1481,201 @@ findAndReadIface
   -> IsBootInterface -- ^ Looking for .hi-boot or .hi file
   -> IO (MaybeErr MissingInterfaceError (ModIface, ModLocation))
 findAndReadIface hsc_env doc_str mod wanted_mod hi_boot_file = do
+  result <- findAndReadIfaceRaw hsc_env doc_str mod wanted_mod hi_boot_file
+  case result of
+    Failed err -> pure (Failed err)
+    Succeeded (iface, loc) -> do
+      checked <- checkInstalledProofDeps hsc_env iface
+      pure ((,loc) <$> checked)
+
+{- Note [Do not cache stale proof interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When loadInterface fails to read an interface, it normally caches an empty
+ModIface in eps_PIT to avoid repeated lookups. Do not cache an empty
+interface for StaleProofDependency.
+
+During incremental --make, GHC.Iface.Recomp checks old usages through
+loadInterface and treats a failure as a recompilation trigger because the
+updated source may have dropped the import. If loadInterface cached an empty
+interface in eps_PIT, a module that keeps the import would read that empty
+interface during renaming and report a missing export (GHC-61689) instead of
+StaleProofDependency (GHC-94237).
+
+Skipping the empty cache entry keeps both paths consistent: a client that
+dropped the import compiles, and a client that keeps the import fails with
+GHC-94237 on both incremental and fresh builds.
+-}
+
+-- | Validate the stored proofs of an interface before admitting any of its declarations.
+-- See Note [Installed proof dependencies] in GHC.Iface.Make and
+-- Note [Stored proofs] in GHC.Iface.StoredProof.
+checkInstalledProofDeps :: HscEnv -> ModIface -> IO (MaybeErr MissingInterfaceError ModIface)
+checkInstalledProofDeps hsc_env iface = do
+  deps  <- installedProofDeps (hsc_NC hsc_env) iface
+  units <- installedProofUnits (hsc_NC hsc_env) iface
+  go_mods deps units
+  where
+    go_mods [] units = go_units units
+    go_mods ((m, expected) : rest) units = do
+      cached <- lookupIfaceByModuleHsc hsc_env m
+      actual <- case cached of
+        Just found -> pure (Just found)
+        Nothing -> do
+          found <- findAndReadIfaceRaw hsc_env (text "installed proof dependency")
+                     (fst (getModuleInstantiation m)) m NotBoot
+          pure $ case found of
+            Succeeded (provider, _) -> Just provider
+            Failed _ -> Nothing
+      case actual of
+        Just provider | mi_iface_hash provider == expected -> go_mods rest units
+        _ -> pure (Failed (StaleProofDependency (mi_module iface) (Left m)))
+
+    go_units [] = staleStoredProof hsc_env iface >>= \case
+      Nothing                -> pure (Succeeded iface)
+      Just (client, changed) -> pure (Failed (StaleProofDependency client (Left changed)))
+    go_units ((uid, expected) : rest) = do
+      actual <- installedUnitCodeFingerprint hsc_env uid
+      case actual of
+        Just fp | fp == expected -> go_units rest
+        _ -> pure (Failed (StaleProofDependency (mi_module iface) (Right uid)))
+
+-- | Fingerprint the compiled library files of an installed unit, independent
+-- of the client build way (static or dynamic) and independent of file paths.
+-- Return 'Nothing' if the unit is absent from the unit state or if any
+-- declared Haskell library has no concrete file on disk.
+-- See Note [Installed proof dependencies] in GHC.Iface.Make.
+installedUnitCodeFingerprint :: HscEnv -> UnitId -> IO (Maybe Fingerprint)
+installedUnitCodeFingerprint hsc_env uid =
+  case lookupUnitId (hsc_units hsc_env) uid of
+    Nothing  -> pure Nothing
+    Just pkg -> handleIO (\_ -> pure Nothing) $ do
+      let dflags      = hsc_dflags hsc_env
+          platform    = targetPlatform dflags
+          name_ver    = ghcNameVersion dflags
+          fc          = hsc_FC hsc_env
+          hs_libs     = sort (nubOrd (map ST.unpack (unitLibraries pkg)))
+          static_dirs = nubOrd (filter (not . null)
+                          (map ST.unpack (unitLibraryDirs pkg ++ unitLibraryDirsStatic pkg)))
+          dyn_dirs    = nubOrd (filter (not . null)
+                          (map ST.unpack (unitLibraryDynDirs pkg ++ unitLibraryDirs pkg)))
+          bc_dirs     = nubOrd (filter (not . null)
+                          (map ST.unpack (unitLibraryBytecodeDirs pkg ++ unitLibraryDirs pkg)))
+          extra_raw   = if null (unitExtDepLibsGhc pkg)
+                          then unitExtDepLibsSys pkg
+                          else unitExtDepLibsGhc pkg
+          linker_libs = [ l | opt <- map ST.unpack (unitLinkerOptions pkg)
+                            , Just l <- [stripPrefix "-l" opt] ]
+          extra_libs  = sort (nubOrd (map ST.unpack extra_raw ++ linker_libs))
+
+          find_first dirs names = go_names names
+            where
+              go_names [] = pure Nothing
+              go_names (n : ns) = go_dirs dirs
+                where
+                  go_dirs [] = go_names ns
+                  go_dirs (d : ds) = do
+                    let path = d </> n
+                    exists <- doesFileExist path
+                    if exists then pure (Just path) else go_dirs ds
+
+          hash_file tag lib path = do
+            fp <- lookupFileCache fc (mkFastString path)
+            pure (fingerprintFingerprints
+                   [ fingerprintString tag
+                   , fingerprintString lib
+                   , fp ])
+
+          hash_hs_lib lib = do
+            let (base_lib, verbatim) = case lib of
+                  ':' : rest -> (rest, True)
+                  other      -> (other, False)
+                hs_dyn    = platformHsSOName platform (base_lib ++ dynLibSuffix name_ver)
+                dyn_names
+                  | verbatim  = [base_lib, hs_dyn]
+                  | otherwise = [hs_dyn]
+                p_dyn_names
+                  | verbatim  = []
+                  | otherwise = [platformHsSOName platform (base_lib ++ "_p" ++ dynLibSuffix name_ver)]
+                dyn_o     = [base_lib <.> "dyn_o"]
+                arc_names
+                  | verbatim  = [base_lib]
+                  | otherwise = [ "lib" ++ base_lib <.> "a"
+                                , base_lib <.> "a"
+                                , "lib" ++ base_lib
+                                , base_lib ]
+                p_arc_names
+                  | verbatim  = []
+                  | otherwise = [ "lib" ++ base_lib ++ "_p" <.> "a" ]
+                obj_names = [base_lib <.> "o"]
+                p_obj_names
+                  | verbatim  = []
+                  | otherwise = [ base_lib <.> "p_o" ]
+                bc_names  = [base_lib <.> bytecodeLibSuffix]
+            mb_dyn   <- find_first dyn_dirs    dyn_names
+            mb_p_dyn <- find_first dyn_dirs    p_dyn_names
+            mb_dyno  <- find_first dyn_dirs    dyn_o
+            mb_arc   <- find_first static_dirs arc_names
+            mb_p_arc <- find_first static_dirs p_arc_names
+            mb_obj   <- find_first static_dirs obj_names
+            mb_p_obj <- find_first static_dirs p_obj_names
+            mb_bc    <- find_first bc_dirs     bc_names
+            let found = [ (tag, path)
+                        | (tag, Just path) <-
+                            [ ("hs-dyn",   mb_dyn)
+                            , ("hs-p-dyn", mb_p_dyn)
+                            , ("hs-dyno",  mb_dyno)
+                            , ("hs-arc",   mb_arc)
+                            , ("hs-p-arc", mb_p_arc)
+                            , ("hs-obj",   mb_obj)
+                            , ("hs-p-obj", mb_p_obj)
+                            , ("hs-bc",    mb_bc) ] ]
+            if null found
+              then pure Nothing
+              else Just <$> mapM (\(tag, path) -> hash_file tag lib path) found
+
+          hash_extra_lib lib = do
+            let (base_lib, verbatim) = case lib of
+                  ':' : rest -> (rest, True)
+                  other      -> (other, False)
+                so_name   = platformSOName platform base_lib
+                dyn_names
+                  | verbatim  = [base_lib]
+                  | otherwise = [so_name, "lib" ++ so_name]
+                imp_dirs  = nubOrd (dyn_dirs ++ static_dirs)
+                imp_names
+                  | platformOS platform /= OSMinGW32 = []
+                  | verbatim  = [base_lib]
+                  | otherwise = [ base_lib <.> "lib"
+                                , "lib" ++ base_lib <.> "lib"
+                                , "lib" ++ base_lib <.> "dll.a"
+                                , base_lib <.> "dll.a" ]
+                arc_names
+                  | verbatim  = [base_lib]
+                  | otherwise = [ "lib" ++ base_lib <.> "a"
+                                , base_lib <.> "a" ]
+            mb_dyn <- find_first dyn_dirs    dyn_names
+            mb_imp <- find_first imp_dirs    imp_names
+            mb_arc <- find_first static_dirs arc_names
+            mapM (\(tag, path) -> hash_file tag lib path)
+              [ (tag, path)
+              | (tag, Just path) <-
+                  [ ("ext-dyn", mb_dyn)
+                  , ("ext-imp", mb_imp)
+                  , ("ext-arc", mb_arc) ] ]
+
+      hs_fps_mb <- mapM hash_hs_lib hs_libs
+      case sequence hs_fps_mb of
+        Nothing     -> pure Nothing
+        Just hs_fps -> do
+          ext_fps <- concat <$> mapM hash_extra_lib extra_libs
+          let all_fps = fingerprintString "installed-proof-unit-v1"
+                      : concat hs_fps ++ ext_fps
+          pure (Just (fingerprintFingerprints all_fps))
+
+-- | Read one interface without recursively checking its proof dependencies.
+findAndReadIfaceRaw :: HscEnv -> SDoc -> InstalledModule -> Module -> IsBootInterface
+                    -> IO (MaybeErr MissingInterfaceError (ModIface, ModLocation))
+findAndReadIfaceRaw hsc_env doc_str mod wanted_mod hi_boot_file = do
 
   let profile = targetProfile dflags
       unit_state = hsc_units hsc_env
@@ -1351,10 +1800,17 @@ readIface
   -> Module
   -> FilePath
   -> IO (MaybeErr ReadInterfaceError ModIface)
-readIface hooks logger dflags name_cache wanted_mod file_path = do
+readIface = readIfaceWith SkipDefinitions
+
+-- | Read the local definition cache only when checking the previous
+-- compilation for possible reuse.
+readIfaceWith
+  :: ReadDefinitions -> Hooks -> Logger -> DynFlags -> NameCache -> Module -> FilePath
+  -> IO (MaybeErr ReadInterfaceError ModIface)
+readIfaceWith mode hooks logger dflags name_cache wanted_mod file_path = do
   trace_if logger (text "readIFace" <+> text file_path)
   let profile = targetProfile dflags
-  res <- tryMost $ readBinIface profile name_cache CheckHiWay QuietBinIFace file_path
+  res <- tryMost $ readBinIfaceWith mode profile name_cache CheckHiWay QuietBinIFace file_path
   case res of
     Right iface
         -- NB: This check is NOT just a sanity check, it is
@@ -1606,7 +2062,7 @@ pprModIface unit_state iface
         , pprDeps unit_state (mi_deps iface)
         , vcat (map pprIfaceAnnotation (mi_anns iface))
         , pprFixities (mi_fixities iface)
-        , vcat [ppr ver $$ nest 2 (ppr decl) | (ver,decl) <- mi_decls iface]
+        , vcat [ppr ver $$ nest 2 (ppr (hydrate_closed_fam decl)) | (ver,decl) <- mi_decls iface]
         , case mi_simplified_core iface of
             Nothing -> empty
             Just (IfaceSimplifiedCore eds mbs fs) ->
@@ -1628,6 +2084,23 @@ pprModIface unit_state iface
         , text "extensible fields:" $$ nest 2 (pprExtensibleFields (mi_ext_fields iface))
         ]
   where
+    -- See Note [Omit duplicate closed-family branches in interfaces]
+    -- in GHC.Iface.Syntax.
+    ax_branch_env = mkNameEnv
+      [ (ifName d, ifAxBranches d)
+      | (_, d@IfaceAxiom{}) <- mi_decls iface ]
+
+    fill_ax (ax, []) | Just brs <- lookupNameEnv ax_branch_env ax = (ax, brs)
+    fill_ax pair = pair
+
+    hydrate_closed_fam d@(IfaceFamily { ifFamFlav = IfaceClosedTypeFamilyTyCon ctf }) =
+      d { ifFamFlav = IfaceClosedTypeFamilyTyCon $ case ctf of
+            IfaceClosedTyFamTyCon mb -> IfaceClosedTyFamTyCon (fmap fill_ax mb)
+            IfaceScopedClosedTyFamTyCon owner is_sum ax ->
+              IfaceScopedClosedTyFamTyCon owner is_sum (fill_ax ax)
+            IfaceLambdaClosedTyFamTyCon ax -> IfaceLambdaClosedTyFamTyCon (fill_ax ax)
+            other -> other }
+    hydrate_closed_fam d = d
 
     pp_hsc_src HsBootFile = text "[boot]"
     pp_hsc_src HsigFile   = text "[hsig]"

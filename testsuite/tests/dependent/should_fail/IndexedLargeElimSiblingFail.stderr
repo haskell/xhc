@@ -1,0 +1,37 @@
+IndexedLargeElimSiblingFail.hs:31:6: error: [GHC-83865]
+    • Couldn't match type ‘w (WP KZ k)’ with ‘Int’
+      Expected: w (WP KZ k) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rW’: rW = Refl
+    • Relevant bindings include
+        rW :: w (WP KZ k) :~: Int
+          (bound at IndexedLargeElimSiblingFail.hs:31:1)
+
+IndexedLargeElimSiblingFail.hs:34:6: error: [GHC-83865]
+    • Couldn't match type ‘v (WP k KZ)’ with ‘Int’
+      Expected: v (WP k KZ) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rV’: rV = Refl
+    • Relevant bindings include
+        rV :: v (WP k KZ) :~: Int
+          (bound at IndexedLargeElimSiblingFail.hs:34:1)
+
+IndexedLargeElimSiblingFail.hs:41:7: error: [GHC-83865]
+    • Couldn't match type ‘w1 (WP KZ KZ)’ with ‘Int’
+      Expected: w1 (WP KZ KZ) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rW1’: rW1 = Refl
+
+IndexedLargeElimSiblingFail.hs:54:6: error: [GHC-83865]
+    • Couldn't match type ‘q (MkWQ KS x)’ with ‘Int’
+      Expected: q (MkWQ KS x) :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rQ’: rQ = Refl
+    • Relevant bindings include
+        rQ :: q (MkWQ KS x) :~: Int
+          (bound at IndexedLargeElimSiblingFail.hs:54:1)
+

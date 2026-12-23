@@ -1,0 +1,11 @@
+NativePercentArrowPprLost.hs:16:19: error: [GHC-27346]
+    • The type family ‘Callback’ should have 1 argument, but has been given none
+    • In the first argument of ‘Recovered’, namely ‘Callback’
+      In the first argument of ‘(:~:)’, namely
+        ‘Recovered Callback '[Int]’
+      In the type signature:
+        lost :: Recovered Callback '[Int] :~: '[Char]
+    Suggested fix:
+      Use the ‘UnsaturatedTypeFamilies’ extension
+      to write a partial type family application.
+

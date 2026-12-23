@@ -161,14 +161,6 @@ Modifiers.hs:79:8: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)
     • Unrecognised modifier %(Just m)
     • In the type signature: f5a :: a %(Just m) -> b
 
-Modifiers.hs:82:8: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)]
-    • Unrecognised modifier %Just
-    • In the type signature: f5b :: a %Just -> b
-
-Modifiers.hs:85:8: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)]
-    • Unrecognised modifier %Nothing
-    • In the type signature: f5c :: a %Nothing -> b
-
 Modifiers.hs:100:21: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)]
     • Unrecognised modifier %()
     • In the type ‘Int %() -> Int’

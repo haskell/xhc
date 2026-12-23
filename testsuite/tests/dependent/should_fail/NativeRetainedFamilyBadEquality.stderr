@@ -1,0 +1,4 @@
+NativeRetainedFamilyBadEquality.hs:8:12: error: [GHC-83865]
+    • Couldn't match expected type ‘True’ with actual type ‘False’
+    • In the first argument of ‘At’, namely ‘('Equal @False True)’
+      In the type signature: bad :: At ('Equal @False True)

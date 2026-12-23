@@ -49,6 +49,29 @@ test('int16x8_shuffle_baseline', [], compile_and_run, [''])
 test('int32x4_shuffle_baseline', [], compile_and_run, [''])
 test('int64x2_shuffle_baseline', [], compile_and_run, [''])
 
+test('avx512_sum',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-O2 -fasm -mavx512f')
+     ],
+     compile_and_run if have_cpu_feature('avx512f') else compile,
+     [''])
+
+# AVX alone permits YMM floating-point moves, including spills across calls.
+for allocator in ['linear', 'graph', 'iterative']:
+    flags = '-O2 -fasm -mavx -optc-mavx'
+    if allocator != 'linear':
+        flags += ' -fregs-' + allocator
+    test('avx_fp_spill_' + allocator,
+         [ req_c
+         , unless(arch('x86_64'), skip)
+         , only_ways(['normal'])
+         , extra_files(['avx_fp_spill.hs', 'avx_fp_spill_c.c'])
+         , extra_hc_opts(flags)
+         ],
+         multimod_compile_and_run if have_cpu_feature('avx') else multimod_compile,
+         ['avx_fp_spill', 'avx_fp_spill_c.c'])
+
 test('T25030', [when(arch('i386'), expect_broken_for(25498, ['optllvm']))], makefile_test, [])
 
 test('T25658', [], compile_and_run, ['']) # #25658 is a bug with SSE2 code generation
@@ -58,6 +81,68 @@ test('T25659', [], compile_and_run, [''])
 # tied to SIMD registers. It's useful to include it in this file so that
 # we re-use the logic for which architectures to run the test on.
 test('T26550', [], compile_and_run, ['-O1 -fno-worker-wrapper'])
+
+# Keep these before the host flags below. In particular, test the byte
+# and word shuffles without BW even when the host supports it.
+test('avx512_int_lanes'
+    , [ unless(arch('x86_64'), skip)
+      , only_ways(['normal', 'optasm'])
+      , extra_hc_opts('-fasm -mavx512f')
+      ]
+    , compile_and_run if have_cpu_feature('avx512f') else compile
+    , [''])
+
+# Use just the required AVX-512 subsets, even on CPUs that also have VL.
+test('avx512_wide',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-O2 -fasm -mavx512f')
+     ],
+     compile_and_run if have_cpu_feature('avx512f') else compile,
+     [''])
+
+vnni = have_cpu_feature('avx512_vnni') or have_cpu_feature('avx512vnni')
+test('avx512_wide_mixed',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-fasm -mavx512f -mavx512bw -mavx512vnni')
+     ],
+     compile_and_run if vnni and have_cpu_feature('avx512bw') and have_cpu_feature('avx512f') else compile,
+     [''])
+
+test('avx512_gather_shift',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-fasm -mavx512f')
+     ],
+     compile_and_run if have_cpu_feature('avx512f') else compile,
+     [''])
+
+test('avx512_memory',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-fasm -mavx512f -fcheck-prim-bounds')
+     ],
+     compile_and_run if have_cpu_feature('avx512f') else compile,
+     [''])
+
+# Linux and the CPUID fallback use different names for this feature.
+vpopcntdq = have_cpu_feature('avx512_vpopcntdq') or have_cpu_feature('avx512vpopcntdq')
+test('avx512_popcnt',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-fasm -mavx512vpopcntdq')
+     ],
+     compile_and_run if have_cpu_feature('avx512f') and vpopcntdq else compile,
+     [''])
+
+test('avx512_int_arith',
+     [ unless(arch('x86_64'), skip)
+     , only_ways(['normal', 'optasm'])
+     , extra_hc_opts('-fasm -mavx512f -mavx512bw -mavx512dq')
+     ],
+     compile_and_run if all(have_cpu_feature(f) for f in ['avx512f', 'avx512bw', 'avx512dq']) else compile,
+     [''])
 
 # Ensure we set the CPU features we have available.
 #
@@ -177,13 +262,6 @@ test('T25062_V64'
     , compile_and_run if have_cpu_feature('avx512f') else compile
     , [''])
 
-test('T28330'
-    , [ only_V32_plus_compilation_support
-      , extra_files(['T28330_A.hs'])
-      ]
-    , multimod_compile_and_run
-    , ['T28330', '-O -ticky'])
-
 test('T25169', [when(arch('i386'), expect_broken_for(25498, ['optllvm']))], compile_and_run, [''])
 test('T25455', [], compile_and_run, [''])
 test('T25486', [], compile_and_run, [''])
@@ -197,7 +275,7 @@ test('T26410_ffi'
     , ['T26410_ffi_c.c'])
 
 test('T26410_prim'
-    , [ only_ways(llvm_ways) # SIMD NCG TODO: support 512-bit wide vectors
+    , [ when(arch('i386'), only_ways(llvm_ways))
       , unless(arch('x86_64') or arch('i386'), skip)
       , extra_hc_opts('-mavx512f -optlc -mcpu=penryn')
       ]

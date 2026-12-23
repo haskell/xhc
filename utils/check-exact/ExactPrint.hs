@@ -48,7 +48,12 @@ import qualified GHC.Data.BooleanFormula as BF
 import GHC.Data.FastString
 import qualified GHC.Data.Strict as Strict
 import GHC.Hs.Decls.Overlap (OverlapMode(..))
-import GHC.Hs.Type () -- Required for HsConDetails type-family instances
+import GHC.Hs.Type
+  ( HsTypeGhcPsExt(HsTypeRange, HsTypeListComp, HsTypeLambda, HsTypeLet, HsTypeCase, HsTypeCaseAlias, HsTypeCaseHead,
+                   HsTypeExists, HsTypeSome, HsTypeLetProductCheck, HsTypeLambdaCheck,
+                   HsTypeIf, HsTypeSectionL, HsTypeSectionR, HsTypeLamCase, HsTypeSumArm)
+  , HsTypeQualifier(..), HsTypeCaseAlt(..), HsTypeLamCaseAlt(..), HsTypeLetBind(..), HsTypeLetPair(..), HsTypeLetPat(..)
+  )
 import GHC.TypeLits
 import GHC.Types.ForeignCall
 import GHC.Types.InlinePragma (ActivationGhc, inlinePragmaActivation, inlinePragmaSource)
@@ -118,9 +123,8 @@ runEP epReader action = do
 defaultEPState :: EPState
 defaultEPState = EPState
              { uAnchorSpan = badRealSrcSpan
-
-             , uListLayout = []
-
+             , uExtraDP = Nothing
+             , uExtraDPReturn = Nothing
              , pAcceptSpan = False
 
              , pPos        = (1,1)
@@ -178,20 +182,14 @@ data LayoutFrame = LayoutFrame
   , lfResolved :: !(Maybe LayoutStartCol) -- ^ column of the first token printed in this scope
   }
 
-data ListLayoutFrame = ListLayoutFrame
-  { _llfAnchor      :: !(Maybe EpaLocation) -- ^ When printing a list, this is the offset of the list
-  , llfAnchorReturn :: !(Maybe EpaLocation) -- ^ Return delta version of the list offset
-  }
-  deriving (Data)
-
-
 data EPState = EPState
              { uAnchorSpan :: !RealSrcSpan -- ^ in pre-changed AST
-                                           -- reference frame, from
-                                           -- Annotation
-
-             , uListLayout :: [ListLayoutFrame]
-
+                                          -- reference frame, from
+                                          -- Annotation
+             , uExtraDP :: !(Maybe EpaLocation) -- ^ Used to anchor a
+                                                -- list
+             , uExtraDPReturn :: !(Maybe EpaLocation)
+                  -- ^ Used to return Delta version of uExtraDP
              , pAcceptSpan :: Bool -- ^ When we have processed an
                                    -- entry of EpaDelta, accept the
                                    -- next `EpaSpan` start as the
@@ -438,9 +436,9 @@ instances for that.
 This is done in
 https://gitlab.haskell.org/ghc/ghc/-/merge_requests/16644, using
 
-  data InnerBindings
-    = InnerMore (LHsGadtTelescope GhcPs) InnerBindings
-    | InnerDone ([LHsContext GhcPs], HsConDeclGADTDetails GhcPs, LHsType GhcPs)
+  data InnerBindings body
+    = InnerMore (LHsGadtTelescope GhcPs) (InnerBindings body)
+    | InnerDone body
 
 The key part of the ExactPrint instance for this is
 
@@ -569,6 +567,14 @@ instance HasTrailing (TokForall, EpToken ".") where
   trailing _ = []
   setTrailing a _ = a
 
+instance HasTrailing (TokForall, TokRarrow, Maybe (EpToken "@")) where
+  trailing _ = []
+  setTrailing a _ = a
+
+instance HasTrailing (TokForall, EpToken ".", Maybe (EpToken "@")) where
+  trailing _ = []
+  setTrailing a _ = a
+
 instance HasTrailing (EpToken "{", EpToken "}") where
   trailing _ = []
   setTrailing a _ = a
@@ -682,7 +688,8 @@ enterAnn !(Entry anchor' trailing_anns cs flush canUpdateAnchor) a = do
         EpaDelta _ dp _ -> dp
         _ -> edp'
   -- ---------------------------------------------
-  med <- getListLayoutAnchor
+  med <- getExtraDP
+  setExtraDP Nothing
   let (edp, medr) = case med of
         Nothing -> (edp'', Nothing)
         Just (EpaDelta _ dp _) -> (dp, Nothing)
@@ -695,10 +702,7 @@ enterAnn !(Entry anchor' trailing_anns cs flush canUpdateAnchor) a = do
         Just (EpaSpan (UnhelpfulSpan r)) -> panic $ "enterAnn: UnhelpfulSpan:" ++ show r
         Just (EpaSpan (GeneratedSrcSpan r)) -> panic $ "enterAnn: UnhelpfulSpan:" ++ show r
   when (isJust med) $ debugM $ "enterAnn:(med,edp)=" ++ showAst (med,edp)
-  case medr of
-    Just edr -> setListLayoutReturn edr
-    Nothing -> return ()
-
+  when (isJust medr) $ setExtraDPReturn medr
   -- ---------------------------------------------
   -- Preparation complete, perform the action
   let spanStart = ss2pos curAnchor
@@ -741,10 +745,7 @@ enterAnn !(Entry anchor' trailing_anns cs flush canUpdateAnchor) a = do
 
   -- Deal with exit from the current anchor
   when (flush == NoFlushComments) $ do
-    case anchor' of
-      EpaSpan (RealSrcSpan _ _) ->
-        printCommentsIn curAnchor -- Make sure all comments in the span are printed
-      _ -> return ()
+    printCommentsIn curAnchor -- Make sure all comments in the span are printed
 
   p1 <- getPosP
   pe1 <- getPriorEndD
@@ -1008,12 +1009,13 @@ markEpUniToken (EpUniTok aa isUnicode)  = do
 markEpTokenExtra :: forall m w tok . (Monad m, Monoid w, KnownSymbol tok)
   => EpToken tok -> EP w m (EpToken tok)
 markEpTokenExtra (EpTok aa) = do
-  med <- getListLayoutAnchor
+  med <- getExtraDP
   case (med, aa) of
     (Nothing, _) -> EpTok <$> printStringAtAA aa (symbolVal (Proxy @tok))
     -- a token with no location prints nothing: leave extraDP pending
     -- for whatever really comes first
     (Just (EpaSpan s@(RealSrcSpan r _)), _) -> do
+      setExtraDP Nothing
 
       -- TODO:AZ: check how this works, on exact print side.
       --          Set the returned extra dp to take account of comments
@@ -1030,17 +1032,19 @@ markEpTokenExtra (EpTok aa) = do
                          (srcLocCol start + length symbolStr)
           s' = mkSrcSpan (srcSpanStart s) end
       aa' <- printStringAtAA (EpaSpan s') symbolStr
-      setListLayoutReturn aa'
+      setExtraDPReturn (Just aa')
       -- The layout will position things, so the delta for this token becomes zero
       -- TODO:AZ: How can comments intervene? This should always be zero.
       --          And this dp sorts out printing after delta. It should have
       --           zero impact on first pass.
       return (EpTok (EpaDelta s dp []))
     (Just _, EpaDelta{}) -> do
+      setExtraDP Nothing
       EpTok <$> printStringAtAA aa (symbolVal (Proxy @tok))  -- own delta already correct
     (Just d@EpaDelta{}, _) -> do
+      setExtraDP Nothing
       aa' <- printStringAtAA d (symbolVal (Proxy @tok))
-      setListLayoutReturn aa'
+      setExtraDPReturn (Just aa')
       return (EpTok aa')
     (_, _) -> return (EpTok aa)
 
@@ -1479,14 +1483,16 @@ markAnnListA (AnnList la semis) action = do
            -- The next non-comment thing that prints will use 'anc' as
            -- its anchor, in addition to whatever it has. So the list
            -- as a whole is anchored at this point
-           pushListLayout anc
+           setExtraDP (Just anc)
            -- The semis are included in layout too
            (r0, semis') <- setLayoutBoth $ do
              semis0 <- mapM markEpTokenExtra semis
              r0' <- action
              return (r0', semis0)
            -- Retrieve the updated anchor, for 'makeDelta' processing
-           medr <- popListLayout
+           medr <- getExtraDPReturn
+           -- Always reset, in case the list was empty ('action' printed nothing)
+           setExtraDPReturn Nothing
            return (r0, semis', EpVirtualBraces (fromMaybe anc medr))
          EpNoLayout -> do
            semis' <- mapM markEpToken semis
@@ -1533,7 +1539,7 @@ printOneComment c@(Comment _str loc _r _mo) = do
         debugM $ "printOneComment:(dp,pe,loc)=" ++ showGhc (dp,pe,loc)
         adjustDeltaForOffsetM dp
     EpaSpan _ -> return (SameLine 0)
-  mep <- peekListLayoutAnchor
+  mep <- getExtraDP
   dp' <- case mep of
     Just (EpaDelta _ edp _) -> do
       debugM $ "printOneComment:edp=" ++ show edp
@@ -1551,8 +1557,8 @@ updateAndApplyComment (Comment str anc pp mo) dp = do
   applyComment (Comment str anc' pp mo)
   where
     ss = case anc of
-        EpaSpan ss'       -> ss'
-        EpaDelta ss' _ _  -> ss'
+        EpaSpan ss' -> ss'
+        _          -> noSrcSpan
     anc' = EpaDelta ss dp NoComments
 
 -- ---------------------------------------------------------------------
@@ -1636,24 +1642,48 @@ instance (ExactPrint a) => ExactPrint (NonEmpty a) where
 -- ---------------------------------------------------------------------
 
 -- | 'Located (HsModule GhcPs)' corresponds to 'ParsedSource'
+instance ExactPrint ModuleTrustedPragma where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor a _ _ _ = a
+
+  exact (ModuleTrustedPragma ((o, c), src)) = do
+    o' <- markAnnOpen'' o src "{-# TRUSTED"
+    c' <- markEpToken c
+    return (ModuleTrustedPragma ((o', c'), src))
+
+-- ---------------------------------------------------------------------
+
 instance ExactPrint (HsModule GhcPs) where
   getAnnotationEntry hsmod = fromAnn' (hsmodAnn $ hsmodExt hsmod)
   -- A bit pointless actually changing anything here
   setAnnotationAnchor hsmod anc _ts cs = setAnchorHsModule hsmod anc cs
                    `debug` ("setAnnotationAnchor hsmod called" ++ showAst (anc,cs))
 
-  exact (HsModule (XModulePs an lo mdeprec mbDoc) mmn mexports imports decls) = do
+  exact (HsModule (XModulePs an lo mdeprec mtrusted mbDoc) mmn mexports imports decls) = do
 
     let mbDoc' = mbDoc
 
-    (an3, mmn' , mdeprec', mexports') <-
+    (an3, mmn' , mdeprec', mtrusted', mexports') <-
       case mmn of
-        Nothing -> return (an, mmn, mdeprec, mexports)
+        Nothing -> return (an, mmn, mdeprec, mtrusted, mexports)
         Just m -> do
           an0 <- markLensTok an lam_mod
           m' <- markAnnotated m
 
-          mdeprec' <- markAnnotated mdeprec
+          (mdeprec', mtrusted') <- case (mdeprec, mtrusted) of
+            (Just d, Just t)
+              | leftmost_smallest (getLocA t) (getLocA d) == LT -> do
+                  t' <- markAnnotated t
+                  d' <- markAnnotated d
+                  return (Just d', Just t')
+              | otherwise -> do
+                  d' <- markAnnotated d
+                  t' <- markAnnotated t
+                  return (Just d', Just t')
+            _ -> do
+              d' <- markAnnotated mdeprec
+              t' <- markAnnotated mtrusted
+              return (d', t')
 
           (mexports', an1) <- case mexports of
              Nothing -> return (Nothing, an0)
@@ -1667,7 +1697,7 @@ instance ExactPrint (HsModule GhcPs) where
 
           an2 <- markLensTok an1 lam_where
 
-          return (an2, Just m', mdeprec', mexports')
+          return (an2, Just m', mdeprec', mtrusted', mexports')
 
     lo0 <- case lo of
         EpExplicitBraces open close -> do
@@ -1697,7 +1727,7 @@ instance ExactPrint (HsModule GhcPs) where
     let anf = an3 { anns = (anns an3) { am_decls = am_decls', am_cs = [] }}
     debugM $ "HsModule, anf=" ++ showAst anf
 
-    return (HsModule (XModulePs anf lo1 mdeprec' mbDoc') mmn' mexports' imports' decls')
+    return (HsModule (XModulePs anf lo1 mdeprec' mtrusted' mbDoc') mmn' mexports' imports' decls')
 
 -- ---------------------------------------------------------------------
 
@@ -2293,13 +2323,13 @@ instance ExactPrint (RuleBndr GhcPs) where
   exact (RuleBndr x ln) = do
     ln' <- markAnnotated ln
     return (RuleBndr x ln')
-  exact (RuleBndrSig (AnnTyVarBndr os cs ap dc) ln (HsPS x ty)) = do
+  exact (RuleBndrSig an@(AnnTyVarBndr os cs _ dc _) ln (HsPS x ty)) = do
     os' <- markEpaLocationAll os "("
     ln' <- markAnnotated ln
     dc' <- markEpUniToken dc
     ty' <- markAnnotated ty
     cs' <- markEpaLocationAll cs ")"
-    return (RuleBndrSig (AnnTyVarBndr os' cs' ap dc') ln' (HsPS x ty'))
+    return (RuleBndrSig (an { atv_opens = os', atv_closes = cs', atv_dcolon = dc' }) ln' (HsPS x ty'))
 
 -- ---------------------------------------------------------------------
 
@@ -2497,7 +2527,7 @@ instance ExactPrint (PatSynBind GhcPs GhcPs) where
   getAnnotationEntry _ = NoEntryVal
   setAnnotationAnchor a _ _ _ = a
 
-  exact (PSB{ psb_ext = AnnPSB ap al ae aw
+  exact (PSB{ psb_ext = AnnPSB ap al ae aw ta
             , psb_id = psyn, psb_args = details
             , psb_def = pat
             , psb_dir = dir }) = do
@@ -2537,7 +2567,7 @@ instance ExactPrint (PatSynBind GhcPs GhcPs) where
           mg' <- markAnnotated mg
           return (al', ae, pat', ExplicitBidirectional mg', aw')
 
-    return (PSB{ psb_ext = AnnPSB ap' al' ae' aw'
+    return (PSB{ psb_ext = AnnPSB ap' al' ae' aw' ta
                , psb_id = psyn', psb_args = details'
                , psb_def = pat'
                , psb_dir = dir' })
@@ -2580,7 +2610,16 @@ exactMatch (Match an mctxt pats grhss) = do
 
   (mctxt', pats') <-
     case mctxt of
-      FunRhs fun fixity strictness (AnnFunRhs strict opens closes) -> do
+      FunRhs fun fixity strictness ann@AnnFunRhs
+        { afr_copattern = Just (AnnCopattern observer open close) } -> do
+          observer' <- markAnnotated observer
+          open' <- markEpToken open
+          fun' <- markAnnotated fun
+          pats' <- markAnnotated pats
+          close' <- markEpToken close
+          let ann' = ann { afr_copattern = Just (AnnCopattern observer' open' close') }
+          return (FunRhs fun' fixity strictness ann', pats')
+      FunRhs fun fixity strictness (AnnFunRhs strict opens closes Nothing) -> do
         debugM $ "exact Match FunRhs:" ++ showPprUnsafe fun
         strict' <- markEpToken strict
         case fixity of
@@ -2589,7 +2628,7 @@ exactMatch (Match an mctxt pats grhss) = do
             epTokensToComments ")" closes
             fun' <- markAnnotated fun
             pats' <- markAnnotated pats
-            return (FunRhs fun' fixity strictness (AnnFunRhs strict' [] []), pats')
+            return (FunRhs fun' fixity strictness (AnnFunRhs strict' [] [] Nothing), pats')
           Infix ->
             case pats of
               L l (p1:p2:rest)
@@ -2597,7 +2636,7 @@ exactMatch (Match an mctxt pats grhss) = do
                     p1'  <- markAnnotated p1
                     fun' <- markAnnotated fun
                     p2'  <- markAnnotated p2
-                    return (FunRhs fun' fixity strictness (AnnFunRhs strict' [] []), L l [p1',p2'])
+                    return (FunRhs fun' fixity strictness (AnnFunRhs strict' [] [] Nothing), L l [p1',p2'])
                 | otherwise -> do
                     opens' <- markEpToken1 opens
                     p1'  <- markAnnotated p1
@@ -2605,7 +2644,7 @@ exactMatch (Match an mctxt pats grhss) = do
                     p2'  <- markAnnotated p2
                     closes' <- markEpToken1 closes
                     rest' <- mapM markAnnotated rest
-                    return (FunRhs fun' fixity strictness (AnnFunRhs strict' opens' closes'), L l (p1':p2':rest'))
+                    return (FunRhs fun' fixity strictness (AnnFunRhs strict' opens' closes' Nothing), L l (p1':p2':rest'))
               _ -> panic "FunRhs"
 
       LamAlt v -> do
@@ -2657,10 +2696,12 @@ instance ExactPrint (HsLocalBinds GhcPs) where
   getAnnotationEntry _ = NoEntryVal
   setAnnotationAnchor a _ _ _ = a
 
-  exact (HsValBinds w valbinds) = do
+  exact (HsValBinds (an0, w) valbinds) = do
     w' <- markEpToken w -- 'where'
-    valbinds' <- markAnnotated valbinds
-    return (HsValBinds w' valbinds')
+
+    (an1, valbinds') <- markAnnListA an0 $ markAnnotated valbinds
+    debugM $ "exact HsValBinds: an1=" ++ showAst an1
+    return (HsValBinds (an1, w') valbinds')
 
   exact (HsIPBinds (an,w) bs) = do
     w' <- markEpToken w
@@ -2674,9 +2715,9 @@ instance ExactPrint (HsValBindsLR GhcPs GhcPs) where
   getAnnotationEntry _ = NoEntryVal
   setAnnotationAnchor a _ _ _ = a
 
-  exact (ValBinds an bs) = do
-    (an', bs') <- markAnnListA an $ mapM markAnnotated bs
-    return (ValBinds an' bs')
+  exact (ValBinds sortKey bs) = do
+    bs' <- mapM markAnnotated bs
+    return (ValBinds sortKey bs')
   exact (XValBindsLR _) = panic "XValBindsLR"
 
 instance ExactPrint (ValBind GhcPs GhcPs) where
@@ -2723,10 +2764,13 @@ instance ExactPrint (Sig GhcPs) where
   getAnnotationEntry _ = NoEntryVal
   setAnnotationAnchor a _ _ _ = a
 
-  exact (TypeSig (AnnSig dc mp md) mods vars ty)  = do
+  exact (TypeSig (AnnSig dc mp md, modes) mods vars ty) = do
     mods' <- mapM markAnnotated mods
-    (dc', vars', ty') <- exactVarSig dc vars ty
-    return (TypeSig (AnnSig dc' mp md) mods' vars' ty')
+    vars' <- mapM markAnnotated vars
+    dc' <- markEpUniToken dc
+    modes' <- mapM markAnnotated modes
+    ty' <- markAnnotated ty
+    return (TypeSig (AnnSig dc' mp md, modes') mods' vars' ty')
 
   exact (PatSynSig (AnnSig dc mp md) lns typ) = do
     mp' <- mapM markEpToken mp
@@ -2735,14 +2779,14 @@ instance ExactPrint (Sig GhcPs) where
     typ' <- markAnnotated typ
     return (PatSynSig (AnnSig dc' mp' md) lns' typ')
 
-  exact (ClassOpSig (AnnSig dc mp md) is_deflt vars ty)
+  exact (ClassOpSig (ClassOpSigAnn (AnnSig dc mp md) hdr) is_deflt vars ty)
     | is_deflt  = do
         md' <- mapM markEpToken md
         (dc', vars',ty') <- exactVarSig dc vars ty
-        return (ClassOpSig (AnnSig dc' mp md') is_deflt vars' ty')
+        return (ClassOpSig (ClassOpSigAnn (AnnSig dc' mp md') hdr) is_deflt vars' ty')
     | otherwise = do
         (dc', vars',ty') <- exactVarSig dc vars ty
-        return (ClassOpSig (AnnSig dc' mp md) is_deflt vars' ty')
+        return (ClassOpSig (ClassOpSigAnn (AnnSig dc' mp md) hdr) is_deflt vars' ty')
 
   exact (FixSig ((af, ma),src) (FixitySig _ ns names (Fixity v fdir))) = do
     let fixstr = case fdir of
@@ -2798,6 +2842,42 @@ instance ExactPrint (Sig GhcPs) where
     ml' <- markAnnotated ml
     c' <- markEpToken c
     return (SCCFunSig ((o',c'),src) ln' ml')
+
+  exact (TerminatingSig ((o,c),src) ln) = do
+    o' <- markAnnOpen'' o src "{-# TERMINATING"
+    ln' <- markAnnotated ln
+    c' <- markEpToken c
+    return (TerminatingSig ((o',c'),src) ln')
+
+  exact (TotalSig ((o,c),src) ln) = do
+    o' <- markAnnOpen'' o src "{-# TOTAL"
+    ln' <- markAnnotated ln
+    c' <- markEpToken c
+    return (TotalSig ((o',c'),src) ln')
+
+  exact (PartialSig ((o,c),src) ln) = do
+    o' <- markAnnOpen'' o src "{-# PARTIAL"
+    ln' <- markAnnotated ln
+    c' <- markEpToken c
+    return (PartialSig ((o',c'),src) ln')
+
+  exact (CoinductiveSig ((o,c),src) ln) = do
+    o' <- markAnnOpen'' o src "{-# COINDUCTIVE"
+    ln' <- markAnnotated ln
+    c' <- markEpToken c
+    return (CoinductiveSig ((o',c'),src) ln')
+
+  exact (TrustedSig ((o,c),src) ln) = do
+    o' <- markAnnOpen'' o src "{-# TRUSTED"
+    ln' <- markAnnotated ln
+    c' <- markEpToken c
+    return (TrustedSig ((o',c'),src) ln')
+
+  exact (ProgrammaticSig ((o,c),src) ln) = do
+    o' <- markAnnOpen'' o src "{-# PROGRAMMATIC"
+    ln' <- markAnnotated ln
+    c' <- markEpToken c
+    return (ProgrammaticSig ((o',c'),src) ln')
 
   exact (CompleteMatchSig ((o,md,c),src) cs mty) = do
     o' <- markAnnOpen'' o src "{-# COMPLETE"
@@ -3731,7 +3811,7 @@ instance ExactPrint (TyClDecl GhcPs) where
       | otherwise       -- Laid out
       = do
           (mods', c', w', vb', fds', lclas', tyvars',context') <- top_matter
-          (al',decls') <- markAnnListA al $ mapM markAnnotated (filter notDocDecl decls)
+          (al',decls') <- markAnnListA al $ mapM markAnnotated decls
           return (ClassDecl {tcdCExt = (AnnClassDecl c' [] [] vb' w' al', lo),
                              tcdCtxt = context', tcdLName = lclas', tcdTyVars = tyvars',
                              tcdFixity = fixity,
@@ -3956,37 +4036,37 @@ instance ExactPrint (InjectivityAnn GhcPs) where
 
 class Typeable flag => ExactPrintTVFlag flag where
   exactTVDelimiters :: (Monad m, Monoid w)
-    => AnnTyVarBndr -> flag
+    => AnnTyVarBndr 'Parsed -> flag
     -> EP w m (HsTyVarBndr flag GhcPs)
-    -> EP w m (AnnTyVarBndr, flag, HsTyVarBndr flag GhcPs)
+    -> EP w m (AnnTyVarBndr 'Parsed, flag, HsTyVarBndr flag GhcPs)
 
 instance ExactPrintTVFlag () where
-  exactTVDelimiters (AnnTyVarBndr os cs ap dc) flag thing_inside = do
+  exactTVDelimiters an@(AnnTyVarBndr os cs _ _ _) flag thing_inside = do
     os' <- markEpaLocationAll os "("
     r <- thing_inside
     cs' <- markEpaLocationAll cs ")"
-    return (AnnTyVarBndr os' cs' ap dc, flag, r)
+    return (an { atv_opens = os', atv_closes = cs' }, flag, r)
 
 instance ExactPrintTVFlag Specificity where
-  exactTVDelimiters (AnnTyVarBndr os cs ap dc) s thing_inside = do
+  exactTVDelimiters an@(AnnTyVarBndr os cs _ _ _) s thing_inside = do
     os' <- markEpaLocationAll os open
     r <- thing_inside
     cs' <- markEpaLocationAll cs close
-    return (AnnTyVarBndr os' cs' ap dc, s, r)
+    return (an { atv_opens = os', atv_closes = cs' }, s, r)
     where
       (open, close) = case s of
         SpecifiedSpec -> ("(", ")")
         InferredSpec  -> ("{", "}")
 
 instance ExactPrintTVFlag (HsBndrVis GhcPs) where
-  exactTVDelimiters (AnnTyVarBndr os cs ap dc) bvis thing_inside = do
+  exactTVDelimiters an@(AnnTyVarBndr os cs _ _ _) bvis thing_inside = do
     bvis' <- case bvis of
       HsBndrRequired _ -> return bvis
       HsBndrInvisible at -> HsBndrInvisible <$> markEpToken at
     os' <- markEpaLocationAll os "("
     r <- thing_inside
     cs' <- markEpaLocationAll cs ")"
-    return (AnnTyVarBndr os' cs' ap dc, bvis', r)
+    return (an { atv_opens = os', atv_closes = cs' }, bvis', r)
 
 instance ExactPrintTVFlag flag => ExactPrint (HsTyVarBndr flag GhcPs) where
   getAnnotationEntry _ = NoEntryVal
@@ -3999,15 +4079,18 @@ instance ExactPrintTVFlag flag => ExactPrint (HsTyVarBndr flag GhcPs) where
     case r of
       (an', flag', HsTvb _ _ n'' k'') -> return (HsTvb an' flag' n'' k'')
 
-  exact (HsTvb an@(AnnTyVarBndr os cs ap dc) flag n (HsBndrKind _ k)) = do
+  exact (HsTvb an@(AnnTyVarBndr _ _ _ dc mods) flag n (HsBndrKind _ k)) = do
     r <- exactTVDelimiters an flag $ do
           n' <- markAnnotated n
+          mods' <- mapM markAnnotated mods
           dc' <- markEpUniToken dc
           k' <- markAnnotated k
-          let an0 = AnnTyVarBndr os cs ap dc'
+          let an0 = an { atv_dcolon = dc', atv_modifiers = mods' }
           return (HsTvb an0 flag n' (HsBndrKind noExtField k'))
     case r of
-      (an',flag', HsTvb an1 _ n'' k'') -> return (HsTvb (an'{ atv_dcolon = atv_dcolon an1 }) flag' n'' k'')
+      (an', flag', HsTvb an1 _ n'' k'') ->
+        return (HsTvb (an' { atv_dcolon = atv_dcolon an1
+                           , atv_modifiers = atv_modifiers an1 }) flag' n'' k'')
 
 instance ExactPrint (HsBndrVar GhcPs) where
   getAnnotationEntry _ = NoEntryVal
@@ -4032,6 +4115,17 @@ instance ExactPrint (HsType GhcPs) where
     ty' <- markAnnotated ty
     return (HsForAllTy { hst_xforall = an
                        , hst_tele = tele', hst_body = ty' })
+
+  exact (HsForEachTy { hst_xforeach = (f,r)
+                    , hst_bndrs = bndrs, hst_body = ty }) = do
+    f' <- markEpToken f
+    bndrs' <- mapM markAnnotated bndrs
+    r' <- case r of
+      Left arrow -> Left <$> markEpUniToken arrow
+      Right dot -> Right <$> markEpToken dot
+    ty' <- markAnnotated ty
+    return (HsForEachTy { hst_xforeach = (f',r')
+                       , hst_bndrs = bndrs', hst_body = ty' })
 
   exact (HsQualTy x ctxt ty) = do
     ctxt' <- markAnnotated ctxt
@@ -4100,6 +4194,114 @@ instance ExactPrint (HsType GhcPs) where
   exact (HsDocTy an ty doc) = do
     ty' <- markAnnotated ty
     return (HsDocTy an ty' doc)
+  exact (XHsType (HsTypeRange (open, dots, close) first next end)) = do
+    open' <- markEpToken open
+    first' <- markAnnotated first
+    next' <- traverse (\(commaTok, n) -> (,) <$> markEpToken commaTok <*> markAnnotated n) next
+    dots' <- markEpToken dots
+    end' <- markAnnotated end
+    close' <- markEpToken close
+    return (XHsType (HsTypeRange (open', dots', close') first' next' end'))
+  exact (XHsType (HsTypeSumArm parens before payload after)) = do
+    parens' <- markOpeningParen parens
+    before' <- mapM markEpToken before
+    payload' <- markAnnotated payload
+    after' <- mapM markEpToken after
+    parens'' <- markClosingParen parens'
+    return (XHsType (HsTypeSumArm parens'' before' payload' after'))
+  exact (XHsType (HsTypeListComp (open, bar, close) body quals)) = do
+    open' <- markEpToken open
+    body' <- markAnnotated body
+    bar' <- markEpToken bar
+    quals' <- traverse markAnnotated quals
+    close' <- markEpToken close
+    return (XHsType (HsTypeListComp (open', bar', close') body' quals'))
+  exact (XHsType (HsTypeLambda (lam, arr) binders body)) = do
+    lam' <- markEpToken lam
+    binders' <- mapM markAnnotated binders
+    arr' <- markEpUniToken arr
+    body' <- markAnnotated body
+    return (XHsType (HsTypeLambda (lam', arr') binders' body'))
+  exact (XHsType (HsTypeCase (case_tok, of_tok) braces scrutinee alts)) = do
+    case_tok' <- markEpToken case_tok
+    scrutinee' <- markAnnotated scrutinee
+    of_tok' <- markEpToken of_tok
+    (braces', alts') <- case braces of
+      Nothing -> (Nothing,) <$> mapM markAnnotated alts
+      Just (open, close) -> do
+        open' <- markEpToken open
+        alts' <- mapM markAnnotated alts
+        close' <- markEpToken close
+        return (Just (open', close'), alts')
+    return (XHsType (HsTypeCase (case_tok', of_tok') braces' scrutinee' alts'))
+  exact (XHsType (HsTypeIf ((ifTok, thenTok, elseTok), (beforeThen, beforeElse)) cond yes no)) = do
+    ifTok' <- markEpToken ifTok
+    cond' <- markAnnotated cond
+    beforeThen' <- traverse markEpToken beforeThen
+    thenTok' <- markEpToken thenTok
+    yes' <- markAnnotated yes
+    beforeElse' <- traverse markEpToken beforeElse
+    elseTok' <- markEpToken elseTok
+    no' <- markAnnotated no
+    return (XHsType (HsTypeIf ((ifTok', thenTok', elseTok'), (beforeThen', beforeElse')) cond' yes' no'))
+  exact (XHsType (HsTypeSectionL (open, close) lhs op)) = do
+    open' <- markEpToken open
+    lhs' <- markAnnotated lhs
+    op' <- markAnnotated op
+    close' <- markEpToken close
+    return (XHsType (HsTypeSectionL (open', close') lhs' op'))
+  exact (XHsType (HsTypeSectionR (open, close) op rhs)) = do
+    open' <- markEpToken open
+    op' <- markAnnotated op
+    rhs' <- markAnnotated rhs
+    close' <- markEpToken close
+    return (XHsType (HsTypeSectionR (open', close') op' rhs'))
+  exact (XHsType (HsTypeLamCase (lam, keyword) ann alts)) = do
+    lam' <- markEpToken lam
+    keyword' <- case keyword of
+      Left caseTok -> Left <$> markEpToken caseTok
+      Right casesTok -> Right <$> markEpToken casesTok
+    (ann', alts') <- markAnnListA ann $ setLayoutBoth $ mapM markAnnotated alts
+    return (XHsType (HsTypeLamCase (lam', keyword') ann' alts'))
+  exact (XHsType (HsTypeCaseHead name)) =
+    XHsType . HsTypeCaseHead <$> markAnnotated name
+  exact (XHsType (HsTypeSome (some, open, signature, close, bar) binder domain body)) = do
+    some' <- markEpToken some
+    open' <- markEpToken open
+    binder' <- markAnnotated binder
+    signature' <- markEpUniToken signature
+    domain' <- markAnnotated domain
+    close' <- markEpToken close
+    bar' <- markEpToken bar
+    body' <- markAnnotated body
+    return (XHsType (HsTypeSome (some', open', signature', close', bar') binder' domain' body'))
+  exact (XHsType (HsTypeCaseAlias generated alias body)) =
+    XHsType . HsTypeCaseAlias generated alias <$> markAnnotated body
+  exact (XHsType HsTypeLambdaCheck{}) =
+    error "exact: compiler-generated local lambda check"
+  exact (XHsType (HsTypeLetProductCheck con arity body)) =
+    XHsType <$> (HsTypeLetProductCheck <$> markAnnotated con <*> pure arity <*> markAnnotated body)
+  exact (XHsType (HsTypeExists (exists, sep_tok) binder body)) = do
+    exists' <- markEpToken exists
+    binder' <- markAnnotated binder
+    sep_tok' <- case sep_tok of
+      Left bar -> Left <$> markEpToken bar
+      Right dot_tok -> Right <$> markEpToken dot_tok
+    body' <- markAnnotated body
+    return (XHsType (HsTypeExists (exists', sep_tok') binder' body'))
+
+  exact (XHsType (HsTypeLet (let_tok, in_tok) braces source binds body)) = setLayoutBoth $ do
+    let' <- markEpToken let_tok
+    (braces', binds') <- case braces of
+      Nothing -> (Nothing,) <$> setLayoutBoth (traverse markAnnotated binds)
+      Just (open, close) -> do
+        open' <- markEpToken open
+        binds' <- setLayoutBoth $ traverse markAnnotated binds
+        close' <- markEpToken close
+        return (Just (open', close'), binds')
+    in' <- markEpToken in_tok
+    body' <- markAnnotated body
+    return (XHsType (HsTypeLet (let', in') braces' source binds' body'))
   exact (XHsType (HsBangTy ann (HsSrcBang mt up str) ty)) = do
     (ann', mt') <- exactBang (ann, mt) str
     ty' <- markAnnotated ty
@@ -4138,24 +4340,55 @@ instance ExactPrint (HsType GhcPs) where
 
 -- ---------------------------------------------------------------------
 
+-- | Include explicit metadata in the forall entry span.
+-- See Note [Exact forall metadata].
+forallMatchabilityEntry :: HasTrailing ann
+                       => EpAnn ann -> Maybe (LHsType GhcPs) -> Entry
+forallMatchabilityEntry an ma = fromAnn (forallMatchabilityAnn an ma)
+
+-- | Extend the absolute anchor through explicit forall metadata.
+-- See Note [Exact forall metadata].
+forallMatchabilityAnn :: EpAnn ann -> Maybe (LHsType GhcPs) -> EpAnn ann
+forallMatchabilityAnn (EpAnn (EpaSpan loc) anns cs) (Just ma) =
+  EpAnn (EpaSpan (combineSrcSpans loc (getLocA ma))) anns cs
+forallMatchabilityAnn an _ = an
+
+{- Note [Exact forall metadata]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The parser's forall annotation anchor ends at the separator. Explicit @ma
+metadata follows that separator. The exact printer emits metadata inside the
+forall entry, so that entry must end after metadata. Otherwise enterAnn resets
+the prior source position to the separator and counts the metadata width again
+when it prints the body. Extend absolute entry spans through metadata. Keep
+relative entry positions unchanged.
+
+GADT constructor outer binders also have a located wrapper. Extend that
+wrapper's anchor before entering it, so its exit does not reset the source
+position to the separator after the inner forall entry has printed metadata.
+-}
+
 instance ExactPrint (HsForAllTelescope GhcPs) where
-  getAnnotationEntry (HsForAllVis an _)   = fromAnn an
-  getAnnotationEntry (HsForAllInvis an _) = fromAnn an
+  getAnnotationEntry (HsForAllVis an ma _)   = forallMatchabilityEntry an ma
+  getAnnotationEntry (HsForAllInvis an ma _) = forallMatchabilityEntry an ma
 
-  setAnnotationAnchor (HsForAllVis an a) anc ts cs = HsForAllVis (setAnchorEpa an anc ts cs) a
-  setAnnotationAnchor (HsForAllInvis an a) anc ts cs = HsForAllInvis (setAnchorEpa an anc ts cs) a
+  setAnnotationAnchor (HsForAllVis an ma a) anc ts cs = HsForAllVis (setAnchorEpa an anc ts cs) ma a
+  setAnnotationAnchor (HsForAllInvis an ma a) anc ts cs = HsForAllInvis (setAnchorEpa an anc ts cs) ma a
 
-  exact (HsForAllVis (EpAnn l (f,r) cs) bndrs)   = do
+  exact (HsForAllVis (EpAnn l (f,r,at) cs) ma bndrs)   = do
     f' <- markEpUniToken f
     bndrs' <- mapM markAnnotated bndrs
     r' <- markEpUniToken r
-    return (HsForAllVis (EpAnn l (f',r') cs) bndrs')
+    at' <- mapM markEpToken at
+    ma' <- markAnnotated ma
+    return (HsForAllVis (EpAnn l (f',r',at') cs) ma' bndrs')
 
-  exact (HsForAllInvis (EpAnn l (f,d) cs) bndrs) = do
+  exact (HsForAllInvis (EpAnn l (f,d,at) cs) ma bndrs) = do
     f' <- markEpUniToken f
     bndrs' <- mapM markAnnotated bndrs
     d' <- markEpToken d
-    return (HsForAllInvis (EpAnn l (f',d') cs) bndrs')
+    at' <- mapM markEpToken at
+    ma' <- markAnnotated ma
+    return (HsForAllInvis (EpAnn l (f',d',at') cs) ma' bndrs')
 
 -- ---------------------------------------------------------------------
 
@@ -4238,6 +4471,65 @@ instance ExactPrint (HsSigType GhcPs) where
     return (HsSig a bndrs' ty')
 
 -- ---------------------------------------------------------------------
+
+instance ExactPrint HsTypeQualifier where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor q _ _ _ = q
+  exact (HsTypeGenerator pat tok xs) =
+    HsTypeGenerator <$> markAnnotated pat <*> markEpUniToken tok <*> markAnnotated xs
+  exact (HsTypeGuard guard) = HsTypeGuard <$> markAnnotated guard
+
+instance ExactPrint HsTypeCaseAlt where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor alt _ _ _ = alt
+  exact (HsTypeCaseAlt pat arr rhs) =
+    HsTypeCaseAlt <$> markAnnotated pat <*> markEpUniToken arr <*> markAnnotated rhs
+
+instance ExactPrint HsTypeLamCaseAlt where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor alt _ _ _ = alt
+  exact (HsTypeLamCaseAlt pats arr rhs) =
+    HsTypeLamCaseAlt <$> mapM markAnnotated pats <*> markEpUniToken arr <*> markAnnotated rhs
+
+instance ExactPrint HsTypeLetBind where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor bind _ _ _ = bind
+  exact (HsTypeLetBind sig var eq rhs) =
+    HsTypeLetBind <$> traverse signature sig <*> markAnnotated var <*> markEpToken eq <*> markAnnotated rhs
+    where
+      signature (name, colon, kind, semi) =
+        (,,,) <$> markAnnotated name <*> markEpUniToken colon <*> markAnnotated kind <*> markEpToken semi
+  exact (HsTypeLetPairBind pair eq rhs) =
+    HsTypeLetPairBind <$> markAnnotated pair <*> markEpToken eq <*> markAnnotated rhs
+  exact (HsTypeLetSynBind name params eq rhs) =
+    HsTypeLetSynBind <$> markAnnotated name <*> mapM markAnnotated params
+                     <*> markEpToken eq <*> markAnnotated rhs
+  exact (HsTypeLetProductBind (open, close) con fields eq rhs) = do
+    open' <- markEpToken open
+    con' <- markAnnotated con
+    fields' <- traverse markAnnotated fields
+    close' <- markEpToken close
+    eq' <- markEpToken eq
+    rhs' <- markAnnotated rhs
+    return (HsTypeLetProductBind (open', close') con' fields' eq' rhs')
+
+instance ExactPrint HsTypeLetPair where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor pair _ _ _ = pair
+  exact (HsTypeLetPair (open, comma, close) left right) = do
+    open' <- markEpToken open
+    left' <- markAnnotated left
+    comma' <- markEpToken comma
+    right' <- markAnnotated right
+    close' <- markEpToken close
+    pure (HsTypeLetPair (open', comma', close') left' right')
+
+instance ExactPrint HsTypeLetPat where
+  getAnnotationEntry = const NoEntryVal
+  setAnnotationAnchor pat _ _ _ = pat
+  exact (HsTypeLetPatVar name) = HsTypeLetPatVar <$> markAnnotated name
+  exact (HsTypeLetPatWild wildcard) = HsTypeLetPatWild <$> markEpToken wildcard
+  exact (HsTypeLetPatPair (L loc pair)) = HsTypeLetPatPair . L loc <$> markAnnotated pair
 
 instance ExactPrint (LocatedN RdrName) where
   getAnnotationEntry (L sann _) = fromAnn sann
@@ -4374,40 +4666,142 @@ instance ExactPrint (ConDecl GhcPs) where
   setAnnotationAnchor a _ _ _ = a
 
 -- based on pprConDecl
-  exact (ConDeclH98 { con_ext = AnnConDeclH98 tforall tdot tdarrow
+  exact (ConDeclH98 { con_ext = ext
                     , con_name = con
-                    , con_forall = has_forall
-                    , con_ex_tvs = ex_tvs
-                    , con_mb_cxt = mcxt
+                    , con_telescope = teles
                     , con_args = args
                     , con_modifiers = mods
                     , con_doc = doc }) = do
     mods' <- mapM markAnnotated mods
-    tforall' <- if has_forall
-      then markEpUniToken tforall
-      else return tforall
-    ex_tvs' <- mapM markAnnotated ex_tvs
-    tdot' <- if has_forall
-      then markEpToken tdot
-      else return tdot
-    mcxt' <- markAnnotated mcxt
-    tdarrow' <- if (isJust mcxt)
-      then markEpUniToken tdarrow
-      else return tdarrow
-
-    (con', args') <- exact_details args
-    return (ConDeclH98 { con_ext = AnnConDeclH98 tforall' tdot' tdarrow'
+    ib' <- markAnnotated (toInnerBindings teles (H98ConBody con args))
+    let (teles', H98ConBody con' args') = fromInnerBindings ib'
+    return (ConDeclH98 { con_ext = ext
                        , con_name = con'
-                       , con_forall = has_forall
-                       , con_ex_tvs = ex_tvs'
-                       , con_mb_cxt = mcxt'
+                       , con_telescope = teles'
                        , con_args = args'
                        , con_modifiers = mods'
                        , con_doc = doc })
 
+  -- -----------------------------------
+
+  exact con@ConDeclGADT { con_g_ext = ann@AnnConDeclGADT
+                           { acdg_observation = True, acdg_dcolon = dcol }
+                       , con_names = names }
+    | Just sig <- codataObservationSig con = do
+    names' <- mapM markAnnotated names
+    dcol' <- markEpUniToken dcol
+    sig' <- markAnnotated sig
+    return con { con_names = names'
+               , con_g_ext = ann { acdg_dcolon = dcol' }
+               , con_outer_bndrs = L (getLoc sig') (sig_bndrs (unLoc sig'))
+               , con_res_ty = sig_body (unLoc sig') }
+
+  exact (ConDeclGADT { con_g_ext = AnnConDeclGADT ops cps dcol is_observation
+                     , con_names = cons
+                     , con_outer_bndrs = outer_bndrs
+                     , con_telescope = teles
+                     , con_g_args = args
+                     , con_modifiers = mods
+                     , con_res_ty = res_ty, con_doc = doc }) = do
+    mods' <- mapM markAnnotated mods
+    cons' <- mapM markAnnotated cons
+    dcol' <- markEpUniToken dcol
+    epTokensToComments "(" ops
+    epTokensToComments ")" cps
+
+    outer_bndrs' <- case outer_bndrs of
+      L _ (HsOuterImplicit _) -> return outer_bndrs
+      L an bndrs@HsOuterExplicit{hso_matchability = ma} ->
+        -- See Note [Exact forall metadata].
+        markAnnotated (L (forallMatchabilityAnn an ma) bndrs)
+
+    let ib = toInnerBindings teles (GadtConBody args res_ty)
+    ib' <- markAnnotated ib
+    let (teles', GadtConBody args' res_ty') = fromInnerBindings ib'
+
+    return (ConDeclGADT { con_g_ext = AnnConDeclGADT [] [] dcol' is_observation
+                        , con_names = cons'
+                        , con_outer_bndrs = outer_bndrs'
+                        , con_telescope = teles'
+                        , con_g_args = args'
+                        , con_modifiers = mods'
+                        , con_res_ty = res_ty', con_doc = doc })
+
+-- ---------------------------------------------------------------------
+
+-- | The part of an H98 constructor inside its ordered prefix.
+data H98ConBody = H98ConBody (LIdP GhcPs) (HsConDeclH98Details GhcPs)
+
+-- | The part of a GADT constructor inside its ordered prefix.
+data GadtConBody = GadtConBody (HsConDeclGADTDetails GhcPs) (LHsType GhcPs)
+
+-- | Nest prefix nodes around a constructor body for exact printing.
+-- See Note [Exact constructor telescopes].
+data InnerBindings body
+  = InnerMore (LHsGadtTelescope GhcPs) (InnerBindings body)
+  | InnerDone body
+
+-- | Nest the prefix nodes around their constructor body.
+toInnerBindings :: [LHsGadtTelescope GhcPs]
+                -> body -> InnerBindings body
+toInnerBindings [] inner = InnerDone inner
+toInnerBindings (b:bs) inner = InnerMore b (toInnerBindings bs inner)
+
+-- | Recover the updated prefix in its original source order.
+fromInnerBindings :: InnerBindings body -> ([LHsGadtTelescope GhcPs], body)
+fromInnerBindings = go []
+  where
+    go acc (InnerMore b n) = go (b:acc) n
+    go acc (InnerDone x) = (reverse acc,x)
+
+{- Note [Exact constructor telescopes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+H98 and GADT prefixes contain forall groups, contexts, and parentheses in
+source order. Nest the body inside these nodes so that each closing parenthesis
+follows the body. The context child owns its => token. Do not print another =>
+from the constructor declaration. See Note [Constructor telescope contexts]
+in GHC.Hs.Decls.
+
+Extraction accumulates nodes at the front of a list. Reverse that list once
+at the end to retain the original prefix order after exact printing.
+
+A context node's synthetic outer span covers only the context, while its
+nested printing action includes the remaining constructor body. Do not enter
+that outer span: its exit would reset the prior source position before the
+body. The context child owns its source anchor, comments, and => token.
+-}
+
+instance ExactPrint body => ExactPrint (InnerBindings body) where
+  getAnnotationEntry (InnerMore (L _ HsGadtContext{}) _) = NoEntryVal
+  getAnnotationEntry (InnerMore (L li _) _) = fromAnn li
+  getAnnotationEntry (InnerDone _)          = NoEntryVal
+
+  setAnnotationAnchor (InnerMore li n) anc ts cs = InnerMore (setAnchorAn li anc ts cs) n
+  setAnnotationAnchor (InnerDone x) _ _ _ = InnerDone x
+
+  exact (InnerMore (L li (HsGadtForAll x tele)) n) = do
+    tele' <- markAnnotated tele
+    n' <- markAnnotated n
+    return (InnerMore (L li (HsGadtForAll x tele')) n')
+  exact (InnerMore (L li (HsGadtContext ctxt)) n) = do
+    ctxt' <- markAnnotated ctxt
+    n' <- markAnnotated n
+    return (InnerMore (L li (HsGadtContext ctxt')) n')
+  exact  (InnerMore (L l (HsGadtPar (lp, rp))) xs) = do
+    lp' <- markEpToken lp
+    xs' <- markAnnotated xs
+    rp' <- markEpToken rp
+    return (InnerMore (L l (HsGadtPar (lp',rp'))) xs')
+  exact (InnerDone body) = InnerDone <$> markAnnotated body
+
+instance ExactPrint H98ConBody where
+  getAnnotationEntry _ = NoEntryVal
+  setAnnotationAnchor body _ _ _ = body
+  exact (H98ConBody con args) = do
+    (con', args') <- exact_details args
+    return (H98ConBody con' args')
     where
-    -- In ppr_details: let's not print the multiplicities (they are always 1, by
-    -- definition) as they do not appear in an actual declaration.
+      -- H98 declarations do not contain explicit field multiplicities.
       exact_details (InfixCon x t1 t2) = do
         t1' <- markAnnotated t1
         con' <- markAnnotated con
@@ -4424,72 +4818,10 @@ instance ExactPrint (ConDecl GhcPs) where
         cc' <- markEpToken cc
         return (con', RecCon (oc',cc') fields')
 
-  -- -----------------------------------
-
-  exact (ConDeclGADT { con_g_ext = AnnConDeclGADT ops cps dcol
-                     , con_names = cons
-                     , con_outer_bndrs = outer_bndrs
-                     , con_inner_bndrs = inner_bndrs
-                     , con_cxts = cxts, con_g_args = args
-                     , con_modifiers = mods
-                     , con_res_ty = res_ty, con_doc = doc }) = do
-    mods' <- mapM markAnnotated mods
-    cons' <- mapM markAnnotated cons
-    dcol' <- markEpUniToken dcol
-    epTokensToComments "(" ops
-    epTokensToComments ")" cps
-
-    outer_bndrs' <- case outer_bndrs of
-      L _ (HsOuterImplicit _) -> return outer_bndrs
-      _ -> markAnnotated outer_bndrs
-
-    let ib = toInnerBindings inner_bndrs (cxts, args, res_ty)
-    ib' <- markAnnotated ib
-    let (inner_bndrs', (cxts', args', res_ty')) = fromInnerBindings ib'
-
-    return (ConDeclGADT { con_g_ext = AnnConDeclGADT [] [] dcol'
-                        , con_names = cons'
-                        , con_outer_bndrs = outer_bndrs'
-                        , con_inner_bndrs = inner_bndrs'
-                        , con_cxts = cxts', con_g_args = args'
-                        , con_modifiers = mods'
-                        , con_res_ty = res_ty', con_doc = doc })
-
--- ---------------------------------------------------------------------
-
-data InnerBindings
-  = InnerMore (LHsGadtTelescope GhcPs) InnerBindings
-  | InnerDone ([LHsContext GhcPs], HsConDeclGADTDetails GhcPs, LHsType GhcPs)
-
-toInnerBindings :: [LHsGadtTelescope GhcPs]
-                -> ([LHsContext GhcPs], HsConDeclGADTDetails GhcPs, LHsType GhcPs) -> InnerBindings
-toInnerBindings [] inner = InnerDone inner
-toInnerBindings (b:bs) inner = InnerMore b (toInnerBindings bs inner)
-
-fromInnerBindings :: InnerBindings -> ([LHsGadtTelescope GhcPs], ([LHsContext GhcPs], HsConDeclGADTDetails GhcPs, LHsType GhcPs))
-fromInnerBindings = go []
-  where
-    go acc (InnerMore b n) = go (b:acc) n
-    go acc (InnerDone x) = (acc,x)
-
-instance ExactPrint InnerBindings where
-  getAnnotationEntry (InnerMore (L li _) _) = fromAnn li
-  getAnnotationEntry (InnerDone _)          = NoEntryVal
-
-  setAnnotationAnchor (InnerMore li n) anc ts cs = InnerMore (setAnchorAn li anc ts cs) n
-  setAnnotationAnchor (InnerDone x) _ _ _ = InnerDone x
-
-  exact (InnerMore (L li (HsGadtForAll x tele)) n) = do
-    tele' <- markAnnotated tele
-    n' <- markAnnotated n
-    return (InnerMore (L li (HsGadtForAll x tele')) n')
-  exact  (InnerMore (L l (HsGadtPar (lp, rp))) xs) = do
-    lp' <- markEpToken lp
-    xs' <- markAnnotated xs
-    rp' <- markEpToken rp
-    return (InnerMore (L l (HsGadtPar (lp',rp'))) xs')
-  exact (InnerDone (cxts, args, res_ty)) = do
-    cxts' <- mapM markAnnotated cxts
+instance ExactPrint GadtConBody where
+  getAnnotationEntry _ = NoEntryVal
+  setAnnotationAnchor body _ _ _ = body
+  exact (GadtConBody args res_ty) = do
     args' <-
       case args of
           (PrefixConGADT x args0) -> do
@@ -4502,7 +4834,7 @@ instance ExactPrint InnerBindings where
             rarr' <- markEpUniToken rarr
             return (RecConGADT (oc',cc',rarr') fields')
     res_ty' <- markAnnotated res_ty
-    return (InnerDone (cxts', args', res_ty'))
+    return (GadtConBody args' res_ty')
 
 -- ---------------------------------------------------------------------
 
@@ -4515,17 +4847,20 @@ instance ExactPrint Void where
 
 instance ExactPrintTVFlag flag => ExactPrint (HsOuterTyVarBndrs flag GhcPs) where
   getAnnotationEntry (HsOuterImplicit _) = NoEntryVal
-  getAnnotationEntry (HsOuterExplicit an _) = fromAnn an
+  -- See Note [Exact forall metadata].
+  getAnnotationEntry (HsOuterExplicit an ma _) = forallMatchabilityEntry an ma
 
   setAnnotationAnchor (HsOuterImplicit a) _ _ _ = HsOuterImplicit a
-  setAnnotationAnchor (HsOuterExplicit an a) anc ts cs = HsOuterExplicit (setAnchorEpa an anc ts cs) a
+  setAnnotationAnchor (HsOuterExplicit an ma a) anc ts cs = HsOuterExplicit (setAnchorEpa an anc ts cs) ma a
 
   exact b@(HsOuterImplicit _) = pure b
-  exact (HsOuterExplicit (EpAnn l (f,d) cs) bndrs) = do
+  exact (HsOuterExplicit (EpAnn l (f,d,at) cs) ma bndrs) = do
     f' <- markEpUniToken f
     bndrs' <- mapM markAnnotated bndrs
     d' <- markEpToken d
-    return (HsOuterExplicit (EpAnn l (f',d') cs) bndrs')
+    at' <- mapM markEpToken at
+    ma' <- markAnnotated ma
+    return (HsOuterExplicit (EpAnn l (f',d',at') cs) ma' bndrs')
 
 -- ---------------------------------------------------------------------
 
@@ -5120,63 +5455,21 @@ setPosP l = do
   debugM $ "setPosP:" ++ show l
   modify (\s -> s {pPos = l})
 
--- ---------------------------------------------------------------------
+getExtraDP :: (Monad m, Monoid w) => EP w m (Maybe EpaLocation)
+getExtraDP = gets uExtraDP
 
---------
+setExtraDP :: (Monad m, Monoid w) => Maybe EpaLocation -> EP w m ()
+setExtraDP md = do
+  debugM $ "setExtraDP:" ++ show md
+  modify (\s -> s {uExtraDP = md})
 
--- | Start a new layout frame, with the anchor for the items to be
---   printed for this layout
-pushListLayout :: (Monad m, Monoid w) => EpaLocation -> EP w m ()
-pushListLayout d = do
-  debugM $ "pushListLayout:" ++ showAst d
-  modify (\s -> s { uListLayout = (ListLayoutFrame (Just d) Nothing):uListLayout s })
-  stack <- gets uListLayout
-  debugM $ "pushListLayout:stack" ++ showAst stack
+getExtraDPReturn :: (Monad m, Monoid w) => EP w m (Maybe EpaLocation)
+getExtraDPReturn = gets uExtraDPReturn
 
--- | One-shot read of the layout list anchor, so it can be updated on the first
--- print where it is active
-getListLayoutAnchor :: (Monad m, Monoid w) => EP w m (Maybe EpaLocation)
-getListLayoutAnchor = do
-  r <- peekListLayoutAnchor
-  debugM $ "getListLayoutAnchor:" ++ showAst r
-  let reset [] = []
-      reset (ListLayoutFrame _ rr:t) = (ListLayoutFrame Nothing rr):t
-  modify (\s -> s { uListLayout = reset (uListLayout s) })
-  return r
-
-peekListLayoutAnchor :: (Monad m, Monoid w) => EP w m (Maybe EpaLocation)
-peekListLayoutAnchor = do
-  let val [] = Nothing
-      val (ListLayoutFrame a _:_) = a
-  stack <- gets uListLayout
-  debugM $ "peeklistlayoutanchor:stack:" ++ showAst stack
-  debugM $ "peeklistlayoutanchor:val:" ++ showAst (val stack)
-  return (val stack)
-
-
-setListLayoutReturn :: (Monad m, Monoid w) => EpaLocation -> EP w m ()
-setListLayoutReturn d = do
-  debugM $ "setListLayoutReturn:" ++ showAst d
-  let update [] = []
-      update (ListLayoutFrame a _:t) = ListLayoutFrame a (Just d):t
-  modify (\s -> s { uListLayout = update (uListLayout s) })
-  stack <- gets uListLayout
-  debugM $ "setListLayoutReturn:stack:" ++ showAst stack
-
--- | Ends a layout frame, returning the anchor if it has been updated
--- | to be a delta
-popListLayout :: (Monad m, Monoid w) => EP w m (Maybe EpaLocation)
-popListLayout = do
-  let pop [] = []
-      pop (_:t) = t
-  cur <- gets uListLayout
-  let r = case cur of
-            (h:_) -> llfAnchorReturn h
-            [] -> Nothing
-  modify (\s -> s { uListLayout = pop (uListLayout s) })
-  return r
-
--- ---------------------------------------------------------------------
+setExtraDPReturn :: (Monad m, Monoid w) => Maybe EpaLocation -> EP w m ()
+setExtraDPReturn md = do
+  debugM $ "setExtraDPReturn:" ++ show md
+  modify (\s -> s {uExtraDPReturn = md})
 
 getPriorEndD :: (Monad m, Monoid w) => EP w m Pos
 getPriorEndD = gets dPriorEndPosition

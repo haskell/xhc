@@ -1,0 +1,73 @@
+NativePatSynSourceFail.hs:44:13: error: [GHC-83865]
+    • Couldn't match type: fPartRec (S n6)
+                     with: S (fPartRec n6)
+      Expected: fPartRec (S n6) :~: S (fPartRec n6)
+        Actual: fPartRec (S n6) :~: fPartRec (S n6)
+    • In the expression: Refl
+      In an equation for ‘badPart’: badPart _ = Refl
+
+NativePatSynSourceFail.hs:47:12: error: [GHC-83865]
+    • Couldn't match type ‘Z’ with ‘S Z’
+      Expected: gWeird Z :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘badWeird’: badWeird = Refl
+
+NativePatSynSourceFail.hs:50:12: error: [GHC-83865]
+    • Couldn't match type: gDivRec (S n5)
+                     with: S (gDivRec n5)
+      Expected: gDivRec (S n5) :~: S (gDivRec n5)
+        Actual: gDivRec (S n5) :~: gDivRec (S n5)
+    • In the expression: Refl
+      In an equation for ‘badDiv’: badDiv _ = Refl
+
+NativePatSynSourceFail.hs:53:13: error: [GHC-83865]
+    • Couldn't match type: gBang n4
+                     with: S n4
+      Expected: gBang n4 :~: S n4
+        Actual: gBang n4 :~: gBang n4
+    • In the expression: Refl
+      In an equation for ‘badBang’: badBang _ = Refl
+
+NativePatSynSourceFail.hs:56:16: error: [GHC-83865]
+    • Couldn't match type ‘gNatBang (S n3)’ with ‘Z’
+      Expected: gNatBang (S n3) :~: Z
+        Actual: gNatBang (S n3) :~: gNatBang (S n3)
+    • In the expression: Refl
+      In an equation for ‘badNatBang’: badNatBang _ = Refl
+
+NativePatSynSourceFail.hs:59:15: error: [GHC-83865]
+    • Couldn't match type ‘gPolyBang (Just x)’ with ‘Z’
+      Expected: gPolyBang (Just x) :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘badPolyBang’: badPolyBang = Refl
+    • Relevant bindings include
+        badPolyBang :: gPolyBang (Just x) :~: Z
+          (bound at NativePatSynSourceFail.hs:59:1)
+
+NativePatSynSourceFail.hs:62:15: error: [GHC-83865]
+    • Couldn't match type: NativePatSynSourceLib.$bStrictS n2
+                     with: SS n2
+      Expected: gStrict n2 :~: SS n2
+        Actual: NativePatSynSourceLib.$bStrictS n2
+                :~: NativePatSynSourceLib.$bStrictS n2
+    • In the expression: Refl
+      In an equation for ‘badStrict’: badStrict _ = Refl
+
+NativePatSynSourceFail.hs:65:12: error: [GHC-83865]
+    • Couldn't match type: gClsRec (S n1)
+                     with: S (gClsRec n1)
+      Expected: gClsRec (S n1) :~: S (gClsRec n1)
+        Actual: gClsRec (S n1) :~: gClsRec (S n1)
+    • In the expression: Refl
+      In an equation for ‘badCls’: badCls _ = Refl
+
+NativePatSynSourceFail.hs:68:15: error: [GHC-83865]
+    • Couldn't match type: gOpaqueRec (S n)
+                     with: S (gOpaqueRec n)
+      Expected: gOpaqueRec (S n) :~: S (gOpaqueRec n)
+        Actual: gOpaqueRec (S n) :~: gOpaqueRec (S n)
+    • In the expression: Refl
+      In an equation for ‘badOpaque’: badOpaque _ = Refl
+

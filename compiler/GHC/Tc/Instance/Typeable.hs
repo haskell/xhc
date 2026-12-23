@@ -9,6 +9,7 @@
 
 module GHC.Tc.Instance.Typeable (
   mkTypeableBinds
+  , earlyTypeableRepIds
   , tyConIsTypeable
   , kindIsTypeable
   )
@@ -23,26 +24,37 @@ import GHC.Tc.Utils.Env
 import GHC.Tc.Types.Evidence ( mkWpTyApps )
 import GHC.Tc.Utils.Monad
 import GHC.Tc.Utils.TcType
+import GHC.Tc.Types.Origin ( CtOrigin(OccurrenceOf) )
+import GHC.Tc.Solver.Monad ( runTcSEqualities )
+import GHC.Tc.Solver.Rewrite ( rewriteFamilyAxioms )
 
 import GHC.Iface.Env( newGlobalBinder )
 
 import GHC.Builtin.Modules( gHC_TYPES, gHC_PRIM )
 import GHC.Builtin.KnownOccs
-import GHC.Builtin.KnownKeys (trTyConTyConKey)
+import GHC.Builtin.KnownKeys (charPrimLitTyConKey, getUnique, hasKey, isSizePrimTyConKey, logicalFunTyConKey, trTyConTyConKey)
 import GHC.Builtin.WiredIn.Prim ( primTyCons )
 import GHC.Builtin.WiredIn.Types
                   ( runtimeRepTyCon
                   , levityTyCon, vecCountTyCon, vecElemTyCon
-                  , nilDataCon, consDataCon )
+                  , nilDataCon, consDataCon
+                  , matchableDataConTy )
 
 import GHC.Types.Basic ( TypeOrConstraint(..) )
 import GHC.Types.InlinePragma ( neverInlinePragma )
 import GHC.Types.SourceText ( SourceText(..) )
 import GHC.Types.Name
+import GHC.Types.Name.Reader (isLocalGRE, lookupGRE_Name)
+import GHC.Types.SourceFile (HscSource(HsSrcFile))
+import GHC.Types.TypeEnv (lookupTypeEnv)
 import GHC.Types.Id
-import GHC.Types.Var ( VarBndr(..) )
+import GHC.Types.Var ( VarBndr(..), TerminationMode(..), forAllTermMode, funTyTermMode )
+import GHC.Types.Var.Set ( isEmptyVarSet )
 
-import GHC.Core.TyCo.Rep( Type(..), TyLit(..) )
+import GHC.Core.TyCo.Rep( Type(..), TyLit(..), isEmptyCoHoleSet )
+import GHC.Core.Coercion ( coVarsOfCo )
+import GHC.Core.TyCo.FVs ( coVarsOfType, coHolesOfType, coHolesOfCo )
+import GHC.Core.Reduction ( Reduction(..) )
 import GHC.Core.Type
 import GHC.Core.TyCon
 import GHC.Core.DataCon
@@ -56,8 +68,10 @@ import GHC.Utils.Fingerprint(Fingerprint(..), fingerprintString, fingerprintFing
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
 import GHC.Utils.Misc
+import GHC.Utils.Monad ( allM )
 import GHC.Data.FastString ( FastString, mkFastString, fsLit )
 
+import Control.Monad ( filterM )
 import Control.Monad.Trans.State.Strict
 import Control.Monad.Trans.Class (lift)
 import Data.Maybe ( isJust )
@@ -341,7 +355,7 @@ mkTypeableBinds
        { -- Create a binding for $trModule.
          -- Do this before processing any data type declarations,
          -- which need tcg_tr_module to be initialised
-       ; (tcg_env, mod_id) <- mkModIdBindings this_mod "$trModule"
+       ; (tcg_env, mod_id) <- mkModIdBindings this_mod this_mod "$trModule"
 
          -- Now we can generate the TyCon representations...
          -- First we handle the primitive TyCons if we are compiling GHC.Types
@@ -360,14 +374,45 @@ mkTypeableBinds
       | mod == gHC_TYPES                = False
       | otherwise                       = null tycons_that_need
 
-    tc_needs_typeable :: TyCon -> Bool
-    tc_needs_typeable tc
-      | tc `elem` ghcTypesTypeableTyCons
-      = False
-      | otherwise =
-          isAlgTyCon tc
-       || isDataFamilyTyCon tc
-       || isClassTyCon tc
+-- | The roots from which final Typeable bindings are generated.
+tc_needs_typeable :: TyCon -> Bool
+tc_needs_typeable tc
+  | tc `elem` ghcTypesTypeableTyCons = False
+  | otherwise = isAlgTyCon tc || isDataFamilyTyCon tc || isClassTyCon tc
+
+-- | Get the final representation Ids for ordinary local data types whose
+-- visible parameters and result have kind Type. The caller must not make
+-- Core that depends on these Ids executable.
+earlyTypeableRepIds :: TcM [Id]
+earlyTypeableRepIds = do
+  env <- getGblEnv
+  dflags <- getDynFlags
+  let this_mod = tcg_mod env
+      candidates =
+        [ name | tc <- tcg_tcs env
+               , tc_needs_typeable tc, isVanillaAlgTyCon tc
+               , not (isTypeDataTyCon tc)
+               , ordinary_kind (tyConKind tc)
+               , Just gre <- [lookupGRE_Name (tcg_rdr_env env) (tyConName tc)]
+               , isLocalGRE gre
+               , Just name <- [tyConRepName_maybe tc], nameModule_maybe name == Just this_mod
+               , Nothing <- [lookupTypeEnv (tcg_type_env env) name] ]
+  if tcg_src env /= HsSrcFile || this_mod /= tcg_semantic_mod env
+     || this_mod == gHC_TYPES || gopt Opt_NoTypeableBinds dflags
+     || gopt Opt_RebindableKnownNames dflags
+    then pure []
+    else case candidates of
+      [] -> pure []
+      _  -> do
+        rep_ty <- mkTyConTy <$> tcLookupKnownKeyTyCon trTyConTyConKey
+        pure (map (mkTypeableRepId rep_ty) candidates)
+  where
+    -- This is the simple KindRepFun case in mkKindRepRhs. Accept
+    -- only Type at each leaf, with no forall or dependent arrow.
+    ordinary_kind (FunTy af ma mult arg res)
+      | af == FTF_T_T, ma `eqType` matchableDataConTy, isManyTy mult
+      = tcIsLiftedTypeKind arg && ordinary_kind res
+    ordinary_kind kind = tcIsLiftedTypeKind kind
 
 
 {- *********************************************************************
@@ -376,14 +421,15 @@ mkTypeableBinds
 *                                                                      *
 ********************************************************************* -}
 
-mkModIdBindings :: Module -> String -> TcM (TcGblEnv, Id)
+mkModIdBindings :: Module -> Module -> String -> TcM (TcGblEnv, Id)
 -- The String is typically "$trModule"
 -- The returned Id is for $trModule :: Module
 -- A binding giving a runtime representation for the name of the module
-mkModIdBindings mod occ_str
-  = do { mod_rhs <- mkModIdRHS mod
+-- See Note [Primitive Typeable module identity].
+mkModIdBindings bind_mod rep_mod occ_str
+  = do { mod_rhs <- mkModIdRHS rep_mod
        ; loc    <- getSrcSpanM
-       ; mod_nm <- newGlobalBinder mod (mkVarOcc occ_str) Nothing loc
+       ; mod_nm <- newGlobalBinder bind_mod (mkVarOcc occ_str) Nothing loc
        ; trModuleTyCon <- tcLookupKnownOccTyCon trModuleTyConOcc
 
        ; let mod_id = mkExportedVanillaId mod_nm (mkTyConTy trModuleTyCon)
@@ -394,6 +440,22 @@ mkModIdBindings mod occ_str
        ; tcg_env <- tcExtendGlobalValEnv [mod_id] getGblEnv
        ; let tcg_env' = tcg_env `addTypecheckedBinds` [[mod_bind]]
        ; return (tcg_env', mod_id) }
+
+{- Note [Primitive Typeable module identity]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+GHC.Internal.Prim is a virtual module. It has no object code. We therefore
+emit its Typeable bindings in GHC.Internal.Types. The binding's module and
+the represented module are different in this case.
+
+The stored Module must agree with the module used by mkTyConRepTyConRHS to
+compute the TyCon fingerprint. Binary decoding reconstructs that fingerprint
+from the stored package, module, and name. If the stored module is
+GHC.Internal.Types but the fingerprint uses GHC.Internal.Prim, a binary
+round trip changes the identity of TYPE and FUN. In the observed TYPE
+failure, the decoded TYPE application did not become TrType. Function
+decoding then rejected Int because its kind Type differed from the decoded
+TYPE LiftedRep.
+-}
 
 mkModIdRHS :: Module -> TcM (LHsExpr GhcTc)
 mkModIdRHS mod
@@ -432,30 +494,36 @@ data TyConTodo
                 -- ^ The 'TyCon's in need of bindings kinds
            }
 
+-- | Build the identifier used by the final Typeable binding.
+mkTypeableRepId :: Type -> TyConRepName -> Id
+mkTypeableRepId rep_ty rep_name =
+  mkExportedVanillaId rep_name rep_ty `setInlinePragma` neverInlinePragma
+  -- See Note [NOINLINE on generated Typeable bindings].
+
 todoForTyCons :: Module -> Id -> [TyCon] -> TcM TypeRepTodo
 todoForTyCons mod mod_id tycons = do
     trTyConTy <- mkTyConTy <$> tcLookupKnownKeyTyCon trTyConTyConKey
-    let mk_rep_id :: TyConRepName -> Id
-        mk_rep_id rep_name = mkExportedVanillaId rep_name trTyConTy
-                             `setInlinePragma` neverInlinePragma
-                          -- See Note [NOINLINE on generated Typeable bindings]
-
-    let typeable_tycons :: [TypeableTyCon]
-        typeable_tycons =
+    let candidate_tycons :: [TypeableTyCon]
+        candidate_tycons =
             [ TypeableTyCon { tycon = tc''
-                            , tycon_rep_id = mk_rep_id rep_name
+                            , tycon_rep_id = mkTypeableRepId trTyConTy rep_name
                             }
             | tc     <- tycons
             , tc'    <- tc : tyConATs tc
               -- We need type representations for any associated types
-            , let promoted = map promoteDataCon (tyConDataCons tc')
+            , let promoted = [ promoteDataCon dc
+                             | dc <- tyConDataCons tc'
+                             , dataConCanPromote dc ]
+                  -- Only retained constructors with a checked promoted
+                  -- telescope have a promoted TyCon.
+                  -- See Note [Promoting retained constructors] in GHC.Core.DataCon.
             , tc''   <- tc' : promoted
               -- Don't make bindings for data-family instance tycons.
               -- Do, however, make them for their promoted datacon (see #13915).
             , not $ isDataFamInstTyCon tc''
             , Just rep_name <- pure $ tyConRepName_maybe tc''
-            , tyConIsTypeable tc''
             ]
+    typeable_tycons <- filterM (tyConIsTypeable . tycon) candidate_tycons
     return $ TyConTodo $
              TCTD { mod_rep_expr    = nlHsVar mod_id
                   , pkg_fingerprint = pkg_fpr
@@ -504,7 +572,8 @@ mkPrimTypeableTodos :: Module -> Id -> TcM (TcGblEnv, [TypeRepTodo])
 mkPrimTypeableTodos mod this_mod_id
   | mod == gHC_TYPES
   = do { -- Build Module binding for GHC.Prim
-         (gbl_env',  ghc_prim_module_id) <- mkModIdBindings mod "tr$ModuleGHCPrim"
+         -- See Note [Primitive Typeable module identity].
+         (gbl_env',  ghc_prim_module_id) <- mkModIdBindings mod gHC_PRIM "tr$ModuleGHCPrim"
 
          -- Build TypeRepTodos for types in GHC.Prim
        ; todo2 <- todoForTyCons gHC_PRIM ghc_prim_module_id
@@ -593,7 +662,9 @@ mkTyConRepBinds stuff todo (TypeableTyCon {..})
        let (bndrs, kind) = splitForAllForAllTyBinders (tyConKind tycon)
        liftTc $ traceTc "mkTyConKindRepBinds"
                         (ppr tycon $$ ppr (tyConKind tycon) $$ ppr kind)
-       let ctx = mkDeBruijnContext (map binderVar bndrs)
+       -- todoForTyCons certified these annotations before constructing the todo.
+       -- See Note [Forall matchability in Typeable kind prefixes].
+       let ctx = mkDeBruijnContext (map (binderVar . snd) bndrs)
        kind_rep <- getKindRep stuff ctx kind
 
        -- Make the TyCon binding
@@ -603,14 +674,62 @@ mkTyConRepBinds stuff todo (TypeableTyCon {..})
 
 -- | Is a particular 'TyCon' representable by @Typeable@?. These exclude type
 -- families and polytypes.
-tyConIsTypeable :: TyCon -> Bool
-tyConIsTypeable tc = isJust (tyConRepName_maybe tc)
-                  && kindIsTypeable (dropForAlls $ tyConKind tc)
+tyConIsTypeable :: TyCon -> TcM Bool
+tyConIsTypeable tc
+  | tc `hasKey` charPrimLitTyConKey = return False
+  | isSizePrimTyConKey (getUnique tc) = return False
+  | tc `hasKey` logicalFunTyConKey = return False
+  | not (isJust (tyConRepName_maybe tc)) = return False
+  | Just dc <- isPromotedDataCon_maybe tc
+  , not (dataConCanPromote dc)
+  = return False
+  | otherwise
+  = do { prefix_ok <- allM matchable_bndr bndrs
+       ; let lifted_bndrs = all (\(_, Bndr tv _) -> tcIsLiftedTypeKind (typeKind (varType tv))) bndrs
+       ; if prefix_ok && lifted_bndrs then kindIsTypeable body else return False }
+  where
+    (bndrs, body) = splitForAllForAllTyBinders (tyConKind tc)
+
+    matchable_bndr (ma, Bndr _ vis)
+      | forAllTermMode vis == LogicalMode = return False
+      | not (isEmptyVarSet (coVarsOfType ma))
+        || not (isEmptyCoHoleSet (coHolesOfType ma)) = return False
+      | ma `eqType` matchableDataConTy = return True
+      | otherwise
+      = do { loc <- getCtLocM (OccurrenceOf (tyConName tc)) Nothing
+           ; Reduction co normal_ma <-
+               runTcSEqualities (rewriteFamilyAxioms loc ma)
+           ; return (normal_ma `eqType` matchableDataConTy
+                     && isEmptyVarSet (coVarsOfCo co)
+                     && isEmptyCoHoleSet (coHolesOfCo co)) }
+
+{- Note [Forall matchability in Typeable kind prefixes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+KindRep omits the leading forall binders of a generative TyCon kind.
+Check that each annotation equals M before omitting it. Use eqType for
+concrete annotations and synonyms. For computed annotations, use the solver's
+bounded family-axiom rewriter. This rewriter uses no local Given evidence or
+plugin evidence. Reject a reduction with free coercion variables or holes.
+The prefix must not depend on proof evidence that KindRep does not store.
+
+Keep the original TyCon kind. Only its certified leading forall annotations
+are omitted by mkTyConRepBinds. Its body still passes kindIsTypeable without
+normalization. General polytype reflection needs its own representation.
+Removing a forall does not implement it.
+
+TypeableTyCon is private. todoForTyCons retains it in the todo only after
+this check. mkTyConRepBinds relies on that invariant. A pure eqType assertion
+there would reject a computed annotation that this check has already certified.
+
+The bounded rewriter introduces a module cycle through Solver.Monad and
+Instance.Class. Class imports this predicate through Typeable.hs-boot to
+break that cycle. Keep the boot signature and the implementation consistent.
+-}
 
 -- | Is a particular 'Kind' representable by @Typeable@? Here we look for
 -- polytypes and types containing casts (which may be, for instance, a type
 -- family).
-kindIsTypeable :: Kind -> Bool
+kindIsTypeable :: Kind -> TcM Bool
 -- We handle types of the form (TYPE LiftedRep) specifically to avoid
 -- looping on (tyConIsTypeable RuntimeRep). We used to consider (TYPE rr)
 -- to be typeable without inspecting rr, but this exhibits bad behavior
@@ -618,19 +737,39 @@ kindIsTypeable :: Kind -> Bool
 kindIsTypeable ty
   | Just ty' <- coreView ty         = kindIsTypeable ty'
 kindIsTypeable ty
-  | isLiftedTypeKind ty             = True
-kindIsTypeable (TyVarTy _)          = True
-kindIsTypeable (AppTy a b)          = kindIsTypeable a && kindIsTypeable b
-kindIsTypeable (FunTy _ w a b)      = kindIsTypeable w &&
-                                      kindIsTypeable a &&
-                                      kindIsTypeable b
-kindIsTypeable (TyConApp tc args)   = tyConIsTypeable tc
-                                   && all kindIsTypeable args
-kindIsTypeable (ForAllTy{})         = False
-kindIsTypeable (LitTy _)            = True
-kindIsTypeable (CastTy{})           = False
+  | isLiftedTypeKind ty             = return True
+kindIsTypeable (TyVarTy _)          = return True
+kindIsTypeable (TermVarTy {})       = return False
+kindIsTypeable (TermAppTy {})       = return False
+kindIsTypeable (DepFunTy {})        = return False
+kindIsTypeable (ExistsTy {})        = return False
+kindIsTypeable (DepDictTy {})       = return False
+kindIsTypeable (ClassAppTy {})      = return False
+kindIsTypeable (AppTy a b)          = allM kindIsTypeable [a,b]
+kindIsTypeable (FunTy af ma w a b)
+  | funTyTermMode af == LogicalMode = return False
+  | otherwise                      = allM kindIsTypeable [ma,w,a,b]
+kindIsTypeable (TyConApp tc args)
+  = do { tc_ok <- tyConIsTypeable tc
+       ; if tc_ok then allM kindIsTypeable args else return False }
+kindIsTypeable (ForAllTy{})         = return False
+kindIsTypeable (LitTy IntPrimTyLit{})    = return False
+kindIsTypeable (LitTy WordPrimTyLit{})   = return False
+kindIsTypeable (LitTy Int8PrimTyLit{})   = return False
+kindIsTypeable (LitTy Int16PrimTyLit{})  = return False
+kindIsTypeable (LitTy Int32PrimTyLit{})  = return False
+kindIsTypeable (LitTy Int64PrimTyLit{})  = return False
+kindIsTypeable (LitTy Word8PrimTyLit{})  = return False
+kindIsTypeable (LitTy Word16PrimTyLit{}) = return False
+kindIsTypeable (LitTy Word32PrimTyLit{}) = return False
+kindIsTypeable (LitTy Word64PrimTyLit{}) = return False
+kindIsTypeable (LitTy BigNatPrimTyLit{}) = return False
+kindIsTypeable (LitTy FloatPrimTyLit{})  = return False
+kindIsTypeable (LitTy DoublePrimTyLit{}) = return False
+kindIsTypeable (LitTy _)                 = return True
+kindIsTypeable (CastTy{})           = return False
   -- See Note [Typeable instances for casted types]
-kindIsTypeable (CoercionTy{})       = False
+kindIsTypeable (CoercionTy{})       = return False
 
 -- | Maps kinds to 'KindRep' bindings. This binding may either be defined in
 -- some other module (in which case the @Maybe (LHsExpr Id@ will be 'Nothing')
@@ -654,8 +793,8 @@ builtInKindReps :: [(Kind, KnownOcc)]
 builtInKindReps =
     [ (star,                              mkVarOcc "krepStar")
     , (constraintKind,                    mkVarOcc "krepConstraint")
-    , (mkVisFunTyMany star star,          mkVarOcc "krepStarArr")
-    , (mkVisFunTysMany [star, star] star, mkVarOcc "krepStarArrStarArr")
+    , (mkVisFunTyManyM star star,          mkVarOcc "krepStarArr")
+    , (mkVisFunTysManyM [star, star] star, mkVarOcc "krepStarArrStarArr")
     ]
   where
     star = liftedTypeKind
@@ -750,6 +889,19 @@ mkKindRepRhs stuff@(Stuff {..}) in_scope = new_kind_rep_shortcut
       | Just ki' <- coreView ki
       = new_kind_rep ki'
 
+    new_kind_rep ki@(TermAppTy {})
+      = pprPanic "mkKindRepRhs: unsupported runtime call index" (ppr ki)
+    new_kind_rep ki@(TermVarTy {})
+      = pprPanic "mkKindRepRhs: unsupported runtime index" (ppr ki)
+    new_kind_rep ki@(DepFunTy {})
+      = pprPanic "mkKindRepRhs: unsupported retained function" (ppr ki)
+    new_kind_rep ki@(ExistsTy {})
+      = pprPanic "mkKindRepRhs: unsupported erased existential" (ppr ki)
+    new_kind_rep ki@(DepDictTy {})
+      = pprPanic "mkKindRepRhs: unsupported dependent dictionary" (ppr ki)
+    new_kind_rep ki@(ClassAppTy {})
+      = pprPanic "mkKindRepRhs: unsupported class application" (ppr ki)
+
     new_kind_rep (TyVarTy v)
       | Just idx <- lookupCME in_scope v
       = return $ nlHsDataCon kindRepVarDataCon
@@ -773,14 +925,21 @@ mkKindRepRhs stuff@(Stuff {..}) in_scope = new_kind_rep_shortcut
       | otherwise
       = pprPanic "mkTyConKindRepBinds(TyConApp)" (ppr tc $$ ppr k)
 
-    new_kind_rep (ForAllTy (Bndr var _) ty)
+    new_kind_rep (ForAllTy _ (Bndr var _) ty)
       = pprPanic "mkTyConKindRepBinds(ForAllTy)" (ppr var $$ ppr ty)
 
-    new_kind_rep (FunTy _ _ t1 t2)
+    new_kind_rep ty@(FunTy af ma mult t1 t2)
+      -- See Note [Matchability in reflection] in
+      -- GHC.Internal.Data.Typeable.Internal.
+      | af == FTF_T_T, ma `eqType` matchableDataConTy, isManyTy mult
       = do rep1 <- getKindRep stuff in_scope t1
            rep2 <- getKindRep stuff in_scope t2
            return $ nlHsDataCon kindRepFunDataCon
                     `nlHsApp` rep1 `nlHsApp` rep2
+      | Just (tc, args) <- funTyConAppTy_maybe af ma mult t1 t2
+      = new_kind_rep (TyConApp tc args)
+      | otherwise
+      = pprPanic "mkKindRepRhs: unsupported arrow kind" (ppr ty)
 
     new_kind_rep (LitTy (NumTyLit n))
       = return $ nlHsDataCon kindRepTypeLitSDataCon
@@ -795,7 +954,46 @@ mkKindRepRhs stuff@(Stuff {..}) in_scope = new_kind_rep_shortcut
     new_kind_rep (LitTy (CharTyLit c))
       = return $ nlHsDataCon kindRepTypeLitSDataCon
                  `nlHsApp` nlHsDataCon typeLitCharDataCon
-                 `nlHsApp` nlHsLit (mkHsCharPrimLit c)
+                 `nlHsApp` nlHsLit (mkHsStringPrimLit $ mkFastString $ show c)
+
+    new_kind_rep ki@(LitTy IntPrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Int# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy WordPrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Word# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Int8PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Int8# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Int16PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Int16# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Int32PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Int32# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Int64PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Int64# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Word8PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Word8# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Word16PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Word16# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Word32PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Word32# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy Word64PrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Word64# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy BigNatPrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive BigNat# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy FloatPrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Float# literal" (ppr ki)
+
+    new_kind_rep ki@(LitTy DoublePrimTyLit{})
+      = pprPanic "mkKindRepRhs: unsupported primitive Double# literal" (ppr ki)
 
     -- See Note [Typeable instances for casted types]
     new_kind_rep (CastTy ty co)

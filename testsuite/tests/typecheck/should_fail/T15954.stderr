@@ -1,8 +1,12 @@
-
-T15954.hs:10:1: error: [GHC-27346]
+T15954.hs:10:14: error: [GHC-27346]
     • The type synonym ‘A’ should have 1 argument, but has been given none
-    • In the type synonym declaration for ‘C1’
+    • In the first argument of ‘B1’, namely ‘A’
+      In the type ‘B1 A’
+      In the type synonym declaration for ‘C1’
 
-T15954.hs:14:1: error: [GHC-27346]
+T15954.hs:14:14: error: [GHC-27346]
     • The type synonym ‘A’ should have 1 argument, but has been given none
-    • In the type synonym declaration for ‘C2’
+    • In the first argument of ‘B2’, namely ‘A’
+      In the type ‘B2 A’
+      In the type synonym declaration for ‘C2’
+

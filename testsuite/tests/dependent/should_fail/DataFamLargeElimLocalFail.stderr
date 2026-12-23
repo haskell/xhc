@@ -1,0 +1,22 @@
+DataFamLargeElimLocalFail.hs:22:6: error: [GHC-83865]
+    • Couldn't match type ‘g DT’ with ‘Int’
+      Expected: g DT :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rE’: rE = Refl
+
+DataFamLargeElimLocalFail.hs:26:6: error: [GHC-83865]
+    • Couldn't match type ‘g x’ with ‘Int’
+      Expected: g x :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rX’: rX = Refl
+    • Relevant bindings include
+        rX :: g x :~: Int (bound at DataFamLargeElimLocalFail.hs:26:1)
+
+DataFamLargeElimLocalFail.hs:36:6: error: [GHC-83865]
+    • Couldn't match type ‘s SA’ with ‘Int’
+      Expected: s SA :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rS’: rS = Refl

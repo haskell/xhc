@@ -7,9 +7,9 @@ T13050.hs:4:9: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         x :: Int (bound at T13050.hs:4:3)
         f :: Int -> Int -> Int (bound at T13050.hs:4:1)
       Valid hole fits include
+        f :: Int -> Int -> Int (bound at T13050.hs:4:1)
         g :: Int -> Int -> Int (bound at T13050.hs:5:1)
         q :: Int -> Int -> Int (bound at T13050.hs:6:1)
-        f :: Int -> Int -> Int (bound at T13050.hs:4:1)
         asTypeOf :: forall a. a -> a -> a
           with asTypeOf @Int
           (imported from ‘Prelude’
@@ -93,8 +93,8 @@ T13050.hs:5:11: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
         g :: Int -> Int -> Int (bound at T13050.hs:5:1)
       Valid hole fits include
         f :: Int -> Int -> Int (defined at T13050.hs:4:1)
-        q :: Int -> Int -> Int (bound at T13050.hs:6:1)
         g :: Int -> Int -> Int (bound at T13050.hs:5:1)
+        q :: Int -> Int -> Int (bound at T13050.hs:6:1)
         asTypeOf :: forall a. a -> a -> a
           with asTypeOf @Int
           (imported from ‘Prelude’

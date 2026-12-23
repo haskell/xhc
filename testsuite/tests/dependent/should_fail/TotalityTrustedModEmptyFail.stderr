@@ -1,0 +1,3 @@
+TotalityTrustedModEmptyFail.hs:5:36: error: [GHC-92845] [-Wtrusted-pragmas (in -Wtotality-pragmas), Werror=trusted-pragmas]
+    Module ‘TotalityTrustedModEmptyFail’ carries a TRUSTED pragma.
+

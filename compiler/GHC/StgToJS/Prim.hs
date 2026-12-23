@@ -32,6 +32,7 @@ import GHC.Utils.Encoding (zEncodeString)
 
 import GHC.Data.FastString
 import GHC.Utils.Outputable (renderWithContext, defaultSDocContext, ppr)
+import GHC.Utils.Panic (sorryDoc)
 
 genPrim :: Bool     -- ^ Profiling (cost-centres) enabled
         -> Bool     -- ^ Array bounds-checking enabled
@@ -1199,6 +1200,20 @@ genPrim prof bound ty op = case op of
   VecAbsOp _ _ _                    -> unhandledPrimop op
   VecSqrtOp _ _ _                   -> unhandledPrimop op
   VecIndexByteArrayOp _ _ _         -> unhandledPrimop op
+  VecGatherByteArrayOp {}           -> unsupportedAvx512 op
+  VecGatherQdOp                     -> unsupportedAvx512 op
+  VecGatherDqOp                     -> unsupportedAvx512 op
+  VecGatherQqOp                     -> unsupportedAvx512 op
+  VecScatterDdOp                    -> unsupportedAvx512 op
+  VecScatterQdOp                    -> unsupportedAvx512 op
+  VecScatterDqOp                    -> unsupportedAvx512 op
+  VecScatterQqOp                    -> unsupportedAvx512 op
+  VecGatherDpsOp                    -> unsupportedAvx512 op
+  VecGatherDpdOp                    -> unsupportedAvx512 op
+  VecGatherQpsOp                    -> unsupportedAvx512 op
+  VecGatherQpdOp                    -> unsupportedAvx512 op
+  VecScatterDpsOp                   -> unsupportedAvx512 op
+  VecScatterDpdOp                   -> unsupportedAvx512 op
   VecReadByteArrayOp _ _ _          -> unhandledPrimop op
   VecWriteByteArrayOp _ _ _         -> unhandledPrimop op
   VecIndexOffAddrOp _ _ _           -> unhandledPrimop op
@@ -1220,6 +1235,11 @@ genPrim prof bound ty op = case op of
   VecMinOp {}                       -> unhandledPrimop op
   VecMaxOp {}                       -> unhandledPrimop op
   VecAndOp {}                       -> unhandledPrimop op
+  SimdOp {}                         -> unsupportedAvx512 op
+  VecBitcastOp {}                   -> unsupportedAvx512 op
+  VecPopCntOp {}                    -> unsupportedAvx512 op
+  VecSrlOp {}                       -> unsupportedAvx512 op
+  VecSllOp {}                       -> unsupportedAvx512 op
   VecOrOp {}                        -> unhandledPrimop op
   VecXorOp {}                       -> unhandledPrimop op
 
@@ -1239,6 +1259,11 @@ genPrim prof bound ty op = case op of
   PrefetchMutableByteArrayOp0       -> noOp
   PrefetchAddrOp0                   -> noOp
   PrefetchValueOp0                  -> noOp
+
+-- | Diagnose a native-only primop before emitting JavaScript.
+unsupportedAvx512 :: PrimOp -> [JStgExpr] -> [JStgExpr] -> JSM PrimRes
+unsupportedAvx512 op _ _ =
+  sorryDoc "The JavaScript backend does not support this AVX-512 primop:" (ppr op)
 
 unhandledPrimop :: PrimOp -> [JStgExpr] -> [JStgExpr] -> JSM PrimRes
 unhandledPrimop op rs as = pure $ PrimInline $ mconcat

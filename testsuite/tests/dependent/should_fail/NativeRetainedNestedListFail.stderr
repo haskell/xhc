@@ -1,0 +1,7 @@
+NativeRetainedNestedListFail.hs:18:7: error: [GHC-83865]
+    • Couldn't match type ‘Node []’ with ‘Leaf’
+      Expected: IsEs [MkE Leaf]
+        Actual: IsEs [MkE (Node [])]
+    • In the expression: IsEs [MkE (Node [])]
+      In an equation for ‘bad’: bad = IsEs [MkE (Node [])]
+

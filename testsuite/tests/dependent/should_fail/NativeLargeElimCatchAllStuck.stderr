@@ -1,0 +1,5 @@
+NativeLargeElimCatchAllStuck.hs:16:11: error: [GHC-83865]
+    • Couldn't match expected type ‘g t’ with actual type ‘Bool’
+    • In the expression: True
+      In an equation for ‘stuck’: stuck _ = True
+

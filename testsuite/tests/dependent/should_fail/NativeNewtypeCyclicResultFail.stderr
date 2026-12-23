@@ -1,0 +1,17 @@
+NativeNewtypeCyclicResultFail.hs:11:33: error: [GHC-83605]
+    • Retained fields that appear in a result argument must have closed structural index types,
+      indexed GADT domains, or lifted type-variable domains.
+      Other result arguments must be erased monotypes.
+      The result type is ‘R x’.
+      For other results, use an ordinary datatype parameter in the result type.
+      Relate it to the retained fields with an equality context after the fields, for example ‘(n ~ plus m z) =>’.
+    • In the definition of data constructor ‘MkR’
+      In the data type declaration for ‘R’
+
+NativeNewtypeCyclicResultFail.hs:13:15: error: [GHC-83605]
+    • Invalid retained record declaration.
+      Each witness field must have a closed index, lifted newtype, or type-variable domain, appear in every constructor, and be mentioned by a later field.
+      Later fields can mention only earlier witness fields.
+    • In the definition of data constructor ‘MkBadRec’
+      In the data type declaration for ‘BadRec’
+

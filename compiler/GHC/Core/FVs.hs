@@ -16,7 +16,11 @@ module GHC.Core.FVs (
         exprFreeIds,      exprsFreeIds,
         exprFreeIdsDSet,  exprsFreeIdsDSet,
         exprFreeIdsList,  exprsFreeIdsList,
-        bindFreeVars,
+        bindFreeVars, hasFreeVarInCoreAnnotations, hasFreeVarInCoreAnnotationsWith,
+        exprAnnotationFreeVars, exprAnnotationVars, exprAnnotationVarsWith,
+        coreAnnotationVarSets,
+        bindsAnnotationFreeVars, bindsAnnotationVars, bindsAnnotationVarsWith,
+        bindsAnnotationVarsWithApps,
 
         -- * Selective free variables of expressions
         InterestingVarFun,
@@ -74,6 +78,7 @@ import GHC.Data.Maybe( orElse )
 
 import GHC.Utils.Misc
 import GHC.Utils.Panic.Plain
+import Data.Monoid (Any(..), (<>))
 
 {-
 ************************************************************************
@@ -261,6 +266,10 @@ exprFVs (Lit _)         = mempty
 exprFVs (Tick t expr)   = tickish_fvs t `mappend` exprFVs expr
 exprFVs (App fun arg)   = exprFVs fun `mappend` exprFVs arg
 exprFVs (Lam bndr body) = addCoreBndrFV bndr (exprFVs body)
+exprFVs (Pack package_ty witness payload) =
+  deepSelTypeFV package_ty `mappend` deepSelTypeFV witness `mappend` exprFVs payload
+exprFVs (Unpack witness payload package body) =
+  exprFVs package `mappend` addCoreBndrFV witness (addCoreBndrFV payload (exprFVs body))
 exprFVs (Cast expr co)  = exprFVs expr `mappend` deepSelCoFV co
 exprFVs (Case scrut bndr ty alts)
   = exprFVs scrut `mappend` deepSelTypeFV ty `mappend`
@@ -272,6 +281,278 @@ exprFVs (Let (NonRec bndr rhs) body)
 exprFVs (Let (Rec pairs) body)
   = addCoreBndrsFV (map fst pairs) $
     mapUnionFV rhs_fvs pairs `mappend` exprFVs body
+
+-- | Check for a free occurrence in a type, coercion or binder annotation.
+-- A term occurrence contributes its type and multiplicity, but not its Id.
+-- Inspect stable unfolding templates and skip ordinary duplicates of RHSs.
+hasFreeVarInCoreAnnotations :: Var -> CoreExpr -> Bool
+hasFreeVarInCoreAnnotations = hasFreeVarInCoreAnnotationsWith (\_ _ -> False)
+
+-- | Also check the selected application operands during the same traversal.
+hasFreeVarInCoreAnnotationsWith :: (CoreExpr -> CoreExpr -> Bool) -> Var -> CoreExpr -> Bool
+hasFreeVarInCoreAnnotationsWith app target = getAny . expr
+  where
+    (expr, _) = coreAnnotationFVs (PerApp (\fun arg -> Any (app fun arg)))
+                                  (Any . anyFreeVarsOfType (== target))
+                                  (Any . anyFreeVarsOfCo (== target))
+                                  (\b uses -> if b == target then mempty else uses)
+
+-- | Collect the free variables of an expression's Core annotations.
+exprAnnotationFreeVars :: CoreExpr -> VarSet
+exprAnnotationFreeVars = fst (coreAnnotationVarSets (\_ _ -> emptyVarSet))
+
+-- | Collect every local 'Id' named in annotations of an expression, even under its binder.
+exprAnnotationVars :: CoreExpr -> VarSet
+exprAnnotationVars = exprAnnotationVarsWith (\_ _ -> emptyVarSet)
+
+-- | Also collect references in selected application operands of an expression.
+exprAnnotationVarsWith :: (CoreExpr -> CoreExpr -> VarSet) -> CoreExpr -> VarSet
+exprAnnotationVarsWith app e =
+  snd (collectCoreAnnotationVars (PerApp app) (emptyVarSet, emptyVarSet) e)
+
+-- | Collect references from binder annotations, RHSs and stable unfoldings.
+-- Include references between the supplied bindings.
+bindsAnnotationFreeVars :: CoreProgram -> VarSet
+bindsAnnotationFreeVars = foldMap (snd (coreAnnotationVarSets (\_ _ -> emptyVarSet)))
+
+-- | Collect every local 'Id' named in annotations, even under its binder.
+-- This protects binder identities in a single traversal of a Core program.
+bindsAnnotationVars :: CoreProgram -> VarSet
+bindsAnnotationVars binds =
+  snd (foldl' (collectBindAnnotationVars NoAppScan) (emptyVarSet, emptyVarSet) binds)
+
+-- | Also collect references in selected application operands.
+bindsAnnotationVarsWith :: (CoreExpr -> CoreExpr -> VarSet) -> CoreProgram -> VarSet
+bindsAnnotationVarsWith app binds =
+  snd (foldl' (collectBindAnnotationVars (PerApp app)) (emptyVarSet, emptyVarSet) binds)
+
+-- | Also collect references across each collected application spine.
+bindsAnnotationVarsWithApps :: (CoreExpr -> [CoreExpr] -> VarSet) -> CoreProgram -> VarSet
+bindsAnnotationVarsWithApps app binds =
+  snd (foldl' (collectBindAnnotationVars (PerSpine app)) (emptyVarSet, emptyVarSet) binds)
+
+-- | Collect free local 'Id' annotation variables and the selected application operands.
+coreAnnotationVarSets :: (CoreExpr -> CoreExpr -> VarSet)
+                      -> (CoreExpr -> VarSet, CoreBind -> VarSet)
+coreAnnotationVarSets app =
+    coreAnnotationFVs (PerApp app) localIdVarsOfType localIdVarsOfCo (flip delVarSet)
+
+data AnnotationAppScan refs
+  = NoAppScan
+  | PerApp (CoreExpr -> CoreExpr -> refs)
+  | PerSpine (CoreExpr -> [CoreExpr] -> refs)
+
+-- | Strict-accumulator traversal for binder-ignoring annotation variable
+-- collection ('bindsAnnotationVars*' and 'exprAnnotationVars*').
+-- Skips closed 'GlobalId's, scans each binding site's type and multiplicity
+-- unconditionally, caches repeated occurrences of the same in-scope 'Id',
+-- and never builds intermediate 'TyVar' sets.
+-- See Note [Direct local Id collection for RetainedCore annotations] in GHC.Core.TyCo.FVs.
+-- See Note [Reused binder Uniques in annotation collection].
+collectCoreAnnotationVars
+  :: AnnotationAppScan VarSet
+  -> (VarSet, VarSet)
+  -> CoreExpr
+  -> (VarSet, VarSet)
+collectCoreAnnotationVars app_scan = go_expr
+  where
+    add_var_ann :: Var -> VarSet -> VarSet
+    add_var_ann b !acc
+      | isGlobalId b = acc
+      | otherwise =
+          let !acc1 = addAllLocalIdVarsOfType (varType b) acc
+          in case varMultMaybe b of
+               Nothing -> acc1
+               Just m  -> addAllLocalIdVarsOfType m acc1
+
+    add_occ :: Var -> (VarSet, VarSet) -> (VarSet, VarSet)
+    add_occ v st@(!seen, !acc)
+      | isGlobalId v        = st
+      | v `elemVarSet` seen = st
+      | otherwise           = (extendVarSet seen v, add_var_ann v acc)
+
+    bind_one :: Var -> (VarSet, VarSet) -> (VarSet, VarSet)
+    bind_one b (!seen, !acc)
+      | isGlobalId b = (seen, acc)
+      | otherwise    = (extendVarSet seen b, add_var_ann b acc)
+
+    restore_one :: VarSet -> Var -> VarSet -> VarSet
+    restore_one outer_seen b inner_seen
+      | isGlobalId b || b `elemVarSet` outer_seen = inner_seen
+      | otherwise                                 = delVarSet inner_seen b
+
+    restore_many :: VarSet -> [Var] -> VarSet -> VarSet
+    restore_many outer_seen bs inner_seen =
+      foldl' (\s b -> restore_one outer_seen b s) inner_seen bs
+
+    add_unfolding :: Var -> (VarSet, VarSet) -> (VarSet, VarSet)
+    add_unfolding b st@(outer_seen, _)
+      | isId b
+      , CoreUnfolding { uf_src = src, uf_tmpl = rhs } <- realIdUnfolding b
+      , isStableSource src =
+          let !(_, !acc') = go_expr st rhs
+          in (outer_seen, acc')
+      | otherwise          = st
+
+    go_expr :: (VarSet, VarSet) -> CoreExpr -> (VarSet, VarSet)
+    go_expr !st@(!seen, !acc) e = case e of
+      Type t        -> (seen, addAllLocalIdVarsOfType t acc)
+      Coercion c    -> (seen, addAllLocalIdVarsOfCo c acc)
+      Var v         -> add_occ v st
+      Lit{}         -> st
+      Tick tick body -> go_expr (go_tick st tick) body
+      App fun arg -> case app_scan of
+        NoAppScan -> go_expr (go_expr st fun) arg
+        PerApp app ->
+          let !st1 = (seen, acc `unionVarSet` app fun arg)
+          in go_expr (go_expr st1 fun) arg
+        PerSpine app ->
+          let (hd, args) = collectArgs e
+              !st1 = (seen, acc `unionVarSet` app hd args)
+          in foldl' go_expr (go_expr st1 hd) args
+      Lam b body ->
+        let !(!seen1, !acc1) = go_expr (bind_one b st) body
+        in (restore_one seen b seen1, acc1)
+      Cast body c ->
+        let !(!s1, !a1) = go_expr st body
+        in (s1, addAllLocalIdVarsOfCo c a1)
+      Pack schema witness payload ->
+        let !acc1 = addAllLocalIdVarsOfType witness (addAllLocalIdVarsOfType schema acc)
+        in go_expr (seen, acc1) payload
+      Unpack witness payload package body ->
+        let !st1@(seen1, _) = go_expr st package
+            !(!seen2, !acc2) = go_expr (bind_one payload (bind_one witness st1)) body
+        in (restore_one seen1 witness (restore_one seen1 payload seen2), acc2)
+      Case scrut b t alts ->
+        let !(!s1, !a1) = go_expr st scrut
+            !st2 = bind_one b (s1, addAllLocalIdVarsOfType t a1)
+            !(!s2, !a2) = foldl' go_alt st2 alts
+        in (restore_one s1 b s2, a2)
+      Let (NonRec b rhs) body ->
+        let !st1@(s1, _) = go_expr st rhs
+            !st2 = add_unfolding b (bind_one b st1)
+            !(!s2, !a2) = go_expr st2 body
+        in (restore_one s1 b s2, a2)
+      Let (Rec pairs) body ->
+        let bs = map fst pairs
+            !st_rec@(s_rec, _) = foldl' (flip bind_one) st bs
+            !st_rhs = foldl' (\(!s, !a) (b, rhs) ->
+                                let !(_, !a1) = go_expr (add_unfolding b (s, a)) rhs
+                                in (s, a1))
+                             st_rec pairs
+            !(!s_end, !a_end) = go_expr st_rhs body
+        in (restore_many seen bs s_end, a_end)
+
+    go_alt :: (VarSet, VarSet) -> CoreAlt -> (VarSet, VarSet)
+    go_alt !st@(outer_seen, _) (Alt _ bs rhs) =
+      let !(!s1, !a1) = go_expr (foldl' (flip bind_one) st bs) rhs
+      in (restore_many outer_seen bs s1, a1)
+
+    go_tick :: (VarSet, VarSet) -> CoreTickish -> (VarSet, VarSet)
+    go_tick !st (Breakpoint _ _ ids) = foldl' (flip add_occ) st ids
+    go_tick !st _                    = st
+
+{- Note [Reused binder Uniques in annotation collection]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Core transformations such as SpecConstr and Specialise clone function bodies
+into specialised siblings whose inner binders can keep the same 'Unique' with
+different instantiated types. For example, a specialised worker may bind
+@rest :: Field '[] sub@ while the original function binds
+@rest :: Field es sub@ with the same 'Unique'.
+
+Caching a binder 'Unique' in a flat @seen@ set across binding sites would skip
+scanning the second binder's type and omit @es@ from 'bindsAnnotationVars'.
+That omission breaks retained-Core guards in 'GHC.Core.Opt.OccurAnal'
+('addBndrSwap') and 'GHC.Core.Opt.Simplify.Iteration' ('altKeepsRetainedIndex').
+
+Therefore 'collectCoreAnnotationVars' and 'collectBindAnnotationVars' always
+scan the type and multiplicity at every binding site, cache only repeated
+'Var' occurrences within scope, and restore @seen@ when leaving a local scope
+so locally bound 'Unique's never shadow sibling bindings or outer free uses.
+-}
+
+collectBindAnnotationVars
+  :: AnnotationAppScan VarSet
+  -> (VarSet, VarSet)
+  -> CoreBind
+  -> (VarSet, VarSet)
+collectBindAnnotationVars app_scan = go_bind
+  where
+    go_expr = collectCoreAnnotationVars app_scan
+    bind_one b (!seen, !acc)
+      | isGlobalId b = (seen, acc)
+      | otherwise =
+          let !seen' = extendVarSet seen b
+              !acc1  = addAllLocalIdVarsOfType (varType b) acc
+              !acc2  = case varMultMaybe b of
+                         Nothing -> acc1
+                         Just m  -> addAllLocalIdVarsOfType m acc1
+          in (seen', acc2)
+    add_unfolding b st@(outer_seen, _)
+      | isId b
+      , CoreUnfolding { uf_src = src, uf_tmpl = rhs } <- realIdUnfolding b
+      , isStableSource src =
+          let !(_, !acc') = go_expr st rhs
+          in (outer_seen, acc')
+      | otherwise          = st
+    go_rhs (!seen, !acc) (b, rhs) =
+      let !(_, !acc') = go_expr (add_unfolding b (seen, acc)) rhs
+      in (seen, acc')
+    go_bind !st (NonRec b rhs) =
+      let !st1 = bind_one b st
+      in go_rhs st1 (b, rhs)
+    go_bind !st (Rec pairs) =
+      let !st_rec = foldl' (\s (b, _) -> bind_one b s) st pairs
+      in foldl' go_rhs st_rec pairs
+
+coreAnnotationFVs
+    :: Monoid refs
+    => AnnotationAppScan refs
+    -> (Type -> refs) -> (Coercion -> refs) -> (Var -> refs -> refs)
+    -> (CoreExpr -> refs, CoreBind -> refs)
+coreAnnotationFVs app_scan ty co hide = (expr, bind)
+  where
+    annotation b
+      | isGlobalId b = mempty
+      | otherwise    = ty (varType b) <> foldMap ty (varMultMaybe b)
+
+    under [] body = body
+    under (b : bs) body = annotation b <> hide b (under bs body)
+
+    expr (Type t) = ty t
+    expr (Coercion c) = co c
+    expr (Var v) = annotation v
+    expr Lit{} = mempty
+    expr (Tick tick body) = tickAnn tick <> expr body
+    expr e@(App fun arg) = case app_scan of
+      NoAppScan  -> expr fun <> expr arg
+      PerApp app -> app fun arg <> expr fun <> expr arg
+      PerSpine app ->
+        let (hd, args) = collectArgs e
+        in app hd args <> expr hd <> foldMap expr args
+    expr (Lam b body) = under [b] (expr body)
+    expr (Cast body c) = expr body <> co c
+    expr (Pack schema witness payload) = ty schema <> ty witness <> expr payload
+    expr (Unpack witness payload package body) =
+        expr package <> under [witness, payload] (expr body)
+    expr (Case scrut b t alts) = expr scrut <> ty t <> under [b] (foldMap alt alts)
+    expr (Let (NonRec b rhs) body) = expr rhs <> unfolding b <> under [b] (expr body)
+    expr (Let (Rec pairs) body) =
+        under (map fst pairs) (expr body <> foldMap (\(b, rhs) -> expr rhs <> unfolding b) pairs)
+
+    alt (Alt _ bs rhs) = under bs (expr rhs)
+
+    bind (NonRec b rhs) = annotation b <> unfolding b <> expr rhs
+    bind (Rec pairs) = foldMap (\(b, rhs) -> bind (NonRec b rhs)) pairs
+
+    tickAnn (Breakpoint _ _ ids) = foldMap annotation ids
+    tickAnn _ = mempty
+
+    unfolding b
+      | isId b
+      , CoreUnfolding { uf_src = src, uf_tmpl = rhs } <- realIdUnfolding b
+      , isStableSource src = expr rhs
+      | otherwise = mempty
 
 ---------
 rhs_fvs :: (Id, CoreExpr) -> SelectiveDFV
@@ -415,6 +696,17 @@ Wrinkles:
 
        To support `:info (->)` we need to ensure that (->) is treated as an orphName
        of FunTy, which is a bit messy since the "real" TyCon is `FUN`
+
+ (ON3) A dependent dictionary binder matches its predicate and its body.
+       Follow these types. The dictionary itself is a bound variable.
+
+       A scoped class application is opaque to the Core matcher. Two
+       applications can match by rigid equality, but the matcher does not
+       decompose them. See 'unify_ty' in GHC.Core.Unify. Do not select an
+       anchor from a scoped class application. In particular, its dictionary
+       is evidence and its result kind is derived. This can cause an extra
+       orphan warning and interface load. It keeps a rule or instance
+       available when its only potential anchor is inside the application.
 -}
 
 orphNamesOfTyCon :: TyCon -> NameSet
@@ -426,8 +718,19 @@ orphNamesOfType :: Type -> NameSet
 orphNamesOfType ty | Just ty' <- coreView ty = orphNamesOfType ty'
                 -- Look through type synonyms (#4912)
 orphNamesOfType (TyVarTy _)          = emptyNameSet
+orphNamesOfType (TermVarTy v)        = orphNamesOfType (varType v)
+orphNamesOfType (TermAppTy f arg)    = orphNamesOfType (varType f)
+                                       `unionNameSet` orphNamesOfType arg
+orphNamesOfType (ExistsTy _ v ty) = orphNamesOfType (varType v) `unionNameSet` orphNamesOfType ty
+orphNamesOfType (DepFunTy _ v res)     = orphNamesOfType (varType v)
+                                       `unionNameSet` orphNamesOfType res
+-- Scoped dictionaries: see wrinkle (ON3) of Note [Finding orphan names].
+orphNamesOfType (DepDictTy v res)    = orphNamesOfType (varType v)
+                                       `unionNameSet` orphNamesOfType res
+orphNamesOfType (ClassAppTy {})      = emptyNameSet
 orphNamesOfType (LitTy {})           = emptyNameSet
-orphNamesOfType (ForAllTy bndr res)  = orphNamesOfType (binderType bndr)
+orphNamesOfType (ForAllTy ma bndr res) = orphNamesOfType ma `unionNameSet`
+                                     orphNamesOfType (binderType bndr)
                                        `unionNameSet` orphNamesOfType res
 orphNamesOfType (AppTy fun arg)      = orphNamesOfType fun `unionNameSet` orphNamesOfType arg
 
@@ -435,11 +738,12 @@ orphNamesOfType (TyConApp tycon tys) = func
                                        `unionNameSet` orphNamesOfTyCon tycon
                                        `unionNameSet` orphNamesOfTypes tys
         where func = case tys of
-                       arg:_ | tycon == fUNTyCon -> orph_names_of_fun_ty_con arg
+                       _ma:mult:_ | tycon == fUNTyCon -> orph_names_of_fun_ty_con mult
                        _ -> emptyNameSet
 
-orphNamesOfType (FunTy af w arg res) =  func
+orphNamesOfType (FunTy af ma w arg res) =  func
                                        `unionNameSet` unitNameSet fun_tc
+                                       `unionNameSet` orphNamesOfType ma
                                        `unionNameSet` orphNamesOfType w
                                        `unionNameSet` orphNamesOfType arg
                                        `unionNameSet` orphNamesOfType res
@@ -497,6 +801,9 @@ orphNamesOfExpr e
     go (Coercion _co)       = emptyNameSet -- See wrinkle (ON1) of Note [Finding orphan names]
     go (App e1 e2)          = go e1 `unionNameSet` go e2
     go (Lam v e)            = go e `delFromNameSet` idName v
+    go (Pack schema w e)    = orphNamesOfTypes [schema, w] `unionNameSet` go e
+    go (Unpack w p e body)  = go e `unionNameSet` (go body `delFromNameSet` getName w
+                                                           `delFromNameSet` getName p)
     go (Tick _ e)           = go e
     go (Cast e _co)         = go e  -- See wrinkle (ON1) of Note [Finding orphan names]
     go (Let (NonRec _ r) e) = go e `unionNameSet` go r
@@ -749,6 +1056,19 @@ freeVars = go
       where
         (bind2, bind_fvs) = freeVarsBind bind (freeVarsOf body2)
         body2             = go body
+
+    go (Pack schema witness payload)
+      = ( unionDVarSets [tyCoVarsOfTypeDSet schema, tyCoVarsOfTypeDSet witness,
+                         freeVarsOf payload']
+        , AnnPack schema witness payload' )
+      where payload' = go payload
+
+    go (Unpack witness payload package body)
+      = ( freeVarsOf package' `unionDVarSet` delBindersFV [witness, payload] (freeVarsOf body')
+        , AnnUnpack witness payload package' body' )
+      where
+        package' = go package
+        body' = go body
 
     go (Cast expr co)
       = ( freeVarsOf expr2 `unionDVarSet` cfvs

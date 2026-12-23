@@ -1,0 +1,26 @@
+test-expr-hole-plugin-notype.hs:8:10: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _ps_ok :: [Int]
+      Or perhaps ‘_ps_ok’ is mis-spelled, or not in scope
+    • In an equation for ‘fPs’: fPs xs = _ps_ok
+    • Relevant bindings include
+        xs :: [Int] (bound at test-expr-hole-plugin-notype.hs:8:5)
+        fPs :: [Int] -> [Int]
+          (bound at test-expr-hole-plugin-notype.hs:8:1)
+      Valid hole fits include
+        reverse xs
+        xs
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)
+
+test-expr-hole-plugin-notype.hs:11:11: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
+    • Found hole: _sub_hole :: [Int]
+      Or perhaps ‘_sub_hole’ is mis-spelled, or not in scope
+    • In an equation for ‘fSub’: fSub xs = _sub_hole
+    • Relevant bindings include
+        xs :: [Bool] (bound at test-expr-hole-plugin-notype.hs:11:6)
+        fSub :: [Bool] -> [Int]
+          (bound at test-expr-hole-plugin-notype.hs:11:1)
+      Valid hole fits include
+        fmap _ xs
+          where _ :: Bool -> Int
+        []
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)

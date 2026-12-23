@@ -1,0 +1,94 @@
+test-expr-hole-plugin.hs:7:10: error: [GHC-88464]
+    • Found hole: _rn_ok :: [Int]
+      Or perhaps ‘_rn_ok’ is mis-spelled, or not in scope
+    • In an equation for ‘fRn’: fRn xs = _rn_ok
+    • Relevant bindings include
+        xs :: [Int] (bound at test-expr-hole-plugin.hs:7:5)
+        fRn :: [Int] -> [Int] (bound at test-expr-hole-plugin.hs:7:1)
+      Valid hole fits include
+        reverse xs :: [Int]
+          -- |verified by ExprHoleFitPlugin
+        xs :: [Int]
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)
+
+test-expr-hole-plugin.hs:10:10: error: [GHC-88464]
+    • Found hole: _ps_ok :: [Int]
+      Or perhaps ‘_ps_ok’ is mis-spelled, or not in scope
+    • In an equation for ‘fPs’: fPs xs = _ps_ok
+    • Relevant bindings include
+        xs :: [Int] (bound at test-expr-hole-plugin.hs:10:5)
+        fPs :: [Int] -> [Int] (bound at test-expr-hole-plugin.hs:10:1)
+      Valid hole fits include
+        reverse xs :: [Int]
+        xs :: [Int]
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)
+
+test-expr-hole-plugin.hs:13:11: error: [GHC-88464]
+    • Found hole: _sub_hole :: [Int]
+      Or perhaps ‘_sub_hole’ is mis-spelled, or not in scope
+    • In an equation for ‘fSub’: fSub xs = _sub_hole
+    • Relevant bindings include
+        xs :: [Bool] (bound at test-expr-hole-plugin.hs:13:6)
+        fSub :: [Bool] -> [Int] (bound at test-expr-hole-plugin.hs:13:1)
+      Valid hole fits include
+        fmap _ xs :: [Int]
+          where _ :: Bool -> Int
+        [] :: forall a. [a]
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)
+
+test-expr-hole-plugin.hs:16:10: error: [GHC-39999]
+    • Ambiguous type variable ‘a0’ arising from a use of ‘show’
+      prevents the constraint ‘(Show a0)’ from being solved.
+      Probable fix: use a type annotation to specify what ‘a0’ should be.
+      Potentially matching instances:
+        instance (Show a, Show b) => Show (Either a b)
+          -- Defined in ‘GHC.Internal.Data.Either’
+        instance Show Integer -- Defined in ‘GHC.Internal.Show’
+        ...plus 26 others
+        ...plus 40 instances involving out-of-scope types
+        (use -fprint-potential-instances to see them all)
+    • In the expression: show _rel_ct
+      In an equation for ‘fRel’: fRel b = show _rel_ct
+
+test-expr-hole-plugin.hs:16:15: error: [GHC-88464]
+    • Found hole: _rel_ct :: a0
+      Where: ‘a0’ is an ambiguous type variable
+      Or perhaps ‘_rel_ct’ is mis-spelled, or not in scope
+    • In the first argument of ‘show’, namely ‘_rel_ct’
+      In the expression: show _rel_ct
+      In an equation for ‘fRel’: fRel b = show _rel_ct
+    • Relevant bindings include
+        b :: Bool (bound at test-expr-hole-plugin.hs:16:6)
+        fRel :: Bool -> String (bound at test-expr-hole-plugin.hs:16:1)
+      Valid hole fits include
+        not b :: Bool
+        b :: Bool
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)
+
+test-expr-hole-plugin.hs:19:12: error: [GHC-88464]
+    • Found hole: _poly_ok :: [a]
+      Where: ‘a’ is a rigid type variable bound by
+               the type signature for:
+                 fPoly :: forall a. [a] -> [a]
+               at test-expr-hole-plugin.hs:18:1-29
+      Or perhaps ‘_poly_ok’ is mis-spelled, or not in scope
+    • In an equation for ‘fPoly’: fPoly xs = _poly_ok
+    • Relevant bindings include
+        xs :: [a] (bound at test-expr-hole-plugin.hs:19:7)
+        fPoly :: [a] -> [a] (bound at test-expr-hole-plugin.hs:19:1)
+      Valid hole fits include
+        reverse xs :: [a]
+        xs :: [a]
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)
+
+test-expr-hole-plugin.hs:28:10: error: [GHC-88464]
+    • Found hole: _lin_dup :: (Int, Int)
+      Or perhaps ‘_lin_dup’ is mis-spelled, or not in scope
+    • In an equation for ‘fLin’: fLin x = _lin_dup
+    • Relevant bindings include
+        x :: Int (bound at test-expr-hole-plugin.hs:28:6)
+        fLin :: Int %1 -> (Int, Int) (bound at test-expr-hole-plugin.hs:28:1)
+      Valid hole fits include
+        mkZeroPair x :: (Int, Int)
+        maxBound :: forall a. Bounded a => a
+        (Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)

@@ -1,0 +1,14 @@
+NativeTypeCaseOpenMissingCatchAll.hs:5:9: warning: [GHC-61748] [-Wincomplete-patterns (in -Wextra)]
+    • The type case on ‘a’ has no catch-all alternative.
+      Type patterns cannot cover every type, so any other type fails with a pattern-match error at runtime.
+      Add a final ‘_ -> ...’ alternative to handle the remaining types.
+    • In the expression:
+        case a of
+          type Int -> Just 0
+          type Bool -> Just True
+      In an equation for ‘bad’:
+          bad a
+            = case a of
+                type Int -> Just 0
+                type Bool -> Just True
+

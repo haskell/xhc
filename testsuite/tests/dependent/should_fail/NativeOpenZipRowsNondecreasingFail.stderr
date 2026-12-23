@@ -1,0 +1,10 @@
+NativeOpenZipRowsNondecreasingFail.hs:10:17: error: [GHC-83865]
+    • Couldn't match type ‘loopLength '[] ys’ with ‘Z’
+      Expected: loopLength '[] ys :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘nondecreasing’: nondecreasing = Refl
+    • Relevant bindings include
+        nondecreasing :: loopLength '[] ys :~: Z
+          (bound at NativeOpenZipRowsNondecreasingFail.hs:10:1)
+

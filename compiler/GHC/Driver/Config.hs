@@ -9,6 +9,7 @@ where
 import GHC.Prelude
 
 import GHC.Driver.DynFlags
+import GHC.Core.Lint ( trustLogicalEvidence )
 import GHC.Driver.Config.Core.Lint ( initLintConfig )
 import GHC.Core.SimpleOpt
 import GHC.Core.Coercion.Opt
@@ -23,7 +24,7 @@ initOptCoercionOpts dflags = OptCoercionOpts
    }
   where
     lint_cfg
-      | gopt Opt_DoCoreLinting dflags = Just (initLintConfig dflags [])
+      | gopt Opt_DoCoreLinting dflags = Just (trustLogicalEvidence (initLintConfig dflags []))
       | otherwise                     = Nothing
 
 -- | Initialise Simple optimiser configuration from DynFlags

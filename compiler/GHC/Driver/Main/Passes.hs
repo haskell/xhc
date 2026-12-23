@@ -2,7 +2,7 @@
 {-# LANGUAGE MultiWayIf #-}
 
 {-# OPTIONS_GHC -fprof-auto-top #-}
-{-# OPTIONS_GHC -Wwarn=x-internalPprMessages #-}
+{-# OPTIONS_GHC -Wno-x-internalPprMessages #-}
 
 -------------------------------------------------------------------------------
 -- | Aspects of GHC.Driver.Main dealing with running particular passes.
@@ -15,6 +15,7 @@ module GHC.Driver.Main.Passes
 
       hscCompileCoreExpr'
     , hscCompileCoreExpr
+    , hscLoadSameModuleClosedBcos
 
     -- * Running passes separately
     , hscRecompStatus
@@ -23,14 +24,15 @@ module GHC.Driver.Main.Passes
     , tcRnModule'
     , hscTypecheckRename
     , hscTypecheckRenameWithDiagnostics
+    , hscTypecheckRenameAndDesugar
     , hscTypecheckAndGetWarnings
     , hscDesugar
     , hscDesugar'
     , makeSimpleDetails
     , hscSimplify
     , hscSimplify'
-    , hscDesugarAndSimplify
-    , hscTidy
+    , hscDesugarAndSimplify, hscDesugarAndSimplifyWithOpaqueBinding
+    , hscTidy, hscTidyScopedDictionary
 
     ) where
 
@@ -43,9 +45,13 @@ import GHC.Driver.Main.Hsc
       iface_core_bindings,
       handleWarningsThrowErrors,
       ioMsgMaybe,
-      hscSimpleIface )
+      nativeOptLevel,
+      checkNativeDependentModule,
+      hasNativeDependentModuleBody,
+      hscSimpleIface, hscSimpleIfaceWithStamps )
 
 import GHC.Driver.Plugins
+import GHC.Driver.DynFlags ( optLevelFlags )
 import GHC.Driver.Session
 import GHC.Driver.Backend
 import GHC.Driver.Env
@@ -53,8 +59,8 @@ import GHC.Driver.Errors
 import GHC.Driver.Messager
 import GHC.Driver.Errors.Types
 import GHC.Driver.Config.Core.Opt.Simplify ( initSimplifyExprOpts )
-import GHC.Driver.Config.Core.Lint ( endPassHscEnvIO )
-import GHC.Driver.Config.Core.Lint.Interactive ( lintInteractiveExpr )
+import GHC.Driver.Config.Core.Lint ( endPassHscEnvIOWithBodies, ensureLogicalEndPassLint, initEndPassConfig )
+import GHC.Driver.Config.Core.Lint.Interactive ( lintInteractiveExpr, lintInteractiveExprAfterPrep )
 import GHC.Driver.Config.CoreToStg
 import GHC.Driver.Config.CoreToStg.Prep
 import GHC.Driver.Config.Parser   (initParserOpts)
@@ -75,6 +81,7 @@ import GHC.Linker.Types
 import GHC.Linker.Deps
 
 import GHC.Hs
+import qualified GHC.LanguageExtensions as LangExt
 import GHC.Hs.Dump
 import GHC.Hs.Stats         ( ppSourceStats )
 
@@ -87,9 +94,12 @@ import GHC.StgToJS.Types
 import GHC.JS.Syntax
 
 
+import GHC.Iface.DefinitionStamp ( noDefinitionStamps )
+import GHC.Tc.Reuse.Load ( saveDefinitions )
 import GHC.Iface.Load   ( writeIface, flagsToIfCompression, getGhcPrimIface, loadSysInterface )
 import GHC.Iface.Make
 import GHC.Iface.Recomp
+import GHC.Iface.StoredProof ( stampStoredProofs )
 import GHC.Iface.Tidy
 import GHC.Iface.Ext.Ast    ( mkHieFile )
 import GHC.Iface.Ext.Types  ( getAsts, hie_asts, hie_module, hie_types )
@@ -99,14 +109,31 @@ import GHC.Iface.Ext.Debug  ( diffFile, validateScopes )
 import qualified GHC.ByteCode.Serialize as ByteCode
 
 import GHC.Core
+import GHC.Core.Dependent ( hasExistentialExpr
+                          , hasNativeDependentExpr, hasNativeDependentProgram
+                          , rejectNativeDependentExpr
+                          , hasScopedDictionaryExpr, hasScopedDictionaryProgram, supportsScopedDictionaryCore
+                          , supportsNativeGentle, supportsNativeRuleBinds, supportsLocalUserRule
+                          , supportsNativeUserUnfolding )
+import GHC.Core.Lint ( endScopedDictionaryPassIO, withLintLogicalBodies, withLogicalBodies )
 import GHC.Core.Lint.Interactive ( interactiveInScope )
+import GHC.Core.TyCon (TyCon, tyConName, tyConDataCons, isBoxedDataTyCon, isTypeDataTyCon)
+import GHC.Core.DataCon (dataConName)
+import GHC.Core.FVs            ( exprSomeFreeVarsList, mkRuleInfo )
 import GHC.Core.Tidy           ( tidyExpr )
 import GHC.Core.Utils          ( exprType )
 import GHC.Core.Opt.Pipeline
+import GHC.Core.Opt.Simplify ( SimplifyOpts(..), simplifyPgm )
+import GHC.Core.Opt.Simplify.Env (SimplMode(..))
+import GHC.Core.Opt.Simplify.Inline (activeUnfolding)
+import GHC.Core.Opt.Simplify.Utils (activeRule)
+import GHC.Core.Opt.OccurAnal (OccurAnalOpts(..), SimplCoreMode(..), occurAnalysePgm)
+import GHC.Driver.Config.Core.Opt.Simplify (initSimplifyOpts, initGentleSimplMode)
 import GHC.Core.Opt.Pipeline.Types      ( CoreToDo (..))
 import GHC.Core.InstEnv
 import GHC.Core.Rules
 import GHC.Core.Stats
+import GHC.Core.SimpleOpt ( simpleOptNativeExpr, simpleOptNativeProgram )
 
 
 import GHC.CoreToStg.Prep( corePrepExpr )
@@ -116,6 +143,7 @@ import GHC.Parser.Errors.Types
 import GHC.Parser
 import GHC.Parser.Lexer as Lexer
 
+import GHC.Tc.Errors.Types (TcRnMessage(TcRnNoSourceTable, TcRnMissingBodyImport))
 import GHC.Tc.Module
 import GHC.Tc.Utils.Monad
 
@@ -138,22 +166,42 @@ import GHC.Unit.Module.Status
 import GHC.Unit.Home.ModInfo
 
 import GHC.Types.CostCentre
+import GHC.Types.Avail (availsToNameSet)
 import GHC.Types.Error
 import GHC.Types.ForeignStubs
 import GHC.Types.Id
+import GHC.Core.Termination (certifiedResults)
+import GHC.Types.Id.Info (IdDetails(DFunId, VanillaId), LogicalResultStatus(DeclaredPremisesResult), hasDeclaredLogicalResult, isStrongLoopBreaker, setLogicalResultStatus)
+import GHC.Types.Var (setIdDetails)
+import GHC.Types.Name.Cache (NameCache)
+import GHC.Types.Name.Env (elemNameEnv, filterNameEnv, lookupNameEnv, mapNameEnv, mkNameEnv)
+import GHC.Types.Name.Reader (ImpItemSpec(..), ImportSpec(..), gre_imp, lookupGRE_Name)
+import GHC.Types.InlinePragma (isInlinePragma, isNeverActive)
+import GHC.Types.Name.Set (NameSet, emptyNameSet, mkNameSet, elemNameSet, extendNameSet, extendNameSetList, intersectNameSet, isEmptyNameSet, minusNameSet, nameSetElemsStable, unionNameSet)
 import GHC.Types.IPE
 import GHC.Types.Name
 import GHC.Types.Name.Ppr
+import GHC.Types.Unique.DFM (emptyUDFM)
 import GHC.Types.SourceError
 import GHC.Types.SafeHaskell
 import GHC.Types.SourceFile
 import GHC.Types.SrcLoc
-import GHC.Types.Unique.Supply ( uniqFromTag, UniqueTag(BcoTag) )
+import GHC.Types.TypeEnv (TypeEnv, extendTypeEnv, extendTypeEnvList, lookupTypeEnv, plusTypeEnv, typeEnvFromEntities, typeEnvIds)
+import GHC.Types.TyThing (TyThing(..), implicitTyConThings)
+import GHC.Types.Unique.Supply ( UniqSupply, mkSplitUniqSupply, splitUniqSupply, uniqFromTag, UniqueTag(BcoTag, HscTag) )
 import GHC.Types.Unique.Set
-import GHC.Types.Var.Env       ( mkEmptyTidyEnv )
+import GHC.Types.Var.Env       ( emptyVarEnv, extendVarEnv, lookupVarEnv, mkEmptyTidyEnv )
 import GHC.Types.Var.Set
 
 import GHC.Utils.Fingerprint ( Fingerprint, getFileHash )
+import GHC.Tc.Gen.Totality (copyTotalityVerdicts)
+import GHC.Tc.Gen.SourceClosure
+  ( earlyIndexedLookups, finalizeEarlyClosureTypes, hasCheckedSourceClosureCandidates
+  , publishCheckedSourceClosures, validateEarlyIndexedLookups )
+import GHC.Tc.Gen.SourceTable (finalCoreMappers, verifyFinalCoreMapper, failedFinalListTables,
+                               finalCoreSourceFamilies, sourceRuleOwners, sourceTableCallees, publishListFoldMethods,
+                               witnessCompanion_maybe,
+                               keepCheckedMapWorkers, publishCheckedMapMethods, coreFamilyReductions)
 import GHC.Utils.Panic
 import GHC.Utils.Error
 import GHC.Utils.Outputable
@@ -169,7 +217,7 @@ import qualified GHC.Data.Strict as Strict
 
 import qualified Data.Array as A
 import qualified Data.List.NonEmpty as NE
-import Data.List ( nub, isPrefixOf, partition )
+import Data.List ( nub, isPrefixOf, partition, sortBy )
 import Control.Monad
 import Data.IORef
 import System.FilePath as FilePath
@@ -178,11 +226,12 @@ import qualified Data.Map as M
 import qualified Data.Set as S
 import Data.Set (Set)
 import Control.DeepSeq (force)
-import Control.Exception as E (mask_, finally)
+import Control.Exception as E (mask, mask_, finally, onException)
+import qualified Control.Monad.Catch as MC
 import Data.List.NonEmpty (NonEmpty ((:|)))
 
 import System.IO.Unsafe ( unsafeInterleaveIO )
-import GHC.Iface.Env ( trace_if )
+import GHC.Iface.Env ( allocateGlobalBinder, trace_if )
 import GHC.Types.Unique.DSet ( uniqDSetToList )
 
 
@@ -371,14 +420,42 @@ hscTypecheckRenameWithDiagnostics
   :: HscEnv -> ModSummary -> TcMPluginHandling -> HsParsedModule
   -> IO ((TcGblEnv, RenamedStuff), Messages GhcMessage)
 hscTypecheckRenameWithDiagnostics hsc_env mod_summary tcm_plugin_handling rdr_module
-  = runHsc' hsc_env $
-      hsc_typecheck tc_rn_opts mod_summary (Just rdr_module)
+  = runHsc' hsc_env $ MC.mask $ \restore -> do
+      result@(tc_result, _) <- restore $
+        hsc_typecheck (renameOpts checking_mode) mod_summary (Just rdr_module)
+      when check_logical $ do
+        let validate = restore $ void $
+              hscDesugarWithCleanup (pure ()) (ms_location mod_summary) tc_result
+            stop = liftIO $ shutdownTcMPluginsIO (tcg_plugins tc_result)
+        -- See Note [Logical validation in the staged API].
+        case tcm_plugin_handling of
+          StartAndStopTcMPlugins -> validate `MC.finally` stop
+          StartAndKeepRunningTcMPlugins -> validate `MC.onException` stop
+          _ -> validate
+      pure result
   where
-    tc_rn_opts =
-      TcRnModuleOptions
-        { tcRnModuleKeepRenamedSyntax = True
-        , tcRnModuleTcMPluginHandling = tcm_plugin_handling
-        }
+    check_logical = xopt LangExt.LogicalTypes (hsc_dflags hsc_env)
+    checking_mode
+      | check_logical, StartAndStopTcMPlugins <- tcm_plugin_handling
+      = StartAndKeepRunningTcMPlugins
+      | otherwise = tcm_plugin_handling
+
+renameOpts :: TcMPluginHandling -> TcRnModuleOptions
+renameOpts handling = TcRnModuleOptions
+  { tcRnModuleKeepRenamedSyntax = True
+  , tcRnModuleTcMPluginHandling = handling
+  }
+
+-- | Typecheck and desugar together for the public Core APIs. Desugaring
+-- checks logical bindings. See Note [Logical validation in the staged API].
+hscTypecheckRenameAndDesugar
+  :: HscEnv -> ModSummary -> HsParsedModule -> IO (TcGblEnv, ModGuts)
+hscTypecheckRenameAndDesugar hsc_env mod_summary rdr_module = E.mask $ \restore -> do
+    ((tc_result, _), _) <- restore $ runHsc' hsc_env $
+      hsc_typecheck (renameOpts StartAndKeepRunningTcMPlugins) mod_summary (Just rdr_module)
+    guts <- restore (hscDesugar hsc_env mod_summary tc_result)
+      `E.onException` shutdownTcMPluginsIO (tcg_plugins tc_result)
+    pure (tc_result, guts)
 
 -- | Do Typechecking without throwing SourceError exception with -Werror
 hscTypecheckAndGetWarnings :: HscEnv -> ModSummary -> TcMPluginHandling -> IO (FrontendResult, WarningMessages)
@@ -401,7 +478,7 @@ hscTypecheckAndGetWarnings hsc_env summary tcm_plugin_handling =
 hsc_typecheck :: TcRnModuleOptions
               -> ModSummary -> Maybe HsParsedModule
               -> Hsc (TcGblEnv, RenamedStuff)
-hsc_typecheck tc_rn_opts mod_summary mb_rdr_module = do
+hsc_typecheck tc_rn_opts mod_summary mb_rdr_module = MC.mask $ \restore -> do
     hsc_env <- getHscEnv
     let hsc_src = ms_hsc_src mod_summary
         dflags = hsc_dflags hsc_env
@@ -419,28 +496,37 @@ hsc_typecheck tc_rn_opts mod_summary mb_rdr_module = do
             }
     massert (isHomeModule home_unit outer_mod)
     tc_result <- if hsc_src == HsigFile && not (isHoleModule inner_mod)
-        then ioMsgMaybe $ hoistTcRnMessage $ tcRnInstantiateSignature hsc_env outer_mod' real_loc
-        else
-         do hpm <- case mb_rdr_module of
-                    Just hpm -> return hpm
-                    Nothing -> hscParse' mod_summary
-            tc_result0 <- tcRnModule' mod_summary tc_rn_opts' hpm
-            if hsc_src == HsigFile
-                then do (iface, _) <- liftIO $ hscSimpleIface hsc_env Nothing Nothing tc_result0 mod_summary
-                        ioMsgMaybe $ hoistTcRnMessage $
-                            tcRnMergeSignatures hsc_env hpm tc_result0 iface
-                else return tc_result0
+        then restore $ ioMsgMaybe $ hoistTcRnMessage $
+               tcRnInstantiateSignature hsc_env outer_mod' real_loc
+        else do
+          hpm <- restore $ maybe (hscParse' mod_summary) pure mb_rdr_module
+          tc_result0 <- restore $ tcRnModule' mod_summary tc_rn_opts' hpm
+          if hsc_src == HsigFile
+            then restore (do
+              (iface, _) <- liftIO $ hscSimpleIface hsc_env Nothing Nothing tc_result0 mod_summary
+              ioMsgMaybe $ hoistTcRnMessage $ tcRnMergeSignatures hsc_env hpm tc_result0 iface)
+              `MC.onException` stopRetainedPlugins tc_rn_opts' tc_result0
+            else pure tc_result0
     -- TODO are we extracting anything when we merely instantiate a signature?
     -- If not, try to move this into the "else" case above.
-    rn_info <- extract_renamed_stuff mod_summary tc_result
+    rn_info <- restore (extract_renamed_stuff mod_summary tc_result)
+      `MC.onException` stopRetainedPlugins tc_rn_opts' tc_result
     return (tc_result, rn_info)
+
+-- | Release plugins owned by a typecheck that has a result but cannot
+-- pass it to the caller. Other modes either shut down or borrow plugins.
+stopRetainedPlugins :: TcRnModuleOptions -> TcGblEnv -> Hsc ()
+stopRetainedPlugins opts tc_result
+  | StartAndKeepRunningTcMPlugins <- tcRnModuleTcMPluginHandling opts
+  = liftIO $ shutdownTcMPluginsIO (tcg_plugins tc_result)
+  | otherwise = pure ()
 
 -- wrapper around tcRnModule to handle safe haskell extras
 tcRnModule' :: ModSummary
             -> TcRnModuleOptions
             -> HsParsedModule
             -> Hsc TcGblEnv
-tcRnModule' sum tc_rn_opts mod = do
+tcRnModule' sum tc_rn_opts mod = MC.mask $ \restore -> do
     hsc_env <- getHscEnv
     dflags  <- getDynFlags
 
@@ -453,10 +539,15 @@ tcRnModule' sum tc_rn_opts mod = do
         GhcDriverMessage $ DriverMissingSafeHaskellMode (ms_mod sum)
 
     tcg_res <- {-# SCC "Typecheck-Rename" #-}
-               ioMsgMaybe $ hoistTcRnMessage $
-                   tcRnModule hsc_env sum tc_rn_opts mod
+               restore $ ioMsgMaybe $ hoistTcRnMessage $ tcRnModule hsc_env sum tc_rn_opts mod
 
+    restore (checkSafeHaskell tcg_res)
+      `MC.onException` stopRetainedPlugins tc_rn_opts tcg_res
 
+checkSafeHaskell :: TcGblEnv -> Hsc TcGblEnv
+checkSafeHaskell tcg_res = do
+    dflags <- getDynFlags
+    let diag_opts = initDiagOpts dflags
     -- See Note [Safe Haskell Overlapping Instances Implementation]
     -- although this is used for more than just that failure case.
     tcSafeOK <- liftIO $ readIORef (tcg_safe_infer tcg_res)
@@ -494,16 +585,62 @@ hscDesugar hsc_env mod_summary tc_result =
     runHsc hsc_env $ hscDesugar' (ms_location mod_summary) tc_result
 
 hscDesugar' :: ModLocation -> TcGblEnv -> Hsc ModGuts
-hscDesugar' mod_location tc_result = do
-    let !tcm_plugins_ref = tcg_plugins tc_result
+hscDesugar' mod_location tc_result =
+    hscDesugarWithCleanup (shutdownTcMPluginsIO (tcg_plugins tc_result)) mod_location tc_result
+
+hscDesugarWithCleanup :: IO () -> ModLocation -> TcGblEnv -> Hsc ModGuts
+hscDesugarWithCleanup cleanup mod_location tc_result = do
     hsc_env <- getHscEnv
-    ioMsgMaybe $ hoistDsMessage $
+    guts <- ioMsgMaybe $ hoistDsMessage $
       ({-# SCC "deSugar" #-}
-       deSugar hsc_env mod_location tc_result)
-        `finally` shutdownTcMPluginsIO tcm_plugins_ref
-          -- See Note [Stop TcM plugins after desugaring]
-          -- Using 'finally' ensures we stop the plugins even when
-          -- an exception is thrown.
+       deSugar hsc_env mod_location tc_result) `finally` cleanup
+    liftIO (missingBodyImports hsc_env tc_result (mg_binds guts)) >>= logDiagnostics
+    return guts
+
+-- | -Wmissing-body-imports: an import item @f@ without @(..)@ whose body a
+-- type of this module uses. The use is a reduction by the equations of @f@
+-- in the desugared coercions, or a closed call of @f@. Only a call that
+-- the module writes counts, so a reduction of @f@ inside the reduction of
+-- another function does not.
+-- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable.
+missingBodyImports :: HscEnv -> TcGblEnv -> CoreProgram -> IO (Messages GhcMessage)
+missingBodyImports hsc_env tc_result binds
+  | not (xopt LangExt.DependentTypes dflags) || tcg_src tc_result /= HsSrcFile
+  = pure emptyMessages
+  | otherwise = do
+      scs <- readIORef (tcg_source_check tc_result)
+      let reductions = coreFamilyReductions binds
+          use f loc = do
+            thing <- lookupType hsc_env f
+            let table = case thing of { Just (AnId v) -> sourceTableId_maybe v; _ -> Nothing }
+            pure $ case [ ty | Just t <- [table], (tc, ty) <- reductions, tc == t ] of
+              ty : _ -> Just (loc, f, Just ty)
+              [] | f `elemNameSet` scs_evaluated_uses scs -> Just (loc, f, Nothing)
+                 | otherwise -> Nothing
+      uses <- forM (nameSetElemsStable (scs_type_heads scs)) $ \f ->
+        case plain_item =<< lookupGRE_Name (tcg_rdr_env tc_result) f of
+          Just loc -> use f loc
+          Nothing -> pure Nothing
+      pure $ mkMessages $ listToBag
+        [ mkMsgEnvelope diag_opts loc name_ppr_ctx (GhcTcRnMessage (TcRnMissingBodyImport f call))
+        | Just (loc, f, call) <- uses ]
+  where
+    dflags = hsc_dflags hsc_env
+    name_ppr_ctx = mkNamePprCtx (initPromotionTickContext dflags) (hsc_unit_env hsc_env)
+                                (tcg_rdr_env tc_result)
+    diag_opts = initDiagOpts dflags
+    -- The location of the import item, when every import of the name is an
+    -- explicit item without (..).
+    body_items = [ locA l | L _ decl <- tcg_rn_imports tc_result
+                          , Just (Exactly, items) <- [ideclImportList decl]
+                          , L l (IEThingAll {}) <- items ]
+    plain_item gre = case bagToList (gre_imp gre) of
+      specs@(ImpSpec { is_item = ImpSome { is_iloc = loc } } : _)
+        | all plain specs -> Just loc
+      _ -> Nothing
+    plain spec = case is_item spec of
+      ImpAll -> False
+      ImpSome { is_iloc = loc } -> loc `notElem` body_items
 
 
 -- | Make a 'ModDetails' from the results of typechecking. Used when
@@ -846,7 +983,19 @@ hscDesugarAndSimplify :: ModSummary
        -> Messages GhcMessage
        -> Maybe Fingerprint
        -> Hsc HscBackendAction
-hscDesugarAndSimplify summary (FrontendTypecheck tc_result) tc_warnings mb_old_hash = do
+hscDesugarAndSimplify = hscDesugarAndSimplifyInternal Nothing
+
+-- | Compile the ordinary bindings and include the separately checked native Id
+-- in the interface. The caller must supply its implementation to the backend.
+hscDesugarAndSimplifyWithOpaqueBinding :: Id -> ModSummary -> FrontendResult
+                                      -> Messages GhcMessage -> Maybe Fingerprint
+                                      -> Hsc HscBackendAction
+hscDesugarAndSimplifyWithOpaqueBinding = hscDesugarAndSimplifyInternal . Just
+
+hscDesugarAndSimplifyInternal :: Maybe Id -> ModSummary -> FrontendResult
+                              -> Messages GhcMessage -> Maybe Fingerprint
+                              -> Hsc HscBackendAction
+hscDesugarAndSimplifyInternal opaque summary (FrontendTypecheck tc_result) tc_warnings mb_old_hash = do
   hsc_env <- getHscEnv
   dflags <- getDynFlags
   logger <- getLogger
@@ -888,24 +1037,89 @@ hscDesugarAndSimplify summary (FrontendTypecheck tc_result) tc_warnings mb_old_h
 
   -- Simplify, if appropriate, and (whether we simplified or not) generate an
   -- interface file.
+  local_eval_terms <- liftIO $ localEvaluatedTermUses tc_result
+  th_core_plugins <- liftIO $ readIORef (tcg_th_coreplugins tc_result)
+  mb_mut_ref <- if null local_eval_terms && null th_core_plugins && not (hasActiveCorePlugins hsc_env)
+    then pure Nothing
+    else Just <$> liftIO (newIORef emptyNameSet)
+  let read_plugin_mutations = maybe (pure emptyNameSet) (liftIO . readIORef) mb_mut_ref
   case mb_desugar of
       -- Just cause we desugared doesn't mean we are generating code, see above.
       Just desugared_guts | backendGeneratesCode bcknd -> do
-          plugins <- liftIO $ readIORef (tcg_th_coreplugins tc_result)
-          simplified_guts <- hscSimplify' plugins desugared_guts
+          early_uses <- liftIO $ readIORef (tcg_source_check tc_result)
+          let plugins = th_core_plugins
+          optimized <- hscSimplifyWithPluginMutations mb_mut_ref plugins desugared_guts
+          mutated_names <- read_plugin_mutations
+          -- See Note [Withdrawing source tables after the Simplifier].
+          checkUsedSourceTableWithdrawals hsc_env hsc_src logger print_config diag_opts tc_result
+            (mg_binds desugared_guts) (snd (invalidSourceMappers mutated_names desugared_guts (Just optimized)))
+          (before_tidy, after_tidy) <- splitUniqSupply <$> liftIO (mkSplitUniqSupply HscTag)
+          let checked = keepValidatedSourceMappers mutated_names desugared_guts optimized
+              -- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable.
+              want_methods = xopt LangExt.DependentTypes dflags ||
+                             gopt Opt_WriteSourceEquations dflags
+              simplified_guts
+                | want_methods = checked { mg_binds = keepCheckedMapWorkers before_tidy tc_result $
+                                              publishListFoldMethods (mg_module checked) (mg_binds checked) }
+                | otherwise = checked
 
-          (cg_guts, details) <-
-              liftIO $ hscTidy hsc_env simplified_guts
+          trusted_tcs <- liftIO $ readIORef (tcg_trusted_tcs tc_result)
+          total_pragmas <- liftIO $ readIORef (tcg_total tc_result)
+          (cg_guts, original_details) <-
+              liftIO $ hscTidy hsc_env (withdrawMutatedCertificates trusted_tcs mutated_names desugared_guts simplified_guts)
 
+          let exported_names = availsToNameSet (tcg_exports tc_result)
+              want_closures = gopt Opt_WriteSourceEquations dflags
+          checkSimplifiedSourceInvariants hsc_env hsc_src logger print_config diag_opts tc_result
+            True local_eval_terms mutated_names
+            (mg_rules desugared_guts ++ mg_rules simplified_guts)
+            (mg_binds desugared_guts) (Just (mg_binds simplified_guts)) (Just (cg_binds cg_guts))
+          let base_types = copyLogicalResultContracts dflags (mg_binds desugared_guts) $
+                             finalizeEarlyClosureTypes (Just (cg_binds cg_guts)) exported_names
+                               (md_types original_details)
+          (method_pub, closure_pub) <- liftIO $
+            finalizeSimplifiedSourceTables hsc_env hsc_src after_tidy want_methods want_closures
+              (mg_module checked) (mg_binds desugared_guts) (cg_binds cg_guts) tc_result base_types
+          let method_details = case method_pub of
+                Just (ids, fams) ->
+                  let types = base_types `plusTypeEnv` typeEnvFromEntities ids fams [] []
+                  in original_details { md_types = types
+                                      , md_insts = updateClsInstDFuns
+                                          (\d -> case lookupTypeEnv types (idName d) of { Just (AnId n) -> n; _ -> d })
+                                          (md_insts original_details) }
+                Nothing -> original_details { md_types = base_types }
+              details = case closure_pub of
+                Just (ids, fams) | not (null ids) ->
+                  method_details { md_types = md_types method_details `plusTypeEnv` typeEnvFromEntities ids fams [] [] }
+                _ -> method_details
+
+          iface_guts <- liftIO $ lateRecompUsageInfo hsc_env tc_result early_uses simplified_guts
+          public_details <- case opaque of
+            Nothing -> pure details
+            Just i -> do
+              when (isJust (lookupTypeEnv (md_types details) (idName i))) $
+                liftIO $ throwGhcExceptionIO (ProgramError "duplicate checked native binding after Tidy")
+              pure details { md_types = extendTypeEnv (md_types details) (AnId i) }
+          -- See Note [Stored proofs] in GHC.Iface.StoredProof.
+          (stamped_types, stamps) <- liftIO $
+            stampStoredProofs hsc_env desugared_guts tc_result (mg_binds desugared_guts)
+              (md_types public_details)
           !partial_iface <- liftIO $
                 {-# SCC "GHC.Driver.Main.mkPartialIface" #-}
                 -- This `force` saves 2M residency in test T10370
                 -- See Note [Avoiding space leaks in toIface*] for details.
-                fmap force (mkPartialIface hsc_env (cg_binds cg_guts) details summary (tcg_import_decls tc_result) simplified_guts)
+                fmap force (mkPartialIfaceWithRuleHeads hsc_env (cg_binds cg_guts)
+                              public_details { md_types = stamped_types } summary
+                              (tcg_import_decls tc_result) iface_guts
+                              (sourceRuleOwners (tcg_rules tc_result))
+                              (tcg_withheld_bodies tc_result)
+                              trusted_tcs total_pragmas stamps)
+          definitions <- liftIO $ saveDefinitions hsc_env summary tc_result partial_iface
 
           return HscRecomp { hscs_guts = cg_guts,
                              hscs_mod_location = ms_location summary,
                              hscs_partial_iface = partial_iface,
+                             hscs_definitions = definitions,
                              hscs_old_iface_hash = mb_old_hash
                            }
 
@@ -915,12 +1129,62 @@ hscDesugarAndSimplify summary (FrontendTypecheck tc_result) tc_warnings mb_old_h
           -- in order to inline data con wrappers but we honour whatever level of simplificication the
           -- user requested. See #22008 for some discussion.
           plugins <- liftIO $ readIORef (tcg_th_coreplugins tc_result)
-          simplified_guts <- hscSimplify' plugins desugared_guts
-          (cg_guts, _) <-
-              liftIO $ hscTidy hsc_env simplified_guts
+          simplified_guts <- hscSimplifyWithPluginMutations mb_mut_ref plugins desugared_guts
+          mutated_names <- read_plugin_mutations
+          trusted_tcs <- liftIO $ readIORef (tcg_trusted_tcs tc_result)
+          (cg_guts, tidy_details) <-
+              liftIO $ hscTidy hsc_env (withdrawMutatedCertificates trusted_tcs mutated_names desugared_guts simplified_guts)
 
+          let exported_names = availsToNameSet (tcg_exports tc_result)
+          checkSimplifiedSourceInvariants hsc_env hsc_src logger print_config diag_opts tc_result
+            True local_eval_terms mutated_names
+            (mg_rules desugared_guts ++ mg_rules simplified_guts)
+            (mg_binds desugared_guts) (Just (mg_binds simplified_guts)) (Just (cg_binds cg_guts))
+          let final_binds = cg_binds cg_guts
+              want_closures = gopt Opt_WriteSourceEquations dflags &&
+                              not (gopt Opt_Hpc dflags) &&
+                              (gopt Opt_WriteInterface dflags || not (isOneShot (ghcMode dflags)))
+          -- See Note [Checked source closures in stored Core interfaces].
+          closure_pub <- if want_closures && null plugins && not (hasActiveCorePlugins hsc_env)
+            then liftIO $ runPostTcMaybe hsc_env hsc_src (mg_module simplified_guts) tc_result $
+                   publishCheckedSourceClosures (mg_binds desugared_guts) final_binds $
+                     finalizeEarlyClosureTypes (Just final_binds) exported_names (md_types tidy_details)
+            else pure Nothing
+          let type_env0 = copyLogicalResultContracts dflags (mg_binds desugared_guts) $
+                          copyTotalityVerdicts (mg_binds desugared_guts) $
+                          finalizeEarlyClosureTypes (Just final_binds) exported_names (tcg_type_env tc_result)
+              -- Keep every external top-level binder referenced by
+              -- mi_extra_decls in the boot TypeEnv so
+              -- typecheckWholeCoreBindings can resolve each IfGblTopBndr.
+              extra_ext_ids =
+                [ setIdExported id'
+                | b <- bindersOfBinds final_binds
+                , isExternalName (idName b)
+                , Just (AnId tidy_id) <- [lookupTypeEnv (md_types tidy_details) (idName b)]
+                , not (isImplicitId tidy_id)
+                , let (in_env, id') = case lookupTypeEnv type_env0 (idName b) of
+                        Just (AnId existing) -> (True, existing)
+                        _                    -> (False, tidy_id)
+                , not in_env || not (isExportedId id' || idName id' `elemNameSet` exported_names)
+                ]
+              stored_types = type_env0 `plusTypeEnv` typeEnvFromEntities extra_ext_ids [] [] []
+              stored_tc = tc_result { tcg_type_env = stored_types }
+              attach_details checked = do
+                AnId v <- lookupTypeEnv stored_types (idName checked)
+                pure (AnId (setIdDetails v (idDetails checked)))
+              tc_result_final
+                | Just (ids@(_:_), families) <- closure_pub
+                , Just owners <- traverse attach_details ids
+                = stored_tc { tcg_type_env = extendTypeEnvList stored_types owners
+                            , tcg_tcs = tcg_tcs stored_tc ++ families }
+                | otherwise = stored_tc
+
+          (stamped_types, stamps) <- liftIO $
+            stampStoredProofs hsc_env desugared_guts tc_result (mg_binds desugared_guts)
+              (tcg_type_env tc_result_final)
           (iface, _details) <- liftIO $
-            hscSimpleIface hsc_env (Just $ cg_binds cg_guts) (cg_modBreaks cg_guts) tc_result summary
+            hscSimpleIfaceWithStamps stamps hsc_env (Just final_binds) (cg_modBreaks cg_guts)
+              tc_result_final { tcg_type_env = stamped_types } summary
 
           liftIO $ hscMaybeWriteIface logger dflags True iface mb_old_hash (ms_location summary)
 
@@ -931,11 +1195,79 @@ hscDesugarAndSimplify summary (FrontendTypecheck tc_result) tc_warnings mb_old_h
             else return $ HscUpdate iface
 
 
-      -- We are not generating code or writing an interface with simplified core so we can skip simplification
-      -- and generate a simple interface.
+      -- Check a provisional source equation against optimized Core even
+      -- when the interface will not contain a Core program.
+      -- See Note [Checked source equations in typecheck-only interfaces].
       _ -> do
+        added_plugins0 <- liftIO $ readIORef (tcg_th_coreplugins tc_result)
+        let has_early_lookups = not (null (earlyIndexedLookups tc_result))
+            has_local_eval_plugins =
+              not (null local_eval_terms) &&
+              (hasActiveCorePlugins hsc_env || not (null added_plugins0))
+            produces_iface = gopt Opt_WriteInterface dflags || not (isOneShot (ghcMode dflags))
+            want_source_iface = produces_iface &&
+                                gopt Opt_WriteSourceEquations dflags &&
+                                not (gopt Opt_Hpc dflags)
+            want_closures = want_source_iface
+        checked_tc <- case mb_desugar of
+          Just guts
+            | let can_publish_methods = want_source_iface &&
+                                        not (null (tcg_insts tc_result))
+                  can_publish_closures = want_closures &&
+                                         hasCheckedSourceClosureCandidates (tcg_exports tc_result) (mg_binds guts)
+                  has_mappers = not (null (finalCoreMappers (mg_binds guts)))
+            , has_mappers || has_early_lookups || has_local_eval_plugins ||
+              can_publish_methods || can_publish_closures -> do
+                let retained = hasNativeDependentModuleBody (mg_binds guts) [] (mg_tcs guts)
+                    need_opt = has_early_lookups || has_local_eval_plugins ||
+                               has_mappers ||
+                               can_publish_methods || can_publish_closures
+                active_opt <- if not need_opt
+                  then pure Nothing
+                  else if not retained
+                    then Just <$> hscSimplifyWithPluginMutations mb_mut_ref added_plugins0 guts
+                    else do
+                      hsc_env_p <- if null added_plugins0
+                        then pure hsc_env
+                        else liftIO $ initializePlugins $
+                               hscUpdateFlags (\df -> foldr addPluginModuleName df added_plugins0) hsc_env
+                      liftIO $ validateRetainedLookupBodies mb_mut_ref hsc_env_p guts
+                mutated_names <- read_plugin_mutations
+                checkSimplifiedSourceInvariants hsc_env hsc_src logger print_config diag_opts tc_result
+                  True local_eval_terms mutated_names
+                  (mg_rules guts ++ maybe [] mg_rules active_opt)
+                  (mg_binds guts) (mg_binds <$> active_opt) Nothing
+                -- See Note [Withdrawing source tables after the Simplifier].
+                when has_mappers $
+                  checkUsedSourceTableWithdrawals hsc_env hsc_src logger print_config diag_opts tc_result
+                    (mg_binds guts) (snd (invalidSourceMappers emptyNameSet guts active_opt))
+                let checked_mappers_tc
+                      | has_mappers = validateSimpleSourceTables guts active_opt tc_result
+                      | otherwise   = tc_result
+                case active_opt of
+                  Just opt_guts ->
+                    liftIO $ finalizeNoCodeSourceTables hsc_env hsc_src can_publish_methods
+                               can_publish_closures guts opt_guts checked_mappers_tc
+                  _ -> pure checked_mappers_tc
+          Just _ -> pure tc_result
+          Nothing -> do
+            checkSimplifiedSourceInvariants hsc_env hsc_src logger print_config diag_opts tc_result
+              (not has_local_eval_plugins && not has_early_lookups) local_eval_terms emptyNameSet [] [] Nothing Nothing
+            pure tc_result
+        -- See Note [Totality verdicts in interfaces] in GHC.Tc.Gen.Totality.
+        let final_tc = checked_tc
+              { tcg_type_env = maybe id (copyLogicalResultContracts dflags . mg_binds) mb_desugar $
+                               maybe id (copyTotalityVerdicts . mg_binds) mb_desugar $
+                               finalizeEarlyClosureTypes Nothing
+                                 (availsToNameSet (tcg_exports checked_tc))
+                                 (tcg_type_env checked_tc) }
+        -- Nothing reads the interface in the other cases.
+        (stamped_types, stamps) <- liftIO $ case mb_desugar of
+          Just guts | produces_iface ->
+            stampStoredProofs hsc_env guts tc_result (mg_binds guts) (tcg_type_env final_tc)
+          _ -> pure (tcg_type_env final_tc, noDefinitionStamps)
         (iface, _details) <- liftIO $
-          hscSimpleIface hsc_env Nothing Nothing tc_result summary
+          hscSimpleIfaceWithStamps stamps hsc_env Nothing Nothing final_tc { tcg_type_env = stamped_types } summary
 
         liftIO $ hscMaybeWriteIface logger dflags True iface mb_old_hash (ms_location summary)
 
@@ -944,6 +1276,504 @@ hscDesugarAndSimplify summary (FrontendTypecheck tc_result) tc_warnings mb_old_h
         if ms_mod summary == gHC_PRIM
           then return $ HscUpdate (getGhcPrimIface (hsc_hooks hsc_env))
           else return $ HscUpdate iface
+
+-- | Drop provisional certificates whose exact owner or callee no longer checks.
+-- The typechecker creates them after checking all source uses.
+-- See Note [Certifying source equations from Core] in GHC.Tc.Gen.SourceTable.
+keepValidatedSourceMappers :: NameSet -> ModGuts -> ModGuts -> ModGuts
+keepValidatedSourceMappers mutated_names original final
+  | isEmptyNameSet owners && isEmptyNameSet families = final
+  | otherwise = final { mg_binds = map clearBind (mg_binds final)
+                      , mg_tcs = filter (not . invalidFamily) (mg_tcs final) }
+  where
+    (owners, families) = invalidSourceMappers mutated_names original (Just final)
+    invalidFamily tc = tyConName tc `elemNameSet` families
+    clearOwner = clearInvalidSourceOwner owners families
+    clearBind (NonRec v rhs) = NonRec (clearOwner v) rhs
+    clearBind (Rec pairs) = Rec [(clearOwner v, rhs) | (v, rhs) <- pairs]
+
+-- | Withdraw invalid provisional equations before emitting a simple interface.
+-- See Note [Certifying source equations from Core] in GHC.Tc.Gen.SourceTable.
+validateSimpleSourceTables :: ModGuts -> Maybe ModGuts -> TcGblEnv -> TcGblEnv
+validateSimpleSourceTables original final env
+  | isEmptyNameSet owners && isEmptyNameSet families = env
+  | otherwise = env { tcg_tcs = filter (not . invalidName . tyConName) (tcg_tcs env)
+                    , tcg_type_env = mapNameEnv clearOwner
+                        (filterNameEnv (not . invalidName . getName) (tcg_type_env env)) }
+  where
+    (owners, families) = invalidSourceMappers emptyNameSet original final
+    invalidName name = name `elemNameSet` families
+    clearOwner (AnId owner) = AnId (clearInvalidSourceOwner owners families owner)
+    clearOwner thing = thing
+
+-- | Preserve checked source contracts through optimisation and typecheck-only
+-- interface generation. The original Core supplies the certificates.
+copyLogicalResultContracts :: DynFlags -> CoreProgram -> TypeEnv -> TypeEnv
+copyLogicalResultContracts dflags binds env
+  | not (xopt LangExt.LogicalTypes dflags) = env
+  | otherwise = extendTypeEnvList env
+      [ AnId (v `setIdInfo` setLogicalResultStatus (idInfo v) DeclaredPremisesResult)
+      | owner <- bindersOfBinds binds
+      , hasDeclaredLogicalResult (idInfo owner)
+      , Just (AnId v) <- [lookupTypeEnv env (idName owner)]
+      ]
+
+{- Note [Checked source equations in typecheck-only interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+When `NoBackend` is active (`-fno-code`), GHC builds a `ModIface` that
+downstream modules read when `-fwrite-interface` writes an `.hi` file or
+when multi-module compilation (`not (isOneShot (ghcMode dflags))`) stores
+the `ModIface` in the home package table.
+
+When `Opt_WriteSourceEquations` is also enabled, a typecheck-only module
+must publish the same checked source equations, method workers, and source
+closures as an `-O0` compilation. Without this parity, downstream modules
+that compile at `-O0` fail in `-fno-code -fwrite-interface` or `--make
+-fno-code` when they reduce an imported function such as a list accumulator
+wrapper, an indexed GADT traversal, or a derived comparison method.
+
+GHC keeps one-shot `-fno-code` without `-fwrite-interface` on the fast path
+because no consumer reads the resulting `ModIface`. Ordinary modules with
+`Opt_WriteSourceEquations` disabled also keep their existing `-fno-code`
+candidate set. When a typecheck-only module produces a source-equation interface and has no
+coverage ticks (`Opt_Hpc`):
+
+  1. `sourceTableTyCons` and `sourceCaseTables` in `GHC.Tc.Gen.SourceTable`
+     propose the same provisional `FinalCoreSourceTable` candidates as code
+     generation, filtering local `RULES` per binding rather than module-wide.
+  2. `hscDesugarAndSimplify` simplifies the desugared `ModGuts` and validates
+     all provisional tables through `validateSimpleSourceTables`, which withdraws
+     only tables affected by active `RULES`.
+  3. On retained modules at `-O0` that do not enter `simplifyRetainedGentle`,
+     `validateRetainedSourceBodies` validates against `simpleOptNativeProgram`
+     (after any active Core plugin passes), matching `hscSimplifyWithPluginMutations`.
+  4. `finalizeNoCodeSourceTables` externalises fresh exported method workers in
+     the `NameCache` and runs `publishListFoldMethods` and `finalizeSimplifiedSourceTables`
+     before `hscSimpleIface`.
+-}
+
+{- Note [Checked source closures in stored Core interfaces]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The stored Core path has two type environments. The publisher checks the
+original and tidied Core, after validating any early equations used in this
+module. It uses the tidied details to find the actual owners and callees, as
+native publication does. Skip this step if coverage or an active Core plugin
+(including one added by Template Haskell) can change those bodies.
+
+The simple interface writer uses the typechecker's environment and retains
+external Core binders for bytecode hydration. Keep each stored Id and change
+only its IdDetails. This preserves the Name, type, multiplicity, and IdInfo
+used by the simple writer. If an owner is missing, keep the old environment
+for the whole batch. A checked family can refer to another family in the
+same batch. Neither the stored program nor tcg_exports changes.
+
+Append the families to tcg_tcs only after these checks. mkBootModDetailsTc
+builds the interface TypeEnv from these TyCons and their implicit axioms.
+The late family replaces an early family of the same Name. The two axioms
+have distinct Names, so stored proofs can still refer to the early axiom.
+No later typechecking step reads these TyCons through tcg_type_env.
+-}
+
+-- | Run a post-desugaring 'TcM' action under an existing 'TcGblEnv'.
+runPostTcMaybe :: HscEnv -> HscSource -> Module -> TcGblEnv -> TcM a -> IO (Maybe a)
+runPostTcMaybe hsc_env hsc_src mod tc_env action =
+  fmap snd $ initTc NoTcMPlugins hsc_env hsc_src False mod (tcg_top_loc tc_env) (setGblEnv tc_env action)
+
+-- | Publish certified instance methods and source closures across simplified Core.
+finalizeSimplifiedSourceTables
+  :: HscEnv -> HscSource -> UniqSupply -> Bool -> Bool
+  -> Module -> CoreProgram -> CoreProgram -> TcGblEnv -> TypeEnv
+  -> IO (Maybe ([Id], [TyCon]), Maybe ([Id], [TyCon]))
+finalizeSimplifiedSourceTables hsc_env hsc_src after_tidy want_methods want_closures
+                               mod desugared_binds final_binds tc_env base_types =
+ -- See Note [Timing the native dependent passes]
+ withTiming (hsc_logger hsc_env) (text "Source equations" <+> brackets (ppr mod)) (const ()) $ do
+  method_pub <- maybe (pure Nothing) (runPostTcMaybe hsc_env hsc_src mod tc_env)
+                  (guard want_methods *> publishCheckedMapMethods after_tidy tc_env final_binds)
+  let add_ents env (ids, fams) = env `plusTypeEnv` typeEnvFromEntities ids fams [] []
+      types_with_methods = maybe base_types (add_ents base_types) method_pub
+      tc_with_methods = case method_pub of
+        Just ents@(_, fams) -> tc_env { tcg_type_env = add_ents (tcg_type_env tc_env) ents
+                                      , tcg_tcs      = tcg_tcs tc_env ++ fams }
+        Nothing -> tc_env
+  closure_pub <- if not want_closures
+    then pure Nothing
+    else runPostTcMaybe hsc_env hsc_src mod tc_with_methods $
+           publishCheckedSourceClosures desugared_binds final_binds types_with_methods
+  pure (method_pub, closure_pub)
+
+-- | Finalize 'TcGblEnv' for a typecheck-only interface after simplification.
+-- See Note [Checked source equations in typecheck-only interfaces].
+finalizeNoCodeSourceTables
+  :: HscEnv -> HscSource -> Bool -> Bool -> ModGuts -> ModGuts -> TcGblEnv -> IO TcGblEnv
+finalizeNoCodeSourceTables hsc_env hsc_src want_methods want_closures original_guts opt_guts tc_env = do
+  (before_tidy, after_tidy) <- splitUniqSupply <$> mkSplitUniqSupply HscTag
+  let mod = mg_module opt_guts
+  (final_binds, fold_dfuns) <- if not want_methods
+    then pure (mg_binds opt_guts, [])
+    else do
+      let valid_guts = keepValidatedSourceMappers emptyNameSet original_guts opt_guts
+          marked_binds = keepCheckedMapWorkers before_tidy tc_env $
+                           publishListFoldMethods mod (mg_binds valid_guts)
+      ext_binds <- externaliseExportedMethodWorkers (hsc_NC hsc_env) mod (mg_tcs valid_guts) marked_binds
+      let dfuns = [ b | b <- bindersOfBinds ext_binds, DFunId _ (Just _) <- [idDetails b] ]
+      pure (ext_binds, dfuns)
+  let exported_names = availsToNameSet (tcg_exports tc_env)
+      keep_exported (AnId v) = isExportedId v || idName v `elemNameSet` exported_names
+      keep_exported _        = True
+      types = tcg_type_env tc_env `plusTypeEnv` typeEnvFromEntities fold_dfuns [] [] []
+      -- Match native publication: prepare the early tables before checking
+      -- late closures. Keep private owners that the checked equations use.
+      before_late
+        | want_closures, not (null (earlyIndexedLookups tc_env))
+        = finalizeEarlyClosureTypes Nothing exported_names types
+        | otherwise = types
+      base_types = filterNameEnv keep_exported before_late
+  (method_pub, closure_pub) <-
+    finalizeSimplifiedSourceTables hsc_env hsc_src after_tidy want_methods want_closures
+      mod (mg_binds original_guts) final_binds tc_env base_types
+  let (pub_ids, pub_families) = fromMaybe ([], []) method_pub
+      pub_names = mkNameSet (map idName pub_ids)
+      extra_dfuns = filter (\b -> not (idName b `elemNameSet` pub_names)) fold_dfuns
+      (clos_ids, clos_families) = case closure_pub of
+        Just (ids, fams) | not (null ids) -> (ids, fams)
+        _                                 -> ([], [])
+      all_ids = extra_dfuns ++ pub_ids ++ clos_ids
+      all_families = pub_families ++ clos_families
+  pure $ if null all_ids && null all_families
+    then tc_env
+    else tc_env
+      { tcg_type_env = tcg_type_env tc_env `plusTypeEnv`
+                       typeEnvFromEntities all_ids all_families [] []
+      , tcg_tcs = tcg_tcs tc_env ++ all_families }
+
+-- | Assign deterministic external `Name`s to exported local method workers
+-- before `publishCheckedMapMethods` inspects a typecheck-only Core program.
+-- See Note [Checked source equations in typecheck-only interfaces].
+externaliseExportedMethodWorkers :: NameCache -> Module -> [TyCon] -> CoreProgram -> IO CoreProgram
+externaliseExportedMethodWorkers name_cache mod tcs binds
+  | null targets = pure binds
+  | otherwise = do
+      (_, env) <- foldM allocate (init_occ_env, emptyVarEnv) targets
+      let rename_bndr b = fromMaybe b (lookupVarEnv env b)
+          rename_expr (GHC.Core.Var v)   = GHC.Core.Var (rename_bndr v)
+          rename_expr (App f a)          = App (rename_expr f) (rename_expr a)
+          rename_expr (Lam b e)          = Lam b (rename_expr e)
+          rename_expr (Let bind body)    = Let (rename_bind bind) (rename_expr body)
+          rename_expr (Case s b ty alts) = Case (rename_expr s) b ty
+                                             [ Alt con bs (rename_expr r) | Alt con bs r <- alts ]
+          rename_expr (Cast e co)        = Cast (rename_expr e) co
+          rename_expr (Tick t e)         = Tick t (rename_expr e)
+          rename_expr (Pack s w e)       = Pack s w (rename_expr e)
+          rename_expr (Unpack w p pkg e) = Unpack w p (rename_expr pkg) (rename_expr e)
+          rename_expr e                  = e
+          rename_bind (NonRec b r)       = NonRec (rename_bndr b) (rename_expr r)
+          rename_bind (Rec pairs)        = Rec [ (rename_bndr b, rename_expr r) | (b, r) <- pairs ]
+      pure (map rename_bind binds)
+  where
+    binders = bindersOfBinds binds
+    targets = sortBy (\a b -> compare (getOccName a) (getOccName b))
+                [ b | b <- binders, isExportedId b, not (isExternalName (idName b)) ]
+    avoids  = [ getOccName name | b <- binders, let name = idName b, isExternalName name ]
+           ++ [ getOccName thing | tc <- tcs, thing <- implicitTyConThings tc ]
+    init_occ_env = initTidyOccEnv avoids
+    allocate (occ_env, env) b = do
+      let old_name = idName b
+          (occ_env', occ') = tidyOccName occ_env (nameOccName old_name)
+      ext_name <- allocateGlobalBinder name_cache mod occ' Nothing (nameSrcSpan old_name)
+      let !b' = setIdName b ext_name
+      pure (occ_env', extendVarEnv env b b')
+
+-- | Prepare a checked retained body for equation validation without a backend.
+-- See Note [Certifying source equations from Core] in GHC.Tc.Gen.SourceTable and
+-- Note [Checked source equations in typecheck-only interfaces].
+validateRetainedSourceBodies :: Maybe (IORef NameSet) -> HscEnv -> ModGuts -> IO (Maybe ModGuts)
+validateRetainedSourceBodies mb_mut_ref env guts
+  | supportsNativeGentle simplified = do
+      gentle0 <- simplifyRetainedGentle no_rules_env (result { mg_rules = [] })
+      let gentle = gentle0 { mg_rules = mg_rules guts }
+      after_plugins <- if hasActiveCorePlugins no_rules_env
+        then runRetainedCorePluginPassesWithPluginMutations mb_mut_ref no_rules_env gentle
+        else pure gentle
+      pure $ if supportsNativeGentle (mg_binds after_plugins)
+             then Just after_plugins
+             else Nothing
+  | hasScopedDictionaryProgram simplified
+  , not (supportsScopedDictionaryCore simplified && no_binder_rules)
+  = pure Nothing
+  | hasActiveCorePlugins no_rules_env = do
+      after_plugins <- runRetainedCorePluginPassesWithPluginMutations mb_mut_ref no_rules_env result
+      pure $ if not (hasScopedDictionaryProgram (mg_binds after_plugins))
+                || supportsScopedDictionaryCore (mg_binds after_plugins)
+             then Just after_plugins
+             else Nothing
+  | otherwise = pure (Just result)
+  where
+    simplified = simpleOptNativeProgram (mg_binds guts)
+    result = guts { mg_binds = simplified }
+    no_binder_rules = all (null . idCoreRules) (bindersOfBinds simplified)
+    no_rules_env = hscUpdateFlags (`gopt_unset` Opt_EnableRewriteRules) env
+
+-- | Run the active optimization pipeline on a no-code retained module with early lookups.
+validateRetainedLookupBodies :: Maybe (IORef NameSet) -> HscEnv -> ModGuts -> IO (Maybe ModGuts)
+validateRetainedLookupBodies mb_mut_ref env guts
+  | platformNcgSupported (targetPlatform dflags)
+  , Just _ <- nativeOptLevel (dflags { backend = ncgBackend })
+  , supportsNativeRuleBinds simplified = do
+      rules_ok <- and <$> mapM (checkImportedPackageRule env (mg_module guts) simplified) (mg_rules guts)
+      if rules_ok
+        then Just <$> core2coreRetainedWithPluginMutations mb_mut_ref env
+                        (guts { mg_binds = simplified })
+        else pure Nothing
+  | not (any (\(levels, flag) -> 0 `notElem` levels && gopt flag dflags) optLevelFlags)
+  = validateRetainedSourceBodies mb_mut_ref env guts
+  | otherwise = pure Nothing
+  where
+    dflags = hsc_dflags env
+    simplified = simpleOptNativeProgram (mg_binds guts)
+
+-- | Extract local value bindings from 'scs_evaluated_uses' that were
+-- evaluated at compile time during typechecking.
+localEvaluatedTermUses :: TcGblEnv -> IO [Name]
+localEvaluatedTermUses tc_result = do
+  scs <- readIORef (tcg_source_check tc_result)
+  let this_mod = tcg_semantic_mod tc_result
+      eval_uses = scs_evaluated_uses scs
+      table_uses = scs_table_uses scs
+      local_table_owners = mkNameSet
+        [ idName fn
+        | fn <- typeEnvIds (tcg_type_env tc_result)
+        , Just tbl <- [sourceTableId_maybe fn]
+        , tyConName tbl `elemNameSet` table_uses ]
+  pure [ nm
+       | nm <- nameSetElemsStable (eval_uses `unionNameSet` local_table_owners)
+       , nameIsLocalOrFrom this_mod nm
+       , isVarName nm ]
+
+-- | Run both post-simplification plugin-mutation and early-closure checks.
+checkSimplifiedSourceInvariants
+  :: HscEnv -> HscSource -> Logger -> GhcMessageOpts -> DiagOpts
+  -> TcGblEnv -> Bool -> [Name] -> NameSet -> [CoreRule] -> [CoreBind]
+  -> Maybe [CoreBind] -> Maybe [CoreBind] -> Hsc ()
+checkSimplifiedSourceInvariants hsc_env hsc_src logger print_config diag_opts tc_result
+                                no_plugins local_eval_terms mutated_names
+                                rules desugared_binds mb_simplified mb_tidy =
+ -- See Note [Timing the native dependent passes]
+ withTiming logger (text "Source equations" <+> brackets (ppr (tcg_mod tc_result))) (const ()) $ do
+  checkLocalEvaluatedPluginMutations hsc_env hsc_src logger print_config diag_opts tc_result
+    no_plugins local_eval_terms desugared_binds mutated_names
+  unless (null (earlyIndexedLookups tc_result)) $
+    runPostTcDiagnostics hsc_env hsc_src logger print_config diag_opts tc_result $
+      validateEarlyIndexedLookups no_plugins rules desugared_binds mb_simplified mb_tidy
+
+runPostTcDiagnostics
+  :: HscEnv -> HscSource -> Logger -> GhcMessageOpts -> DiagOpts -> TcGblEnv -> TcM () -> Hsc ()
+runPostTcDiagnostics hsc_env hsc_src logger print_config diag_opts tc_result action = do
+  (msgs, _) <- liftIO $
+    initTc NoTcMPlugins hsc_env hsc_src False (tcg_mod tc_result) (tcg_top_loc tc_result) $
+      setGblEnv tc_result action
+  liftIO $ printOrThrowDiagnostics logger print_config diag_opts (GhcTcRnMessage <$> msgs)
+
+-- | Reject same-module evaluated bindings when a 'CoreDoPluginPass' mutated
+-- the binding or one of its local helpers, or when checks cannot inspect the
+-- simplified Core.
+-- See Note [Same-module closed term evaluation] in GHC.Tc.Gen.HsType and
+-- Note [Plugin hooks and Dependent Haskell pipelines] in GHC.Driver.Plugins.
+checkLocalEvaluatedPluginMutations
+  :: HscEnv -> HscSource -> Logger -> GhcMessageOpts -> DiagOpts
+  -> TcGblEnv -> Bool -> [Name] -> [CoreBind] -> NameSet -> Hsc ()
+checkLocalEvaluatedPluginMutations hsc_env hsc_src logger print_config diag_opts
+                                   tc_result no_late_plugins local_eval_terms
+                                   desugared_binds mutated_names
+  | null local_eval_terms = pure ()
+  | no_late_plugins && isEmptyNameSet mutated_names = pure ()
+  | otherwise = do
+      let bad_owners
+            | not no_late_plugins = local_eval_terms
+            | otherwise =
+                let bind_map = mkNameEnv [ (idName b, rhs) | (b, rhs) <- flattenBinds desugared_binds ]
+                    reachesMutated !_ [] = False
+                    reachesMutated !seen (n : ns)
+                      | n `elemNameSet` mutated_names = True
+                      | n `elemNameSet` seen = reachesMutated seen ns
+                      | Just rhs <- lookupNameEnv bind_map n =
+                          let deps = [ idName v
+                                     | v <- exprSomeFreeVarsList isId rhs
+                                     , idName v `elemNameEnv` bind_map ]
+                          in reachesMutated (extendNameSet seen n) (deps ++ ns)
+                      | otherwise = reachesMutated (extendNameSet seen n) ns
+                in filter (reachesMutated emptyNameSet . (: [])) local_eval_terms
+      unless (null bad_owners) $
+        runPostTcDiagnostics hsc_env hsc_src logger print_config diag_opts tc_result $ do
+          forM_ bad_owners $ \nm ->
+            setSrcSpan (nameSrcSpan nm) (addErr (TcRnNoSourceTable nm))
+          failIfErrsM
+
+{- Note [Withdrawing source tables after the Simplifier]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+After the Simplifier, 'invalidSourceMappers' finds the source tables that
+optimised Core does not confirm: a final-Core mapper that
+'verifyFinalCoreMapper' rejects, a final-Core list table that
+'failedFinalListTables' rejects, a table whose owner a plugin changed, and
+a table whose optimised body reaches a local active-rule target that was
+not reachable before simplification (for example when CSE shares a
+top-level constant that carries an active rewrite rule).
+It also adds every table that calls such a table and each owned witness
+companion of a rejected table. 'keepValidatedSourceMappers'
+and 'validateSimpleSourceTables' then remove these tables from the module and
+clear the certificates of their owners.
+
+Only a table that no type uses yet can go silently. A type that the
+typechecker has already elaborated can mention the table: a signature, a
+data constructor field, or the coercion of a proof. If GHC removed that
+table, the interface would mention a family that it does not declare, and
+the fingerprint step would panic ("lookup local fingerprint"). So, before the
+removal, 'checkUsedSourceTableWithdrawals' looks for a removed table that a
+type already uses. Such a table is in 'scs_table_uses', or it is an early
+table ('earlyIndexedLookups'). For such a table GHC reports
+'TcRnNoSourceTable' at its owner. This is sound: the typechecker used the
+equations, and the code that runs no longer agrees with them.
+
+The list check applies only to final-Core tables. A nominal table and a
+checked closure table are not final-Core tables. An early closure table has
+its own check after the Simplifier ('validateEarlyIndexedLookups' in
+GHC.Tc.Gen.SourceClosure). Before 'failedFinalListTables' excluded such a
+table, a scope-indexed table such as
+
+  size :: Expr ctx t -> N
+  size (Lam b)   = S (size b)              -- the index is arg : ctx
+  size (App f _) = helper (size f)
+
+looked like a list table, because an equation passes the promoted list
+`arg : ctx` as a kind argument. GHC then removed the table while a type used
+it, and the fingerprint step panicked.
+-}
+
+-- | Report a table that 'invalidSourceMappers' removes although a type
+-- already uses it.
+-- See Note [Withdrawing source tables after the Simplifier].
+checkUsedSourceTableWithdrawals
+  :: HscEnv -> HscSource -> Logger -> GhcMessageOpts -> DiagOpts -> TcGblEnv
+  -> [CoreBind] -> NameSet -> Hsc ()
+checkUsedSourceTableWithdrawals hsc_env hsc_src logger print_config diag_opts tc_result binds families
+  | isEmptyNameSet families = pure ()
+  | otherwise = do
+      scs <- liftIO $ readIORef (tcg_source_check tc_result)
+      let early = mkNameSet [tyConName table | (_, table) <- earlyIndexedLookups tc_result]
+          used = scs_table_uses scs `unionNameSet` early
+          bad = filter (`elemNameSet` used) (nameSetElemsStable families)
+          owner_of family = fromMaybe family $ listToMaybe
+            [ idName owner | owner <- bindersOfBinds binds
+                           , Just table <- [sourceTableId_maybe owner]
+                           , family == tyConName table ||
+                             Just family == (tyConName <$> witnessCompanion_maybe table) ]
+      unless (null bad) $
+        runPostTcDiagnostics hsc_env hsc_src logger print_config diag_opts tc_result $ do
+          forM_ (nameSetElemsStable (mkNameSet (map owner_of bad))) $ \owner ->
+            setSrcSpan (nameSrcSpan owner) (addErr (TcRnNoSourceTable owner))
+          failIfErrsM
+
+-- | Collect rejected owners and families, including equations that refer to them.
+-- See Note [Withdrawing source tables after the Simplifier].
+invalidSourceMappers :: NameSet -> ModGuts -> Maybe ModGuts -> (NameSet, NameSet)
+invalidSourceMappers mutated_names original final =
+    (mkNameSet (map idName (failed ++ mutated_owners ++ cse_ruled_owners)),
+     close (mkNameSet (map tyConName
+            (rejected_list_tables ++ mutated_tables ++ cse_ruled_tables ++ concatMap finalCoreSourceFamilies failed))))
+  where
+    orig_pairs = flattenBinds (mg_binds original)
+    bind_map = mkNameEnv [ (idName b, rhs) | (b, rhs) <- orig_pairs ]
+    reachable_in bmap = go emptyNameSet
+      where
+        go !seen [] = seen
+        go !seen (n : ns)
+          | n `elemNameSet` seen = go seen ns
+          | Just rhs <- lookupNameEnv bmap n =
+              let deps = [ idName v | v <- exprSomeFreeVarsList isId rhs, idName v `elemNameEnv` bmap ]
+              in go (extendNameSet seen n) (deps ++ ns)
+          | otherwise = go (extendNameSet seen n) ns
+    reaches_mutated !_ [] = False
+    reaches_mutated !seen (n : ns)
+      | n `elemNameSet` mutated_names = True
+      | n `elemNameSet` seen = reaches_mutated seen ns
+      | Just rhs <- lookupNameEnv bind_map n =
+          let deps = [ idName v | v <- exprSomeFreeVarsList isId rhs, idName v `elemNameEnv` bind_map ]
+          in reaches_mutated (extendNameSet seen n) (deps ++ ns)
+      | otherwise = reaches_mutated (extendNameSet seen n) ns
+    mutated_owners
+      | isEmptyNameSet mutated_names = []
+      | otherwise = [ b | (b, _) <- orig_pairs, isJust (sourceTableId_maybe b), reaches_mutated emptyNameSet [idName b] ]
+    mutated_tables = mapMaybe sourceTableId_maybe mutated_owners
+    cse_ruled_owners = case final of
+      Nothing -> []
+      Just guts ->
+        let final_pairs = flattenBinds (mg_binds guts)
+            active_rules = mkNameSet
+              [ fn
+              | r@(Rule { ru_fn = fn }) <- mg_rules original ++ mg_rules guts
+                                           ++ concatMap (idCoreRules . fst) (orig_pairs ++ final_pairs)
+              , not (isAutoRule r)
+              , not (isNeverActive (ruleActivation r)) ]
+        in if isEmptyNameSet active_rules
+             then []
+             else
+               let final_map = mkNameEnv [ (idName b, rhs) | (b, rhs) <- final_pairs ]
+                   new_ruled b =
+                     let orig_r  = reachable_in bind_map [idName b]
+                         final_r = reachable_in final_map [idName b]
+                     in not (isEmptyNameSet ((final_r `minusNameSet` orig_r) `intersectNameSet` active_rules))
+               in [ b | (b, _) <- orig_pairs, isJust (sourceTableId_maybe b), new_ruled b ]
+    cse_ruled_tables = mapMaybe sourceTableId_maybe cse_ruled_owners
+    blocked_globals guts = mutated_names `unionNameSet` mkNameSet
+      [ fn
+      | r@(Rule { ru_fn = fn }) <- mg_rules original ++ mg_rules guts
+      , not (isNeverActive (ruleActivation r)) ]
+    candidates = finalCoreMappers (mg_binds original)
+    failed = case final of
+      Just guts -> filter (not . verifyFinalCoreMapper (blocked_globals guts) (mg_binds guts)) candidates
+      Nothing -> candidates
+    rejected_list_tables = case final of
+      Just guts -> failedFinalListTables (blocked_globals guts) (mg_binds original) (mg_binds guts) (mg_tcs guts)
+      Nothing -> []
+    tycons = maybe (mg_tcs original) mg_tcs final
+    invalidFamily invalid tc = tyConName tc `elemNameSet` invalid
+    close invalid =
+      let callers = [tc | tc <- tycons, not (invalidFamily invalid tc)
+                        , maybe False (any (invalidFamily invalid)) (sourceTableCallees tc)]
+          companions = [companion | tc <- tycons, invalidFamily invalid tc
+                                  , Just companion <- [witnessCompanion_maybe tc]
+                                  , not (invalidFamily invalid companion)]
+      in case callers ++ companions of
+        [] -> invalid
+        rejected -> close (extendNameSetList invalid (map tyConName rejected))
+
+-- | Remove an Id's source certificate when its family is withdrawn.
+clearInvalidSourceOwner :: NameSet -> NameSet -> Id -> Id
+clearInvalidSourceOwner owners families owner
+  | idName owner `elemNameSet` owners ||
+    maybe False (\table -> tyConName table `elemNameSet` families) (sourceTableId_maybe owner)
+  = setIdDetails owner VanillaId
+  | otherwise = owner
+
+{- Note [Logical validation in the staged API]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The staged API validates logical bindings during typechecking, since its
+caller can stop before desugaring. This check needs the same live plugins
+as desugaring. Keep plugins started for a typecheck-only call until the
+check finishes. For a call that keeps its plugins, release them only if
+the check fails before the result can pass ownership to the caller.
+A call that does not start plugins has no plugins to release.
+
+This covers each module with LogicalTypes: its logical declarations, and the
+evidence of its logical arguments. A module without the extension can call a
+function with a logical argument too. The type checker checks such an argument,
+but the check of its evidence in Core runs only when the caller desugars.
+
+The public Core APIs typecheck and desugar together. Their desugaring
+step checks logical bindings and releases the plugins. As in the staged
+Core API, return desugaring diagnostics to the logging path and discard
+the diagnostics from the repeated typecheck after 'load'.
+-}
 
 {- Note [Stop TcM plugins after desugaring]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1468,15 +2298,356 @@ hscSimplify hsc_env plugins modguts =
 -- | Run Core2Core simplifier. The list of String is a list of (Core) plugin
 -- module names added via TH (cf 'addCorePlugin').
 hscSimplify' :: [String] -> ModGuts -> Hsc ModGuts
-hscSimplify' plugins ds_result = do
+hscSimplify' = hscSimplifyWithPluginMutations Nothing
+
+-- | Run Core2Core simplifier while optionally recording top-level bindings
+-- mutated by 'CoreDoPluginPass'.
+hscSimplifyWithPluginMutations :: Maybe (IORef NameSet) -> [String] -> ModGuts -> Hsc ModGuts
+hscSimplifyWithPluginMutations mb_mut_ref plugins ds_result = do
     hsc_env <- getHscEnv
     hsc_env_with_plugins <- if null plugins -- fast path
         then return hsc_env
         else liftIO $ initializePlugins
                     $ hscUpdateFlags (\dflags -> foldr addPluginModuleName dflags plugins)
                       hsc_env
-    {-# SCC "Core2Core" #-}
-      liftIO $ core2core hsc_env_with_plugins ds_result
+    liftIO $ do
+      let throw_driver env loc message =
+            throwOneError (initSourceErrorContext (hsc_dflags env)) $
+              mkPlainErrorMsgEnvelope loc (GhcDriverMessage message)
+          binder_loc module_loc b =
+            let src = nameSrcSpan (idName b)
+            in if isGoodSrcSpan src then src else module_loc
+      -- See Note [Timing the native dependent passes]
+      native <- if mg_has_dep_constructs ds_result || hasActiveCorePlugins hsc_env_with_plugins
+                then withTiming (hsc_logger hsc_env)
+                       (text "Native dependent check" <+> brackets (ppr (mg_module ds_result))) (const ()) $
+                     checkNativeDependentModule hsc_env_with_plugins (mg_binds ds_result) (mg_rules ds_result) (mg_tcs ds_result)
+                else pure False
+      -- See Note [Private dictionary programs].
+      if native && hasScopedDictionaryProgram (mg_binds ds_result)
+        then do
+          let binds = mg_binds ds_result
+              rules = mg_rules ds_result
+              env = hsc_env_with_plugins
+              finish = endScopedDictionaryPassIO (hsc_logger env)
+                . withLogicalBodies (mg_logical_bodies ds_result)
+                . initEndPassConfig (hsc_dflags env) (interactiveInScope (hsc_IC env)) alwaysQualify
+              module_loc = mg_loc ds_result
+          let flat_binds = flattenBinds binds
+              scoped_pair (b, rhs) = hasScopedDictionaryProgram [NonRec b rhs]
+              scoped_rule (Rule { ru_fn = fn, ru_args = args, ru_rhs = rhs }) =
+                any hasScopedDictionaryExpr (rhs : args)
+                || any (\p@(b, _) -> idName b == fn && scoped_pair p) flat_binds
+              scoped_rule (BuiltinRule {}) = False
+          when (any scoped_rule rules || any (\p@(b, _) -> scoped_pair p && not (null (idCoreRules b))) flat_binds) $
+            throwGhcExceptionIO (Sorry "Private dependent dictionaries do not support Core rules.")
+          finish CoreDesugar binds rules
+          let simplified = simpleOptNativeProgram binds
+          finish CoreDesugarOpt simplified rules
+          let result = ds_result { mg_binds = simplified }
+              report_bad level binds' =
+                case [b | (b, rhs) <- flattenBinds binds'
+                        , hasScopedDictionaryProgram [NonRec b rhs]
+                        , not (supportsScopedDictionaryCore [NonRec b rhs])] of
+                  b : _ -> throw_driver env (binder_loc module_loc b)
+                             (DriverUnsupportedRetainedBinding (Just (getOccName b)) level)
+                  []    -> throw_driver env module_loc
+                             (DriverUnsupportedRetainedBinding Nothing level)
+          optimized <- case nativeOptLevel (hsc_dflags env) of
+            Just _ -> core2coreRetainedWithPluginMutations mb_mut_ref env result
+            Nothing
+              | hasActiveCorePlugins env -> runRetainedCorePluginPassesWithPluginMutations mb_mut_ref env result
+              | otherwise                -> return result
+          when (hasActiveCorePlugins env) $ do
+            finish CoreDesugarOpt (mg_binds optimized) (mg_rules optimized)
+            when (hasScopedDictionaryProgram (mg_binds optimized)
+                  && not (supportsScopedDictionaryCore (mg_binds optimized))) $
+              report_bad (fromMaybe 0 (nativeOptLevel (hsc_dflags env))) (mg_binds optimized)
+          return optimized
+      else if native
+        then do
+          let name_ppr_ctx = alwaysQualify
+              binds = mg_binds ds_result
+              rules = mg_rules ds_result
+              has_logical = mg_has_logical_constructs ds_result || hasActiveCorePlugins hsc_env_with_plugins
+              end_pass = endPassHscEnvIOWithBodies has_logical (mg_logical_bodies ds_result) hsc_env_with_plugins name_ppr_ctx
+              report = throw_driver hsc_env_with_plugins
+              module_loc = mg_loc ds_result
+              check_binds_supported pred_fn level candidate_binds =
+                unless (pred_fn candidate_binds) $
+                  case [b | (b, rhs) <- flattenBinds candidate_binds,
+                            not (pred_fn [NonRec b rhs])] of
+                    b : _ -> do
+                      let message = case filter (not . supportsLocalUserRule b) (idCoreRules b) of
+                            rule : _ -> DriverUnsupportedRetainedRule (ru_name rule) level
+                            [] -> DriverUnsupportedRetainedBinding (Just (getOccName b)) level
+                      report (binder_loc module_loc b) message
+                    [] -> report module_loc (DriverUnsupportedRetainedBinding Nothing level)
+          -- Desugaring can bind a GADT's existential with a type let.
+          -- See Note [Substituting type-lets] in GHC.Core.Lint.SubstTypeLets.
+          end_pass CoreDesugar binds rules
+          let simplified = simpleOptNativeProgram binds
+          end_pass CoreDesugarOpt simplified rules
+          let result = ds_result { mg_binds = simplified }
+              dflags = hsc_dflags hsc_env_with_plugins
+              needs_retained_gentle
+                = not (gopt Opt_OmitInterfacePragmas dflags)
+                  || not (null (finalCoreMappers simplified))
+                  || not (null (mg_insts result))
+                  || (gopt Opt_WriteSourceEquations dflags
+                      && hasCheckedSourceClosureCandidates (mg_exports result) simplified)
+          case nativeOptLevel (hsc_dflags hsc_env_with_plugins) of
+            Just level -> do
+              forM_ rules $ \rule -> do
+                allowed <- checkImportedPackageRule hsc_env_with_plugins (mg_module ds_result) simplified rule
+                unless allowed $
+                  report module_loc (DriverUnsupportedRetainedRule (ru_name rule) level)
+              check_binds_supported supportsNativeRuleBinds level
+                (stripSupportedAutoRules simplified)
+              optimized <- core2coreRetainedWithPluginMutations mb_mut_ref hsc_env_with_plugins result
+              end_pass CoreDesugarOpt (mg_binds optimized) (mg_rules optimized)
+              when (hasActiveCorePlugins hsc_env_with_plugins) $
+                check_binds_supported supportsNativeRuleBinds level
+                  (stripSupportedAutoRules (mg_binds optimized))
+              return optimized
+            Nothing
+              | (null rules || not (gopt Opt_EnableRewriteRules dflags)
+                 || not (hasNativeDependentProgram [] rules))
+              , needs_retained_gentle
+              , supportsNativeGentle simplified -> do
+                  let hide_rules = not (null rules) && not (gopt Opt_EnableRewriteRules dflags)
+                      gentle_in  = if hide_rules then result { mg_rules = [] } else result
+                  gentle0 <- simplifyRetainedGentle hsc_env_with_plugins gentle_in
+                  let gentle = if hide_rules then gentle0 { mg_rules = rules } else gentle0
+                  end_pass CoreDesugarOpt (mg_binds gentle) rules
+                  if hasActiveCorePlugins hsc_env_with_plugins
+                    then do
+                      optimized <- runRetainedCorePluginPassesWithPluginMutations mb_mut_ref hsc_env_with_plugins gentle
+                      end_pass CoreDesugarOpt (mg_binds optimized) (mg_rules optimized)
+                      check_binds_supported supportsNativeGentle 0 (mg_binds optimized)
+                      return optimized
+                    else return gentle
+            Nothing
+              | hasActiveCorePlugins hsc_env_with_plugins -> do
+                  optimized <- runRetainedCorePluginPassesWithPluginMutations mb_mut_ref hsc_env_with_plugins result
+                  end_pass CoreDesugarOpt (mg_binds optimized) (mg_rules optimized)
+                  return optimized
+              | otherwise -> return result
+        else {-# SCC "Core2Core" #-} core2coreWithPluginMutations mb_mut_ref hsc_env_with_plugins ds_result
+
+-- | Strip compiler-generated @ru_auto@ rules (such as 'SpecConstr' and
+-- 'Specialise' rules added during 'core2coreRetained') whose expressions satisfy
+-- 'supportsNativeUserUnfolding' before running the post-plugin 'supportsNativeRuleBinds'
+-- check. User or plugin rules (@ru_auto = False@) and unsupported @ru_auto@
+-- rules remain attached so unsupported forms are still diagnosed.
+stripSupportedAutoRules :: CoreProgram -> CoreProgram
+stripSupportedAutoRules = map strip_bind
+  where
+    is_supported_auto (Rule { ru_auto = True, ru_bndrs = bs, ru_args = args, ru_rhs = rhs }) =
+      all (supportsNativeUserUnfolding . mkLams bs) (rhs : args)
+    is_supported_auto _ = False
+
+    strip_id b
+      | isId b
+      , let rules = idCoreRules b
+      , not (null rules)
+      = setIdSpecialisation b (mkRuleInfo (filter (not . is_supported_auto) rules))
+      | otherwise = b
+
+    strip_bind (NonRec b rhs) = NonRec (strip_id b) (strip_expr rhs)
+    strip_bind (Rec pairs)    = Rec [ (strip_id b, strip_expr rhs) | (b, rhs) <- pairs ]
+
+    strip_expr (App f a)          = App (strip_expr f) (strip_expr a)
+    strip_expr (Lam b e)          = Lam (strip_id b) (strip_expr e)
+    strip_expr (Let bind body)    = Let (strip_bind bind) (strip_expr body)
+    strip_expr (Case s b ty alts) = Case (strip_expr s) (strip_id b) ty
+                                      [ Alt con (map strip_id bs) (strip_expr rhs)
+                                      | Alt con bs rhs <- alts ]
+    strip_expr (Cast e co)        = Cast (strip_expr e) co
+    strip_expr (Tick t e)         = Tick t (strip_expr e)
+    strip_expr (Unpack w p pkg e) = Unpack w (strip_id p) (strip_expr pkg) (strip_expr e)
+    strip_expr (Pack s w e)       = Pack s w (strip_expr e)
+    strip_expr e                  = e
+
+-- | Run one retained Gentle iteration and simplify the resulting RHSs.
+-- See Note [Retained Core in the Gentle simplifier].
+simplifyRetainedGentle :: HscEnv -> ModGuts -> IO ModGuts
+simplifyRetainedGentle env result = do
+  let df = hsc_dflags env
+      mode = (initGentleSimplMode df) { sm_core_mode = RetainedCore }
+      opts0 = initSimplifyOpts df [] 1 mode emptyRuleBase
+      opts = opts0
+        { so_pass_result_cfg =
+            fmap (withLintLogicalBodies (mg_logical_bodies result)) (so_pass_result_cfg opts0) }
+  -- See Note [Timing the native dependent passes]
+  (_, optimized) <- withTiming (hsc_logger env) (text "Simplifier" <+> brackets (ppr (mg_module result)))
+                               (const ()) $
+                    simplifyPgm (hsc_logger env) (hsc_unit_env env) alwaysQualify opts result
+  let simplified = simpleOptNativeProgram (mg_binds optimized)
+      final_binds
+        | not (gopt Opt_OmitInterfacePragmas df)
+        , any inline_loop_breaker (bindersOfBinds simplified)
+        = occurAnalysePgm (mg_module optimized) occ_opts (mg_rules optimized) simplified
+        | otherwise = simplified
+      inline_loop_breaker b = isId b
+        && isStrongLoopBreaker (idOccInfo b)
+        && isInlinePragma (idInlinePragma b)
+        && isStableUnfolding (realIdUnfolding b)
+      occ_opts = OccurAnalOpts
+        { oa_core_mode = RetainedCore
+        , oa_active_unf = activeUnfolding mode
+        , oa_active_rule = activeRule mode
+        , oa_can_drop = const True
+        }
+  pure (optimized { mg_binds = final_binds })
+
+{- Note [Private dictionary programs]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Use retained SimpleOpt at every optimization level. Run the retained
+Core pipeline at the requested optimization level when it is enabled.
+Check private dictionary forms with scoped lint throughout the pipeline.
+An ordinary module can call a function whose imported type binds a
+dictionary in the result. Select the lint, tidy and CorePrep paths from
+the checked Core of that module. The syntax extension governs what the
+module can write. An interface describes the types that it imports.
+A dependent dictionary application keeps its evidence argument in scope.
+The retained simplifier preserves the binder, and SimpleOpt substitutes
+only a matching evidence variable into a private selector type.
+
+An exported signature can contain a scoped dictionary binder and selector.
+The interface stores the signature. Tidy withholds the ordinary unfoldings
+of the module; see Note [Serializing native DepFunTy unfoldings] in
+GHC.Iface.Tidy and Note [Scoped class selectors in interfaces] in
+GHC.Iface.Type.
+-}
+
+{- Note [Retained Core in the Gentle simplifier]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+At -O0, hscSimplify' runs one Gentle iteration after native SimpleOpt
+when the module has no local rules, supportsNativeGentle accepts its
+bindings, and the module needs Gentle simplification either for
+interface pragmas and unfoldings (-fno-omit-interface-pragmas, including
+-fexpose-all-unfoldings) or for source-equation certification
+(provisional FinalCoreSourceTable mappers, local class instances, or
+eligible source-closure candidates under -fwrite-source-equations).
+Ordinary -O0 runs simpleOptPgm, which splits top-level Rec groups and
+attaches vanilla unfoldings; native SimpleOpt does not attach unfoldings,
+so Gentle supplies them when interface pragmas are kept. Modules without
+these needs keep the native SimpleOpt result. The scan checks retained
+binders, their proofs, and nominal conversions between eligible endpoints.
+See Note [Nominal domains in retained Gentle] in GHC.Core.Dependent.
+The standard -O1 and -O2 schedules also check any local user rules.
+See Note [Compiling native dependent modules].
+
+Gentle can remove the dictionary call that made an INLINE instance method
+a loop breaker. See Note [Checking for INLINE loop breakers] in GHC.Core.Lint.
+Gentle runs occurrence analysis before simplification. If interface pragmas
+are kept and a strong loop breaker still has a stable INLINE unfolding,
+run occurrence analysis on the result. This removes stale markers before
+CoreTidy exposes the unfoldings.
+
+A local Id can occur only in a type or coercion. Occurrence analysis must
+keep this Id in scope without adding runtime demand. A type or multiplicity
+on a later lambda binder can refer to an earlier retained binder.
+The same rule applies to let signatures, case result types and alternative
+fields. Process alternative binder annotations from right to left so a
+later field can keep an earlier binder in scope.
+
+The simplifier's ordinary beta substitution can replace a value occurrence
+without updating the corresponding index in a type. Keep a retained
+lambda applied and simplify the binders from left to right. Rebuild its
+application outside the lambda scope.
+
+The ordinary alternative path installs facts about the scrutinee. A fact
+can replace a scrutinee with a constructor while a nested nominal proof
+still names the retained Id. A virtual proof binder is also not a constructor
+argument. In retained mode preserve virtual-proof alternatives and skip the
+ordinary alternative facts throughout the pass. One module check suffices.
+The ordinary mode does not inspect each alternative RHS for native forms.
+-}
+
+{- Note [Compiling native dependent modules]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Start with native SimpleOpt and preserve top-level binding identities.
+At -O0, omit interface pragmas. At standard native-object -O1, accept
+the default interface settings. Check the simplified bindings and local
+rules before running core2coreRetained. For a package rule with an imported head, resolve
+the head and lint the arguments and RHS against its type.
+An unsupported binding or rule
+gets a source diagnostic. See Note [Native dependent unfolding templates]
+in GHC.Core.Unfold.Make for the handling of exported unfoldings.
+
+CorePrep disables speculation on the native path. Core and STG Lint run
+only under -dcore-lint and -dstg-lint; see Note [Native Core Lint is opt-in].
+Repeat the option check at the object and bytecode entries for direct API
+callers.
+Reject JavaScript code generation before that path can consume dependent Core.
+Report such an option as a user error (DriverUnsupportedRetainedOption), not
+as an unimplemented feature.
+GHCi declarations, loaded source modules, -fbyte-code -no-link, profiling
+instrumentation, and -fwrite-if-simplified-core share the checked CorePrep
+and STG pipeline. The optional .gbc writer serializes the resulting bytecode,
+and -fwrite-if-simplified-core stores tidied Core in mi_simplified_core for
+lazy bytecode generation.
+
+Include retained constructor worker types from the module's type constructors
+in each option check. A declaration-only module can have no native explicit
+binding. addImplicitBinds generates its constructor worker later. Classify
+that module before simplification and tidying, then use the checked native
+CorePrep path for its generated worker. Keep the late-plugin output guard.
+This adds no singleton or index evaluation. It carries the existing dependent
+application and constructor rules through the module driver; see Weirich et al.
+(ICFP 2017) and docs/dependent-haskell/CORE.md.
+-}
+
+{- Note [Timing the native dependent passes]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+-ddump-timings reports the passes in withTiming scopes. These native
+dependent steps run outside the stock scopes, so they have their own:
+
+* "Native dependent check": 'checkNativeDependentModule' before the
+  Core-to-Core pipeline and before tidying. Each call scans the whole program.
+* "Simplifier": the Gentle retained iteration ('simplifyRetainedGentle'),
+  which calls 'simplifyPgm' directly instead of through 'runCorePasses'.
+* "Source equations": 'checkSimplifiedSourceInvariants' and
+  'finalizeSimplifiedSourceTables' after simplification and tidying.
+
+The scopes do not nest inside other timed passes, so tools that add the
+lines of -ddump-timings count each cost once.
+-}
+
+{- Note [Native Core Lint is opt-in]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Core Lint and STG Lint check the output of the compiler itself. A Lint error
+shows a bug in GHC, not in the user's program. Thus, as for ordinary
+modules, whole-program Lint of a native dependent module runs only under
+-dcore-lint and -dstg-lint. This includes Lint after desugaring, after each
+retained simplifier iteration and Core-to-Core pass, before tidying, before
+and after CorePrep, of each closed compile-time expression, and STG Lint
+after erasure. The testsuite and the promotion gate pass both flags.
+
+These checks always run, because their input does not come from the type
+checker or from a pass of GHC that the type checker relies on:
+
+* Lint of a native unfolding read from an interface file
+  ('tcUnfoldingRhs' in GHC.IfaceToCore). The type checker does not
+  check interface bytes. An invalid unfolding is a user-visible error.
+* Lint of the output of each Core plugin pass on retained Core ('runCorePasses'
+  in GHC.Core.Opt.Pipeline). A plugin is user code.
+* The structural checks that reject unsupported native forms:
+  'rejectNativeDependentProgram', the 'supportsNative*' predicates,
+  'rejectScopedDictionaryProgram', and the option checks in
+  'checkNativeDependentModule'. They are single scans, and they report user
+  errors.
+* The final-Core check of certified source equations
+  (Note [Certifying source equations from Core] in GHC.Tc.Gen.SourceTable).
+* Pre-erasure logical verification for -XLogicalTypes and logical-mode Core
+  evidence (Note [Always-on pre-erasure logical verification] in
+  GHC.Driver.Config.Core.Lint).
+
+Forced whole-program Lint took 15-30% of compile time on dependent library
+modules (Core Lint frames in stack samples of an optimised compiler).
+-}
 
 --------------------------------------------------------------
 -- CoreToStg
@@ -1505,16 +2676,53 @@ myCoreToStg logger dflags ic_inscope for_bytecode this_mod ml prepd_binds = do
     return (stg_binds_with_fvs, denv, cost_centre_info, stg_cg_info)
 
 
+-- | Tidy a checked dictionary program supplied through the GHC API.
+hscTidyScopedDictionary :: HscEnv -> ModGuts -> IO (CgGuts, ModDetails)
+hscTidyScopedDictionary = hscTidy
+
+-- | Take the certificate from each binding that a Core plugin changed, and from each binding
+-- that depends on it. See Note [Certificates of the checked Core] in GHC.Core.Termination.
+withdrawMutatedCertificates :: NameSet -> NameSet -> ModGuts -> ModGuts -> ModGuts
+withdrawMutatedCertificates trusted_tcs mutated desugared guts
+  | isEmptyNameSet mutated || isEmptyNameSet (mg_certified guts) = guts
+  | otherwise = guts { mg_certified = mg_certified guts `intersectNameSet` unchanged }
+  where
+    -- The first set already leaves out the functions with a visible rule.
+    unchanged = certifiedResults (const False) (mg_rules desugared) trusted_tcs mutated (mg_binds desugared)
+
 hscTidy :: HscEnv -> ModGuts -> IO (CgGuts, ModDetails)
 hscTidy hsc_env guts = do
-  let logger   = hsc_logger hsc_env
+  -- See Note [Timing the native dependent passes]
+  native <- if mg_has_dep_constructs guts || hasActiveCorePlugins hsc_env
+            then withTiming (hsc_logger hsc_env)
+                   (text "Native dependent check" <+> brackets (ppr (mg_module guts))) (const ()) $
+                 checkNativeDependentModule hsc_env (mg_binds guts) (mg_rules guts) (mg_tcs guts)
+            else pure False
+  let scoped = native && hasScopedDictionaryProgram (mg_binds guts)
+      logger   = hsc_logger hsc_env
   let this_mod = mg_module guts
+      has_logical = mg_has_logical_constructs guts || hasActiveCorePlugins hsc_env
+      end_pass ppr_ctx pass binds rules
+        | scoped =
+            let dflags = hsc_dflags hsc_env
+                extra_vars = interactiveInScope (hsc_IC hsc_env)
+                cfg = ensureLogicalEndPassLint dflags extra_vars has_logical (mg_logical_bodies guts) pass binds rules $
+                  withLogicalBodies (mg_logical_bodies guts) $
+                    initEndPassConfig dflags extra_vars ppr_ctx pass
+            in endScopedDictionaryPassIO logger cfg binds rules
+        | otherwise = endPassHscEnvIOWithBodies has_logical (mg_logical_bodies guts) hsc_env ppr_ctx pass binds rules
 
-  opts <- initTidyOpts hsc_env guts
+  when native $
+    end_pass alwaysQualify CoreDesugarOpt (mg_binds guts) (mg_rules guts)
+
+  -- See Note [Private dictionary programs] and
+  -- Note [Serializing native DepFunTy unfoldings] in GHC.Iface.Tidy.
+  opts <- initTidyOpts native scoped hsc_env guts
   (cgguts, details) <- withTiming logger
     (text "CoreTidy"<+>brackets (ppr this_mod))
     (const ())
-    $! {-# SCC "CoreTidy" #-} tidyProgram opts guts
+    $! {-# SCC "CoreTidy" #-}
+      tidyProgram opts guts
 
   -- post tidy pretty-printing and linting...
   let tidy_rules     = md_rules details
@@ -1522,7 +2730,7 @@ hscTidy hsc_env guts = do
   let name_ppr_ctx   = mkNamePprCtx ptc (hsc_unit_env hsc_env) (mg_rdr_env guts)
       ptc            = initPromotionTickContext (hsc_dflags hsc_env)
 
-  endPassHscEnvIO hsc_env name_ppr_ctx CoreTidy all_tidy_binds tidy_rules
+  end_pass name_ppr_ctx CoreTidy all_tidy_binds tidy_rules
 
   -- If the endPass didn't print the rules, but ddump-rules is
   -- on, print now
@@ -1551,6 +2759,26 @@ hscTidy hsc_env guts = do
 %*                                                                      *
 %********************************************************************* -}
 
+{- Note [Compiling native dependent Core]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The native bytecode entry uses the restricted SimpleOpt mode. See
+Note [Restricted dependent simplification] in GHC.Core.SimpleOpt. The ordinary
+simplifier does not preserve runtime index substitutions or virtual Bool proofs.
+Do not send native expressions through that path.
+
+Force Core Lint before and after simplification and CorePrep. Force STG Lint
+after lowering. Keep speculative evaluation and optional arity analysis disabled
+in CorePrep. A retained Bool is an ordinary lazy argument. An occurrence in a
+type must not force it. The strict case supplies branch evidence; CoreToStg
+removes that evidence after checking its scope and runtime representations.
+
+Report an unsupported backend as Sorry. It is a feature restriction, not an
+internal compiler error. The checked module path is separate; see
+Note [Compiling native dependent modules]. For native unfoldings, see
+Note [Serializing native DepFunTy unfoldings] in GHC.Iface.Tidy.
+See Weirich et al. (ICFP 2017) and docs/dependent-haskell/CORE.md.
+-}
+
 hscCompileCoreExpr :: HscEnv -> SrcSpan -> CoreExpr -> IO (ForeignHValue, [LinkableUsage], PkgsLoaded)
 hscCompileCoreExpr hsc_env loc expr =
   case hscCompileCoreExprHook (hsc_hooks hsc_env) of
@@ -1560,15 +2788,28 @@ hscCompileCoreExpr hsc_env loc expr =
 hscCompileCoreExpr' :: HscEnv -> SrcSpan -> CoreExpr -> IO (ForeignHValue, [LinkableUsage], PkgsLoaded)
 hscCompileCoreExpr' hsc_env srcspan ds_expr = do
   {- Simplify it -}
-  -- Question: should we call SimpleOpt.simpleOptExpr here instead?
-  -- It is, well, simpler, and does less inlining etc.
-  let dflags = hsc_dflags hsc_env
+  -- See Note [Compiling native dependent Core].
+  let native = hasNativeDependentExpr ds_expr
+      dflags = hsc_dflags hsc_env
   let logger = hsc_logger hsc_env
   let ic = hsc_IC hsc_env
   let unit_env = hsc_unit_env hsc_env
   let simplify_expr_opts = initSimplifyExprOpts dflags ic
 
-  simpl_expr <- simplifyExpr logger (ue_eps unit_env) simplify_expr_opts ds_expr
+  simpl_expr <- if native
+    then do
+      case hscInterp hsc_env of
+        Interp { interpInstance = ExternalInterp (ExtJS _) } ->
+          rejectNativeDependentExpr "JavaScript code generation" ds_expr
+        _ -> return ()
+      lintInteractiveExpr (text "native Core before simplification") hsc_env ds_expr
+      -- The lexical existential path enters through the Core API. Keep its
+      -- binders intact until CorePrep and do not run an unchecked optimizer.
+      let simplified | hasExistentialExpr ds_expr = ds_expr
+                     | otherwise = simpleOptNativeExpr ds_expr
+      lintInteractiveExpr (text "native Core after simplification") hsc_env simplified
+      return simplified
+    else simplifyExpr logger (ue_eps unit_env) simplify_expr_opts ds_expr
 
   -- Create a unique temporary binding
   --
@@ -1584,13 +2825,13 @@ hscCompileCoreExpr' hsc_env srcspan ds_expr = do
   let tidy_expr    = tidyExpr tidy_env simpl_expr
 
   {- Prepare for codegen -}
-  cp_cfg <- initCorePrepConfig hsc_env
+  cp_cfg <- initCorePrepConfigFor native hsc_env
   prepd_expr <- corePrepExpr
    logger cp_cfg
    tidy_expr
 
   {- Lint if necessary -}
-  lintInteractiveExpr (text "hscCompileCoreExpr") hsc_env prepd_expr
+  lintInteractiveExprAfterPrep (text "hscCompileCoreExpr") hsc_env prepd_expr
   let this_loc = OsPathModLocation
           { ml_hs_file_ospath   = Nothing,
             ml_hi_file_ospath   = panic "hscCompileCoreExpr':ml_hi_file_ospath",
@@ -1626,9 +2867,10 @@ hscCompileCoreExpr' hsc_env srcspan ds_expr = do
   let (stg_binds, _stg_deps) = unzip stg_binds_with_deps
 
   let interp = hscInterp hsc_env
-  case interpInstance interp of
+
+  case interp of
     -- always generate JS code for the JS interpreter (no bytecode!)
-    ExternalInterp (ExtJS i) ->
+    Interp { interpInstance = ExternalInterp (ExtJS i) } ->
       jsCodeGen hsc_env srcspan i this_mod stg_binds_with_deps binding_id
 
     _ -> do
@@ -1650,6 +2892,104 @@ hscCompileCoreExpr' hsc_env srcspan ds_expr = do
       {- Get the HValue for the root -}
       return (expectJust mhvs, mods_needed, units_needed)
 
+-- | Byte-compile and cache uncached same-module top-level bindings and local
+-- algebraic datatype info tables in the active interpreter for closed type
+-- evaluation. See Note [Same-module closed term evaluation] in GHC.Tc.Gen.HsType.
+hscLoadSameModuleClosedBcos
+  :: HscEnv
+  -> SrcSpan
+  -> [TyCon]
+  -> [(Id, CoreExpr)]
+  -> IO ([LinkableUsage], PkgsLoaded)
+hscLoadSameModuleClosedBcos hsc_env srcspan tycons binds = do
+  let interp = hscInterp hsc_env
+  initLoaderState interp hsc_env
+  pls <- getLoaderState interp
+  let bco_st = maybe emptyBytecodeLoaderState bco_loader_state pls
+      missing_tycons =
+        [ tc
+        | tc <- tycons
+        , isBoxedDataTyCon tc && not (isTypeDataTyCon tc)
+        , any (\dc -> isNothing (lookupInfoTableBytecodeState bco_st (dataConName dc)))
+              (tyConDataCons tc)
+        ]
+      missing_binds =
+        [ (v, rhs)
+        | (v, rhs) <- binds
+        , isNothing (lookupNameBytecodeState bco_st (idName v))
+        ]
+  if null missing_tycons && null missing_binds
+    then pure ([], emptyUDFM)
+    else do
+      let localised_ids = mkNameEnv
+            [ (nm, mkExportedVanillaId nm (idType v))
+            | (v, _) <- missing_binds
+            , let nm = idName v ]
+          localise_id v = fromMaybe v (lookupNameEnv localised_ids (idName v))
+          localise_expr (GHC.Core.Var v)    = GHC.Core.Var (localise_id v)
+          localise_expr e@Lit{}             = e
+          localise_expr (App f a)           = App (localise_expr f) (localise_expr a)
+          localise_expr (Lam b body)        = Lam b (localise_expr body)
+          localise_expr (Let (NonRec b r) body) =
+            Let (NonRec b (localise_expr r)) (localise_expr body)
+          localise_expr (Let (Rec prs) body) =
+            Let (Rec [(b, localise_expr r) | (b, r) <- prs]) (localise_expr body)
+          localise_expr (Case s b ty alts)  =
+            Case (localise_expr s) b ty [Alt c bs (localise_expr r) | Alt c bs r <- alts]
+          localise_expr (Cast e co)         = Cast (localise_expr e) co
+          localise_expr (Tick t e)          = Tick t (localise_expr e)
+          localise_expr (Pack ex_ty wit_ty e) =
+            Pack ex_ty wit_ty (localise_expr e)
+          localise_expr (Unpack tv pv s body) =
+            Unpack tv pv (localise_expr s) (localise_expr body)
+          localise_expr e@Type{}            = e
+          localise_expr e@Coercion{}        = e
+          localised_binds =
+            [ (localise_id v, rhs', is_native)
+            | (v, rhs) <- missing_binds
+            , let rhs' = localise_expr rhs
+                  !is_native = hasNativeDependentExpr rhs' ]
+          native = any (\(_, _, is_nat) -> is_nat) localised_binds
+          dflags = hsc_dflags hsc_env
+          logger = hsc_logger hsc_env
+          ic = hsc_IC hsc_env
+          unit_env = hsc_unit_env hsc_env
+          simplify_expr_opts = initSimplifyExprOpts dflags ic
+      simplified <- forM localised_binds $ \(v, rhs, is_native) -> do
+        simpl_rhs <- if is_native
+          then pure (if hasExistentialExpr rhs then rhs else simpleOptNativeExpr rhs)
+          else simplifyExpr logger (ue_eps unit_env) simplify_expr_opts rhs
+        pure (v, simpl_rhs)
+      let tidy_occ_env = initTidyOccEnv (map (occName . fst) simplified)
+          tidy_env     = mkEmptyTidyEnv tidy_occ_env
+          tidied       = [ (v, tidyExpr tidy_env rhs) | (v, rhs) <- simplified ]
+      cp_cfg <- initCorePrepConfigFor native hsc_env
+      prepd <- forM tidied $ \(v, rhs) -> do
+        prepd_rhs <- corePrepExpr logger cp_cfg rhs
+        pure (v, prepd_rhs)
+      u <- uniqFromTag BcoTag
+      let this_mod = mkInteractiveModule ("SameModClosed_" ++ show u)
+          this_loc = OsPathModLocation
+            { ml_hs_file_ospath       = Nothing
+            , ml_hi_file_ospath       = panic "hscLoadSameModuleClosedBcos:ml_hi_file_ospath"
+            , ml_obj_file_ospath      = panic "hscLoadSameModuleClosedBcos:ml_obj_file_ospath"
+            , ml_dyn_obj_file_ospath  = panic "hscLoadSameModuleClosedBcos:ml_dyn_obj_file_ospath"
+            , ml_dyn_hi_file_ospath   = panic "hscLoadSameModuleClosedBcos:ml_dyn_hi_file_ospath"
+            , ml_hie_file_ospath      = panic "hscLoadSameModuleClosedBcos:ml_hie_file_ospath"
+            , ml_bytecode_file_ospath = panic "hscLoadSameModuleClosedBcos:ml_bytecode_file_ospath"
+            }
+          core_binds = if null prepd then [] else [Rec prepd]
+      (stg_binds_with_deps, _, _, _) <-
+        myCoreToStg logger dflags (interactiveInScope ic) True this_mod this_loc core_binds
+      let (stg_binds, _) = unzip stg_binds_with_deps
+      case interp of
+        Interp { interpInstance = ExternalInterp (ExtJS _) } ->
+          throwGhcExceptionIO (ProgramError "Same-module closed type evaluation is not supported on the JS external interpreter.")
+        _ -> do
+          bcos <- byteCodeGen hsc_env this_mod stg_binds missing_tycons Nothing [] Strict.Nothing
+          mbc <- ByteCode.mkModuleByteCode this_mod bcos []
+          loadDecls interp hsc_env srcspan (mkModuleByteCodeLinkable mbc)
+
 
 
 -- | Generate JS code for the given bindings and return the HValue for the given id
@@ -1665,7 +3005,7 @@ jsCodeGen hsc_env srcspan i this_mod stg_binds_with_deps binding_id = do
   let logger           = hsc_logger hsc_env
       tmpfs            = hsc_tmpfs hsc_env
       dflags           = hsc_dflags hsc_env
-      interp0          = hscInterp hsc_env
+      interp           = hscInterp hsc_env
       tmp_dir          = tmpDir dflags
       unit_env         = hsc_unit_env hsc_env
       js_config        = initStgToJSConfig dflags
@@ -1691,10 +3031,10 @@ jsCodeGen hsc_env srcspan i this_mod stg_binds_with_deps binding_id = do
     -- by default, so we can safely ignore them here.
 
   -- Initialise the linker (if it's not been done already)
-  initLoaderState interp0 hsc_env
+  initLoaderState interp hsc_env
 
   -- Take lock for the actual work.
-  (dep_linkables, needed_units, this_pkgs_loaded) <- modifyLoaderState interp0 $ \interp pls -> do
+  (dep_linkables, needed_units, this_pkgs_loaded) <- modifyLoaderState interp $ \pls -> do
     let link_opts = initLinkDepsOpts hsc_env
 
     -- Find what packages and linkables are required
@@ -1735,8 +3075,11 @@ jsCodeGen hsc_env srcspan i this_mod stg_binds_with_deps binding_id = do
     jsLinkObject logger tmpfs tmp_dir js_config unit_env (hsc_FC hsc_env) inst out_obj roots needed_units
 
   -- look up "id_sym" closure and create a StablePtr (HValue) from it
-  binding_fref <- withInterp interp0 $ \interp -> lookupClosure interp (IFaststringSymbol id_sym) >>= \case
+  href <- lookupClosure interp (IFaststringSymbol id_sym) >>= \case
     Nothing -> pprPanic "Couldn't find just linked TH closure" (ppr id_sym)
     Just r  -> pure r
+
+  binding_fref <- withJSInterp i $ \inst ->
+                    mkForeignRef href (freeReallyRemoteRef inst href)
 
   return (castForeignRef binding_fref, dep_linkables, this_pkgs_loaded)

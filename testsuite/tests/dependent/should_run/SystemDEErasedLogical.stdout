@@ -1,0 +1,11 @@
+red,green
+SystemDEErasedLogical.hs:38:20: error: [GHC-43987]
+imported red,green and Nat
+(Proxy,Proxy,Proxy)
+(True,False)
+((True,'x'),(False,'y'))
+red,green
+imported red,green and Nat
+(Proxy,Proxy,Proxy)
+(True,False)
+((True,'x'),(False,'y'))

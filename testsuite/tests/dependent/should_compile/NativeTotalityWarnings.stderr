@@ -1,0 +1,21 @@
+NativeTotalityWarnings.hs:9:1: warning: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total)]
+    Datatype ‘Bad’ is not strictly positive.
+
+NativeTotalityWarnings.hs:11:1: warning: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total)]
+    Datatype ‘BadNew’ is not strictly positive.
+
+NativeTotalityWarnings.hs:14:1: warning: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total)]
+    Datatype ‘BadSyn’ is not strictly positive.
+
+NativeTotalityWarnings.hs:16:1: warning: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total)]
+    Datatype ‘MutA’ is not strictly positive.
+
+NativeTotalityWarnings.hs:20:1: warning: [GHC-92841] [-Wnon-positive-datatypes (in -Wnon-total)]
+    Datatype ‘BadWrap’ is not strictly positive.
+
+NativeTotalityWarnings.hs:39:1: warning: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total)]
+    Binding ‘selfApp’ could not be verified as total: uses the non-positive type ‘Bad’.
+
+NativeTotalityWarnings.hs:42:1: warning: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total)]
+    Binding ‘boom’ could not be verified as total: uses the non-positive type ‘Bad’.
+

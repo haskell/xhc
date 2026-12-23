@@ -2,6 +2,7 @@
 
 module GHC.Builtin.WiredIn.TypeLits
   ( tryInteractInertFam, tryInteractTopFam, tryMatchFam
+  , isCmpTypeLitTyCon, tryCmpAntisymGiven, tryCmpTransGiven
 
   , typeNatTyCons
   , typeNatCoAxiomRules
@@ -26,6 +27,7 @@ module GHC.Builtin.WiredIn.TypeLits
   , typeCharToNatTyCon
   , typeNatToCharTyCon
   , listIndexTyCon
+  , negativeLiteralTyCon
   ) where
 
 import GHC.Prelude
@@ -35,7 +37,8 @@ import GHC.Core.Unify      ( tcMatchTys )
 import GHC.Data.Pair
 import GHC.Core.TyCon    ( TyCon, FamTyConFlav(..), mkFamilyTyCon, tyConArity
                          , Injectivity(..), builtInClosedTyFamTyCon_maybe
-                         , mkTyConKind )
+                         , mkAnonTyConBinder, mkNamedTyConBinder
+                         , mkTyConKindWithMatchability )
 import GHC.Core.Coercion.Axiom
 import GHC.Core.TyCo.Compare   ( tcEqType )
 import GHC.Types.Name          ( Name, BuiltInSyntax(..) )
@@ -63,6 +66,7 @@ import GHC.Builtin.KnownKeys
                   , typeUnconsSymbolTyFamNameKey
                   , typeCharToNatTyFamNameKey
                   , typeNatToCharTyFamNameKey
+                  , negativeLiteralTyFamNameKey
                   )
 import GHC.Data.FastString
 import GHC.Utils.Panic
@@ -290,7 +294,9 @@ mkTopUnaryFamDeduction str fam_tc f
       , bifinj_axr    = BuiltInFamInj bif
       , bifinj_proves = \(Pair lhs rhs)
                         -> do { (tc, [a]) <- splitTyConApp_maybe lhs
-                              ; massertPpr (tc == fam_tc) (ppr tc $$ ppr fam_tc)
+                              -- See Note [Built-in deduction keys in interfaces]
+                              -- in GHC.IfaceToCore.
+                              ; guard (tc == fam_tc)
                               ; f a rhs } }
 
 mkTopBinFamDeduction :: String -> TyCon
@@ -386,8 +392,23 @@ typeNatTyCons =
   , typeNatToCharTyCon
   , listIndexTyCon -- See [Boxing TupleRep and SumRep] in GHC.Builtin.WiredIn.Types.Box
   , boxTFTyCon     -- See Note [Boxing constructors] in GHC.Builtin.WiredIn.Types.Box
+  , negativeLiteralTyCon
   ]
 
+-- | Represent a negative literal at an abstract Num kind. The solver
+-- reduces the application once it knows the target kind and platform.
+-- There is no source declaration for this family.
+negativeLiteralTyCon :: TyCon
+negativeLiteralTyCon =
+  mkFamilyTyCon name kind binders 0 result Nothing
+    (ClosedTypeFamilyTyCon CTF_Abstract) Nothing NotInjective
+  where
+    name = mkWiredInTyConName BuiltInSyntax gHC_INTERNAL_TYPENATS (fsLit "NegativeLiteral")
+             negativeLiteralTyFamNameKey negativeLiteralTyCon
+    [target, magnitude] = mkTemplateTyVars [liftedTypeKind, naturalTy]
+    binders = [mkNamedTyConBinder Required target, mkAnonTyConBinder magnitude]
+    result = mkTyVarTy target
+    kind = mkTyConKindWithMatchability unmatchableDataConTy binders result
 
 -- The list of built-in type family axioms that GHC uses.
 -- If you define new axioms, make sure to include them in this list.
@@ -399,6 +420,133 @@ typeNatCoAxiomRules
          , Just ops <- [builtInClosedTyFamTyCon_maybe tc]
          , pr <- [ (bifinj_name bif, bifinj_axr bif) | bif <- bctfInteract ops ]
               ++ [ (bifrw_name bif,  bifrw_axr bif)  | bif <- bctfMatchFam ops ] ]
+    ++ cmpOrderCoAxiomRules
+
+{- Note [Ordering laws for CmpNat, CmpSymbol, and CmpChar]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The strict total orders CmpNat, CmpSymbol, and CmpChar satisfy:
+
+  * Antisymmetry: (F a b ~ LT) ==> (F b a ~ GT), and (F a b ~ GT) ==> (F b a ~ LT).
+  * Transitivity: (F a b ~ LT, F b c ~ LT) ==> (F a c ~ LT),
+                  (F a b ~ GT, F b c ~ GT) ==> (F a c ~ GT).
+
+These rules run only on Given equalities in GHC.Tc.Solver.FunDeps
+(tryGivenBuiltinFamEqFDs). Putting antisymmetry in bctfInteract would also
+feed it into Wanted fundep improvement (mkTopBuiltinFamEqFDs), which would
+emit redundant Wanted constraints.
+
+Each rule is a BuiltInRule registered in typeNatCoAxiomRules so
+GHC.IfaceToCore.tcIfaceAxiomRule deserializes it by name without changing
+the interface format.
+
+Termination: the solver checks the full set of inert Given equalities for
+the comparison family (not filtered by eqnIsRelevant, because LT and GT
+are apart) and skips any deduced equality that is already inert. Because
+no rule introduces new type terms, the closure is bounded by the pairs of
+existing inert arguments. A strict cycle (such as a < b and b < a) deduces
+F a a ~ LT, which rewrites via the reflexivity axiom to the insoluble
+Given EQ ~ LT and does not enter the inert family map.
+-}
+
+-- | Is this one of the built-in strict comparison families?
+-- See Note [Ordering laws for CmpNat, CmpSymbol, and CmpChar].
+isCmpTypeLitTyCon :: TyCon -> Bool
+isCmpTypeLitTyCon tc
+  = tc == typeNatCmpTyCon || tc == typeSymbolCmpTyCon || tc == typeCharCmpTyCon
+
+cmpAntisymRuleFor :: TyCon -> Maybe CoAxiomRule
+cmpAntisymRuleFor tc
+  | tc == typeNatCmpTyCon    = Just (snd cmpNatAntisymRule)
+  | tc == typeSymbolCmpTyCon = Just (snd cmpSymbolAntisymRule)
+  | tc == typeCharCmpTyCon   = Just (snd cmpCharAntisymRule)
+  | otherwise                = Nothing
+
+cmpTransRuleFor :: TyCon -> Maybe CoAxiomRule
+cmpTransRuleFor tc
+  | tc == typeNatCmpTyCon    = Just (snd cmpNatTransRule)
+  | tc == typeSymbolCmpTyCon = Just (snd cmpSymbolTransRule)
+  | tc == typeCharCmpTyCon   = Just (snd cmpCharTransRule)
+  | otherwise                = Nothing
+
+cmpNatAntisymRule, cmpSymbolAntisymRule, cmpCharAntisymRule :: (FastString, CoAxiomRule)
+cmpNatAntisymRule    = mkCmpAntisymRule "CmpNatAntisym"    typeNatCmpTyCon
+cmpSymbolAntisymRule = mkCmpAntisymRule "CmpSymbolAntisym" typeSymbolCmpTyCon
+cmpCharAntisymRule   = mkCmpAntisymRule "CmpCharAntisym"   typeCharCmpTyCon
+
+cmpNatTransRule, cmpSymbolTransRule, cmpCharTransRule :: (FastString, CoAxiomRule)
+cmpNatTransRule    = mkCmpTransRule "CmpNatTrans"    typeNatCmpTyCon
+cmpSymbolTransRule = mkCmpTransRule "CmpSymbolTrans" typeSymbolCmpTyCon
+cmpCharTransRule   = mkCmpTransRule "CmpCharTrans"   typeCharCmpTyCon
+
+cmpOrderCoAxiomRules :: [(FastString, CoAxiomRule)]
+cmpOrderCoAxiomRules =
+  [ cmpNatAntisymRule, cmpSymbolAntisymRule, cmpCharAntisymRule
+  , cmpNatTransRule, cmpSymbolTransRule, cmpCharTransRule
+  ]
+
+reverseStrictOrdering :: Ordering -> Maybe Ordering
+reverseStrictOrdering LT = Just GT
+reverseStrictOrdering GT = Just LT
+reverseStrictOrdering EQ = Nothing
+
+isStrictOrdering :: Ordering -> Bool
+isStrictOrdering LT = True
+isStrictOrdering GT = True
+isStrictOrdering EQ = False
+
+mkCmpAntisymRule :: String -> TyCon -> (FastString, CoAxiomRule)
+mkCmpAntisymRule str fam_tc = (name, BuiltInRule name Nominal [Nominal] proves)
+  where
+    name = fsLit str
+    proves [Pair lhs rhs] = do
+      (tc, [a, b]) <- splitTyConApp_maybe lhs
+      guard (tc == fam_tc)
+      ord <- isOrderingLitTy rhs
+      rev <- reverseStrictOrdering ord
+      return (Pair (mkTyConApp fam_tc [b, a]) (ordering rev))
+    proves _ = Nothing
+
+mkCmpTransRule :: String -> TyCon -> (FastString, CoAxiomRule)
+mkCmpTransRule str fam_tc = (name, BuiltInEqRule name proves)
+  where
+    name = fsLit str
+    proves [Pair lhs1 rhs1, Pair lhs2 rhs2] = do
+      (tc1, [a, b1]) <- splitTyConApp_maybe lhs1
+      (tc2, [b2, c]) <- splitTyConApp_maybe lhs2
+      guard (tc1 == fam_tc && tc2 == fam_tc && b1 `tcEqType` b2)
+      ord1 <- isOrderingLitTy rhs1
+      ord2 <- isOrderingLitTy rhs2
+      guard (ord1 == ord2 && isStrictOrdering ord1)
+      return (Pair (mkTyConApp fam_tc [a, c]) (ordering ord1))
+    proves _ = Nothing
+
+-- | Given @F a b ~ LT@ (or @GT@), deduce @F b a ~ GT@ (or @LT@).
+-- See Note [Ordering laws for CmpNat, CmpSymbol, and CmpChar].
+tryCmpAntisymGiven :: TyCon -> [Type] -> Type -> Maybe (CoAxiomRule, [Type], Type)
+tryCmpAntisymGiven fam_tc [a, b] rhs
+  | not (a `tcEqType` b)
+  , Just rule <- cmpAntisymRuleFor fam_tc
+  , Just ord <- isOrderingLitTy rhs
+  , Just rev <- reverseStrictOrdering ord
+  = Just (rule, [b, a], ordering rev)
+tryCmpAntisymGiven _ _ _ = Nothing
+
+-- | Given two strict comparisons with the same ordering @F a b ~ ord@ and
+-- @F c d ~ ord@, deduce @F a d ~ ord@ when @b == c@ and @F c b ~ ord@ when
+-- @d == a@.
+-- See Note [Ordering laws for CmpNat, CmpSymbol, and CmpChar].
+tryCmpTransGiven :: TyCon
+                 -> ([Type], Type, e)
+                 -> ([Type], Type, e)
+                 -> [(CoAxiomRule, [e], [Type], Type)]
+tryCmpTransGiven fam_tc ([a, b], rhs1, ev1) ([c, d], rhs2, ev2)
+  | Just rule <- cmpTransRuleFor fam_tc
+  , Just ord1 <- isOrderingLitTy rhs1
+  , Just ord2 <- isOrderingLitTy rhs2
+  , ord1 == ord2 && isStrictOrdering ord1
+  = [ (rule, [ev1, ev2], [a, d], ordering ord1) | b `tcEqType` c ]
+    ++ [ (rule, [ev2, ev1], [c, b], ordering ord1) | d `tcEqType` a ]
+tryCmpTransGiven _ _ _ = []
 
 -------------------------------------------------------------------------------
 --                   Addition (+)
@@ -670,7 +818,7 @@ axLogRewrites
 
 typeNatCmpTyCon :: TyCon
 typeNatCmpTyCon
-  = mkFamilyTyCon name (mkTyConKind bndrs orderingKind)
+  = mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs orderingKind)
       bndrs 0
       orderingKind
       Nothing
@@ -705,7 +853,7 @@ axCmpNatInjectivity
 
 typeSymbolCmpTyCon :: TyCon
 typeSymbolCmpTyCon =
-  mkFamilyTyCon name (mkTyConKind bndrs orderingKind)
+  mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs orderingKind)
     bndrs 0
     orderingKind
     Nothing
@@ -769,12 +917,12 @@ axAppendInjectivity
      do { rs <- isStrLitTy r; guard (nullFS rs); return (Pair b nullStrLitTy) }
 
    , -- (AppendSymbol "foo" b ~ "foobar") => (b ~ "bar")
-     mkTopBinFamDeduction "AppendSymbolT3" tc $ \ a b r ->
+     mkTopBinFamDeduction "AppendSymbolKnownPrefix" tc $ \ a b r ->
      do { as <- isStrLitTyS a; rs <- isStrLitTyS r; guard (as `isPrefixOf` rs)
         ; return (Pair b (mkStrLitTyS (drop (length as) rs))) }
 
    , -- (AppendSymbol f "bar" ~ "foobar") => (f ~ "foo")
-     mkTopBinFamDeduction "AppendSymbolT3" tc $ \ a b r ->
+     mkTopBinFamDeduction "AppendSymbolKnownSuffix" tc $ \ a b r ->
      do { bs <- isStrLitTyS b; rs <- isStrLitTyS r; guard (bs `isSuffixOf` rs)
         ; return (Pair a (mkStrLitTyS (take (length rs - length bs) rs))) }
 
@@ -790,7 +938,7 @@ axAppendInjectivity
 
 typeConsSymbolTyCon :: TyCon
 typeConsSymbolTyCon =
-  mkFamilyTyCon name (mkTyConKind bndrs typeSymbolKind)
+  mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs typeSymbolKind)
     bndrs 0
     typeSymbolKind
     Nothing
@@ -834,7 +982,7 @@ axConsInjectivity
 
 typeUnconsSymbolTyCon :: TyCon
 typeUnconsSymbolTyCon =
-  mkFamilyTyCon name (mkTyConKind bndrs res_kind)
+  mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs res_kind)
     bndrs 0
     res_kind
     Nothing
@@ -888,7 +1036,7 @@ axUnconsInjectivity
 
 typeCharToNatTyCon :: TyCon
 typeCharToNatTyCon =
-  mkFamilyTyCon name (mkTyConKind bndrs naturalTy)
+  mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs naturalTy)
     bndrs 0
     naturalTy
     Nothing
@@ -912,7 +1060,7 @@ axCharToNatRewrites
 axCharToNatInjectivity :: [BuiltInFamInjectivity]
 axCharToNatInjectivity
   = [ -- (CharToNat c ~ 122) => (c ~ 'z')
-      mkTopUnaryFamDeduction "CharToNatT1" typeCharToNatTyCon $ \c r ->
+      mkTopUnaryFamDeduction "CharToNatDeduction" typeCharToNatTyCon $ \c r ->
       do { nr <- isNumLitTy r; chr <- integerToChar nr; return (Pair c (mkCharLitTy chr)) } ]
 
 -------------------------------------------------------------------------------
@@ -921,7 +1069,7 @@ axCharToNatInjectivity
 
 typeNatToCharTyCon :: TyCon
 typeNatToCharTyCon =
-  mkFamilyTyCon name (mkTyConKind bndrs charTy)
+  mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs charTy)
     bndrs 0
     charTy
     Nothing
@@ -945,7 +1093,7 @@ axNatToCharRewrites
 axNatToCharInjectivity :: [BuiltInFamInjectivity]
 axNatToCharInjectivity
   = [ -- (NatToChar n ~ 'z') => (n ~ 122)
-      mkTopUnaryFamDeduction "CharToNatT1" typeNatToCharTyCon $ \n r ->
+      mkTopUnaryFamDeduction "NatToCharDeduction" typeNatToCharTyCon $ \n r ->
       do { c <- isCharLitTy r; return (Pair n (mkNumLitTy (charToInteger c))) } ]
 
 
@@ -955,7 +1103,7 @@ axNatToCharInjectivity
 
 typeCharCmpTyCon :: TyCon
 typeCharCmpTyCon =
-  mkFamilyTyCon name (mkTyConKind bndrs orderingKind)
+  mkFamilyTyCon name (mkTyConKindWithMatchability unmatchableDataConTy bndrs orderingKind)
     bndrs 0
     orderingKind
     Nothing
@@ -1067,7 +1215,7 @@ isOrderingLitTy tc =
 -- Make a unary built-in constructor of kind: Nat -> Nat
 mkTypeNatFunTyCon1 :: Name -> BuiltinClosedTyFam -> TyCon
 mkTypeNatFunTyCon1 op tcb =
-  mkFamilyTyCon op (mkTyConKind bndrs naturalTy)
+  mkFamilyTyCon op (mkTyConKindWithMatchability unmatchableDataConTy bndrs naturalTy)
     bndrs 0
     naturalTy
     Nothing
@@ -1080,7 +1228,7 @@ mkTypeNatFunTyCon1 op tcb =
 -- Make a binary built-in constructor of kind: Nat -> Nat -> Nat
 mkTypeNatFunTyCon2 :: Name -> BuiltinClosedTyFam -> TyCon
 mkTypeNatFunTyCon2 op tcb =
-  mkFamilyTyCon op (mkTyConKind bndrs naturalTy)
+  mkFamilyTyCon op (mkTyConKindWithMatchability unmatchableDataConTy bndrs naturalTy)
     bndrs 0
     naturalTy
     Nothing
@@ -1093,7 +1241,7 @@ mkTypeNatFunTyCon2 op tcb =
 -- Make a binary built-in constructor of kind: Symbol -> Symbol -> Symbol
 mkTypeSymbolFunTyCon2 :: Name -> BuiltinClosedTyFam -> TyCon
 mkTypeSymbolFunTyCon2 op tcb =
-  mkFamilyTyCon op (mkTyConKind bndrs typeSymbolKind)
+  mkFamilyTyCon op (mkTyConKindWithMatchability unmatchableDataConTy bndrs typeSymbolKind)
     bndrs 0
     typeSymbolKind
     Nothing

@@ -1,4 +1,5 @@
-T2157.hs:7:15: error: [GHC-27346]
+T2157.hs:7:21: error: [GHC-27346]
     • The type synonym ‘S’ should have 2 arguments, but has been given 1
-    • In the type family instance declaration for ‘F’
+    • In the type ‘S a’
+      In the type family instance declaration for ‘F’
 

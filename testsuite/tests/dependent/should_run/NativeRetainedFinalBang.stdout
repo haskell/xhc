@@ -1,0 +1,28 @@
+ordinary A flag
+ordinary B returned
+ordinary Other returned
+ordinary partial returned
+ordinary double bottom scrutinee
+ordinary wildcard A flag
+ordinary wildcard B returned
+retained A flag
+retained B returned
+retained Other returned
+retained partial returned
+retained double bottom scrutinee
+retained wildcard A flag
+retained wildcard B returned
+leading first B flag
+leading first partial returned
+retained second A returned
+retained second B flag
+retained second Other flag
+fallback A returned
+fallback B flag
+fallback Other flag
+grouped first A flag
+grouped first B flag
+grouped later A returned
+grouped later B flag
+grouped case A flag
+grouped case B flag

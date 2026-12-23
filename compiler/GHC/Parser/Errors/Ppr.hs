@@ -269,6 +269,14 @@ instance Diagnostic PsMessage where
                   2 (pprWithCommas ppr vs)
                 , text "See https://gitlab.haskell.org/ghc/ghc/issues/16754 for details."
                 ]
+    PsErrTypeLetSignatureMismatch sig binder
+      -> mkSimpleDecorated $
+           text "The signature for" <+> quotes (ppr sig)
+           <+> text "must immediately precede its binding."
+           $$ text "The next binding is for" <+> quotes (ppr binder) <> dot
+    PsErrTypeLetDuplicatePairField field
+      -> mkSimpleDecorated $
+           text "The pattern in this type let binds" <+> quotes (ppr field) <+> text "twice."
     PsErrIllegalExplicitNamespace kw
       -> mkSimpleDecorated $
            text "Illegal keyword" <+> quotes kw_doc
@@ -422,6 +430,10 @@ instance Diagnostic PsMessage where
            text "Malformed head of type or class declaration:" <+> ppr ty
     PsErrIllegalWhereInDataDecl
       -> mkSimpleDecorated $ text "Illegal keyword 'where' in data declaration"
+    PsErrGAcoDTsDisabled
+      -> mkSimpleDecorated $ text "A codata observation requires the GAcoDTs extension."
+    PsErrInvalidGAcoDT reason
+      -> mkSimpleDecorated reason
     PsErrIllegalDataTypeContext c
       -> mkSimpleDecorated $
            text "Illegal datatype context:"
@@ -447,6 +459,16 @@ instance Diagnostic PsMessage where
     PsErrSemiColonsInCondCmd c st t se e
       -> mkSimpleDecorated $
            text "Unexpected semi-colons in conditional:"
+           $$ nest 4 expr
+         where
+            pprOptSemi True  = semi
+            pprOptSemi False = empty
+            expr = text "if"   <+> ppr c <> pprOptSemi st <+>
+                   text "then" <+> ppr t <> pprOptSemi se <+>
+                   text "else" <+> ppr e
+    PsErrSemiColonsInCondType c st t se e
+      -> mkSimpleDecorated $
+           text "Unexpected semi-colons in conditional type:"
            $$ nest 4 expr
          where
             pprOptSemi True  = semi
@@ -494,16 +516,19 @@ instance Diagnostic PsMessage where
       -> mkSimpleDecorated $
            text "Illegal role name" <+> quotes (ppr role)
     PsErrInvalidTypeSignature reason lhs
-      -> mkSimpleDecorated $ case reason of
+      -> mkSimpleDecorated $ let placeHolder = angleBrackets . text in case reason of
            PsErrInvalidTypeSig_DataCon   -> text "Invalid data constructor" <+> quotes (ppr lhs) <+>
                                             text "in type signature" <> colon $$
                                             text "You can only define data constructors in data type declarations."
-           PsErrInvalidTypeSig_Qualified -> text "Invalid qualified name in type signature."
-           PsErrInvalidTypeSig_Other     -> text "Invalid type signature" <> colon $$
+           PsErrInvalidTypeSig_Qualified         -> text "Invalid qualified name in type signature."
+           PsErrInvalidTypeSig_ClassMethodHeader -> text "Illegal class method header in type signature" <> colon $$
+                                                    text "A type signature should be of form" <+>
+                                                    placeHolder "variables" <+> dcolon <+> placeHolder "type" <>
+                                                    dot
+           PsErrInvalidTypeSig_Other             -> text "Invalid type signature" <> colon $$
                                             text "A type signature should be of form" <+>
                                             placeHolder "variables" <+> dcolon <+> placeHolder "type" <>
                                             dot
-            where placeHolder = angleBrackets . text
     PsErrUnexpectedTypeInDecl t what tc tparms equals_or_where
        -> mkSimpleDecorated $
             vcat [ text "Unexpected type" <+> quotes (ppr t)
@@ -636,6 +661,8 @@ instance Diagnostic PsMessage where
     PsErrNoSingleWhereBindInPatSynDecl{}          -> ErrorWithoutFlag
     PsErrDeclSpliceNotAtTopLevel{}                -> ErrorWithoutFlag
     PsErrMultipleNamesInStandaloneKindSignature{} -> ErrorWithoutFlag
+    PsErrTypeLetSignatureMismatch{}               -> ErrorWithoutFlag
+    PsErrTypeLetDuplicatePairField{}              -> ErrorWithoutFlag
     PsErrIllegalExplicitNamespace{}               -> ErrorWithoutFlag
     PsErrUnsupportedExplicitNamespace{}           -> ErrorWithoutFlag
     PsErrPlainWildcardImport{}                    -> ErrorWithoutFlag
@@ -686,12 +713,15 @@ instance Diagnostic PsMessage where
     PsErrProcInFunAppExpr{}                       -> ErrorWithoutFlag
     PsErrMalformedTyOrClDecl{}                    -> ErrorWithoutFlag
     PsErrIllegalWhereInDataDecl                   -> ErrorWithoutFlag
+    PsErrGAcoDTsDisabled                         -> ErrorWithoutFlag
+    PsErrInvalidGAcoDT{}                          -> ErrorWithoutFlag
     PsErrIllegalDataTypeContext{}                 -> ErrorWithoutFlag
     PsErrPrimStringInvalidChar                    -> ErrorWithoutFlag
     PsErrSuffixAT                                 -> ErrorWithoutFlag
     PsErrPrecedenceOutOfRange{}                   -> ErrorWithoutFlag
     PsErrSemiColonsInCondExpr{}                   -> ErrorWithoutFlag
     PsErrSemiColonsInCondCmd{}                    -> ErrorWithoutFlag
+    PsErrSemiColonsInCondType{}                   -> ErrorWithoutFlag
     PsErrAtInPatPos                               -> ErrorWithoutFlag
     PsErrParseErrorOnInput{}                      -> ErrorWithoutFlag
     PsErrMalformedDecl{}                          -> ErrorWithoutFlag
@@ -783,6 +813,8 @@ instance Diagnostic PsMessage where
     PsErrNoSingleWhereBindInPatSynDecl{}          -> noHints
     PsErrDeclSpliceNotAtTopLevel{}                -> noHints
     PsErrMultipleNamesInStandaloneKindSignature{} -> noHints
+    PsErrTypeLetSignatureMismatch{}               -> noHints
+    PsErrTypeLetDuplicatePairField{}              -> noHints
     PsErrIllegalExplicitNamespace{}               -> [suggestExtension LangExt.ExplicitNamespaces]
     PsErrUnsupportedExplicitNamespace{}           -> noHints
     PsErrPlainWildcardImport{}                    -> [SuggestRemoveImportList]
@@ -834,12 +866,15 @@ instance Diagnostic PsMessage where
     PsErrProcInFunAppExpr{}                       -> suggestParensAndBlockArgs
     PsErrMalformedTyOrClDecl{}                    -> noHints
     PsErrIllegalWhereInDataDecl                   -> [useExtensionInOrderTo "to enable syntax: data T where" LangExt.GADTSyntax]
+    PsErrGAcoDTsDisabled                          -> [suggestExtension LangExt.GAcoDTs]
+    PsErrInvalidGAcoDT{}                          -> noHints
     PsErrIllegalDataTypeContext{}                 -> [suggestExtension LangExt.DatatypeContexts]
     PsErrPrimStringInvalidChar                    -> noHints
     PsErrSuffixAT                                 -> noHints
     PsErrPrecedenceOutOfRange{}                   -> noHints
     PsErrSemiColonsInCondExpr{}                   -> [suggestExtension LangExt.DoAndIfThenElse]
     PsErrSemiColonsInCondCmd{}                    -> [suggestExtension LangExt.DoAndIfThenElse]
+    PsErrSemiColonsInCondType{}                   -> [suggestExtension LangExt.DoAndIfThenElse]
     PsErrAtInPatPos                               -> noHints
     PsErrParseErrorOnInput{}                      -> noHints
     PsErrMalformedDecl{}                          -> noHints
@@ -868,6 +903,8 @@ instance Diagnostic PsMessage where
            -> [suggestExtension LangExt.PatternSynonyms]
            | PsErrInvalidTypeSig_Qualified <- reason
            -> [SuggestTypeSignatureRemoveQualifier]
+           | PsErrInvalidTypeSig_ClassMethodHeader <- reason
+           -> [suggestExtension LangExt.ClassMethodHeaders]
            | otherwise
            -> []
       where

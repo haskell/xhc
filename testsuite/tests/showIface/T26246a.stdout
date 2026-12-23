@@ -5,8 +5,8 @@
   type role Eff phantom representational
   type Eff :: [Effect] -> * -> *
   newtype Eff es a = Eff (Env es -> GHC.Internal.Types.IO a)
-  type Effect :: *
-  type Effect = (* -> *) -> * -> *
+  type Effect :: forall {t :: GHC.Internal.Types.Matchability}. *
+  type Effect = (* -> @(t) *) -> @(t) * -> @(t) *
   type role Env phantom
   type Env :: [Effect] -> *
   data Env es = Env

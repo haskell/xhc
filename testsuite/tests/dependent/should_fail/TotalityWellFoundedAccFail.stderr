@@ -1,0 +1,8 @@
+TotalityWellFoundedAccFail.hs:15:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘badAcc’ could not be verified as total: recursion does not decrease: ‘badAcc’ -> ‘badAcc’ at 15:22.
+
+TotalityWellFoundedAccFail.hs:19:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘badAccRewrap’ could not be verified as total: recursion does not decrease: ‘badAccRewrap’ -> ‘badAccRewrap’ at 19:24.
+
+TotalityWellFoundedAccFail.hs:25:1: error: [GHC-92842] [-Wnon-total-bindings (in -Wnon-total), Werror=non-total-bindings]
+    Binding ‘badWrapId’ could not be verified as total: recursion does not decrease: ‘badWrapId’ -> ‘badWrapId’ at 25:26.

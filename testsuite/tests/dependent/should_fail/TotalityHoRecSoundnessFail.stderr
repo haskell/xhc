@@ -1,0 +1,8 @@
+TotalityHoRecSoundnessFail.hs:22:1: error: [GHC-92844]
+    Binding ‘loop’ has a TOTAL pragma, but could not be verified as total: recursion does not decrease: ‘loop’ -> ‘loop’ at 25:23.
+
+TotalityHoRecSoundnessFail.hs:29:1: error: [GHC-92844]
+    Binding ‘loopLet’ has a TOTAL pragma, but could not be verified as total: recursion does not decrease: ‘loopLet’ -> ‘loopLet’ at 32:42.
+
+TotalityHoRecSoundnessFail.hs:43:1: error: [GHC-92844]
+    Binding ‘loopKind’ has a TOTAL pragma, but could not be verified as total: recursion does not decrease: ‘loopKind’ -> ‘loopKind’ at 44:28.

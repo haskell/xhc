@@ -1,0 +1,10 @@
+PromotedConFieldNoDepErr.hs:11:31: error: [GHC-88464]
+    • Found type wildcard ‘_’ standing for ‘w :: Nat’
+      Where: ‘w’ is a rigid type variable bound by
+               the inferred type of bad :: Proxy (FNode (TakeNat w) FLeaf) -> ()
+               at PromotedConFieldNoDepErr.hs:12:1-10
+      To use the inferred type, enable PartialTypeSignatures
+    • In the first argument of ‘TakeNat’, namely ‘_’
+      In the first argument of ‘'FNode’, namely ‘(TakeNat _)’
+      In the first argument of ‘Proxy’, namely
+        ‘('FNode (TakeNat _) 'FLeaf)’

@@ -1675,6 +1675,7 @@ genPrim mop@MO_I64X2_Min       _         _          = unsupported mop
 genPrim mop@MO_I64X2_Max       _         _          = unsupported mop
 genPrim mop@MO_W64X2_Min       _         _          = unsupported mop
 genPrim mop@MO_W64X2_Max       _         _          = unsupported mop
+genPrim mop@MO_VecMem{}        _         _          = unsupported mop
 genPrim mop@MO_VS_Quot {}      _         _          = unsupported mop
 genPrim mop@MO_VS_Rem  {}      _         _          = unsupported mop
 genPrim mop@MO_VU_Quot {}      _         _          = unsupported mop

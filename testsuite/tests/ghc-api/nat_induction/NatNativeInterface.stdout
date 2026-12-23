@@ -1,0 +1,12 @@
+PASS normal opaque interface and matching native object
+REJECT assembler failure without publishing output
+PASS imported logical forall checks closed, programmatic, open, wildcard and omitted arguments
+PASS source-hidden NatNativeDemand -O0 (17,42,True,True)
+PASS source-hidden NatNativeRebind -O0 (6,7,8)
+PASS source-hidden NatNativeDemand -O2 (17,42,True,True)
+PASS source-hidden NatNativeRebind -O2 (6,7,8)
+PASS existing artifact directory preserved
+PASS fresh provider rechecked changed family and recorded new usage and ABI
+PASS source-hidden NatNativeDemand -O2 (17,42,True,True)
+PASS ordinary client recompiled after family and provider ABI change
+REJECT changed successor equation without publishing output

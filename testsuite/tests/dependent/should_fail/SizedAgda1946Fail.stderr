@@ -1,0 +1,17 @@
+SizedAgda1946Fail.hs:7:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘U’ has invalid size variance ‘-’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedAgda1946Fail.hs:10:1: error: [GHC-92850]
+    Sized datatype ‘BadPos’ is not strictly positive.
+
+SizedAgda1946Fail.hs:10:27: error: [GHC-92852]
+    Recursive occurrence ‘BadPos
+                            i’ in constructor ‘MkBadPos’ of sized datatype ‘BadPos’ must use a strictly smaller Size.
+    Bind an existential size 'j' with '(j <# i) =>' and pass 'j' to the recursive occurrence.
+
+SizedAgda1946Fail.hs:13:27: error: [GHC-92852]
+    Recursive occurrence ‘BadRec
+                            i’ in constructor ‘MkBadRec’ of sized datatype ‘BadRec’ must use a strictly smaller Size.
+    Bind an existential size 'j' with '(j <# i) =>' and pass 'j' to the recursive occurrence.
+

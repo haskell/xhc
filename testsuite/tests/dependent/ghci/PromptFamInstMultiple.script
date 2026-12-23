@@ -1,0 +1,13 @@
+:set -XDataKinds -XDependentTypes -XTypeFamilies
+import Data.Proxy
+import GHC.TypeNats.Experimental (FromNatural)
+data Tone1 = Blue1
+type instance FromNatural Tone1 n = 'Blue1
+data Tone2 = Red2
+type instance FromNatural Tone2 n = 'Red2
+let w1 :: Proxy (3 :: Tone1); w1 = Proxy
+let w2 :: Proxy (5 :: Tone2); w2 = Proxy
+case (w1, w2) of (Proxy, Proxy) -> putStrLn "both prompt numerals"
+type family Overlap a
+type instance Overlap Int = ()
+type instance Overlap Int = Bool

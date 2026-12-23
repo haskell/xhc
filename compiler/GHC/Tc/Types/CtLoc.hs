@@ -13,11 +13,12 @@ module GHC.Tc.Types.CtLoc (
   CtLocEnv(..),
   getCtLocEnvLoc, setCtLocEnvLoc, setCtLocRealLoc,
   getCtLocEnvLvl, setCtLocEnvLvl,
+  getCtLocEnvTermDepth, getCtLocEnvIdDepths, extendCtLocTermScope,
   ctLocEnvInGeneratedCode,
 
   -- * SubGoalDepth
   SubGoalDepth, initialSubGoalDepth, maxSubGoalDepth,
-  bumpSubGoalDepth, subGoalDepthExceeded,
+  bumpSubGoalDepth, subGoalDepthExceeded, subGoalDepthRemaining,
 
   -- * Explanations
   CtExplanations(..), ctLocExplanations, updCtLocExplanations,
@@ -36,9 +37,12 @@ import GHC.Tc.Types.ErrCtxt
 import GHC.Tc.Types.Origin
 
 import GHC.Tc.Utils.TcType
+import GHC.Types.Var ( Id )
+import GHC.Types.Var.Env ( VarEnv, extendVarEnv )
 
-import GHC.Types.Basic( IntWithInf, mkIntWithInf, TypeOrKind(..) )
+import GHC.Types.Basic( IntWithInf, mkIntWithInf, subWithInf, TypeOrKind(..) )
 import GHC.Types.SrcLoc
+import GHC.Types.Name.Env ( NameEnv )
 import GHC.Types.Name.Reader
 import GHC.Types.Unique.Map ( UniqMap, emptyUniqMap, plusUniqMap_C, unitUniqMap, isNullUniqMap )
 import GHC.Types.Unique.Set ( UniqSet, emptyUniqSet, unionUniqSets, unitUniqSet, isEmptyUniqSet )
@@ -123,6 +127,11 @@ maxSubGoalDepth (SubGoalDepth n) (SubGoalDepth m) = SubGoalDepth (n `max` m)
 subGoalDepthExceeded :: IntWithInf -> SubGoalDepth -> Bool
 subGoalDepthExceeded reductionDepth (SubGoalDepth d)
   = mkIntWithInf d > reductionDepth
+
+-- | Number of reductions still permitted at this location, including the
+-- current step if its depth equals the limit.
+subGoalDepthRemaining :: IntWithInf -> SubGoalDepth -> IntWithInf
+subGoalDepthRemaining limit (SubGoalDepth depth) = max 0 (subWithInf limit depth + 1)
 
 
 {- *********************************************************************
@@ -442,7 +451,11 @@ pprCtLoc (CtLoc { ctl_origin = o, ctl_env = lcl})
 data CtLocEnv = CtLocEnv { ctl_ctxt :: !ErrCtxtStack
                          , ctl_loc :: !RealSrcSpan
                          , ctl_bndrs :: !TcBinderStack
+                         , ctl_poly_sig_ids :: !(NameEnv TcId)
+                         , ctl_sig_ids :: ![(Int, TcId)]
                          , ctl_tclvl :: !TcLevel
+                         , ctl_term_depth :: !TermScopeDepth
+                         , ctl_id_depths :: !(VarEnv TermScopeDepth)
                          , ctl_in_gen_code :: !Bool
                          , ctl_rdr :: !LocalRdrEnv }
 
@@ -451,6 +464,17 @@ getCtLocEnvLoc = ctl_loc
 
 getCtLocEnvLvl :: CtLocEnv -> TcLevel
 getCtLocEnvLvl = ctl_tclvl
+
+getCtLocEnvTermDepth :: CtLocEnv -> TermScopeDepth
+getCtLocEnvTermDepth = ctl_term_depth
+
+getCtLocEnvIdDepths :: CtLocEnv -> VarEnv TermScopeDepth
+getCtLocEnvIdDepths = ctl_id_depths
+
+extendCtLocTermScope :: Id -> TermScopeDepth -> CtLoc -> CtLoc
+extendCtLocTermScope bndr d ctl@(CtLoc { ctl_env = env })
+  = ctl { ctl_env = env { ctl_term_depth = max d (ctl_term_depth env)
+                        , ctl_id_depths  = extendVarEnv (ctl_id_depths env) bndr d } }
 
 setCtLocEnvLvl :: CtLocEnv -> TcLevel -> CtLocEnv
 setCtLocEnvLvl env lvl = env { ctl_tclvl = lvl }

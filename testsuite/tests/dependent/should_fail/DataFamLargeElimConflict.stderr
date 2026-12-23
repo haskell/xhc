@@ -1,0 +1,4 @@
+DataFamLargeElimConflict.hs:11:15: error: [GHC-34447]
+    Conflicting family instance declarations:
+      DF Bool -- Defined at DataFamLargeElimConflict.hs:11:15
+      DF Bool -- Defined at DataFamLargeElimConflict.hs:13:15

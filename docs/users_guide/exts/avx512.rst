@@ -1,0 +1,316 @@
+.. _avx512-primops:
+
+AVX-512 primitive operations
+============================
+
+Use these operations to write explicit SIMD code for the x86-64
+:ref:`native code generator <native-code-gen>`. Enable
+:extension:`MagicHash` and import ``GHC.Prim`` from ``ghc-prim``.
+The experimental module ``GHC.PrimOps`` also exports these operations.
+Compile with ``-fasm -mavx512f`` and the extra flags listed below.
+GHC checks the target flags when it generates code. It does not insert
+run-time tests for CPU features. Run the code only on CPUs that support
+the selected instructions.
+
+For example, the following module reads sixteen words from a table and
+keeps only the values below a limit. Its second function counts the set
+bits in a 512-bit vector. Compile it with
+``ghc -O2 -fasm -mavx512f -mavx512vpopcntdq -c Lookup.hs``.
+
+.. code-block:: haskell
+
+    {-# LANGUAGE MagicHash #-}
+    module Lookup where
+
+    import GHC.Prim
+
+    below :: ByteArray# -> Word32X16# -> Word32X16# -> Word32X16#
+    below table indices limits =
+      let values = gatherWord32X16Array# table indices
+          mask = vpcmpud# values limits 1#
+      in vpcompressd# mask values
+
+    countBits :: Word64X8# -> Int64#
+    countBits xs = hsumInt64X8# (bitcastWord64X8ToInt64X8# (popCntWord64X8# xs))
+
+Each index must select a complete 32-bit word. The gather reads all
+sixteen lanes before the comparison. The predicate ``1#`` selects unsigned
+less-than. The result starts with the selected values in lane order and
+ends with zeros. For all gather and scatter signatures, index ranges,
+bounds checks and repeated writes, see :ghc-flag:`-mavx512f`.
+
+Types and argument order
+------------------------
+
+A vector type gives the element type and the number of lanes. Lane
+zero holds the least significant bits. Except where indicated, vectors
+have 512 bits. The instruction suffixes ``b``, ``w``, ``d`` and ``q`` select
+8, 16, 32 and 64 bits per lane. The suffixes ``ps`` and ``pd`` select
+``FloatX16#`` and ``DoubleX8#``.
+
+A bitcast preserves all 512 bits, including NaN payloads and signed zeros.
+Use ``bitcast`` followed by the source type, ``To``, the destination type
+and a single final ``#``. For example,
+``bitcastFloatX16ToWord32X16# :: FloatX16# -> Word32X16#`` uses the
+same register representation. Both directions exist for every pair
+of distinct types in this list.
+
+* ``Int8X64#``, ``Int16X32#``, ``Int32X16#``, ``Int64X8#``
+* ``Word8X64#``, ``Word16X32#``, ``Word32X16#``, ``Word64X8#``
+* ``FloatX16#``, ``DoubleX8#``
+
+Most operation names use the lower-case instruction mnemonic followed
+by ``#``. Four operations have descriptive names.
+
+.. list-table::
+    :header-rows: 1
+
+    * - Instruction
+      - Primitive operation
+    * - ``vpgatherdd``
+      - ``gatherWord32X16Array#``
+    * - ``vpopcntq``
+      - ``popCntWord64X8#``
+    * - ``vpsllvd``, ``vpsrlvd``
+      - ``sllWord32X16#``, ``srlWord32X16#``
+
+Supply operands in Intel source order. Put an accumulator,
+index vector or mask first. When an operation requires an immediate,
+supply a literal ``Int#`` as its last argument. GHC rejects a run-time
+value or a literal outside the specified range. For details of instruction
+controls and floating-point exceptions, see volume 2 of the
+`Intel instruction set reference <https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html>`__.
+
+.. _avx512-integer:
+
+Integer arithmetic and bit operations
+-------------------------------------
+
+Shifts take a vector and a count. A uniform shift accepts an ``Int#``
+at run time. The CPU interprets all 64 bits as an unsigned count.
+A per-lane shift takes an unsigned vector of the same lane width for
+its counts. A count at least as large as the lane width produces zero
+for a logical shift and copies the sign bit to every position for an
+arithmetic shift. The 16-bit forms require :ghc-flag:`-mavx512bw`.
+
+.. list-table::
+    :header-rows: 1
+
+    * - Operation
+      - Uniform count
+      - Per-lane counts
+    * - Logical left, unsigned
+      - ``vpsllw#``, ``vpslld#``, ``vpsllq#``
+      - ``vpsllvw#``, ``sllWord32X16#``, ``vpsllvq#``
+    * - Logical right, unsigned
+      - ``vpsrlw#``, ``vpsrld#``, ``vpsrlq#``
+      - ``vpsrlvw#``, ``srlWord32X16#``, ``vpsrlvq#``
+    * - Arithmetic right, signed
+      - ``vpsraw#``, ``vpsrad#``, ``vpsraq#``
+      - ``vpsravw#``, ``vpsravd#``, ``vpsravq#``
+
+The following operations return an unsigned vector of the input type.
+
+* ``vpopcntb#`` and ``vpopcntw#`` count the set bits in each lane with
+  :ghc-flag:`-mavx512bitalg`. Use :ghc-flag:`-mavx512vpopcntdq` for
+  ``vpopcntd#`` and ``popCntWord64X8#``.
+* ``vplzcntd#`` and ``vplzcntq#`` count leading zeros with
+  :ghc-flag:`-mavx512cd`. Zero gives the lane width.
+* ``vpandnd# x y`` and ``vpandnq# x y`` clear the bits of ``y`` that
+  are set in ``x``.
+
+Use :ghc-flag:`-mavx512bw` for these operations on bytes and 16-bit integers.
+
+* ``vpaddsb#``, ``vpaddsw#``, ``vpsubsb#`` and ``vpsubsw#`` add or subtract
+  with signed saturation. The unsigned forms are ``vpaddusb#``,
+  ``vpaddusw#``, ``vpsubusb#`` and ``vpsubusw#``.
+* ``vpmulhw#`` and ``vpmulhuw#`` return the upper 16 bits of each signed
+  or unsigned product, respectively.
+* ``vpmaddwd#`` multiplies two signed 16-bit vectors and sums adjacent
+  products into ``Int32X16#``. ``vpmaddubsw#`` multiplies ``Word8X64#`` by
+  ``Int8X64#`` and sums adjacent products with saturation into ``Int16X32#``.
+
+The wider products and dot products use the following operands.
+
+* ``vpmuldq#`` and ``vpmuludq#`` multiply the even-numbered 32-bit lanes
+  of two vectors. They return eight signed or unsigned 64-bit products.
+* With :ghc-flag:`-mavx512vnni`, ``vpdpbusd# acc u s`` adds groups of four
+  byte products to ``acc :: Int32X16#``. The arguments ``u`` and ``s`` have
+  types ``Word8X64#`` and ``Int8X64#``. ``vpdpwssd# acc x y`` adds pairs of
+  products of two ``Int16X32#`` vectors. The sums wrap at 32 bits.
+  Use ``vpdpbusds#`` or ``vpdpwssds#`` for signed saturation.
+* With :ghc-flag:`-mavx512ifma`, ``vpmadd52luq# acc x y`` multiplies
+  the low 52 bits of each lane of ``x`` and ``y``. It adds the low 52
+  bits of the product to ``acc``. ``vpmadd52huq#`` adds the high 52 bits.
+  All three arguments and the result have type ``Word64X8#``.
+
+Two operations require independent flags in addition to :ghc-flag:`-mavx512f`.
+
+* With :ghc-flag:`-mgfni`, ``vgf2p8affineqb# bytes matrices c`` applies
+  an 8 by 8 binary matrix to each byte and XORs the result with ``c``.
+  Both vectors have type ``Word8X64#``. Each group of eight bytes uses
+  one matrix. The immediate ranges from 0 to 255.
+* With :ghc-flag:`-mvpclmulqdq`, ``vpclmulqdq# x y c`` computes four
+  carry-less 64-bit products in 128-bit blocks. Both inputs and the
+  result have type ``Word64X8#``. Bit 0 of ``c`` selects the low or high
+  word of each block in ``x``. Bit 4 does the same for ``y``. The allowed
+  immediates are ``0#``, ``1#``, ``16#`` and ``17#``.
+
+.. _avx512-permutations:
+
+Permutations, comparisons and masks
+-----------------------------------
+
+A permutation takes an unsigned index vector first. Each index has
+the width of one table entry. A one-table permutation selects lanes
+modulo the lane count. A two-table permutation treats the two tables
+as one, with the first table in the lower half. For example,
+``vpermi2ps# indices a b`` selects lane zero of ``b`` for index 16.
+Index 32 selects lane zero of ``a``.
+
+.. list-table::
+    :header-rows: 1
+
+    * - Table
+      - One table
+      - Two tables
+      - Extra flag
+    * - ``Word8X64#``
+      - ``vpermb#``
+      - ``vpermi2b#``
+      - :ghc-flag:`-mavx512vbmi`
+    * - ``Word16X32#``
+      - ``vpermw#``
+      - ``vpermi2w#``
+      - :ghc-flag:`-mavx512bw`
+    * - ``Word32X16#``, ``Word64X8#``
+      - ``vpermd#``, ``vpermq#``
+      - ``vpermi2d#``, ``vpermi2q#``
+      - None
+    * - ``FloatX16#``, ``DoubleX8#``
+      - ``vpermps#``, ``vpermpd#``
+      - ``vpermi2ps#``, ``vpermi2pd#``
+      - None
+
+A mask has type ``Word#``. Bit zero selects lane zero. Operations ignore
+unused high input bits and clear unused high output bits. Byte and
+16-bit comparisons, mask extraction and blends require :ghc-flag:`-mavx512bw`.
+
+* ``vpcmpeqb#``, ``vpcmpeqw#``, ``vpcmpeqd#`` and ``vpcmpeqq#`` compare
+  two signed vectors for equality. ``vpcmpgtb#``, ``vpcmpgtw#``,
+  ``vpcmpgtd#`` and ``vpcmpgtq#`` test for greater-than.
+* ``vpcmpb#``, ``vpcmpw#``, ``vpcmpd#`` and ``vpcmpq#`` compare signed lanes.
+  ``vpcmpub#``, ``vpcmpuw#``, ``vpcmpud#`` and ``vpcmpuq#`` compare unsigned
+  lanes. After both vectors, supply a predicate from 0 to 7, in order
+  ``==``, ``<``, ``<=``, always false, ``/=``, ``>=``, ``>``, always true.
+  The floating-point comparisons ``vcmpps#`` and ``vcmppd#`` accept the
+  32 x86 predicates from 0 to 31, including ordered and unordered tests.
+* ``vpmovb2m#``, ``vpmovw2m#``, ``vpmovd2m#`` and ``vpmovq2m#`` extract the
+  top bit of each unsigned lane. The last two require :ghc-flag:`-mavx512dq`.
+* ``vpblendmb#``, ``vpblendmw#``, ``vpblendmd#`` and ``vpblendmq#`` take
+  a mask and two unsigned vectors. ``vblendmps#`` and ``vblendmpd#`` take
+  a mask and two floating-point vectors. A clear bit selects the first
+  vector. A set bit selects the second.
+* ``vpcompressd#``, ``vpcompressq#``, ``vcompressps#`` and ``vcompresspd#``
+  take a mask and one vector. They pack selected values into the lowest
+  lanes in order. ``vpexpandd#``, ``vpexpandq#``, ``vexpandps#`` and
+  ``vexpandpd#`` read consecutive low lanes into the selected positions.
+  Both operations set the remaining lanes to zero. The integer forms
+  use unsigned vectors.
+
+Floating-point arithmetic
+-------------------------
+
+Each pair below operates on ``FloatX16#`` and ``DoubleX8#``, respectively.
+
+* ``vrcp14ps#`` and ``vrcp14pd#`` approximate the reciprocal.
+  ``vrsqrt14ps#`` and ``vrsqrt14pd#`` approximate the reciprocal square root.
+* ``vgetexpps#`` and ``vgetexppd#`` return the unbiased exponent as a
+  floating-point value. ``vgetmantps#`` and ``vgetmantpd#`` return the
+  normalized significand. An immediate from 0 to 11 selects the interval
+  in bits 0 and 1 and the sign control in bits 2 and 3.
+* ``vscalefps# x y`` and ``vscalefpd# x y`` scale each lane of ``x`` by
+  two raised to the floor of the corresponding lane of ``y``.
+* ``vrndscaleps#`` and ``vrndscalepd#`` take a vector and an immediate
+  from 0 to 255. The high four bits give the number of fractional bits
+  to retain. The low four bits control rounding and precision exceptions.
+* ``vfmaddsub213ps# x y z`` and ``vfmaddsub213pd# x y z`` compute
+  ``x * y - z`` in even lanes and ``x * y + z`` in odd lanes.
+  Each result rounds once.
+
+.. _avx512-conversions:
+
+Numeric conversions
+-------------------
+
+Conversions preserve the lane count unless they combine two inputs.
+
+* ``vpmovsxbw#``, ``vpmovsxbd#``, ``vpmovsxwd#`` and ``vpmovsxdq#`` sign-extend
+  signed integers. ``vpmovzxbw#``, ``vpmovzxbd#``, ``vpmovzxwd#`` and
+  ``vpmovzxdq#`` zero-extend unsigned integers. The final two letters
+  specify the source and result widths. The result has 512 bits.
+  For example, ``vpmovsxbd# :: Int8X16# -> Int32X16#``. Both byte to
+  16-bit conversions require :ghc-flag:`-mavx512bw`.
+* ``vpmovdb#``, ``vpmovdw#`` and ``vpmovqd#`` truncate unsigned lanes of
+  a 512-bit vector. ``vpmovsdb#`` and ``vpmovsdw#`` use signed saturation.
+  ``vpmovusdb#`` and ``vpmovusdw#`` use unsigned saturation.
+* ``vcvtdq2ps#`` and ``vcvtudq2ps#`` convert signed and unsigned 32-bit
+  integers to ``FloatX16#``. ``vcvtps2dq#`` rounds to signed 32-bit integers
+  with the current rounding mode. ``vcvttps2dq#`` rounds towards zero.
+  With :ghc-flag:`-mavx512dq`, use ``vcvtqq2pd#``, ``vcvtpd2qq#`` and
+  ``vcvttpd2qq#`` for the corresponding signed 64-bit and double-precision
+  conversions.
+* ``vcvtps2pd#`` converts ``FloatX8#`` to ``DoubleX8#``.
+  ``vcvtpd2ps#`` converts in the other direction.
+* ``vcvtph2ps#`` converts binary16 bits in ``Word16X16#`` to ``FloatX16#``.
+  For the reverse conversion, ``vcvtps2ph#`` takes an extra immediate
+  from 0 to 4. In order, the modes are nearest with ties to even, down,
+  up, towards zero and the current rounding mode.
+
+With :ghc-flag:`-mavx512bf16`, ``vcvtneps2bf16#`` converts a ``FloatX16#``
+to BF16 bits in ``Word16X16#``. ``vcvtne2ps2bf16# hi lo`` puts the
+conversions of ``lo`` in lanes 0 through 15 of a ``Word16X32#`` and those
+of ``hi`` in lanes 16 through 31. Both conversions round to nearest with
+ties to even. ``vdpbf16ps# acc x y`` adds pairs of BF16 products from two
+``Word16X32#`` vectors to ``acc :: FloatX16#``.
+
+Horizontal reductions
+---------------------
+
+Each reduction takes one vector and returns a scalar of the lane type.
+
+.. list-table::
+    :header-rows: 1
+
+    * - Type
+      - Sum
+      - Minimum
+      - Maximum
+    * - ``Int32X16# -> Int32#``
+      - ``hsumInt32X16#``
+      - ``hminInt32X16#``
+      - ``hmaxInt32X16#``
+    * - ``Int64X8# -> Int64#``
+      - ``hsumInt64X8#``
+      - ``hminInt64X8#``
+      - ``hmaxInt64X8#``
+    * - ``FloatX16# -> Float#``
+      - ``hsumFloatX16#``
+      - ``hminFloatX16#``
+      - ``hmaxFloatX16#``
+    * - ``DoubleX8# -> Double#``
+      - ``hsumDoubleX8#``
+      - ``hminDoubleX8#``
+      - ``hmaxDoubleX8#``
+
+GHC combines the lower half with the upper half, lane by lane.
+It repeats this step on the lower half until one lane remains.
+For eight lanes the first pairs are (0, 4), (1, 5), (2, 6) and (3, 7).
+The next step pairs the first result with the third and the second
+with the fourth.
+
+Integer addition wraps at the lane width. Floating-point addition
+rounds after each pair, so the sum can differ from a left fold.
+For floating-point minima and maxima, x86 selects the second operand
+on equality or when either input is NaN. That operand comes from the
+upper half at each step. This order affects NaNs and the sign of zero.

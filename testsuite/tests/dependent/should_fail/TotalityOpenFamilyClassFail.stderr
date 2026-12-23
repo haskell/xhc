@@ -1,0 +1,23 @@
+TotalityOpenFamilyClassFail.hs:24:1: error: [GHC-92844]
+    Binding ‘bad1’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK1TYPEUnit’, which is not total (uses the non-positive type ‘K1’).
+
+TotalityOpenFamilyClassFail.hs:37:1: error: [GHC-92844]
+    Binding ‘bad2’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK2TYPEUnit’, which is not total (uses the non-positive type ‘K2’).
+
+TotalityOpenFamilyClassFail.hs:58:1: error: [GHC-92844]
+    Binding ‘bad3’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK3bTYPEUnit’, which is not total (uses the non-positive type ‘K3b’).
+
+TotalityOpenFamilyClassFail.hs:69:1: error: [GHC-92844]
+    Binding ‘bad4’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK4Unit’, which is not total (uses the non-positive type ‘K4’).
+
+TotalityOpenFamilyClassFail.hs:81:1: error: [GHC-92844]
+    Binding ‘bad5’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK5TYPEUnit’, which is not total (uses the non-positive type ‘K5’).
+
+TotalityOpenFamilyClassFail.hs:94:1: error: [GHC-92844]
+    Binding ‘bad6’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK6TYPEMaybe’, which is not total (uses the non-positive type ‘K6’).
+
+TotalityOpenFamilyClassFail.hs:115:1: error: [GHC-92844]
+    Binding ‘bad7’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fL7Unit’, which is not total (uses the non-positive type ‘L7’).
+
+TotalityOpenFamilyClassFail.hs:134:1: error: [GHC-92844]
+    Binding ‘bad8’ has a TOTAL pragma, but could not be verified as total: calls ‘TotalityOpenFamilyClassFail.$fK8Unit’, which is not total (uses the non-positive type ‘K8’).

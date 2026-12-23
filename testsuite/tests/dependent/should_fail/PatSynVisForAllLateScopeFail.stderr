@@ -1,0 +1,27 @@
+
+PatSynVisForAllLateScopeFail.hs:13:18: error: [GHC-25897]
+    • Couldn't match expected type ‘a’ with actual type ‘Bool’
+      ‘a’ is a rigid type variable bound by
+        the type signature for:
+          badScope :: forall a. EqBox a -> Int
+        at PatSynVisForAllLateScopeFail.hs:12:1-26
+    • In the pattern: True
+      In the pattern: LateEq True n
+      In an equation for ‘badScope’: badScope (LateEq True n) = n
+    • Relevant bindings include
+        badScope :: EqBox a -> Int
+          (bound at PatSynVisForAllLateScopeFail.hs:13:1)
+
+PatSynVisForAllLateScopeFail.hs:23:24: error: [GHC-25897]
+    • Couldn't match expected type ‘a’ with actual type ‘Bool’
+      ‘a’ is a rigid type variable bound by
+        the type signature for:
+          badVisScope :: forall a. EqVisBox a -> Int
+        at PatSynVisForAllLateScopeFail.hs:22:1-32
+    • In the pattern: True
+      In the pattern: LateVisEq True _ _
+      In an equation for ‘badVisScope’:
+          badVisScope (LateVisEq True _ _) = 0
+    • Relevant bindings include
+        badVisScope :: EqVisBox a -> Int
+          (bound at PatSynVisForAllLateScopeFail.hs:23:1)

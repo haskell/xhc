@@ -1,0 +1,5 @@
+Binding ‘badSelfRecEscape’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badTopEscape’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badPolyNonDec’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badRefutableDo’ has a TOTAL pragma, but could not be verified as total
+Binding ‘badNestedRefutableDo’ has a TOTAL pragma, but could not be verified as total

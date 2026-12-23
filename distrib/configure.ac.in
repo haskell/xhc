@@ -187,8 +187,7 @@ FP_PROG_LD_SINGLE_MODULE
 
 dnl ** which strip to use?
 dnl --------------------------------------------------------------
-dnl Without a strip, `make install` installs .dll files unstripped.
-AC_CHECK_TARGET_TOOL([STRIP], [strip], [true])
+AC_CHECK_TARGET_TOOL([STRIP], [strip])
 StripCmd="$STRIP"
 AC_SUBST([StripCmd])
 

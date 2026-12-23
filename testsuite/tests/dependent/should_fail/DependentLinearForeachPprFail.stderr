@@ -1,0 +1,8 @@
+DependentLinearForeachPprFail.hs:8:26: error: [GHC-38026]
+    • Modifier %m has unknown kind
+    • In the type signature:
+        bad :: forall m. foreach (n %m :: Nat) -> Nat
+    Suggested fix:
+      Perhaps it should have a kind signature, like
+        %(m :: GHC.Internal.Types.Multiplicity)
+

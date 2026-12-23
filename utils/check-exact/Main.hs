@@ -11,7 +11,6 @@
 
 import Data.Data
 import Data.List (intercalate)
-import Data.Maybe
 -- import Language.Haskell.Syntax.Binds
 import GHC hiding (moduleName)
 import GHC.Driver.Ppr
@@ -22,7 +21,6 @@ import GHC.Types.Name.Reader
 import GHC.Utils.Error
 import System.Environment( getArgs )
 import System.Exit
-import System.Directory
 import System.FilePath
 import System.IO
 
@@ -202,7 +200,7 @@ _tt = testOneFile changers "../../_build/stage1/lib/"
  -- "../../testsuite/tests/printer/Test19850.hs" Nothing
  -- "../../testsuite/tests/printer/Test20247.hs" Nothing
  -- "../../testsuite/tests/printer/Test20258.hs" Nothing
- -- "../../testsuite/tests/printer/Test20297.hs" Nothing
+ "../../testsuite/tests/printer/Test20297.hs" Nothing
  -- "../../testsuite/tests/printer/PprLinearArrow.hs" Nothing
  -- "../../testsuite/tests/printer/PprRecordSemi.hs" Nothing
  -- "../../testsuite/tests/printer/PprSemis.hs" Nothing
@@ -212,7 +210,7 @@ _tt = testOneFile changers "../../_build/stage1/lib/"
  -- "../../testsuite/tests/printer/PprArrowLambdaCase.hs" Nothing
  -- "../../testsuite/tests/printer/PprParenFunBind.hs" Nothing
  -- "../../testsuite/tests/printer/Test16279.hs" Nothing
- "../../testsuite/tests/printer/HsDocTy.hs" Nothing
+ -- "../../testsuite/tests/printer/HsDocTy.hs" Nothing
  -- "../../testsuite/tests/printer/Test21355.hs" Nothing
  --  "../../testsuite/tests/printer/Test22765.hs" Nothing
  -- "../../testsuite/tests/printer/Test22771.hs" Nothing
@@ -228,7 +226,6 @@ _tt = testOneFile changers "../../_build/stage1/lib/"
 changers :: [(String, Changer)]
 changers =
   [("noChange",          noChange)
-  ,("makeDelta",         makeDelta)
   ,("changeRenameCase1", changeRenameCase1)
   ,("changeLayoutLet2",  changeLayoutLet2)
   ,("changeLayoutLet3",  changeLayoutLet3)
@@ -309,20 +306,12 @@ testOneFile _ libdir fileName mchanger = do
          origAst = ppAst p
          pped    = exactPrint p
 
-         newFile          = dropExtension fileName <.> "ppr"      <.> takeExtension fileName
-         newFileChanged   = dropExtension fileName <.> "changed"  <.> takeExtension fileName
-         newFileExpected' = dropExtension fileName <.> "expected" <.> takeExtension fileName
-         astFile          = fileName <.> "ast"
-         newAstFile       = fileName <.> "ast.new"
-         changedAstFile   = fileName <.> "ast.changed"
-       exists <- doesFileExist newFileExpected'
-       newFileExpected <- if isJust mchanger
-                            then if exists
-                                   then return newFileExpected'
-                                   else do
-                                     putStrLn $ "Expected file `" ++ newFileExpected' ++ "` not found, using original"
-                                     return fileName
-                            else return fileName
+         newFile         = dropExtension fileName <.> "ppr"      <.> takeExtension fileName
+         newFileChanged  = dropExtension fileName <.> "changed"  <.> takeExtension fileName
+         newFileExpected = dropExtension fileName <.> "expected" <.> takeExtension fileName
+         astFile        = fileName <.> "ast"
+         newAstFile     = fileName <.> "ast.new"
+         changedAstFile = fileName <.> "ast.changed"
 
        writeBinFile astFile origAst
        writeBinFile newFile pped
@@ -392,11 +381,6 @@ type Changer = FilePath -> (ParsedSource -> IO ParsedSource)
 noChange :: Changer
 noChange _libdir parsed = return parsed
 
--- | Convert the whole AST to delta form, and print it back. The result
--- should be identical to the original source.
-makeDelta :: Changer
-makeDelta _libdir parsed = return (makeDeltaAst parsed)
-
 changeRenameCase1 :: Changer
 changeRenameCase1 _libdir parsed = return (rename "bazLonger" [((3,15),(3,18))] parsed)
 
@@ -459,7 +443,7 @@ changeLetIn1 _libdir parsed
     replace :: HsExpr GhcPs -> HsExpr GhcPs
     replace (HsLet (tkLet, _) localDecls expr)
       =
-         let (L l (HsValBinds w (L llb (ValBinds xv bs)))) = localDecls
+         let (L l (HsValBinds x (ValBinds xv bs))) = localDecls
              [l2,_l1] = bs
              decls' = [l2]
              (L _ e) = expr
@@ -467,7 +451,7 @@ changeLetIn1 _libdir parsed
              expr' = L a e
              tkIn' = EpTok (EpaDelta noSrcSpan (DifferentLine 1 0) [])
          in (HsLet (tkLet, tkIn')
-                (L l (HsValBinds w (L llb (ValBinds xv decls')))) expr')
+                (L l (HsValBinds x (ValBinds xv decls'))) expr')
 
     replace x = x
 
@@ -528,13 +512,15 @@ changeLocalDecls libdir (L l p) = do
       doAddLocal = everywhereM (mkM replaceLocalBinds) p
       replaceLocalBinds :: LMatch GhcPs (LHsExpr GhcPs)
                         -> Transform (LMatch GhcPs (LHsExpr GhcPs))
-      replaceLocalBinds (L lm (Match an mln pats (GRHSs _ rhs (L lb (HsValBinds w (L llb (ValBinds van bs))))))) = do
+      replaceLocalBinds (L lm (Match an mln pats (GRHSs _ rhs (L lb (HsValBinds (van,w) (ValBinds _ bs)))))) = do
         let oldDecls = map unWrapValBind bs
         let oldDecls' = captureLineSpacing oldDecls
         let (VbSig o:oldBinds)  = map wrapValBind oldDecls'
             o' = setEntryDP o (DifferentLine 2 0)
-        let binds' = L lb (HsValBinds w
-                          (L llb (ValBinds van (VbSig sig':VbBind decl':VbSig o':oldBinds))))
+        let (AnnList _ b) = van
+        let van' = AnnList (EpVirtualBraces (EpaDelta noSrcSpan (DifferentLine 1 4) [])) b
+        let binds' = L lb (HsValBinds (van',w)
+                          (ValBinds noExtField (VbSig sig':VbBind decl':VbSig o':oldBinds)))
         return (L lm (Match an mln pats (GRHSs emptyComments rhs binds')))
                    `debug` ("oldDecls=" ++ showAst oldDecls)
       replaceLocalBinds x = return x
@@ -557,11 +543,11 @@ changeLocalDecls2 libdir (L l p) = do
       replaceLocalBinds (L lm (Match ma mln pats (GRHSs _ rhs (L _ EmptyLocalBinds{})))) = do
         let anc = (EpaDelta noSrcSpan (DifferentLine 1 2) [])
         let anc2 = (EpaDelta noSrcSpan (DifferentLine 1 4) [])
-        let wt = EpTok (EpaDelta noSrcSpan (SameLine 0) [])
+        let an = ( AnnList (EpVirtualBraces anc2) []
+                 , EpTok (EpaDelta noSrcSpan (SameLine 0) []))
         let lb = EpAnn anc noAnn emptyComments
-        let llb = EpAnn (EpaDelta noSrcSpan (SameLine 0) []) noAnn emptyComments
         let decls = [VbSig sig', VbBind decl']
-        let binds = L lb (HsValBinds wt (L llb (ValBinds (AnnList (EpVirtualBraces anc2) []) decls)))
+        let binds = L lb (HsValBinds an (ValBinds noExtField decls))
         return (L lm (Match ma mln pats (GRHSs emptyComments rhs binds)))
       replaceLocalBinds x = return x
   return (L l p')
@@ -598,7 +584,7 @@ changeWhereIn3b _libdir (L l p) = do
 addLocaLDecl1 :: Changer
 addLocaLDecl1 libdir top = do
   Right (L ld (ValD _ decl)) <- withDynFlags libdir (\df -> parseDecl df "decl" "nn = 2")
-  let decl' = setEntryDP (L ld decl) (DifferentLine 1 4)
+  let decl' = setEntryDP (L ld decl) (DifferentLine 1 5)
       doAddLocal :: ParsedSource
       doAddLocal = replaceDecls lp [de1', d2', d3]
         where

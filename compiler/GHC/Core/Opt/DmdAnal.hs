@@ -23,8 +23,10 @@ import GHC.Core.DataCon
 import GHC.Core.Utils
 import GHC.Core.TyCon
 import GHC.Core.Type
-import GHC.Core.FVs      ( rulesRhsFreeIds, bndrRuleAndUnfoldingVars, idRuleVars )
-import GHC.Core.Coercion ( Coercion )
+import GHC.Core.TyCo.Rep ( Type(DepDictTy, DepFunTy, ForAllTy, FunTy), ft_res )
+import GHC.Core.FVs      ( rulesRhsFreeIds, bndrRuleAndUnfoldingVars, exprSomeFreeVarsList, idRuleVars )
+import GHC.Core.Termination ( isLogicalProofType )
+import GHC.Core.Coercion ( Coercion, isCoVar, mkCoVarCo )
 import GHC.Core.TyCo.FVs     ( coVarsOfCos )
 import GHC.Core.TyCo.Compare ( eqType )
 import GHC.Core.Multiplicity ( scaledThing )
@@ -37,10 +39,11 @@ import GHC.Builtin.PrimOps
 import GHC.Builtin.WiredIn.Prim ( realWorldStatePrimTy )
 
 import GHC.Types.Unique.Set
-import GHC.Types.Unique.MemoFun
 import GHC.Types.RepType
 import GHC.Types.ForeignCall ( isSafeForeignCall )
 import GHC.Types.Id
+import GHC.Types.Id.Info ( movedInfo )
+import GHC.Types.Var ( TerminationMode(LogicalMode), depFunTermMode, funTyTermMode )
 import GHC.Types.InlinePragma ( isOpaquePragma )
 import GHC.Types.Var.Env
 import GHC.Types.Var.Set
@@ -317,6 +320,13 @@ setBindIdDemandInfo top_lvl id dmd = setIdDemandInfo id $ case top_lvl of
   TopLevel | not (isInterestingTopLevelFn id) -> topDmd
   _                                           -> dmd
 
+-- | A thunk that float-out moved runs only where the program uses it.
+-- See Note [Moved bindings run in their turn] in GHC.Core.Opt.SetLevels.
+inTurnDmd :: Id -> CoreExpr -> Demand -> Demand
+inTurnDmd id rhs dmd
+  | movedInfo (idInfo id), not (exprIsHNF rhs || exprOkForSpeculation rhs) = lazifyDmd dmd
+  | otherwise                                                              = dmd
+
 -- | Update the demand signature, but be careful not to change boxity info if
 -- `dmd_do_boxity` is True or if the signature is bottom.
 -- See Note [Don't change boxity without worker/wrapper]
@@ -353,9 +363,12 @@ dmdAnalBindLetUp top_lvl env id rhs anal_body = WithDmdType final_ty (R (NonRec 
     WithDmdType body_ty' id_dmd = findBndrDmd env body_ty id
     -- See Note [Finalising boxity for demand signatures]
 
-    id_dmd'            = finaliseLetBoxity env (idType id) id_dmd
+    id_dmd'            = inTurnDmd id rhs (finaliseLetBoxity env (idType id) id_dmd)
     !id'               = setBindIdDemandInfo top_lvl id id_dmd'
-    (rhs_ty, rhs')     = dmdAnalStar env id_dmd' rhs
+    (rhs_ty0, rhs')    = dmdAnalStar env id_dmd' rhs
+    -- See Note [Unused proofs in demand analysis]
+    rhs_ty | isAbsDmd id_dmd', isLogicalProofType (idType id) = rhs_ty0 `plusDmdEnv` proofConditionsEnv rhs
+           | otherwise                                        = rhs_ty0
 
     -- See Note [Absence analysis for stable unfoldings and RULES]
     rule_fvs           = bndrRuleAndUnfoldingVars id
@@ -391,7 +404,7 @@ dmdAnalBindLetDown top_lvl env dmd bind anal_body = case bind of
         WithDmdType final_ty id_dmds    = findBndrsDmds env' dmd_ty (strictMap fst pairs1)
         -- Important to force this as build_bind might not force it.
         !pairs2                         = strictZipWith do_one pairs1 id_dmds
-        do_one (id', rhs') dmd          = ((,) $! setBindIdDemandInfo top_lvl id' dmd) $! rhs'
+        do_one (id', rhs') dmd          = ((,) $! setBindIdDemandInfo top_lvl id' (inTurnDmd id' rhs' dmd)) $! rhs'
         -- If the actual demand is better than the vanilla call
         -- demand, you might think that we might do better to re-analyse
         -- the RHS with the stronger demand.
@@ -459,6 +472,23 @@ dmdAnal' env dmd (Tick t e)
   where
     WithDmdType dmd_ty e' = dmdAnal env dmd e
 
+-- See Note [Demand for erased packages].
+dmdAnal' env _ (Pack schema witness payload)
+  = WithDmdType payload_ty (Pack schema witness payload')
+  where
+    WithDmdType payload_ty payload' = dmdAnal env topSubDmd payload
+
+dmdAnal' env dmd (Unpack witness payload package body)
+  = WithDmdType (body_ty' `plusDmdType` package_env)
+                (Unpack witness payload' package' body')
+  where
+    WithDmdType body_ty body' = dmdAnal (addInScopeAnalEnv env payload) dmd body
+    (body_ty', raw_dmd) = peelFV body_ty payload
+    payload_dmd@(card :* _) =
+      stripBoxity (trimToType raw_dmd (findTypeShape (ae_fam_envs env) (idType payload)))
+    !payload' = setIdDemandInfo payload payload_dmd
+    (package_env, package') = dmdAnalStar env (card :* topSubDmd) package
+
 dmdAnal' env dmd (App fun (Type ty))
   = WithDmdType fun_ty (App fun' (Type ty))
   where
@@ -474,7 +504,12 @@ dmdAnal' env dmd (App fun arg)
         call_dmd          = mkCalledOnceDmd dmd
         WithDmdType fun_ty fun' = dmdAnal env call_dmd fun
         (arg_dmd, res_ty) = splitDmdTy fun_ty
-        (arg_ty, arg')    = dmdAnalStar env arg_dmd arg
+        -- See Note [Unused proofs in demand analysis].
+        is_proof = isAbsDmd arg_dmd && isLogicalProofType (exprType arg)
+                   && (hasLogicalArgMode (exprType fun) || takesProof fun)
+        (arg_ty0, arg')   = dmdAnalStar env arg_dmd arg
+        arg_ty | is_proof  = arg_ty0 `plusDmdEnv` proofConditionsEnv arg
+               | otherwise = arg_ty0
     in
 --    pprTrace "dmdAnal:app" (vcat
 --         [ text "dmd =" <+> ppr dmd
@@ -512,11 +547,14 @@ dmdAnal' env dmd (Case scrut case_bndr ty [Alt alt_con bndrs rhs])
   | want_precise_field_dmds alt_con
   = let
         rhs_env = addInScopeAnalEnvs env (case_bndr:bndrs)
+        (real_bndrs, virt_cvs)            = splitAltRealBndrs alt_con bndrs
         -- See Note [Bringing a new variable into scope]
         WithDmdType rhs_ty rhs'           = dmdAnal rhs_env dmd rhs
-        WithDmdType alt_ty1 fld_dmds      = findBndrsDmds env rhs_ty bndrs
+        WithDmdType alt_ty0 virt_dmds     = findBndrsDmds env rhs_ty virt_cvs
+        WithDmdType alt_ty1 fld_dmds      = findBndrsDmds env alt_ty0 real_bndrs
         WithDmdType alt_ty2 case_bndr_dmd = findBndrDmd env alt_ty1 case_bndr
         !case_bndr'                       = setIdDemandInfo case_bndr case_bndr_dmd
+        !virt_cvs'                        = setBndrsDemandInfo virt_cvs virt_dmds
 
         -- Evaluation cardinality on the case binder is irrelevant and a no-op.
         -- What matters is its nested sub-demand!
@@ -533,12 +571,12 @@ dmdAnal' env dmd (Case scrut case_bndr ty [Alt alt_con bndrs rhs])
           , let !scrut_sd = scrutSubDmd case_bndr_sd fld_dmds
           -- See Note [Demand on case-alternative binders]
           , let !fld_dmds' = fieldBndrDmds scrut_sd (length fld_dmds)
-          , let !bndrs' = setBndrsDemandInfo bndrs fld_dmds'
-          = (bndrs', scrut_sd)
+          , let !real_bndrs' = setBndrsDemandInfo real_bndrs fld_dmds'
+          = (real_bndrs' ++ virt_cvs', scrut_sd)
           | otherwise
           -- DEFAULT alts. Simply add demands and discard the evaluation
           -- cardinality, as we evaluate the scrutinee exactly once.
-          = assert (null bndrs) (bndrs, case_bndr_sd)
+          = assert (null real_bndrs) (virt_cvs', case_bndr_sd)
 
         alt_ty3
           -- See Note [Precise exceptions and strictness analysis] in "GHC.Types.Demand"
@@ -603,6 +641,22 @@ dmdAnal' env dmd (Let bind body)
     !(WithDmdType final_ty (R bind' body')) = dmdAnalBind NotTopLevel env dmd bind go'
     go' !env'                 = dmdAnal env' dmd body
 
+{- Note [Demand for erased packages]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Pack uses the lifted representation of its payload. Evaluating the
+package evaluates the payload. Analyse the payload at boxed top
+sub-demand because the package type hides its constructor shape.
+
+Unpack binds the payload lazily. Analyse its body first, using the
+scope of the opened binder. Take that binder's demand from the body
+directly, so dictionary parameter strictification cannot affect it.
+Keep the binder boxed. Pass its evaluation cardinality to the package
+without passing the payload's structural sub-demand. This preserves
+absence, conditional use and sharing of the package.
+
+See Note [Erasing a lexical existential] in GHC.CoreToStg.
+-}
+
 -- | A simple, syntactic analysis of whether an expression MAY throw a precise
 -- exception when evaluated. It's always sound to return 'True'.
 -- See Note [Which scrutinees may throw precise exceptions].
@@ -654,12 +708,27 @@ dmdAnalSumAlts env dmd case_bndr (alt:alts)
     in WithDmdType (lubDmdType cur_ty rest_ty) (alt':alts')
 
 
+-- | Separate real constructor field binders from any trailing index alias
+-- coercion variable in a case alternative.
+splitAltRealBndrs :: AltCon -> [Var] -> ([Var], [Var])
+splitAltRealBndrs (DataAlt dc) bndrs
+  | Just (real_bndrs, cv) <- snocView bndrs
+  , isCoVar cv
+  , count isId real_bndrs == dataConRepArity dc
+  = (real_bndrs, [cv])
+splitAltRealBndrs DEFAULT bndrs
+  = assert (all isCoVar bndrs) ([], bndrs)
+splitAltRealBndrs _ bndrs
+  = (bndrs, [])
+
 dmdAnalSumAlt :: AnalEnv -> SubDemand -> Id -> CoreAlt -> WithDmdType CoreAlt
 dmdAnalSumAlt env dmd case_bndr (Alt con bndrs rhs)
   | let rhs_env = addInScopeAnalEnvs env (case_bndr:bndrs)
+        (real_bndrs, virt_cvs) = splitAltRealBndrs con bndrs
     -- See Note [Bringing a new variable into scope]
   , WithDmdType rhs_ty rhs' <- dmdAnal rhs_env dmd rhs
-  , WithDmdType alt_ty dmds <- findBndrsDmds env rhs_ty bndrs
+  , WithDmdType alt_ty0 virt_dmds <- findBndrsDmds env rhs_ty virt_cvs
+  , WithDmdType alt_ty dmds <- findBndrsDmds env alt_ty0 real_bndrs
   , let (_ :* case_bndr_sd) = findIdDemand alt_ty case_bndr
         -- See Note [Demand on case-alternative binders]
         -- we can't use the scrut_sd, because it says 'Prod' and we'll use
@@ -667,7 +736,9 @@ dmdAnalSumAlt env dmd case_bndr (Alt con bndrs rhs)
         scrut_sd = scrutSubDmd case_bndr_sd dmds
         dmds' = fieldBndrDmds scrut_sd (length dmds)
         -- Do not put a thunk into the Alt
-        !new_ids            = setBndrsDemandInfo bndrs dmds'
+        !real_bndrs'        = setBndrsDemandInfo real_bndrs dmds'
+        !virt_cvs'          = setBndrsDemandInfo virt_cvs virt_dmds
+        !new_ids            = real_bndrs' ++ virt_cvs'
   = -- pprTrace "dmdAnalSumAlt" (ppr con $$ ppr case_bndr $$ ppr dmd $$ ppr alt_ty) $
     WithDmdType alt_ty (Alt con new_ids rhs')
 
@@ -1199,12 +1270,17 @@ addUnfoldingDemands env rhs_sd id rhs_dmd_ty
 -- | The result type after applying 'idArity' many arguments. Returns 'Nothing'
 -- when the type doesn't have exactly 'idArity' many arrows.
 resultType_maybe :: Id -> Maybe Type
-resultType_maybe id
-  | (pis,ret_ty) <- splitPiTys (idType id)
-  , count isAnonPiTyBinder pis == idArity id
-  = Just $! ret_ty
-  | otherwise
-  = Nothing
+resultType_maybe id = go 0 (idType id)
+  where
+    arity = idArity id
+    go :: Int -> Type -> Maybe Type
+    go !n ty = case coreFullView ty of
+      ForAllTy _ _ res     -> go n res
+      FunTy { ft_res = r } -> go (n + 1) r
+      DepFunTy _ _ r       -> go (n + 1) r
+      DepDictTy _ r        -> go (n + 1) r
+      _ | n == arity       -> Just $! ty
+        | otherwise        -> Nothing
 
 unboxedWhenSmall :: AnalEnv -> RecFlag -> Maybe Type -> SubDemand -> SubDemand
 -- See Note [Unboxed demand on function bodies returning small products]
@@ -1220,6 +1296,7 @@ unboxedWhenSmall env rec_flag (Just ret_ty) sd = go 1 ret_ty sd
       | depth <= max_depth
       , Just (tc, tc_args, _co) <- normSplitTyConApp_maybe (ae_fam_envs env) ty
       , Just [dc] <- canUnboxTyCon tc   -- tc is not a newtype
+      , null (dataConRepArgBinders dc) -- Keep the retained field telescope.
       , null (dataConExTyCoVars dc)     -- Can't unbox results with existentials
       , dataConRepArity dc <= dmd_unbox_width (ae_opts env)
       , Just (_, ds) <- viewProd (dataConRepArity dc) sd
@@ -2455,6 +2532,50 @@ annotateLamIdBndr env dmd_ty id
     main_ty = addDemand dmd dmd_ty'
     WithDmdType dmd_ty' dmd = findBndrDmd env dmd_ty id
 
+-- | Is this function one of those that mention a proof and never evaluate it?
+takesProof :: CoreExpr -> Bool
+takesProof (App fun (Type _)) = takesProof fun
+takesProof (Var f)            = f `hasKey` requiresIdKey || f `hasKey` proofTokenIdKey
+takesProof _                  = False
+
+-- | The coercion variables of a proof, as used variables.
+proofConditionsEnv :: CoreExpr -> DmdEnv
+proofConditionsEnv = coercionsDmdEnv . map mkCoVarCo . exprSomeFreeVarsList isCoVar
+
+hasLogicalArgMode :: Type -> Bool
+hasLogicalArgMode ty = case coreView ty of
+  Just ty' -> hasLogicalArgMode ty'
+  Nothing  -> case ty of
+    FunTy af _ _ _ _ -> funTyTermMode af == LogicalMode
+    DepFunTy vis _ _ -> depFunTermMode vis == LogicalMode
+    _                -> False
+
+{- Note [Unused proofs in demand analysis]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A function that only mentions a proof does not use it at run time. requires# is such a function,
+and each function that only passes a proof to it:
+
+  readAt p i a = .. indexArray# (requires# p a) i ..
+
+So p is absent in readAt, and a caller allocates nothing for it. Worker/wrapper passes a coercion
+in its place, see Note [Proofs without a size] in GHC.Builtin.WiredIn.Ids.
+
+But an absent argument normally has no effect on its free variables. Consider
+
+  f (cv :: b ~# True) i a = .. requires# (Refl |> ..cv..) a ..
+
+If cv were absent too, worker/wrapper would drop it. The worker would then mention nothing of the
+proof, and GHC could move the read in front of it. So an absent proof still uses its coercion
+variables. The same holds for a local definition of a proof, let p = Refl |> ..cv.. in .. .
+
+The ordinary variables of an absent proof stay absent. A proof has only proofs as fields, so each of
+them is a proof again.
+
+A logical number needs no such rule. It supplies no equality, so it is an ordinary argument here: GHC
+can drop it or unbox it. No later pass asks if the new argument is finite, see Note [Judging logical
+evidence one time] in GHC.Core.Lint.
+-}
+
 {- Note [NOINLINE and strictness]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 At one point we disabled strictness for NOINLINE functions, on the
@@ -2563,7 +2684,7 @@ emptyAnalEnv opts fam_envs
          , ae_sigs         = emptySigEnv
          , ae_virgin       = True
          , ae_fam_envs     = fam_envs
-         , ae_rec_dc       = memoiseUniqueFun (isRecDataCon fam_envs 3)
+         , ae_rec_dc       = isRecDataCon fam_envs 3
          }
 
 -- | Unset the 'dmd_strict_dicts' flag if any of the given bindings is a DFun

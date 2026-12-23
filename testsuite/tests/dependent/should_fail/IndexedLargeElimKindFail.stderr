@@ -1,0 +1,18 @@
+IndexedLargeElimKindFail.hs:23:6: error: [GHC-83865]
+    • Couldn't match type ‘f t’ with ‘Int’
+      Expected: f t :~: Int
+        Actual: Int :~: Int
+    • In the expression: Refl
+      In an equation for ‘rF’: rF = Refl
+    • Relevant bindings include
+        rF :: f t :~: Int (bound at IndexedLargeElimKindFail.hs:23:1)
+
+IndexedLargeElimKindFail.hs:27:6: error: [GHC-83865]
+    • Couldn't match type ‘g t’ with ‘Bool’
+      Expected: g t :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘rG’: rG = Refl
+    • Relevant bindings include
+        rG :: g t :~: Bool (bound at IndexedLargeElimKindFail.hs:27:1)
+

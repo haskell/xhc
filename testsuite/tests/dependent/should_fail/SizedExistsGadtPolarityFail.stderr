@@ -1,0 +1,16 @@
+SizedExistsGadtPolarityFail.hs:15:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadExKind’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedExistsGadtPolarityFail.hs:20:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadGadtExKind’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedExistsGadtPolarityFail.hs:25:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadGadtEq’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedExistsGadtPolarityFail.hs:30:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadGadtTh’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+

@@ -1,0 +1,22 @@
+NativeRevExplicitListO2WithheldFail.hs:10:13: error: [GHC-83865]
+    • Couldn't match type: revHijack '[]
+                     with: '[]
+      Expected: revHijack '[] :~: '[]
+        Actual: '[] :~: '[]
+    • In the expression: Refl
+      In an equation for ‘badHijack’: badHijack = Refl
+    • Relevant bindings include
+        badHijack :: revHijack '[] :~: '[]
+          (bound at NativeRevExplicitListO2WithheldFail.hs:10:1)
+
+NativeRevExplicitListO2WithheldFail.hs:13:16: error: [GHC-83865]
+    • Couldn't match type: revInlinable '[]
+                     with: '[]
+      Expected: revInlinable '[] :~: '[]
+        Actual: '[] :~: '[]
+    • In the expression: Refl
+      In an equation for ‘badInlinable’: badInlinable = Refl
+    • Relevant bindings include
+        badInlinable :: revInlinable '[] :~: '[]
+          (bound at NativeRevExplicitListO2WithheldFail.hs:13:1)
+

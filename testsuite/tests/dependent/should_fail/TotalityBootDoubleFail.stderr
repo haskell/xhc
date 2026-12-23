@@ -1,0 +1,6 @@
+TotalityBootDoubleFail.hs:11:1: error: [GHC-92844]
+    Binding ‘clientPing’ has a TOTAL pragma, but could not be verified as total: calls ‘ping’, which is not total (calls ‘pong’, which is not total) at 11:16.
+
+TotalityBootDoubleFail.hs:15:1: error: [GHC-92844]
+    Binding ‘clientPong’ has a TOTAL pragma, but could not be verified as total: calls ‘pong’, which is not total (calls ‘pong’, which is not total) at 15:16.
+

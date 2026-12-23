@@ -42,6 +42,7 @@
    (EpVirtualBraces
     (EpaSpan { ZeroWidthSemi.hs:6:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -114,7 +115,8 @@
              (EpTok
               (EpaSpan { <no location info> }))
              []
-             []))
+             []
+             (Nothing)))
            (L
             (EpAnn
              (EpaSpan { <no location info> })

@@ -1361,7 +1361,7 @@ module Data.Kind where
   type Constraint :: *
   type Constraint = GHC.Internal.Prim.CONSTRAINT GHC.Internal.Types.LiftedRep
   type role FUN nominal representational representational
-  type FUN :: forall (n :: GHC.Internal.Types.Multiplicity) -> forall {q :: GHC.Internal.Types.RuntimeRep} {r :: GHC.Internal.Types.RuntimeRep}. TYPE q -> TYPE r -> *
+  type FUN :: forall (m :: GHC.Internal.Types.Matchability). forall (n :: GHC.Internal.Types.Multiplicity) -> forall {q :: GHC.Internal.Types.RuntimeRep} {r :: GHC.Internal.Types.RuntimeRep}. TYPE q -> TYPE r -> *
   data FUN n a b
   type Type :: *
   type Type = TYPE GHC.Internal.Types.LiftedRep
@@ -2010,22 +2010,22 @@ module Data.Type.Equality where
   class (a ~ b) => (~) a b
     {-# MINIMAL #-}
   type (~~) :: forall k0 k1. k0 -> k1 -> Constraint
-  class (a ~~ b) => (~~) a b
+  class (~~) a b
     {-# MINIMAL #-}
 
 module Data.Type.Ord where
   -- Safety: Safe
-  type (<) :: forall {t}. t -> t -> Constraint
+  type (<) :: forall {k}. k -> k -> Constraint
   type (<) x y = GHC.Internal.TypeError.Assert (x <? y) (GHC.Internal.Data.Type.Ord.LtErrMsg x y)
-  type (<=) :: forall {t}. t -> t -> Constraint
+  type (<=) :: forall {k}. k -> k -> Constraint
   type (<=) x y = GHC.Internal.TypeError.Assert (x <=? y) (GHC.Internal.Data.Type.Ord.LeErrMsg x y)
   type (<=?) :: forall k. k -> k -> GHC.Internal.Types.Bool
   type (<=?) m n = OrdCond (Compare m n) GHC.Internal.Types.True GHC.Internal.Types.True GHC.Internal.Types.False
   type (<?) :: forall k. k -> k -> GHC.Internal.Types.Bool
   type (<?) m n = OrdCond (Compare m n) GHC.Internal.Types.True GHC.Internal.Types.False GHC.Internal.Types.False
-  type (>) :: forall {t}. t -> t -> Constraint
+  type (>) :: forall {k}. k -> k -> Constraint
   type (>) x y = GHC.Internal.TypeError.Assert (x >? y) (GHC.Internal.Data.Type.Ord.GtErrMsg x y)
-  type (>=) :: forall {t}. t -> t -> Constraint
+  type (>=) :: forall {k}. k -> k -> Constraint
   type (>=) x y = GHC.Internal.TypeError.Assert (x >=? y) (GHC.Internal.Data.Type.Ord.GeErrMsg x y)
   type (>=?) :: forall k. k -> k -> GHC.Internal.Types.Bool
   type (>=?) m n = OrdCond (Compare m n) GHC.Internal.Types.False GHC.Internal.Types.True GHC.Internal.Types.True
@@ -3494,7 +3494,7 @@ module GHC.Base where
     (/=) :: a -> a -> Bool
     {-# MINIMAL (==) | (/=) #-}
   type role FUN nominal representational representational
-  type FUN :: forall (n :: Multiplicity) -> forall {q :: RuntimeRep} {r :: RuntimeRep}. TYPE q -> TYPE r -> *
+  type FUN :: forall (m :: Matchability). forall (n :: Multiplicity) -> forall {q :: RuntimeRep} {r :: RuntimeRep}. TYPE q -> TYPE r -> *
   data FUN n a b
   type Float :: *
   data Float = F# Float#
@@ -3567,6 +3567,10 @@ module GHC.Base where
   type role MVar# nominal representational
   type MVar# :: forall {l :: Levity}. * -> TYPE (BoxedRep l) -> UnliftedType
   data MVar# a b
+  type Matchability :: *
+  data Matchability = Matchable | Unmatchable
+  type Matchable :: Matchability
+  type Matchable = 'Matchable
   type Maybe :: * -> *
   data Maybe a = Nothing | Just a
   type Module :: *
@@ -3663,6 +3667,8 @@ module GHC.Base where
   type role TYPE nominal
   type TYPE :: RuntimeRep -> *
   data TYPE a
+  type TerminationMode :: *
+  type data TerminationMode = Logical | Programmatic
   type ThreadId# :: UnliftedType
   data ThreadId#
   type TrName :: *
@@ -3677,6 +3683,8 @@ module GHC.Base where
   type UnliftedRep = BoxedRep Unlifted
   type UnliftedType :: *
   type UnliftedType = TYPE UnliftedRep
+  type Unmatchable :: Matchability
+  type Unmatchable = 'Unmatchable
   type VecCount :: *
   data VecCount = Vec2 | Vec4 | Vec8 | Vec16 | Vec32 | Vec64
   type VecElem :: *
@@ -4812,6 +4820,7 @@ module GHC.Base where
   remWord8X16# :: Word8X16# -> Word8X16# -> Word8X16#
   remWord8X32# :: Word8X32# -> Word8X32# -> Word8X32#
   remWord8X64# :: Word8X64# -> Word8X64# -> Word8X64#
+  requires# :: forall {r :: RuntimeRep} a (b :: TYPE r). a -> b -> b
   resizeMutableByteArray# :: forall d. MutableByteArray# d -> Int# -> State# d -> (# State# d, MutableByteArray# d #)
   retry# :: forall {l :: Levity} (a :: TYPE (BoxedRep l)). State# RealWorld -> (# State# RealWorld, a #)
   returnIO :: forall a. a -> IO a
@@ -5214,7 +5223,7 @@ module GHC.Base where
   class (a ~ b) => (~) a b
     {-# MINIMAL #-}
   type (~~) :: forall k0 k1. k0 -> k1 -> Constraint
-  class (a ~~ b) => (~~) a b
+  class (~~) a b
     {-# MINIMAL #-}
 
 module GHC.Bits where
@@ -5651,7 +5660,7 @@ module GHC.Exts where
   type Down :: * -> *
   newtype Down a = Down {getDown :: a}
   type role FUN nominal representational representational
-  type FUN :: forall (n :: Multiplicity) -> forall {q :: RuntimeRep} {r :: RuntimeRep}. TYPE q -> TYPE r -> *
+  type FUN :: forall (m :: Matchability). forall (n :: Multiplicity) -> forall {q :: RuntimeRep} {r :: RuntimeRep}. TYPE q -> TYPE r -> *
   data FUN n a b
   type Float :: *
   data Float = F# Float#
@@ -5731,6 +5740,10 @@ module GHC.Exts where
   type role MVar# nominal representational
   type MVar# :: forall {l :: Levity}. * -> TYPE (BoxedRep l) -> UnliftedType
   data MVar# a b
+  type Matchability :: *
+  data Matchability = Matchable | Unmatchable
+  type Matchable :: Matchability
+  type Matchable = 'Matchable
   type MultMul :: Multiplicity -> Multiplicity -> Multiplicity
   type family MultMul a b where
     forall (x :: Multiplicity). MultMul One x = x
@@ -5792,6 +5805,8 @@ module GHC.Exts where
   type role TYPE nominal
   type TYPE :: RuntimeRep -> *
   data TYPE a
+  type TerminationMode :: *
+  type data TerminationMode = Logical | Programmatic
   type ThreadId# :: UnliftedType
   data ThreadId#
   TrNameD :: [Char] -> GHC.Internal.Types.TrName
@@ -5803,6 +5818,8 @@ module GHC.Exts where
   type UnliftedRep = BoxedRep Unlifted
   type UnliftedType :: *
   type UnliftedType = TYPE UnliftedRep
+  type Unmatchable :: Matchability
+  type Unmatchable = 'Unmatchable
   type VecCount :: *
   data VecCount = Vec2 | Vec4 | Vec8 | Vec16 | Vec32 | Vec64
   type VecElem :: *
@@ -6881,6 +6898,7 @@ module GHC.Exts where
   remWord8X16# :: Word8X16# -> Word8X16# -> Word8X16#
   remWord8X32# :: Word8X32# -> Word8X32# -> Word8X32#
   remWord8X64# :: Word8X64# -> Word8X64# -> Word8X64#
+  requires# :: forall {r :: RuntimeRep} a (b :: TYPE r). a -> b -> b
   resizeMutableByteArray# :: forall d. MutableByteArray# d -> Int# -> State# d -> (# State# d, MutableByteArray# d #)
   resizeSmallMutableArray# :: forall s a. SmallMutableArray# s a -> Int# -> a -> State# s -> (# State# s, SmallMutableArray# s a #)
   retry# :: forall {l :: Levity} (a :: TYPE (BoxedRep l)). State# RealWorld -> (# State# RealWorld, a #)
@@ -7286,7 +7304,7 @@ module GHC.Exts where
   class (a ~ b) => (~) a b
     {-# MINIMAL #-}
   type (~~) :: forall k0 k1. k0 -> k1 -> Constraint
-  class (a ~~ b) => (~~) a b
+  class (~~) a b
     {-# MINIMAL #-}
 
 module GHC.Fingerprint where
@@ -8522,6 +8540,19 @@ module GHC.MVar where
   tryReadMVar :: forall a. MVar a -> GHC.Internal.Types.IO (GHC.Internal.Maybe.Maybe a)
   tryTakeMVar :: forall a. MVar a -> GHC.Internal.Types.IO (GHC.Internal.Maybe.Maybe a)
 
+module GHC.Matchability where
+  -- Safety: Safe
+  type M :: Matchability
+  type M = Matchable
+  type Matchability :: *
+  data Matchability = Matchable | Unmatchable
+  type Matchable :: Matchability
+  type Matchable = 'Matchable
+  type U :: Matchability
+  type U = Unmatchable
+  type Unmatchable :: Matchability
+  type Unmatchable = 'Unmatchable
+
 module GHC.Maybe where
   -- Safety: Safe-Inferred
   type Maybe :: * -> *
@@ -9389,6 +9420,18 @@ module GHC.Storable where
   writeWord8OffPtr :: GHC.Internal.Ptr.Ptr GHC.Internal.Word.Word8 -> GHC.Internal.Types.Int -> GHC.Internal.Word.Word8 -> GHC.Internal.Types.IO ()
   writeWordOffPtr :: GHC.Internal.Ptr.Ptr GHC.Internal.Types.Word -> GHC.Internal.Types.Int -> GHC.Internal.Types.Word -> GHC.Internal.Types.IO ()
 
+module GHC.TerminationMode where
+  -- Safety: Safe
+  type L :: TerminationMode
+  type L = Logical
+  type P :: TerminationMode
+  type P = Programmatic
+  type TerminationMode :: *
+  type data TerminationMode = Logical | Programmatic
+  funext :: forall {k1} {k2} (f :: k1 -> k2) (g :: k1 -> k2) w r. (forall (x :: k1). f x GHC.Internal.Data.Type.Equality.:~: g x) -> (w -> r) -> r
+  funextAt :: forall w n r. w -> n -> r
+  reflectEq :: forall {k} (a :: k) (b :: k) r. (a GHC.Internal.Data.Type.Equality.:~: b) -> ((a ~ b) => r) -> r
+
 module GHC.TopHandler where
   -- Safety: Safe
   flushStdHandles :: GHC.Internal.Types.IO ()
@@ -9425,7 +9468,7 @@ module GHC.TypeLits where
   type family (+) a b
   type (-) :: Natural -> Natural -> Natural
   type family (-) a b
-  type (<=) :: forall {t}. t -> t -> Constraint
+  type (<=) :: forall {k}. k -> k -> Constraint
   type (<=) x y = GHC.Internal.TypeError.Assert (x <=? y) (GHC.Internal.Data.Type.Ord.LeErrMsg x y)
   type (<=?) :: forall k. k -> k -> GHC.Internal.Types.Bool
   type (<=?) m n = GHC.Internal.Data.Type.Ord.OrdCond (GHC.Internal.Data.Type.Ord.Compare m n) GHC.Internal.Types.True GHC.Internal.Types.True GHC.Internal.Types.False
@@ -9535,7 +9578,7 @@ module GHC.TypeNats where
   type family (+) a b
   type (-) :: Natural -> Natural -> Natural
   type family (-) a b
-  type (<=) :: forall {t}. t -> t -> Constraint
+  type (<=) :: forall {k}. k -> k -> Constraint
   type (<=) x y = GHC.Internal.TypeError.Assert (x <=? y) (GHC.Internal.Data.Type.Ord.LeErrMsg x y)
   type (<=?) :: forall k. k -> k -> GHC.Internal.Types.Bool
   type (<=?) m n = GHC.Internal.Data.Type.Ord.OrdCond (GHC.Internal.Data.Type.Ord.Compare m n) GHC.Internal.Types.True GHC.Internal.Types.True GHC.Internal.Types.False
@@ -10678,9 +10721,11 @@ module Type.Reflection where
   data (:~~:) a b where
     HRefl :: forall {k1} (a :: k1). (:~~:) a a
   pattern App :: forall k2 (t :: k2). () => forall k1 (a :: k1 -> k2) (b :: k1). (t ~ a b) => TypeRep a -> TypeRep b -> TypeRep t
+  pattern App' :: forall k2 (t :: k2). () => forall (ma :: GHC.Internal.Types.Matchability) k1 (a :: k1 %ma -> k2) (b :: k1). (t ~ a b) => TypeRep a -> TypeRep b -> TypeRep t
   pattern Con :: forall k (a :: k). () => GHC.Internal.Data.Typeable.Internal.NotApplication a => TyCon -> TypeRep a
   pattern Con' :: forall k (a :: k). () => GHC.Internal.Data.Typeable.Internal.NotApplication a => TyCon -> [SomeTypeRep] -> TypeRep a
   pattern Fun :: forall k (fun :: k). () => forall (r1 :: GHC.Internal.Types.RuntimeRep) (r2 :: GHC.Internal.Types.RuntimeRep) (arg :: TYPE r1) (res :: TYPE r2). (k ~ *, fun ~~ (arg -> res)) => TypeRep arg -> TypeRep res -> TypeRep fun
+  pattern Fun' :: forall k (fun :: k). () => forall (ma :: GHC.Internal.Types.Matchability) (r1 :: GHC.Internal.Types.RuntimeRep) (r2 :: GHC.Internal.Types.RuntimeRep) (arg :: TYPE r1) (res :: TYPE r2). (k ~ *, fun ~~ (arg %ma -> res)) => TypeRep ma -> TypeRep arg -> TypeRep res -> TypeRep fun
   type Module :: *
   data Module = ...
   type SomeTypeRep :: *
@@ -10730,7 +10775,7 @@ module Type.Reflection.Unsafe where
   type TypeRep :: forall k. k -> *
   data TypeRep a where
     ...
-  mkTrApp :: forall k1 k2 (a :: k1 -> k2) (b :: k1). TypeRep a -> TypeRep b -> TypeRep (a b)
+  mkTrApp :: forall {ma :: GHC.Internal.Types.Matchability} k1 k2 (a :: k1 %ma -> k2) (b :: k1). TypeRep a -> TypeRep b -> TypeRep (a b)
   mkTrCon :: forall k (a :: k). TyCon -> [GHC.Internal.Data.Typeable.Internal.SomeTypeRep] -> TypeRep a
   mkTyCon :: GHC.Internal.Base.String -> GHC.Internal.Base.String -> GHC.Internal.Base.String -> GHC.Internal.Types.Int -> KindRep -> TyCon
   someTypeRepFingerprint :: GHC.Internal.Data.Typeable.Internal.SomeTypeRep -> GHC.Internal.Fingerprint.Type.Fingerprint
@@ -11914,6 +11959,7 @@ instance forall a. GHC.Internal.Data.Data.Data a => GHC.Internal.Data.Data.Data 
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.Range -- Defined in ‘GHC.Internal.Data.Data’
 instance forall a. (GHC.Internal.Data.Data.Data a, GHC.Internal.Real.Integral a) => GHC.Internal.Data.Data.Data (GHC.Internal.Real.Ratio a) -- Defined in ‘GHC.Internal.Data.Data’
 instance forall (f :: * -> *) p. (GHC.Internal.Data.Data.Data (f p), GHC.Internal.Data.Typeable.Internal.Typeable f, GHC.Internal.Data.Data.Data p) => GHC.Internal.Data.Data.Data (GHC.Internal.Generics.Rec1 f p) -- Defined in ‘GHC.Internal.Data.Data’
+instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.RetainedGadtArg -- Defined in ‘GHC.Internal.Data.Data’
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.Role -- Defined in ‘GHC.Internal.Data.Data’
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.RuleBndr -- Defined in ‘GHC.Internal.Data.Data’
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.RuleMatch -- Defined in ‘GHC.Internal.Data.Data’
@@ -11937,6 +11983,7 @@ instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.TyLit -- Defined in 
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.TySynEqn -- Defined in ‘GHC.Internal.Data.Data’
 instance forall flag. GHC.Internal.Data.Data.Data flag => GHC.Internal.Data.Data.Data (GHC.Internal.TH.Syntax.TyVarBndr flag) -- Defined in ‘GHC.Internal.Data.Data’
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.Type -- Defined in ‘GHC.Internal.Data.Data’
+instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.TypeCaseAlt -- Defined in ‘GHC.Internal.Data.Data’
 instance GHC.Internal.Data.Data.Data GHC.Internal.TH.Syntax.TypeFamilyHead -- Defined in ‘GHC.Internal.Data.Data’
 instance forall p. GHC.Internal.Data.Data.Data p => GHC.Internal.Data.Data.Data (GHC.Internal.Generics.U1 p) -- Defined in ‘GHC.Internal.Data.Data’
 instance GHC.Internal.Data.Data.Data () -- Defined in ‘GHC.Internal.Data.Data’
@@ -12060,8 +12107,8 @@ instance GHC.Internal.Data.Type.Equality.TestEquality GHC.Internal.TypeLits.SCha
 instance GHC.Internal.Data.Type.Equality.TestEquality GHC.Internal.TypeLits.SSymbol -- Defined in ‘GHC.Internal.TypeLits’
 instance forall k (a :: k). GHC.Internal.Data.Type.Equality.TestEquality ((GHC.Internal.Data.Type.Equality.:~:) a) -- Defined in ‘GHC.Internal.Data.Type.Equality’
 instance forall k1 k (a :: k1). GHC.Internal.Data.Type.Equality.TestEquality ((GHC.Internal.Data.Type.Equality.:~~:) a) -- Defined in ‘GHC.Internal.Data.Type.Equality’
-instance forall k1. GHC.Internal.Data.Type.Equality.TestEquality GHC.Internal.Data.Typeable.Internal.TypeRep -- Defined in ‘GHC.Internal.Data.Typeable.Internal’
-instance forall k k1 (f :: k -> *) (g :: k1 -> k). GHC.Internal.Data.Type.Equality.TestEquality f => GHC.Internal.Data.Type.Equality.TestEquality (Data.Functor.Compose.Compose f g) -- Defined in ‘Data.Functor.Compose’
+instance forall k. GHC.Internal.Data.Type.Equality.TestEquality GHC.Internal.Data.Typeable.Internal.TypeRep -- Defined in ‘GHC.Internal.Data.Typeable.Internal’
+instance forall k1 k2 (f :: k1 -> *) (g :: k2 -> k1). GHC.Internal.Data.Type.Equality.TestEquality f => GHC.Internal.Data.Type.Equality.TestEquality (Data.Functor.Compose.Compose f g) -- Defined in ‘Data.Functor.Compose’
 instance forall k a (b :: k). GHC.Internal.Enum.Bounded a => GHC.Internal.Enum.Bounded (GHC.Internal.Data.Functor.Const.Const a b) -- Defined in ‘GHC.Internal.Data.Functor.Const’
 instance forall a. GHC.Internal.Enum.Bounded a => GHC.Internal.Enum.Bounded (GHC.Internal.Data.Bits.And a) -- Defined in ‘GHC.Internal.Data.Bits’
 instance forall a. GHC.Internal.Enum.Bounded a => GHC.Internal.Enum.Bounded (GHC.Internal.Data.Bits.Iff a) -- Defined in ‘GHC.Internal.Data.Bits’
@@ -12469,9 +12516,9 @@ instance forall a b c d e f. GHC.Internal.Generics.Generic1 ((,,,,,,) a b c d e 
 instance forall a b c d e f g. GHC.Internal.Generics.Generic1 ((,,,,,,,) a b c d e f g) -- Defined in ‘GHC.Internal.Generics’
 instance forall a b c d e f g h. GHC.Internal.Generics.Generic1 ((,,,,,,,,) a b c d e f g h) -- Defined in ‘GHC.Internal.Generics’
 instance GHC.Internal.Generics.Generic1 GHC.Internal.Functor.ZipList.ZipList -- Defined in ‘GHC.Internal.Generics’
-instance forall k1 (f :: * -> *) (g :: k1 -> *). GHC.Internal.Base.Functor f => GHC.Internal.Generics.Generic1 (Data.Functor.Compose.Compose f g) -- Defined in ‘Data.Functor.Compose’
-instance [safe] forall k1 (f :: k1 -> *) (g :: k1 -> *). GHC.Internal.Generics.Generic1 (Data.Functor.Product.Product f g) -- Defined in ‘Data.Functor.Product’
-instance [safe] forall k1 (f :: k1 -> *) (g :: k1 -> *). GHC.Internal.Generics.Generic1 (Data.Functor.Sum.Sum f g) -- Defined in ‘Data.Functor.Sum’
+instance forall k (f :: * -> *) (g :: k -> *). GHC.Internal.Base.Functor f => GHC.Internal.Generics.Generic1 (Data.Functor.Compose.Compose f g) -- Defined in ‘Data.Functor.Compose’
+instance [safe] forall k (f :: k -> *) (g :: k -> *). GHC.Internal.Generics.Generic1 (Data.Functor.Product.Product f g) -- Defined in ‘Data.Functor.Product’
+instance [safe] forall k (f :: k -> *) (g :: k -> *). GHC.Internal.Generics.Generic1 (Data.Functor.Sum.Sum f g) -- Defined in ‘Data.Functor.Sum’
 instance forall k (f :: k -> *) (g :: k -> *). GHC.Internal.Generics.Generic1 (f GHC.Internal.Generics.:*: g) -- Defined in ‘GHC.Internal.Generics’
 instance forall k (f :: k -> *) (g :: k -> *). GHC.Internal.Generics.Generic1 (f GHC.Internal.Generics.:+: g) -- Defined in ‘GHC.Internal.Generics’
 instance forall k (f :: * -> *) (g :: k -> *). GHC.Internal.Base.Functor f => GHC.Internal.Generics.Generic1 (f GHC.Internal.Generics.:.: g) -- Defined in ‘GHC.Internal.Generics’

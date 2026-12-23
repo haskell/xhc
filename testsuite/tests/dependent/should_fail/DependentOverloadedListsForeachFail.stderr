@@ -1,0 +1,9 @@
+DependentOverloadedListsForeachFail.hs:17:7: error: [GHC-83605]
+    A retained constructor match requires unguarded equations.
+    Repeated constructors need a later ordinary pattern to distinguish the equations.
+
+DependentOverloadedListsForeachFail.hs:21:17: error: [GHC-83605]
+    • No checked source equations are available for ‘GHC.Internal.IsList.fromListN’ in this retained argument.
+    • In the expression: fromL [1, 2]
+      In an equation for ‘badCall’: badCall = fromL [1, 2]
+

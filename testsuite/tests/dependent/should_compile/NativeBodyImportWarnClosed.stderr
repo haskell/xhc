@@ -1,0 +1,5 @@
+NativeBodyImportWarnClosed.hs:7:56: warning: [GHC-52962] [-Wmissing-body-imports (in -Wdefault)]
+    ‘halfQ’ is imported without ‘(..)’, but this module uses its body:
+      a closed call of ‘halfQ’ runs its code.
+    Import ‘halfQ (..)’.
+

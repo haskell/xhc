@@ -1,0 +1,2 @@
+CoinductiveIfaceInductiveConsumeFail.hs:11:1: error: [GHC-92844]
+    Binding ‘countS’ has a TOTAL pragma, but could not be verified as total: recursion does not decrease: ‘countS’ -> ‘countS’ at 11:29.

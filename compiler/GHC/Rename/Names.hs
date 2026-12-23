@@ -13,7 +13,7 @@ module GHC.Rename.Names (
         ImportUserSpec(..),
         extendGlobalRdrEnvRn,
         gresFromAvails,
-        calculateAvails,
+        calculateAvails, importedFamInstModules,
         reportUnusedNames,
         checkConName,
         mkChildEnv,
@@ -513,6 +513,17 @@ renamePkgQual unit_env mn mb_pkg = case mb_pkg of
     hpt_deps  = homeUnitDepends unit_state
 
 
+-- | Family-instance modules made visible by importing this interface.
+-- The dependencies exclude the imported module itself.
+importedFamInstModules :: ModIface -> [Module]
+importedFamInstModules iface
+  | mi_finsts iface = assertPpr (mod `notElem` deps) (ppr mod <+> ppr deps) $
+                      mod : deps
+  | otherwise = deps
+  where
+    mod = mi_semantic_module iface
+    deps = dep_finsts (mi_deps iface)
+
 -- | Calculate the 'ImportAvails' induced by an import of a particular
 -- interface, but without 'imp_mods'.
 calculateAvails :: HomeUnit
@@ -526,7 +537,6 @@ calculateAvails home_unit other_home_units iface mod_safe' want_boot imported_by
   let imp_mod    = mi_module iface
       imp_sem_mod= mi_semantic_module iface
       orph_iface = mi_orphan iface
-      has_finsts = mi_finsts iface
       deps       = mi_deps iface
       trust      = getSafeMode $ mi_trust iface
       trust_pkg  = mi_trust_pkg iface
@@ -556,18 +566,13 @@ calculateAvails home_unit other_home_units iface mod_safe' want_boot imported_by
       -- 'dep_orphs' and 'dep_finsts' do NOT include the imported module
       -- itself, but we DO need to include this module in 'imp_orphs' and
       -- 'imp_finsts' if it defines an orphan or instance family; thus the
-      -- orph_iface/has_iface tests.
+      -- orph_iface test and importedFamInstModules.
 
       deporphs  = dep_orphs deps
-      depfinsts = dep_finsts deps
 
       orphans | orph_iface = assertPpr (not (imp_sem_mod `elem` deporphs)) (ppr imp_sem_mod <+> ppr deporphs) $
                              imp_sem_mod : deporphs
               | otherwise  = deporphs
-
-      finsts | has_finsts = assertPpr (not (imp_sem_mod `elem` depfinsts)) (ppr imp_sem_mod <+> ppr depfinsts) $
-                            imp_sem_mod : depfinsts
-             | otherwise  = depfinsts
 
       -- Trusted packages are a lot like orphans.
       trusted_pkgs | mod_safe' = dep_trusted_pkgs deps
@@ -618,7 +623,8 @@ calculateAvails home_unit other_home_units iface mod_safe' want_boot imported_by
   in ImportAvails {
           imp_mods       = Map.singleton (mi_module iface) [imported_by],
           imp_orphs      = orphans,
-          imp_finsts     = finsts,
+          imp_finsts     = importedFamInstModules iface,
+          imp_rule_mods  = dep_rule_mods deps,
           imp_sig_mods   = sig_mods,
           imp_direct_dep_mods = direct_mods,
           imp_dep_direct_pkgs = dependent_pkgs,
@@ -709,9 +715,13 @@ extendGlobalRdrEnvRn new_gres new_fixities
               rdr_env1 | want_shadowing = shadowNames False rdr_env new_gres_env
                        | otherwise      = rdr_env
 
-              lcl_env3 = modifyLclCtxt (\lcl_env -> lcl_env { tcl_th_bndrs = extendNameEnvList th_bndrs
-                                                       [ ( n, (TopLevel, th_lvl) )
-                                                       | n <- new_names ] }) lcl_env2
+              lcl_env3 = modifyLclCtxt update_binders lcl_env2
+              update_binders lcl_env = lcl_env
+                { tcl_th_bndrs = extendNameEnvList th_bndrs
+                    [ (n, (TopLevel, th_lvl)) | n <- new_names ]
+                , tcl_rdr = if inBracket
+                            then extendPunScope (tcl_rdr lcl_env) new_names
+                            else tcl_rdr lcl_env }
 
         ; rdr_env2 <- foldlM add_gre rdr_env1 new_gres
 
@@ -1360,7 +1370,24 @@ filterImports hsc_env iface decl_spec (Just (want_hiding, import_items))
                      , let name = greName gre ]
                    , export_depr_warns )
 
-        IEThingAll x ns_spec (L l tc) _ -> do
+        IEThingAll x ns_spec (L l tc) _
+          -- A function imported with its body. The item imports the name.
+          -- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable
+          | isVarNameSpace (rdrNameSpace (ieWrappedName tc)) -> do
+            xs <- lookup_names ie (ieWrappedName tc)
+            let gres = map imp_item $ NE.toList xs
+                export_depr_warns
+                  | want_hiding == Exactly
+                      = mapMaybe mk_depr_export_warning gres
+                  | otherwise = []
+            return ( [ (IEThingAll (x { ieta_warning = Nothing })
+                                   (rnNamespaceSpecifier ns_spec)
+                                   (L l (replaceWrappedName tc (greName gre)))
+                                   noDocstring, [gre])
+                     | gre <- gres ]
+                   , export_depr_warns )
+
+          | otherwise -> do
             ImpOccItem { imp_item      = gre
                        , imp_bundled   = bundled_gres
                        , imp_is_parent = is_par
@@ -2308,11 +2335,13 @@ warnUnusedImport rdr_env (L loc decl, used, unused, unused_wcs)
 getMinimalImports :: [ImportDeclUsage] -> RnM [LImportDecl GhcRn]
 getMinimalImports ie_decls
   = do { rdr_env <- getGlobalRdrEnv
-       ; fmap combine $ mapM (mk_minimal rdr_env) ie_decls }
+       ; type_heads <- scs_type_heads <$> (readTcRef . tcg_source_check =<< getGblEnv)
+       ; fmap combine $ mapM (mk_minimal rdr_env type_heads) ie_decls }
   where
-    mk_minimal rdr_env (L l decl, used_gres, unused, unused_wcs)
+    mk_minimal rdr_env type_heads (L l decl, used_gres, unused, unused_wcs)
       | null unused && null unused_wcs
-      , Just (Exactly, _) <- ideclImportList decl
+      , Just (Exactly, items) <- ideclImportList decl
+      , not (any (needs_body type_heads . unLoc) items)
       = return (L l decl)
       | otherwise
       = do { let ImportDecl { ideclName    = L _ mod_name
@@ -2327,6 +2356,11 @@ getMinimalImports ie_decls
       where
         doc = text "Compute minimal imports for" <+> ppr decl
 
+    -- An item f without (..) for a function that a type of this module
+    -- calls. See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable.
+    needs_body type_heads (IEVar _ (L _ n) _) = ieWrappedName n `elemNameSet` type_heads
+    needs_body _ _ = False
+
     to_ie :: GlobalRdrEnv -> ModIface -> AvailInfo -> RnM [IE GhcRn]
     -- The main trick here is that if we're importing all the constructors
     -- we want to say "T(..)", but if we're importing only a subset we want
@@ -2334,7 +2368,16 @@ getMinimalImports ie_decls
     to_ie rdr_env _ (Avail c)  -- Note [Overloaded field import]
       = do { let
                gre = expectJust $ lookupGRE_Name rdr_env c
-           ; return $ [IEVar Nothing (to_ie_post_rn $ noLocA $ greName gre) Nothing] }
+           -- A function that a type of this module calls keeps its (..), so
+           -- that the minimal imports give no -Wmissing-body-imports.
+           -- See Note [Exporting function bodies] in GHC.Tc.Gen.SourceTable.
+           ; heads <- scs_type_heads <$> (readTcRef . tcg_source_check =<< getGblEnv)
+           ; return $ if c `elemNameSet` heads
+               then [IEThingAll (IEThingAllExt Nothing noAnn noAnn noAnn)
+                                (NoNamespaceSpecifier noExtField)
+                                (to_ie_post_rn $ noLocA $ greName gre)
+                                Nothing]
+               else [IEVar Nothing (to_ie_post_rn $ noLocA $ greName gre) Nothing] }
     to_ie _ _ avail@(AvailTC n [_])  -- Exporting the main decl and nothing else
       | availExportsDecl avail
       = return [IEThingAbs Nothing (to_ie_post_rn $ noLocA n) Nothing]

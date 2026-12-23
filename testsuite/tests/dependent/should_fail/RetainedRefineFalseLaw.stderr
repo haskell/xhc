@@ -1,0 +1,36 @@
+RetainedRefineFalseLaw.hs:12:12: error: [GHC-83865]
+    • Couldn't match type ‘S Z’ with ‘Z’
+      Expected: S Z :~: Z
+        Actual: S Z :~: S Z
+    • In the expression: Refl
+      In a case alternative: Var _ -> Refl
+      In the expression:
+        case t of
+          Var _ -> Refl
+          Con _ _ -> Refl
+
+RetainedRefineFalseLaw.hs:13:14: error: [GHC-83865]
+    • Couldn't match type ‘S (sizeArgs _1)’ with ‘Z’
+      Expected: S (sizeArgs _1) :~: Z
+        Actual: S (sizeArgs _1) :~: S (sizeArgs _1)
+    • In the expression: Refl
+      In a case alternative: Con _ _ -> Refl
+      In the expression:
+        case t of
+          Var _ -> Refl
+          Con _ _ -> Refl
+    • Relevant bindings include
+        t :: Tm n (bound at RetainedRefineFalseLaw.hs:11:10)
+        sizeZero :: foreach (t :: Tm n) -> sizeTm t :~: Z
+          (bound at RetainedRefineFalseLaw.hs:11:1)
+
+RetainedRefineFalseLaw.hs:19:14: error: [GHC-83865]
+    • Couldn't match type ‘False’ with ‘True’
+      Expected: False :~: True
+        Actual: False :~: False
+    • In the expression: Refl
+      In a case alternative: Con _ _ -> Refl
+      In the expression:
+        case t of
+          Var _ -> Refl
+          Con _ _ -> Refl

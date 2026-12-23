@@ -1,0 +1,4 @@
+:load *GhciStockMain.hs
+:set -Wmissing-export-lists
+data T = A
+:type A

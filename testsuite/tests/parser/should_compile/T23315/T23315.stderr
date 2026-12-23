@@ -26,6 +26,7 @@
    (EpVirtualBraces
     (EpaSpan { T23315.hsig:3:1 }))
    (Nothing)
+   (Nothing)
    (Nothing))
   (Just
    (L
@@ -68,12 +69,14 @@
     (SigD
      (NoExtField)
      (TypeSig
-      (AnnSig
-       (EpUniTok
-        (EpaSpan { T23315.hsig:3:3-4 })
-        (NormalSyntax))
-       (Nothing)
-       (Nothing))
+      ((,)
+       (AnnSig
+        (EpUniTok
+         (EpaSpan { T23315.hsig:3:3-4 })
+         (NormalSyntax))
+        (Nothing)
+        (Nothing))
+       [])
       []
       [(L
         (EpAnn

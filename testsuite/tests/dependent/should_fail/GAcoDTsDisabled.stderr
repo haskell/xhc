@@ -1,0 +1,2 @@
+[GHC-59821]
+A codata observation requires the GAcoDTs extension.

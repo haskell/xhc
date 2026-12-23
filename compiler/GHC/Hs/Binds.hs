@@ -26,6 +26,7 @@ import GHC.Prelude
 import Language.Haskell.Syntax.Extension
 import Language.Haskell.Syntax.Binds
 import Language.Haskell.Syntax.Expr( LHsExpr )
+import Language.Haskell.Syntax.Type ( LHsModifier )
 
 import {-# SOURCE #-} GHC.Hs.Expr ( pprExpr, pprLExpr, pprFunBind, pprPatBind )
 import {-# SOURCE #-} GHC.Hs.Pat  (pprLPat )
@@ -72,13 +73,13 @@ Global bindings (where clauses)
 -- the ...LR datatypes are parameterized by two id types,
 -- one for the left and one for the right.
 
-type instance XHsValBinds      (GhcPass pL) (GhcPass pR) = EpToken "where"
+type instance XHsValBinds      (GhcPass pL) (GhcPass pR) = (AnnList, EpToken "where")
 type instance XHsIPBinds       (GhcPass pL) (GhcPass pR) = (AnnList, EpToken "where")
 type instance XEmptyLocalBinds (GhcPass pL) (GhcPass pR) = NoExtField
 type instance XXHsLocalBindsLR (GhcPass pL) (GhcPass pR) = DataConCantHappen
 
 -- ---------------------------------------------------------------------
-type instance XValBinds    (GhcPass pL) (GhcPass pR) = AnnList
+type instance XValBinds    (GhcPass pL) (GhcPass pR) = NoExtField
 
 type instance XXValBindsLR (GhcPass pL) _ = HsValBindGroups pL
 
@@ -137,22 +138,33 @@ type instance XXHsBindsLR GhcPs pR = DataConCantHappen
 type instance XXHsBindsLR GhcRn pR = DataConCantHappen
 type instance XXHsBindsLR GhcTc pR = AbsBinds
 
+-- | Post-renaming metadata for a 'PatSynBind'.
+data PatSynBindExtRn = PatSynBindExtRn
+  { psb_fvs        :: !NameSet
+    -- ^ Post-renaming free variables. See Note [Bind free vars]
+  , psb_invis_args :: !NameSet
+    -- ^ LHS argument names written with an invisible @a binder.
+  }
+  deriving Data
+
 type instance XPSB         (GhcPass idL) GhcPs = AnnPSB
-type instance XPSB         (GhcPass idL) GhcRn = NameSet -- Post renaming, FVs. See Note [Bind free vars]
-type instance XPSB         (GhcPass idL) GhcTc = NameSet
+type instance XPSB         (GhcPass idL) GhcRn = PatSynBindExtRn
+type instance XPSB         (GhcPass idL) GhcTc = PatSynBindExtRn
 
 type instance XXPatSynBind (GhcPass idL) (GhcPass idR) = DataConCantHappen
 
 data AnnPSB
   = AnnPSB {
-      ap_pattern :: EpToken "pattern",
-      ap_larrow  :: Maybe (EpUniToken "<-" "←"),
-      ap_equal   :: Maybe (EpToken "="),
-      ap_where   :: Maybe (EpToken "where")
+      ap_pattern   :: EpToken "pattern",
+      ap_larrow    :: Maybe (EpUniToken "<-" "←"),
+      ap_equal     :: Maybe (EpToken "="),
+      ap_where     :: Maybe (EpToken "where"),
+      ap_type_args :: ![Int]
+        -- ^ Zero-based positions of prefix LHS arguments written with @(type ...)@.
     } deriving Data
 
 instance NoAnn AnnPSB where
-  noAnn = AnnPSB noAnn noAnn noAnn noAnn
+  noAnn = AnnPSB noAnn noAnn noAnn noAnn []
 
 instance HasLoc (ValBind (GhcPass p) (GhcPass p)) where
   getHasLoc (VbBind b) = getHasLoc b
@@ -530,7 +542,7 @@ isEmptyValBinds (ValBinds _ binds)  = null binds
 isEmptyValBinds (XValBindsLR (HsVBG ds sigs)) = null ds && null sigs
 
 emptyValBindsIn :: HsValBindsLR (GhcPass a) (GhcPass b)
-emptyValBindsIn  = ValBinds noAnn []
+emptyValBindsIn  = ValBinds noExtField []
 emptyValBindsRn :: HsValBindsLR GhcRn GhcRn
 emptyValBindsRn  = XValBindsLR (HsVBG [] [])
 
@@ -552,7 +564,7 @@ hsValBindGroupsBinds binds
 plusHsValBinds :: HsValBinds (GhcPass a) -> HsValBinds (GhcPass a)
                -> HsValBinds(GhcPass a)
 plusHsValBinds (ValBinds _ ds1) (ValBinds _ ds2)
-  = ValBinds noAnn (ds1 ++ ds2)
+  = ValBinds noExtField (ds1 ++ ds2)
 plusHsValBinds (XValBindsLR (HsVBG ds1 ss1)) (XValBindsLR (HsVBG ds2 ss2))
   = XValBindsLR (HsVBG (ds1++ds2) (ss1++ss2))
 plusHsValBinds _ _
@@ -624,7 +636,7 @@ instance Outputable ABExport where
 
 instance (OutputableBndrId l, OutputableBndrId r)
           => Outputable (PatSynBind (GhcPass l) (GhcPass r)) where
-  ppr (PSB{ psb_id = (L _ psyn), psb_args = details, psb_def = pat,
+  ppr (PSB{ psb_ext = ext, psb_id = (L _ psyn), psb_args = details, psb_def = pat,
             psb_dir = dir })
       = ppr_lhs <+> ppr_rhs
     where
@@ -640,10 +652,13 @@ instance (OutputableBndrId l, OutputableBndrId r)
                     GhcTc -> ppr v
           PrefixCon _ vs   -> hsep (pprPrefixOcc psyn : map ppr_v vs)
             where
+                ppr_arg :: Outputable a => Bool -> a -> SDoc
+                ppr_arg True  arg = char '@' <> ppr arg
+                ppr_arg False arg = ppr arg
                 ppr_v v = case ghcPass @r of
-                    GhcPs -> ppr v
-                    GhcRn -> ppr v
-                    GhcTc -> ppr v
+                    GhcPs -> ppr_arg (isTvOcc (occName (unLoc v))) v
+                    GhcRn -> ppr_arg (unLoc v `elemNameSet` psb_invis_args ext) v
+                    GhcTc -> ppr_arg (getName (unLoc v) `elemNameSet` psb_invis_args ext) v
           RecCon _ vs      -> pprPrefixOcc psyn
                             <> braces (sep (punctuate comma (map ppr_v vs)))
             where
@@ -721,15 +736,41 @@ instance OutputableBndrId p => Outputable (IPBind (GhcPass p)) where
 ************************************************************************
 -}
 
-type instance XTypeSig          (GhcPass p) = AnnSig
+-- | A class variable binder written in a class method header
+-- (for example @b@ for a visible binder or @@b@ for an invisible binder).
+data HsClassMethodBndr p
+  = HsClassMethodBndr
+      { hcmb_vis  :: !Bool -- ^ 'True' for visible (@a@), 'False' for invisible (@@a@)
+      , hcmb_name :: !(LIdP (GhcPass p))
+      }
+
+-- | Annotation and optional Proposal #267 header attached to 'ClassOpSig'.
+data ClassOpSigAnn p
+  = ClassOpSigAnn
+      { cos_ann :: !AnnSig
+      , cos_hdr :: !(Maybe [HsClassMethodBndr p])
+      }
+
+instance NoAnn (ClassOpSigAnn p) where
+  noAnn = ClassOpSigAnn noAnn Nothing
+
+-- Keep declaration modes as written for printing. They are checked by the
+-- renamer and do not form part of the type.
+type instance XTypeSig          (GhcPass p) = (AnnSig, [LHsModifier GhcPs])
 type instance XPatSynSig        (GhcPass p) = AnnSig
-type instance XClassOpSig       (GhcPass p) = AnnSig
+type instance XClassOpSig       (GhcPass p) = ClassOpSigAnn p
 type instance XFixSig           (GhcPass p) = ((EpaLocation, Maybe EpaLocation), SourceText)
 type instance XInlineSig        (GhcPass p) = (EpaLocation, EpToken "#-}", ActivationAnn)
 type instance XSpecSig          (GhcPass p) = AnnSpecSig
 type instance XSpecInstSig      (GhcPass p) = ((EpaLocation, EpToken "instance", EpToken "#-}"), SourceText)
 type instance XMinimalSig       (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
 type instance XSCCFunSig        (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
+type instance XTerminatingSig   (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
+type instance XTotalSig         (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
+type instance XPartialSig       (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
+type instance XCoinductiveSig   (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
+type instance XTrustedSig       (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
+type instance XProgrammaticSig  (GhcPass p) = ((EpaLocation, EpToken "#-}"), SourceText)
 type instance XCompleteMatchSig (GhcPass p) = ((EpaLocation, Maybe TokDcolon, EpToken "#-}"), SourceText)
 
 type instance XSpecSigE         GhcPs = AnnSpecSig
@@ -844,11 +885,18 @@ instance OutputableBndrId p => Outputable (Sig (GhcPass p)) where
 
 ppr_sig :: forall p. (IsPass p, OutputableBndrId p)
         => Sig (GhcPass p) -> SDoc
-ppr_sig (TypeSig _ mods vars ty) =
-  pprLHsModifiers mods $$ pprVarSig (map unLoc vars) (ppr ty)
-ppr_sig (ClassOpSig _ is_deflt vars ty)
-  | is_deflt                 = text "default" <+> pprVarSig (map unLoc vars) (ppr ty)
-  | otherwise                = pprVarSig (map unLoc vars) (ppr ty)
+ppr_sig (TypeSig (_, modes) mods vars ty) =
+  pprLHsModifiers mods $$ pprVarSig (map unLoc vars) (pprLHsModifiers modes <+> ppr ty)
+ppr_sig (ClassOpSig (ClassOpSigAnn _ mb_hdr) is_deflt vars ty)
+  | is_deflt                 = text "default" <+> pp_op
+  | otherwise                = pp_op
+  where
+    pp_op = case mb_hdr of
+      Nothing  -> pprVarSig (map unLoc vars) (ppr ty)
+      Just hdr -> sep [ hsep (map (pprPrefixOcc . unLoc) vars ++ map pp_bndr hdr) <+> dcolon
+                      , nest 2 (ppr ty) ]
+    pp_bndr (HsClassMethodBndr True  (L _ n)) = ppr n
+    pp_bndr (HsClassMethodBndr False (L _ n)) = char '@' <> ppr n
 ppr_sig (FixSig _ fix_sig)   = ppr fix_sig
 
 ppr_sig (SpecSig _ var ty inl@(InlinePragma { inl_inline = spec }))
@@ -886,6 +934,48 @@ ppr_sig (MinimalSig (_, src) bf)
   = pragSrcBrackets src "{-# MINIMAL" (pprMinimalSig bf)
 ppr_sig (PatSynSig _ names sig_ty)
   = text "pattern" <+> pprVarSig (map unLoc names) (ppr sig_ty)
+ppr_sig (TerminatingSig (_, src) fn)
+  = pragSrcBrackets src "{-# TERMINATING" ppr_fn
+      where
+        ppr_fn = case ghcPass @p of
+          GhcPs -> ppr fn
+          GhcRn -> ppr fn
+          GhcTc -> ppr fn
+ppr_sig (TotalSig (_, src) fn)
+  = pragSrcBrackets src "{-# TOTAL" ppr_fn
+      where
+        ppr_fn = case ghcPass @p of
+          GhcPs -> ppr fn
+          GhcRn -> ppr fn
+          GhcTc -> ppr fn
+ppr_sig (PartialSig (_, src) fn)
+  = pragSrcBrackets src "{-# PARTIAL" ppr_fn
+      where
+        ppr_fn = case ghcPass @p of
+          GhcPs -> ppr fn
+          GhcRn -> ppr fn
+          GhcTc -> ppr fn
+ppr_sig (CoinductiveSig (_, src) tc)
+  = pragSrcBrackets src "{-# COINDUCTIVE" ppr_tc
+      where
+        ppr_tc = case ghcPass @p of
+          GhcPs -> ppr tc
+          GhcRn -> ppr tc
+          GhcTc -> ppr tc
+ppr_sig (TrustedSig (_, src) fn)
+  = pragSrcBrackets src "{-# TRUSTED" ppr_fn
+      where
+        ppr_fn = case ghcPass @p of
+          GhcPs -> ppr fn
+          GhcRn -> ppr fn
+          GhcTc -> ppr fn
+ppr_sig (ProgrammaticSig (_, src) fn)
+  = pragSrcBrackets src "{-# PROGRAMMATIC" ppr_fn
+      where
+        ppr_fn = case ghcPass @p of
+          GhcPs -> ppr fn
+          GhcRn -> ppr fn
+          GhcTc -> ppr fn
 ppr_sig (SCCFunSig (_, src) fn mlabel)
   = pragSrcBrackets src "{-# SCC" (ppr_fn <+> maybe empty ppr mlabel )
       where
@@ -923,6 +1013,12 @@ hsSigDoc (SpecInstSig (_, src) _)  = text (extractSpecPragName src) <+> text "in
 hsSigDoc (FixSig {})            = text "fixity declaration"
 hsSigDoc (MinimalSig {})        = text "MINIMAL pragma"
 hsSigDoc (SCCFunSig {})         = text "SCC pragma"
+hsSigDoc (TerminatingSig {})    = text "TERMINATING pragma"
+hsSigDoc (TotalSig {})          = text "TOTAL pragma"
+hsSigDoc (PartialSig {})        = text "PARTIAL pragma"
+hsSigDoc (CoinductiveSig {})    = text "COINDUCTIVE pragma"
+hsSigDoc (TrustedSig {})        = text "TRUSTED pragma"
+hsSigDoc (ProgrammaticSig {})   = text "PROGRAMMATIC pragma"
 hsSigDoc (CompleteMatchSig {})  = text "COMPLETE pragma"
 hsSigDoc (XSig _)               = case ghcPass @p of
                                     GhcRn -> text "id signature"
@@ -1008,8 +1104,8 @@ type instance XCRuleBndrs   GhcRn = NoExtField
 type instance XCRuleBndrs   GhcTc = [Var]   -- Binders of the rule, not
                                             -- necessarily in dependency order
 
-type instance XRuleBndrSig  (GhcPass _) = AnnTyVarBndr
-type instance XCRuleBndr    (GhcPass _) = AnnTyVarBndr
+type instance XRuleBndrSig  (GhcPass p) = AnnTyVarBndr p
+type instance XCRuleBndr    (GhcPass p) = AnnTyVarBndr p
 type instance XXRuleBndr    (GhcPass _) = DataConCantHappen
 
 instance (OutputableBndrId p) => Outputable (RuleBndrs (GhcPass p)) where
@@ -1034,7 +1130,6 @@ instance (OutputableBndrId p) => Outputable (RuleBndr (GhcPass p)) where
 -}
 
 type instance Anno (HsLocalBindsLR (GhcPass idL) (GhcPass idR)) = SrcSpanAnnA
-type instance Anno (HsValBindsLR   (GhcPass idL) (GhcPass idR)) = SrcSpanAnnA
 type instance Anno (HsBindLR (GhcPass idL) (GhcPass idR)) = SrcSpanAnnA
 type instance Anno (IPBind (GhcPass p)) = SrcSpanAnnA
 type instance Anno (Sig (GhcPass p)) = SrcSpanAnnA

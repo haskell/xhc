@@ -15,16 +15,31 @@ import GHC.Prelude
 
 import GHC.Core
 import GHC.Core.Unfold.Make
-import GHC.Core.Utils  ( exprType, exprIsHNF )
+import GHC.Core.Utils  ( bindNonRec, exprIsHNF, exprOkForSpeculation, exprType )
 import GHC.Core.Type
+import GHC.Core.Predicate ( isPredTy )
+import GHC.Core.TyCon ( tyConClass_maybe )
+import GHC.Core.TyCo.Rep ( Type(..), Coercion(..), MCoercion(..), DepFunTyFlag(..), FunTyFlag(..) )
+import GHC.Core.Opt.OccurAnal (SimplCoreMode(..))
+import GHC.Core.Termination (isCoreTotalLogicalFn, isLogicalProofType, isPublishedLogicalConstructorFn)
+import GHC.Core.FVs (bindsAnnotationVars, bndrRuleAndUnfoldingVars, exprAnnotationFreeVars, exprFreeVars, idRuleVars)
+import GHC.Core.Subst ( cloneBndr, cloneBndrsM, cloneRecIdBndrsM
+                      , extendCvSubst, extendIdSubst, extendTvSubst
+                      , lookupIdSubst, mkEmptySubst, substCo, substExpr, substTy )
+import GHC.Core.TyCo.FVs (tyCoVarsOfCo, tyCoVarsOfCos, tyCoVarsOfType, univCoDepsCoercions)
 import GHC.Core.Opt.WorkWrap.Utils
 import GHC.Core.SimpleOpt
 
+import GHC.Builtin.KnownKeys ( wildCardKey )
+import GHC.Builtin.WiredIn.Size ( isAnySizeKind )
 import GHC.Data.FastString
 
 import GHC.Hs.Extension (GhcPass, GhcTc)
 
+import GHC.Types.Tickish ( GenTickish(Breakpoint) )
 import GHC.Types.Var
+import GHC.Types.Var.Env ( emptyVarEnv, extendVarEnv_C, lookupWithDefaultVarEnv, mkInScopeSet, mkVarEnv )
+import GHC.Types.Var.Set
 import GHC.Types.Id
 import GHC.Types.Id.Info
 import GHC.Types.InlinePragma
@@ -40,6 +55,9 @@ import GHC.Utils.Outputable
 import GHC.Utils.Panic
 import GHC.Utils.Monad
 import GHC.Core.DataCon
+
+import Control.Monad ( zipWithM )
+import Data.Maybe ( isJust )
 
 {-
 We take Core bindings whose binders have:
@@ -69,10 +87,15 @@ info for exported values).
 \end{enumerate}
 -}
 
-wwTopBinds :: WwOpts -> UniqSupply -> CoreProgram -> CoreProgram
+wwTopBinds :: SimplCoreMode -> WwOpts -> UniqSupply -> CoreProgram -> CoreProgram
 
-wwTopBinds ww_opts us top_binds
-  = initUs_ us $ concatMapM (wwBind ww_opts) top_binds
+wwTopBinds mode ww_opts us top_binds
+  = initUs_ us $ concatMapM (wwBind opts) top_binds
+  where
+    opts | RetainedCore <- mode
+         = ww_opts { wo_core_mode = mode
+                   , wo_index_uses = bindsAnnotationVars top_binds }
+         | otherwise = ww_opts
 
 {-
 ************************************************************************
@@ -126,6 +149,14 @@ wwExpr ww_opts (Lam binder expr)
 
 wwExpr ww_opts (App f a)
   = App <$> wwExpr ww_opts f <*> wwExpr ww_opts a
+
+wwExpr ww_opts (Pack schema witness payload)
+  = Pack schema witness <$> wwExpr ww_opts payload
+
+wwExpr ww_opts (Unpack witness binder package body)
+  = Unpack witness (zapIdUsedOnceInfo binder)
+      <$> wwExpr ww_opts package <*> wwExpr ww_opts body
+  -- See Note [Zapping Used Once info in WorkWrap]
 
 wwExpr ww_opts (Tick note expr)
   = Tick note <$> wwExpr ww_opts expr
@@ -551,9 +582,23 @@ tryWW   :: WwOpts
                                         -- if two, then a worker and a
                                         -- wrapper.
 tryWW ww_opts is_rec fn_id rhs
+  | fn_id `elemVarSet` wo_index_uses ww_opts
+  = return [(new_fn_id, rhs)]
+    -- See Note [Runtime index references in worker/wrapper].
+
+  | (wo_core_mode ww_opts == RetainedCore
+     && isNonRec is_rec
+     && isPublishedLogicalConstructorFn fn_id)
+    || isCoreTotalLogicalFn fn_id
+  = return [(new_fn_id, rhs)]
+    -- See Note [Published logical constructor functions] and
+    -- Note [Totality-certified logical return values] in GHC.Core.Termination.
+
   -- See Note [Drop absent bindings]
   | isAbsDmd (demandInfo fn_info)
   , not (isJoinId fn_id)
+  -- A mark can mention this proof. See Note [Proofs without a size] in GHC.Builtin.WiredIn.Ids.
+  , not (isLogicalProofType (idType fn_id))
   , Just filler <- mkAbsentFiller (wo_module ww_opts) fn_id NotMarkedStrict
   = return [(new_fn_id, filler)]
 
@@ -595,7 +640,7 @@ tryWW ww_opts is_rec fn_id rhs
   -- Do this even if there is a NOINLINE pragma
   -- See Note [Worker/wrapper for NOINLINE functions]
   | is_fun
-  = splitFun ww_opts new_fn_id rhs
+  = splitFun ww_opts is_rec new_fn_id rhs
 
   -- See Note [Thunk splitting]
   | isNonRec is_rec     -- See (TS4)
@@ -766,21 +811,46 @@ by LitRubbish (see Note [Drop absent bindings]) so there is no great harm.
 -}
 
 
+{- Note [Runtime index references in worker/wrapper]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Demand analysis may report an Id as absent even when a type or coercion
+names it. Keep such a let binder's RHS. Both dropping the binding and
+splitting the thunk can otherwise introduce an absent filler.
+
+Keep a manifest argument when a later argument annotation, the result type,
+or any annotation in the body names it. Also check the corresponding argument
+of the stable template, which can use different Ids. Keep these arguments
+unchanged in the worker unless they qualify for promotion to erased type
+variables; see Note [Promoting dead retained indices to type variables] in
+GHC.Core.Opt.WorkWrap.Utils. A vacuous absent retained argument that appears in
+none of those annotations can be dropped safely without violating Core Lint.
+Ordinary absent arguments can still be dropped and strict arguments can still
+be unboxed.
+
+Retained worker and wrapper unfoldings need the same scope discipline
+as their RHSs. Ordinary SimpleOpt and ordinary occurrence analysis can
+drop a local binder that is only used in an annotation.
+-}
+
 ---------------------
-splitFun :: WwOpts -> Id -> CoreExpr -> UniqSM [(Id, CoreExpr)]
-splitFun ww_opts fn_id rhs
+splitFun :: WwOpts -> RecFlag -> Id -> CoreExpr -> UniqSM [(Id, CoreExpr)]
+splitFun ww_opts is_rec fn_id rhs
   | Just (arg_vars, body) <- collectNValBinders_maybe ww_arity rhs
   = warnPprTrace (not (wrap_dmds `lengthIs` (arityInfo fn_info)))
                  "splitFun"
                  (ppr fn_id <+> (ppr wrap_dmds $$ ppr cpr)) $
-    do { mb_stuff <- mkWwBodies ww_opts fn_id ww_arity arg_vars (exprType body) wrap_dmds cpr
+    do { let res_ty = exprType body
+             kept_args = retainedArgs arg_vars body res_ty
+             (promote_args, self_rec_promote) =
+               promotableRetainedArgs arg_vars body kept_args
+         ; mb_stuff <- mkWwBodies ww_opts fn_id ww_arity arg_vars kept_args promote_args res_ty wrap_dmds cpr
        ; case mb_stuff of
             Nothing -> -- No useful wrapper; leave the binding alone
                        return [(fn_id, rhs)]
 
             Just stuff
               | let opt_wwd_rhs = mkLams arg_vars $
-                                  simpleOptExpr (wo_simple_opts ww_opts) body
+                                  optWwBody body
                   -- Run the simple optimiser on the WW'd body, to get rid of
                   -- junk. Keep all the original `arg_vars` binders though: this
                   -- might be a join point, and we don't want to lose the
@@ -788,7 +858,7 @@ splitFun ww_opts fn_id rhs
                   -- (honestly, I have forgottne), but doing it this way
                   -- certainly does no harm and is slightly more efficient.
 
-              , Just stable_unf <- certainlyWillInline uf_opts fn_info opt_wwd_rhs
+              , Just stable_unf <- certainlyWillInline (wo_core_mode ww_opts) uf_opts fn_info opt_wwd_rhs
                 -- We could make a w/w split, but in fact the RHS is small
                 -- See Note [Don't w/w inline small non-loop-breaker things]
 
@@ -798,13 +868,127 @@ splitFun ww_opts fn_id rhs
 
               | otherwise
               -> do { work_uniq <- getUniqueM
-                    ; return (mkWWBindPair ww_opts fn_id fn_info arg_vars body
-                                           work_uniq div stuff) } }
+                    ; mkWWBindPair ww_opts fn_id fn_info arg_vars kept_args
+                                   promote_args self_rec_promote body
+                                   work_uniq div stuff } }
 
   | otherwise    -- See Note [Don't eta expand in w/w]
   = return [(fn_id, rhs)]
 
   where
+    optWwBody
+      | wo_core_mode ww_opts == RetainedCore = simpleOptNativeExpr
+      | otherwise = simpleOptExpr (wo_simple_opts ww_opts)
+
+    -- | Find the binders in 'arg_list' referenced in a later binder's type or
+    -- multiplicity, in 'result_ty', or in any Core annotation of 'body_expr'.
+    -- See Note [Runtime index references in worker/wrapper].
+    usedInScopeAnnotations :: [Var] -> CoreExpr -> Type -> VarSet
+    usedInScopeAnnotations arg_list body_expr result_ty =
+      fst $ foldr step (emptyVarSet, init_used) arg_list
+      where
+        init_used = exprAnnotationFreeVars body_expr `unionVarSet` tyCoVarsOfType result_ty
+        step v (kept, after_vars) =
+          let kept'
+                | isId v && v `elemVarSet` after_vars = extendVarSet kept v
+                | otherwise                           = kept
+              v_ann = tyCoVarsOfType (varType v) `unionVarSet`
+                      maybe emptyVarSet tyCoVarsOfType (varMultMaybe v)
+          in (kept', after_vars `unionVarSet` v_ann)
+
+    retainedArgs args rhs_body res_ty
+      | wo_core_mode ww_opts == RetainedCore
+      = let rhs_kept = usedInScopeAnnotations args rhs_body res_ty
+        in case realIdUnfolding fn_id of
+             CoreUnfolding { uf_src = src, uf_tmpl = tmpl }
+               | isStableSource src
+               -> case collectNValBinders_maybe ww_arity tmpl of
+                    Just (unf_args, unf_body)
+                      | equalLength args unf_args
+                      -> let unf_kept = usedInScopeAnnotations unf_args unf_body (exprType unf_body)
+                             keep v u = v `elemVarSet` rhs_kept || u `elemVarSet` unf_kept
+                         in mkVarSet [v | (v, u) <- zip args unf_args, keep v u]
+                    _ -> let tmpl_has_term_ann =
+                               anyVarSet isNonCoVarId
+                                         (bindsAnnotationVars [NonRec (zapIdUnfolding fn_id) tmpl])
+                         in if tmpl_has_term_ann
+                            then mkVarSet [ v | v <- args
+                                          , v `elemVarSet` rhs_kept
+                                            || (isId v && (isNativeOpaqueValueId v
+                                                           || isNativeClassDictionaryId v
+                                                           || isCoVar v)) ]
+                            else rhs_kept
+             _ -> rhs_kept
+      | otherwise = emptyVarSet
+
+    -- | Select absent retained binders that can safely be promoted to erased
+    -- type variables in the worker.
+    -- See Note [Promoting dead retained indices to type variables] in
+    -- GHC.Core.Opt.WorkWrap.Utils.
+    promotableRetainedArgs args rhs_body kept_set
+      | wo_core_mode ww_opts /= RetainedCore || isEmptyVarSet kept_set
+        || null raw_cands
+      = (emptyVarSet, False)
+      | otherwise
+      = let bad_rhs = unsupportedPromoteVars rhs_body
+            (allow_self_rec, tmpl_ok) = case realIdUnfolding fn_id of
+              CoreUnfolding { uf_src = src, uf_tmpl = tmpl }
+                | isStableSource src ->
+                    case collectNValBinders_maybe ww_arity tmpl of
+                      Just (unf_args, unf_body)
+                        | equalLength args unf_args
+                        , and (zipWith (\a u -> isTyVar a == isTyVar u) args unf_args)
+                        -> let unf_val_fvs = exprValueFreeIds unf_body
+                               unf_bad = unsupportedPromoteVars unf_body
+                               ok_map = mkVarSet
+                                 [ v | (v, u) <- zip args unf_args
+                                 , not (u `elemVarSet` unf_val_fvs)
+                                 , not (u `elemVarSet` unf_bad) ]
+                           in (False, (`elemVarSet` ok_map))
+                      _ -> (False, const False)
+              _ -> ( isRec is_rec
+                     && not (isJoinId fn_id)
+                     && null (ruleInfoRules (ruleInfo fn_info))
+                   , const True )
+
+            init_cands = mkVarSet [ v | v <- raw_cands
+                                  , not (v `elemVarSet` bad_rhs)
+                                  , tmpl_ok v ]
+            body_val_fvs = exprValueFreeIds rhs_body
+            kept_mask = map (`elemVarSet` kept_set) args
+
+            no_unpromoted_id_in_kind cur v
+              = not (anyVarSet (\x -> isId x && not (x `elemVarSet` cur))
+                               (tyCoVarsOfType (varType v)))
+
+            prune cur
+              | isEmptyVarSet cur = emptyVarSet
+              | otherwise =
+                  let prom_mask = map (`elemVarSet` cur) args
+                      ok v = no_unpromoted_id_in_kind cur v
+                             && if allow_self_rec
+                                then onlyInPromotedSelfCalls fn_id args prom_mask kept_mask rhs_body v
+                                else not (v `elemVarSet` body_val_fvs)
+                      next = filterVarSet ok cur
+                  in if sizeVarSet next == sizeVarSet cur then next else prune next
+
+            promoted = prune init_cands
+            needs_self_rewrite = allow_self_rec && anyVarSet (`elemVarSet` body_val_fvs) promoted
+        in (promoted, needs_self_rewrite)
+      where
+        raw_cands = filter is_promotable_bndr args
+        is_promotable_bndr v
+          = isId v
+            && v `elemVarSet` kept_set
+            && isAbsDmd (idDemandInfo v)
+            && isManyTy (idMult v)
+            && isNativeOpaqueValueId v
+            && not (isNativeIndexFunctionId v)
+            && not (isNativeDepFunctionId v)
+            && not (isNativeClassDictionaryId v)
+            && not (isPredTy (varType v))
+            && not (isAnySizeKind (varType v))
+
     uf_opts  = so_uf_opts (wo_simple_opts ww_opts)
     fn_info  = idInfo fn_id
     ww_arity = workWrapArity fn_id rhs
@@ -821,22 +1005,86 @@ splitFun ww_opts fn_id rhs
           ct_cpr cpr_ty
 
 mkWWBindPair :: WwOpts -> Id -> IdInfo
-             -> [Var] -> CoreExpr -> Unique -> Divergence
-             -> ([Demand],JoinArity, Id -> CoreExpr, Expr CoreBndr -> CoreExpr)
-             -> [(Id, CoreExpr)]
-mkWWBindPair ww_opts fn_id fn_info fn_args fn_body work_uniq div
-             (work_demands, join_arity, wrap_fn, work_fn)
-  = -- pprTrace "mkWWBindPair" (ppr fn_id <+> ppr wrap_id <+> ppr work_id $$ ppr wrap_rhs) $
-    [(work_id, work_rhs), (wrap_id, wrap_rhs)]
+             -> [Var] -> VarSet -> VarSet -> Bool -> CoreExpr -> Unique -> Divergence
+             -> ([Demand], JoinArity, Type, Id -> CoreExpr, Expr CoreBndr -> CoreExpr, Maybe PromotedPruneInfo)
+             -> UniqSM [(Id, CoreExpr)]
+mkWWBindPair ww_opts fn_id fn_info fn_args kept_args promote_args self_rec_promote
+             fn_body work_uniq div
+             (work_demands, join_arity, work_ty, wrap_fn, work_fn, mb_prune)
+  = do { let (work_id, wrap_id, wrap_rhs) =
+               mk_pair work_demands join_arity work_ty wrap_fn work_fn
+       ; fn_body' <-
+           if self_rec_promote
+           then rewriteSelfCalls fn_id fn_args promote_mask kept_mask wrap_rhs fn_body
+           else return fn_body
+       ; case mb_prune of
+           Nothing ->
+             return [(work_id, work_fn (mkLams fn_args fn_body')), (wrap_id, wrap_rhs)]
+           Just ppi -> do
+             let fold_body e = case ppi_cpr_plan ppi of
+                   Just plan -> foldCprUnpackPlan plan e
+                   Nothing   -> return e
+             work_body_0 <- fold_body (ppi_call_rhs ppi (mkLams fn_args fn_body'))
+             mb_tmpl_0 <- case fn_unfolding of
+               CoreUnfolding { uf_src = src, uf_tmpl = tmpl }
+                 | isStableSource src -> Just <$> fold_body (ppi_call_rhs ppi tmpl)
+               _ -> return Nothing
+             let prom_tvs = ppi_prom_tvs ppi
+                 (outside_fvs, slot_deps)
+                   | self_rec_promote
+                   = collectWorkBodyDeps work_id (ppi_work_args ppi) prom_tvs work_body_0
+                   | otherwise
+                   = (exprFreeVars work_body_0 `intersectVarSet` prom_tvs, [])
+                 non_prom_fvs = unionVarSets
+                   [ tyCoVarsOfType (varType v)
+                     `unionVarSet` maybe emptyVarSet tyCoVarsOfType (varMultMaybe v)
+                   | v <- ppi_work_args ppi
+                   , not (v `elemVarSet` prom_tvs) ]
+                 tmpl_fvs = maybe emptyVarSet exprFreeVars mb_tmpl_0
+                 seed = (outside_fvs
+                         `unionVarSet` tyCoVarsOfType (ppi_work_res_ty ppi)
+                         `unionVarSet` non_prom_fvs
+                         `unionVarSet` tmpl_fvs)
+                        `intersectVarSet` prom_tvs
+                 prom_tv_list = [v | v <- ppi_work_args ppi, v `elemVarSet` prom_tvs]
+                 live_prom_tvs = closePromotedLiveness prom_tvs prom_tv_list seed slot_deps
+                 dropped = prom_tvs `minusVarSet` live_prom_tvs
+             if isEmptyVarSet dropped
+               then return [(work_id, work_fn (mkLams fn_args fn_body')), (wrap_id, wrap_rhs)]
+               else do
+                 let (w_dmds', w_ja', w_ty', w_wrap_fn', w_lam_args', w_seq_flds')
+                       = ppi_rebuild ppi dropped
+                     w_unf_fn' tmpl = case mb_tmpl_0 of
+                       Just tmpl_0 -> mkLams w_lam_args' (w_seq_flds' tmpl_0)
+                       Nothing     -> work_fn tmpl
+                     (work_id', wrap_id', wrap_rhs')
+                       = mk_pair w_dmds' w_ja' w_ty' w_wrap_fn' w_unf_fn'
+                 final_work_body <-
+                   if self_rec_promote
+                     then do
+                       fn_body_pruned <-
+                         rewriteSelfCalls fn_id fn_args promote_mask kept_mask wrap_rhs' fn_body
+                       fold_body (ppi_call_rhs ppi (mkLams fn_args fn_body_pruned))
+                     else return work_body_0
+                 let leaked_body = exprFreeVars final_work_body `intersectVarSet` dropped
+                     leaked_tmpl = maybe emptyVarSet ((`intersectVarSet` dropped) . exprFreeVars) mb_tmpl_0
+                 if isEmptyVarSet leaked_body && isEmptyVarSet leaked_tmpl
+                   then return
+                          [ (work_id', mkLams w_lam_args' (w_seq_flds' final_work_body))
+                          , (wrap_id', wrap_rhs') ]
+                   else return [(work_id, work_fn (mkLams fn_args fn_body')), (wrap_id, wrap_rhs)]
+       }
      -- Worker first, because wrapper mentions it
   where
+    promote_mask = map (`elemVarSet` promote_args) fn_args
+    kept_mask    = map (`elemVarSet` kept_args) fn_args
+
     arity = arityInfo fn_info
             -- The arity is set by the simplifier using exprEtaExpandArity
             -- So it may be more than the number of top-level-visible lambdas
 
     simpl_opts = wo_simple_opts ww_opts
 
-    work_rhs = work_fn (mkLams fn_args fn_body)
     work_act = case fn_inline_spec of  -- See Note [Worker activation]
                    NoInline -> inl_act fn_inl_prag
                    _        -> inl_act wrap_prag
@@ -850,60 +1098,545 @@ mkWWBindPair ww_opts fn_id fn_info fn_args fn_body work_uniq div
       -- inl_act:    see Note [Worker activation]
       -- inl_rule:   it does not make sense for workers to be constructorlike.
 
-    work_join_arity | isJoinId fn_id = JoinPoint join_arity
-                    | otherwise      = NotJoinPoint
-      -- worker is join point iff wrapper is join point
-      -- (see Note [Don't w/w join points for CPR])
-
-    work_id  = setCbvCandidate $
-               mkWorkerId work_uniq fn_id (exprType work_rhs)
-                `setIdOccInfo` occInfo fn_info
-                        -- Copy over occurrence info from parent
-                        -- Notably whether it's a loop breaker
-                        -- Doesn't matter much, since we will simplify next, but
-                        -- seems right-er to do so
-
-                `setInlinePragma` work_prag
-
-                `setIdUnfolding` mkWorkerUnfolding simpl_opts work_fn fn_unfolding
-                        -- See Note [Worker/wrapper for INLINABLE functions]
-
-                `setIdDmdSig` mkClosedDmdSig work_demands div
-                        -- Even though we may not be at top level,
-                        -- it's ok to give it an empty DmdEnv
-
-                `setIdCprSig` topCprSig
-
-                `setIdDemandInfo` worker_demand
-
-                `setIdArity` work_arity
-                        -- Set the arity so that the Core Lint check that the
-                        -- arity is consistent with the demand type goes
-                        -- through
-
-                `asJoinId_maybe` work_join_arity
-
-    work_arity = length work_demands :: Int
-
     -- See Note [Demand on the worker]
     single_call = saturatedByOneShots arity (demandInfo fn_info)
-    worker_demand | single_call = mkWorkerDemand work_arity
-                  | otherwise   = topDmd
 
-    wrap_rhs  = wrap_fn work_id
     wrap_prag = mkStrWrapperInlinePrag fn_inl_prag fn_rules
-    wrap_unf  = mkWrapperUnfolding simpl_opts wrap_rhs arity
+    wrap_src | isRetainedUserUnfolding fn_unfolding = RetainedUserSrc
+             | otherwise                           = StableSystemSrc
+      -- The wrapper can introduce a call to a marked worker. Select the
+      -- retained pipeline before either template can enter the caller.
 
-    wrap_id   = fn_id `setIdUnfolding`  wrap_unf
-                      `setInlinePragma` wrap_prag
-                      `setIdOccInfo`    noOccInfo
-                        -- Zap any loop-breaker-ness, to avoid bleating from Lint
-                        -- about a loop breaker with an INLINE rule
+    mk_pair w_dmds w_join_arity w_ty w_wrap_fn w_work_unf_fn =
+      let w_arity = length w_dmds
+          w_join  | isJoinId fn_id = JoinPoint w_join_arity
+                  | otherwise      = NotJoinPoint
+            -- worker is join point iff wrapper is join point
+            -- (see Note [Don't w/w join points for CPR])
+          w_dmd   | single_call = mkWorkerDemand w_arity
+                  | otherwise   = topDmd
+          w_id    = setCbvCandidate $
+                    mkWorkerId work_uniq fn_id w_ty
+                      `setIdOccInfo` occInfo fn_info
+                              -- Copy over occurrence info from parent
+                              -- Notably whether it's a loop breaker
+                              -- Doesn't matter much, since we will simplify next, but
+                              -- seems right-er to do so
+
+                      `setInlinePragma` work_prag
+
+                      `setIdUnfolding` mkWorkerUnfolding (wo_core_mode ww_opts) simpl_opts w_work_unf_fn fn_unfolding
+                              -- See Note [Worker/wrapper for INLINABLE functions]
+
+                      `setIdDmdSig` mkClosedDmdSig w_dmds div
+                              -- Even though we may not be at top level,
+                              -- it's ok to give it an empty DmdEnv
+
+                      `setIdCprSig` topCprSig
+
+                      `setIdDemandInfo` w_dmd
+
+                      `setIdArity` w_arity
+                              -- Set the arity so that the Core Lint check that the
+                              -- arity is consistent with the demand type goes
+                              -- through
+
+                      `asJoinId_maybe` w_join
+          wr_rhs  = w_wrap_fn w_id
+          wr_unf  = mkWrapperUnfolding (wo_core_mode ww_opts) simpl_opts wrap_src wr_rhs arity
+          wr_id   = fn_id `setIdUnfolding`  wr_unf
+                          `setInlinePragma` wrap_prag
+                          `setIdOccInfo`    noOccInfo
+                            -- Zap any loop-breaker-ness, to avoid bleating from Lint
+                            -- about a loop breaker with an INLINE rule
+      in (w_id, wr_id, wr_rhs)
 
     fn_inl_prag     = inlinePragInfo fn_info
     fn_inline_spec  = inl_inline fn_inl_prag
     fn_unfolding    = realUnfoldingInfo fn_info
     fn_rules        = ruleInfoRules (ruleInfo fn_info)
+
+-- | Compute the least subset of @prom_tvs@ that must remain in the worker
+-- telescope given initial uses @seed@ and recursive promoted-slot dependencies.
+-- See Note [Promoting dead retained indices to type variables] in
+-- GHC.Core.Opt.WorkWrap.Utils.
+closePromotedLiveness :: VarSet -> [TyVar] -> VarSet -> [(TyVar, VarSet)] -> VarSet
+closePromotedLiveness prom_tvs prom_tv_list seed slot_deps = go seed
+  where
+    kind_deps = mkVarEnv
+      [ (tv, tyCoVarsOfType (varType tv) `intersectVarSet` prom_tvs)
+      | tv <- prom_tv_list ]
+    slot_dep_env = foldl' (\env (tv, ds) -> extendVarEnv_C unionVarSet env tv ds)
+                          emptyVarEnv slot_deps
+    go cur =
+      let extra = unionVarSets
+            [ lookupWithDefaultVarEnv kind_deps emptyVarSet tv
+              `unionVarSet` lookupWithDefaultVarEnv slot_dep_env emptyVarSet tv
+            | tv <- prom_tv_list
+            , tv `elemVarSet` cur ]
+          next = cur `unionVarSet` extra
+      in if sizeVarSet next == sizeVarSet cur then cur else go next
+
+-- | Collect free occurrences of @prom_tvs@ outside promoted argument slots of
+-- saturated self-calls to @work_id@, together with per-slot dependencies
+-- @(slot_tv, arg_prom_fvs)@.
+collectWorkBodyDeps
+  :: Id -> [Var] -> VarSet -> CoreExpr -> (VarSet, [(TyVar, VarSet)])
+collectWorkBodyDeps work_id work_args prom_tvs = go
+  where
+    n_work_args   = length work_args
+    prom_slot_tvs = [ if v `elemVarSet` prom_tvs then Just v else Nothing
+                    | v <- work_args ]
+
+    empty_res = (emptyVarSet, [])
+    combine (f1, d1) (f2, d2) = (f1 `unionVarSet` f2, d1 ++ d2)
+    combines = foldl' combine empty_res
+
+    ty_prom ty = tyCoVarsOfType ty `intersectVarSet` prom_tvs
+    co_prom co = tyCoVarsOfCo co `intersectVarSet` prom_tvs
+    bndr_prom b =
+      ty_prom (varType b)
+      `unionVarSet` maybe emptyVarSet ty_prom (varMultMaybe b)
+    rule_unf_prom b
+      | isId b    = bndrRuleAndUnfoldingVars b `intersectVarSet` prom_tvs
+      | otherwise = emptyVarSet
+
+    go e
+      | (Var f, call_args) <- collectArgs e
+      , f == work_id
+      , length call_args >= n_work_args
+      = let (sat_args, extra_args) = splitAt n_work_args call_args
+            step (mb_tv, arg) = case (mb_tv, arg) of
+              (Just tv, Type arg_ty) -> (emptyVarSet, [(tv, ty_prom arg_ty)])
+              (Just _, _)            -> (prom_tvs, [])
+              (Nothing, _)           -> go arg
+        in combine (combines (map step (zip prom_slot_tvs sat_args)))
+                   (combines (map go extra_args))
+
+    go (Var v)
+      | v == work_id = (prom_tvs, [])
+      | otherwise    = empty_res
+    go (Lit _)       = empty_res
+    go (Type ty)     = (ty_prom ty, [])
+    go (Coercion co) = (co_prom co, [])
+    go (App f a)     = combine (go f) (go a)
+    go (Lam b body)
+      | b == work_id = (bndr_prom b `unionVarSet` (exprFreeVars body `intersectVarSet` prom_tvs), [])
+      | otherwise    = combine (bndr_prom b, []) (go body)
+    go (Let (NonRec b r) body) =
+      let body_res
+            | b == work_id = (exprFreeVars body `intersectVarSet` prom_tvs, [])
+            | otherwise    = go body
+      in combines [(bndr_prom b `unionVarSet` rule_unf_prom b, []), go r, body_res]
+    go (Let (Rec prs) body)
+      | any ((== work_id) . fst) prs =
+          let fvs = unionVarSets
+                [ bndr_prom b `unionVarSet` rule_unf_prom b
+                  `unionVarSet` (exprFreeVars r `intersectVarSet` prom_tvs)
+                | (b, r) <- prs ]
+                `unionVarSet` (exprFreeVars body `intersectVarSet` prom_tvs)
+          in (fvs, [])
+      | otherwise =
+          combine (combines [combine (bndr_prom b `unionVarSet` rule_unf_prom b, []) (go r)
+                            | (b, r) <- prs])
+                  (go body)
+    go (Case s b ty alts) =
+      let alt_res
+            | b == work_id =
+                (unionVarSets [ unionVarSets (map bndr_prom bs)
+                                `unionVarSet` (exprFreeVars rhs `intersectVarSet` prom_tvs)
+                              | Alt _ bs rhs <- alts ], [])
+            | otherwise = combines (map go_alt alts)
+      in combines [go s, (ty_prom ty `unionVarSet` bndr_prom b, []), alt_res]
+    go (Cast e co) = combine (go e) (co_prom co, [])
+    go (Tick _ e)  = go e
+    go (Pack s w p) = combine (ty_prom s `unionVarSet` ty_prom w, []) (go p)
+    go (Unpack w p pkg body) =
+      let body_res
+            | p == work_id = (exprFreeVars body `intersectVarSet` prom_tvs, [])
+            | otherwise    = go body
+      in combines [go pkg, (bndr_prom w `unionVarSet` bndr_prom p, []), body_res]
+
+    go_alt (Alt _ bs rhs)
+      | work_id `elem` bs =
+          (unionVarSets (map bndr_prom bs)
+           `unionVarSet` (exprFreeVars rhs `intersectVarSet` prom_tvs), [])
+      | otherwise =
+          combine (unionVarSets (map bndr_prom bs), []) (go rhs)
+
+-- | Free value-position 'Id's of an expression, ignoring 'Type' and 'Coercion'
+-- annotations.
+exprValueFreeIds :: CoreExpr -> VarSet
+exprValueFreeIds = go
+  where
+    go (Var v)                   = if isId v && not (isCoVar v) then unitVarSet v else emptyVarSet
+    go (Lit _)                   = emptyVarSet
+    go (Type _)                  = emptyVarSet
+    go (Coercion _)              = emptyVarSet
+    go (App f a)                 = go f `unionVarSet` go a
+    go (Lam b e)                 = go e `delVarSet` b
+    go (Let (NonRec b r) e)      = go r `unionVarSet` (go e `delVarSet` b)
+    go (Let (Rec prs) e)         = (unionVarSets (map (go . snd) prs) `unionVarSet` go e)
+                                   `delVarSetList` map fst prs
+    go (Case s b _ alts)         = go s `unionVarSet`
+                                   (unionVarSets (map go_alt alts) `delVarSet` b)
+    go (Cast e _)                = go e
+    go (Tick _ e)                = go e
+    go (Pack _ _ p)              = go p
+    go (Unpack _ b pkg e)        = go pkg `unionVarSet` (go e `delVarSet` b)
+
+    go_alt (Alt _ bs rhs)        = go rhs `delVarSetList` bs
+
+-- | Collect variables referenced in local rules, debugger breakpoints, or
+-- 'UnivCo' dependency lists where 'replaceTermVarInExpr' does not rewrite.
+-- Track visited variables within the active lexical scope so shared CoVar and
+-- kind DAGs stay linear without conflating wildCardKey or shadowed binders.
+unsupportedPromoteVars :: CoreExpr -> VarSet
+unsupportedPromoteVars expr0 = trd3 (go (emptyVarSet, emptyVarSet, emptyVarSet) expr0)
+  where
+    trd3 (_, _, bad) = bad
+
+    add_bad (!sm, !unfs, !bad) vs = (sm, unfs, bad `unionVarSet` vs)
+
+    with_scope bs f (sm0, unfs0, bad0) =
+      let !sm_in = delVarSetList sm0 bs
+          (!sm_out, _, !bad1) = f (sm_in, unfs0, bad0)
+          !sm1 = foldl' (\acc b -> if b `elemVarSet` sm0
+                                   then extendVarSet acc b
+                                   else delVarSet acc b)
+                        sm_out bs
+      in (sm1, unfs0, bad1)
+
+    go !st (Var _)              = st
+    go !st (Lit _)              = st
+    go !st (Type ty)            = ty_univ_deps st ty
+    go !st (Coercion co)        = co_univ_deps st co
+    go !st (App f a)            = go (go st f) a
+    go !st (Lam b e)            = with_scope [b] (`go` e) (bndr_bad st b)
+    go !st (Let (NonRec b r) e) = with_scope [b] (`go` e) (go (bndr_bad st b) r)
+    go !st (Let (Rec prs) e)    =
+      with_scope (map fst prs)
+        (\s0 -> go (foldl' (\s (b, r) -> go (bndr_bad s b) r) s0 prs) e)
+        st
+    go !st (Case s b ty alts)   =
+      let !st1 = ty_univ_deps (bndr_bad (go st s) b) ty
+      in with_scope [b] (\s0 -> foldl' go_alt s0 alts) st1
+    go !st (Cast e co)          = co_univ_deps (go st e) co
+    go !st (Tick t e)           = go (tick_bad st t) e
+    go !st (Pack s w p)         = go (ty_univ_deps (ty_univ_deps st s) w) p
+    go !st (Unpack w b pkg e)   =
+      let !st1 = go st pkg
+      in with_scope [w]
+           (\s1 -> with_scope [b] (`go` e) (bndr_bad s1 b))
+           (bndr_bad st1 w)
+
+    go_alt !st (Alt _ bs rhs)   = go_alt_bndrs bs st
+      where
+        go_alt_bndrs []       s = go s rhs
+        go_alt_bndrs (b : r)  s = with_scope [b] (go_alt_bndrs r) (bndr_bad s b)
+
+    var_meta !st@(sm, unfs, bad) v
+      | v `hasKey` wildCardKey =
+          let !st1 = ty_univ_deps st (varType v)
+          in if isId v then ty_univ_deps st1 (idMult v) else st1
+      | v `elemVarSet` sm = st
+      | isId v && isGlobalId v = (extendVarSet sm v, unfs, bad)
+      | isId v =
+          let !st1 = (extendVarSet sm v, unfs, bad)
+              !st2 = ty_univ_deps st1 (varType v)
+          in ty_univ_deps st2 (idMult v)
+      | otherwise =
+          ty_univ_deps (extendVarSet sm v, unfs, bad) (varType v)
+
+    bndr_bad !st@(_, unfs, _) b
+      | isId b =
+          let !st1 = add_bad st (idRuleVars b)
+              !st2 = ty_univ_deps st1 (varType b)
+              !st3 = ty_univ_deps st2 (idMult b)
+          in if not (b `hasKey` wildCardKey) && b `elemVarSet` unfs
+             then st3
+             else let (!sm', _, !bad') = unf_bad_in b st3 (realIdUnfolding b)
+                  in (sm', unfs, bad')
+      | otherwise = ty_univ_deps st (varType b)
+
+    unf_bad_in b (sm, unfs, bad) unf =
+      let !unfs' = if b `hasKey` wildCardKey then unfs else extendVarSet unfs b
+      in case unf of
+           CoreUnfolding { uf_tmpl = tmpl } -> go (sm, unfs', bad) tmpl
+           DFunUnfolding { df_bndrs = bs, df_args = args } ->
+             with_scope bs (\s0 -> foldl' go s0 args)
+               (foldl' bndr_bad (sm, unfs', bad) bs)
+           _                                -> (sm, unfs', bad)
+
+    tick_bad !st (Breakpoint _ _ ids) = add_bad st (mkVarSet ids)
+    tick_bad !st _                    = st
+
+    ty_univ_deps !st (TermVarTy v)       = var_meta st v
+    ty_univ_deps !st (TermAppTy v a)     = ty_univ_deps (var_meta st v) a
+    ty_univ_deps !st (ClassAppTy _ is d a k)
+      = foldl' ty_univ_deps (ty_univ_deps (ty_univ_deps (ty_univ_deps st d) a) k) is
+    ty_univ_deps !st (DepFunTy _ b body)
+      = with_scope [b] (`ty_univ_deps` body) (ty_univ_deps (ty_univ_deps st (varType b)) (idMult b))
+    ty_univ_deps !st (DepDictTy b body)
+      = with_scope [b] (`ty_univ_deps` body) (ty_univ_deps st (varType b))
+    ty_univ_deps !st (ExistsTy _ b body)
+      = with_scope [b] (`ty_univ_deps` body) (ty_univ_deps st (varType b))
+    ty_univ_deps !st (ForAllTy ma (Bndr b _) body)
+      = with_scope [b] (`ty_univ_deps` body) (ty_univ_deps (ty_univ_deps st ma) (varType b))
+    ty_univ_deps !st (FunTy _ ma w a r)
+      = ty_univ_deps (ty_univ_deps (ty_univ_deps (ty_univ_deps st ma) w) a) r
+    ty_univ_deps !st (AppTy f a)         = ty_univ_deps (ty_univ_deps st f) a
+    ty_univ_deps !st (TyConApp _ ts)     = foldl' ty_univ_deps st ts
+    ty_univ_deps !st (CastTy t c)        = co_univ_deps (ty_univ_deps st t) c
+    ty_univ_deps !st (CoercionTy c)      = co_univ_deps st c
+    ty_univ_deps !st (TyVarTy tv)        = var_meta st tv
+    ty_univ_deps !st LitTy{}             = st
+
+    mco_univ_deps !st MRefl   = st
+    mco_univ_deps !st (MCo c) = co_univ_deps st c
+
+    co_univ_deps !st (Refl t)              = ty_univ_deps st t
+    co_univ_deps !st (GRefl _ t m)         = mco_univ_deps (ty_univ_deps st t) m
+    co_univ_deps !st (TyConAppCo _ _ cs)   = foldl' co_univ_deps st cs
+    co_univ_deps !st (AppCo c1 c2)         = co_univ_deps (co_univ_deps st c1) c2
+    co_univ_deps !st (TermAppCo v c)       = co_univ_deps (var_meta st v) c
+    co_univ_deps !st (ForAllCo { fco_tcv = b, fco_ma = ma, fco_kind = kc, fco_body = bc })
+      = with_scope [b] (`co_univ_deps` bc)
+          (mco_univ_deps (co_univ_deps (ty_univ_deps st (varType b)) ma) kc)
+    co_univ_deps !st (DepFunCo _ _ b kc bc)
+      = with_scope [b] (`co_univ_deps` bc)
+          (mco_univ_deps (ty_univ_deps (ty_univ_deps st (varType b)) (idMult b)) kc)
+    co_univ_deps !st (FunCo _ _ _ mc wc c1 c2)
+      = co_univ_deps (co_univ_deps (co_univ_deps (co_univ_deps st mc) wc) c1) c2
+    co_univ_deps !st (CoVarCo cv)          = var_meta st cv
+    co_univ_deps !st (AxiomCo _ cs)        = foldl' co_univ_deps st cs
+    co_univ_deps !st (UnivCo { uco_lty = t1, uco_rty = t2, uco_deps = ds })
+      = add_bad (ty_univ_deps (ty_univ_deps st t1) t2)
+                (tyCoVarsOfCos (univCoDepsCoercions ds))
+    co_univ_deps !st (SymCo c)             = co_univ_deps st c
+    co_univ_deps !st (TransCo c1 c2)       = co_univ_deps (co_univ_deps st c1) c2
+    co_univ_deps !st (SelCo _ c)           = co_univ_deps st c
+    co_univ_deps !st (LRCo _ c)            = co_univ_deps st c
+    co_univ_deps !st (InstCo c1 c2)        = co_univ_deps (co_univ_deps st c1) c2
+    co_univ_deps !st (KindCo c)            = co_univ_deps st c
+    co_univ_deps !st (SubCo c)             = co_univ_deps st c
+    co_univ_deps !st HoleCo{}              = st
+
+-- | Check that @v@ occurs in value positions only inside promoted argument
+-- slots of saturated self-calls to @fn_id@, and that every promoted slot has a
+-- valid retained index expression.
+onlyInPromotedSelfCalls
+  :: Id -> [Var] -> [Bool] -> [Bool] -> CoreExpr -> Var -> Bool
+onlyInPromotedSelfCalls fn_id arg_vars prom_mask kept_mask body v = go body
+  where
+    n_args = length arg_vars
+
+    go e
+      | (Var f, call_args) <- collectArgs e
+      , f == fn_id
+      , length call_args >= n_args
+      = let (sat_args, extra_args) = splitAt n_args call_args
+            check_arg (b, (True, _, arg_e)) =
+              isId b
+              && isJust (retainedArgIndex arg_e)
+              && not (fn_id `elemVarSet` exprValueFreeIds arg_e)
+            check_arg (b, (False, is_kept, arg_e)) =
+              go arg_e && (not is_kept || valid_kept_arg b arg_e)
+        in all check_arg (zip arg_vars (zip3 prom_mask kept_mask sat_args))
+           && all go extra_args
+
+    go (Var x)        = x /= v
+    go (Lit _)        = True
+    go (Type _)       = True
+    go (Coercion _)   = True
+    go (App f a)      = go f && go a
+    go (Lam b e)
+      | b == v        = True
+      | b == fn_id    = not (v `elemVarSet` exprValueFreeIds e)
+      | otherwise     = go e
+    go (Let (NonRec b r) e)
+      = go r && if b == v then True
+                else if b == fn_id then not (v `elemVarSet` exprValueFreeIds e)
+                else go e
+    go (Let (Rec prs) e)
+      | any ((== v) . fst) prs     = True
+      | any ((== fn_id) . fst) prs = all (not . (v `elemVarSet`) . exprValueFreeIds . snd) prs
+                                     && not (v `elemVarSet` exprValueFreeIds e)
+      | otherwise                  = all (go . snd) prs && go e
+    go (Case s b _ alts)
+      = go s && all (go_alt b) alts
+    go (Cast e _)     = go e
+    go (Tick _ e)     = go e
+    go (Pack _ _ p)   = go p
+    go (Unpack _ b pkg e)
+      = go pkg && if b == v then True
+                  else if b == fn_id then not (v `elemVarSet` exprValueFreeIds e)
+                  else go e
+
+    go_alt cb (Alt _ bs rhs)
+      | v == cb || v `elem` bs         = True
+      | fn_id == cb || fn_id `elem` bs = not (v `elemVarSet` exprValueFreeIds rhs)
+      | otherwise                      = go rhs
+
+    valid_kept_arg b arg_e
+      | isTyVar b = isTypeArg arg_e
+      | isCoVar b = isCoArg arg_e
+      | not (isManyTy (idMult b)) = False
+      | fn_id `elemVarSet` exprValueFreeIds arg_e = False
+      | isUnliftedType b_ty && not (exprOkForSpeculation arg_e) = False
+      | is_dict_bndr
+      = case termVar_maybe arg_e of
+          Just w  -> isNativeClassDictionaryId w
+          Nothing -> False
+      | is_fn_bndr
+      = isJust (nativeIndexFunctionArgIndex arg_e)
+      | otherwise
+      = isJust (retainedArgIndex arg_e)
+      where
+        b_ty = varType b
+        is_dict_ty ty = case coreFullView ty of
+          TyConApp tc _ -> isJust (tyConClass_maybe tc)
+          _             -> False
+        is_dict_bndr = isNativeClassDictionaryId b || is_dict_ty b_ty
+        is_fn_bndr
+          = isNativeIndexFunctionId b || isNativeDepFunctionId b
+            || case coreFullView b_ty of
+                 FunTy { ft_af = FTF_T_T }  -> True
+                 DepFunTy DepFunVisible _ _ -> True
+                 _                          -> False
+
+-- | Rewrite saturated self-calls to @fn_id@ in its worker body to bypass the
+-- wrapper and pass promoted arguments as types.
+rewriteSelfCalls
+  :: Id -> [Var] -> [Bool] -> [Bool] -> CoreExpr -> CoreExpr -> UniqSM CoreExpr
+rewriteSelfCalls fn_id arg_vars prom_mask kept_mask wrap_rhs = go
+  where
+    n_args = length arg_vars
+
+    go e
+      | (Var f, call_args) <- collectArgs e
+      , f == fn_id
+      , length call_args >= n_args
+      = do { let (sat_args, extra_args) = splitAt n_args call_args
+           ; sat_args' <- zipWithM (\is_p a -> if is_p then return a else go a) prom_mask sat_args
+           ; extra_args' <- mapM go extra_args
+           ; fresh_wrap <- freshenWrapExpr wrap_rhs
+           ; let peeled = peel_wrap (zip3 prom_mask kept_mask sat_args') fresh_wrap
+           ; return (mkApps peeled extra_args') }
+
+    go e@(Var _)             = return e
+    go e@(Lit _)             = return e
+    go e@(Type _)            = return e
+    go e@(Coercion _)        = return e
+    go (App f a)             = App <$> go f <*> go a
+    go (Lam b e)
+      | b == fn_id           = return (Lam b e)
+      | otherwise            = Lam b <$> go e
+    go (Let (NonRec b r) e)  = do
+      r' <- go r
+      e' <- if b == fn_id then return e else go e
+      return (Let (NonRec b r') e')
+    go (Let (Rec prs) e)
+      | any ((== fn_id) . fst) prs = return (Let (Rec prs) e)
+      | otherwise = do
+          prs' <- mapM (\(b, r) -> (\r' -> (b, r')) <$> go r) prs
+          Let (Rec prs') <$> go e
+    go (Case s b ty alts) = do
+      s' <- go s
+      alts' <- if b == fn_id then return alts else mapM go_alt alts
+      return (Case s' b ty alts')
+    go (Cast e co)           = (`Cast` co) <$> go e
+    go (Tick t e)            = Tick t <$> go e
+    go (Pack s w p)          = Pack s w <$> go p
+    go (Unpack w b pkg e)    = do
+      pkg' <- go pkg
+      e' <- if b == fn_id then return e else go e
+      return (Unpack w b pkg' e')
+
+    go_alt alt@(Alt con bs rhs)
+      | fn_id `elem` bs = return alt
+      | otherwise       = Alt con bs <$> go rhs
+
+    peel_wrap [] body = body
+    peel_wrap ((True, _, arg_e) : rest) (Lam b body)
+      | Just idx <- retainedArgIndex arg_e
+      = peel_wrap rest (replaceTermVarInExpr b idx body)
+    peel_wrap ((False, is_kept, arg_e) : rest) (Lam b body)
+      | Type ty <- arg_e, isTyVar b
+      = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` tyCoVarsOfType ty)
+            sub = extendTvSubst (mkEmptySubst in_scope) b ty
+        in peel_wrap rest (substExpr sub body)
+      | Coercion co <- arg_e, isCoVar b
+      = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` tyCoVarsOfCo co)
+            sub = extendCvSubst (mkEmptySubst in_scope) b co
+        in peel_wrap rest (substExpr sub body)
+      | Var v <- arg_e, isId b
+      = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` unitVarSet v
+                                     `unionVarSet` tyCoVarsOfType (varType v)
+                                     `unionVarSet` tyCoVarsOfType (idMult v))
+            sub = extendIdSubst (mkEmptySubst in_scope) b (Var v)
+        in peel_wrap rest (substExpr sub body)
+      -- Substitute every kept retained argument directly into the peeled
+      -- wrapper body instead of introducing a non-recursive let binding.
+      -- A kept argument passed to the worker in a foreach slot appears in
+      -- exprType body even when it does not appear in exprAnnotationFreeVars
+      -- body, so let-binding it fails Core Lint with an escaping runtime index.
+      -- Because mkWWstrPromoting routes every kept binder through keep_unsplit,
+      -- it occurs at most once in value position and never under a lambda.
+      | is_kept, isId b, not (isCoVar b)
+      = let in_scope = mkInScopeSet (exprFreeVars body `unionVarSet` exprFreeVars arg_e)
+            sub = extendIdSubst (mkEmptySubst in_scope) b arg_e
+        in peel_wrap rest (substExpr sub body)
+      | isId b
+      = let body' = peel_wrap rest body
+        in if not (isCoVar b)
+              && isManyTy (idMult b)
+              && (definitelyLiftedType (idType b) || exprOkForSpeculation arg_e)
+              && not (b `elemVarSet` exprFreeVars body')
+           then body'
+           else bindNonRec b arg_e body'
+    peel_wrap _ e
+      = pprPanic "rewriteSelfCalls: wrapper lambda mismatch" (ppr e)
+
+freshenWrapExpr :: CoreExpr -> UniqSM CoreExpr
+freshenWrapExpr e0 = go (mkEmptySubst (mkInScopeSet (exprFreeVars e0))) e0
+  where
+    go sub (Var v)           = return (lookupIdSubst sub v)
+    go _   e@(Lit _)         = return e
+    go sub (Type ty)         = return (Type (substTy sub ty))
+    go sub (Coercion co)     = return (Coercion (substCo sub co))
+    go sub (App f a)         = App <$> go sub f <*> go sub a
+    go sub (Lam b body)      = do (sub', b') <- cloneBndrM sub b
+                                  Lam b' <$> go sub' body
+    go sub (Let (NonRec b r) body) = do
+      r' <- go sub r
+      (sub', b') <- cloneBndrM sub b
+      Let (NonRec b' r') <$> go sub' body
+    go sub (Let (Rec prs) body) = do
+      (sub', bs') <- cloneRecIdBndrsM sub (map fst prs)
+      rs' <- mapM (go sub' . snd) prs
+      Let (Rec (zip bs' rs')) <$> go sub' body
+    go sub (Case s b ty alts) = do
+      s' <- go sub s
+      (sub', b') <- cloneBndrM sub b
+      alts' <- mapM (go_alt sub') alts
+      return (Case s' b' (substTy sub ty) alts')
+    go sub (Cast e co)       = Cast <$> go sub e <*> pure (substCo sub co)
+    go sub (Tick t e)        = Tick t <$> go sub e
+    go sub (Pack s w p)      = Pack (substTy sub s) (substTy sub w) <$> go sub p
+    go sub (Unpack w b p e)  = do
+      p' <- go sub p
+      (sub1, w') <- cloneBndrM sub w
+      (sub2, b') <- cloneBndrM sub1 b
+      Unpack w' b' p' <$> go sub2 e
+
+    go_alt sub (Alt con bs rhs) = do
+      (sub', bs') <- cloneBndrsM sub bs
+      Alt con bs' <$> go sub' rhs
+
+    cloneBndrM sub v = do
+      u <- getUniqueM
+      return (cloneBndr sub u v)
 
 mkStrWrapperInlinePrag :: InlinePragma (GhcPass p) -> [CoreRule] -> InlinePragma GhcTc
 mkStrWrapperInlinePrag (InlinePragma { inl_inline = fn_inl

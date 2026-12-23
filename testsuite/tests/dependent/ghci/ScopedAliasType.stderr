@@ -1,0 +1,5 @@
+<interactive>:1:1: error: [GHC-83605]
+    • Constraint solving for this retained function type is not supported yet:
+      ($dConvert :: Convert Bool Int) =>
+      foreach (x :: Bool) -> Marked (convert @Bool @Int $dConvert x)
+    • In the expression: direct @Bool @Int

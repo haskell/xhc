@@ -11,11 +11,11 @@ T21050.hs:8:18: error: [GHC-25897]
         f :: p -> Code m T (bound at T21050.hs:8:1)
 
 T21050.hs:11:18: error: [GHC-91028]
-    • Couldn't match type ‘a’ with ‘forall a1. a1’
+    • Couldn't match type ‘a’ with ‘forall a. a’
       Expected: Code Q a
         Actual: Code Q (forall a. a)
       Cannot equate type variable ‘a’
-      with a type involving polytypes: forall a1. a1
+      with a type involving polytypes: forall a. a
       ‘a’ is a rigid type variable bound by
         a type expected by the context:
           forall a. a

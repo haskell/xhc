@@ -1,0 +1,8 @@
+SizedMutualNonRegularPolarityFail.hs:17:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadMutual’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+
+SizedMutualNonRegularPolarityFail.hs:22:1: error: [GHC-92851]
+    Size parameter ‘i’ of inductive datatype ‘BadNest’ has invalid size variance ‘inv’.
+    Inductive datatypes require covariant (+) or irrelevant size parameters.
+

@@ -1,7 +1,6 @@
-
 read014.hs:4:1: warning: [GHC-38417] [-Wmissing-signatures (in -Wall)]
     Top-level binding with no type signature:
-      ng1 :: Num a => p -> a -> a
+      ng1 :: Num p1 => p2 -> p1 -> p1
 
 read014.hs:4:5: warning: [GHC-40910] [-Wunused-matches (in -Wextra)]
     Defined but not used: ‘x’
@@ -13,3 +12,4 @@ read014.hs:6:10: warning: [GHC-06201] [-Wmissing-methods (in -Wdefault)]
 
 read014.hs:8:53: warning: [GHC-40910] [-Wunused-matches (in -Wextra)]
     Defined but not used: ‘x’
+

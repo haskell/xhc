@@ -1,0 +1,16 @@
+NativeDependentProfCore.hs O0_prof_auto_all OK
+NativeDependentProfCore.hs O0_prof_auto_calls OK
+NativeDependentProfCore.hs O1_prof_auto_all OK
+NativeDependentProfCore.hs O1_prof_auto_calls OK
+NativeDependentProfCore.hs O1_prof_callers_all OK
+NativeDependentProfCore.hs O1_prof_late_inline OK
+NativeDependentProfCore.hs O1_prof_late_all OK
+NativeDependentProfCore.hs O2_prof_auto_calls OK
+NativeDependentProfScoped.hs O0_prof_auto_all OK
+NativeDependentProfScoped.hs O0_prof_auto_calls OK
+NativeDependentProfScoped.hs O1_prof_auto_all OK
+NativeDependentProfScoped.hs O1_prof_auto_calls OK
+NativeDependentProfScoped.hs O1_prof_callers_all OK
+NativeDependentProfScoped.hs O1_prof_late_inline OK
+NativeDependentProfScoped.hs O1_prof_late_all OK
+NativeDependentProfScoped.hs O2_prof_auto_calls OK

@@ -5,7 +5,7 @@
 \section{@Vars@: Variables}
 -}
 
-{-# LANGUAGE MultiWayIf, PatternSynonyms #-}
+{-# LANGUAGE MultiWayIf, PatternSynonyms, ViewPatterns #-}
 {-# OPTIONS_GHC -Wno-incomplete-record-updates #-}
 
 -- |
@@ -43,11 +43,11 @@ module GHC.Types.Var (
         OutVar, OutCoVar, OutId, OutTyVar, OutTyCoVar,
 
         -- ** Taking 'Var's apart
-        varName, varUnique, varType,
+        varName, varUnique, varType, varTermMode,
         varMultMaybe, idMult,
 
         -- ** Modifying 'Var's
-        setVarName, setVarUnique, setVarType,
+        setVarName, setVarUnique, setVarType, setVarTermMode,
         updateVarType, updateVarTypeM,
 
         -- ** Constructing, taking apart, modifying 'Id's
@@ -65,15 +65,28 @@ module GHC.Types.Var (
         mustHaveLocalBinding,
 
         -- * ForAllTyFlags
-        ForAllTyFlag(Invisible,Required,Specified,Inferred),
+        ForAllTyFlag(InvisibleForAll,RequiredForAll,Invisible,Required,Specified,Inferred),
+        forAllTermMode, setForAllTermMode,
         Specificity(..),
         isVisibleForAllTyFlag, isInvisibleForAllTyFlag, isInferredForAllTyFlag,
         isSpecifiedForAllTyFlag,
         coreTyLamForAllTyFlag, isCoreTyLamForAllTyFlag,
         eqForAllVis, cmpForAllVis, cmpForAllTyFlagExactly,
 
+        -- * Termination modes
+        TerminationMode(..), pprTerminationMode,
+        depFunTermMode, setDepFunTermMode,
+
+        -- * Retained function visibility
+        DepFunTyFlag(VisibleDepFun, InvisibleDepFun, DepFunVisible, DepFunInvisibleSpec, DepFunInvisible, DepFunInferred),
+        isInvisibleDepFunFlag, isInferredDepFunFlag,
+        eqDepFunVis, cmpDepFunVis, normalizeDepFunVis, pprDepFunTy,
+
+        -- * Erased existential visibility
+        ExistsTyFlag(..), pprExistsTy,
+
         -- * FunTyFlag
-        FunTyFlag(..), isVisibleFunArg, isInvisibleFunArg, isFUNArg,
+        FunTyFlag(..), funTyTermMode, funTyShape, isVisibleFunArg, isInvisibleFunArg, isFUNArg,
         mkFunTyFlag, visArg, invisArg,
         visArgTypeLike, visArgConstraintLike,
         invisArgTypeLike, invisArgConstraintLike,
@@ -254,7 +267,7 @@ in its @VarDetails@.
 -- Essentially a typed 'Name', that may also contain some additional information
 -- about the 'Var' and its use sites.
 data Var
-  = TyVar {  -- Type and kind variables
+  = TyVar {  -- Type and kind variables (programmatic termination mode)
              -- see Note [Kind and type variables]
         varName    :: !Name,
         realUnique :: {-# UNPACK #-} !Unique,
@@ -262,11 +275,24 @@ data Var
                                      -- Identical to the Unique in the name,
                                      -- cached here for speed
         varType    :: Kind           -- ^ The type or kind of the 'Var' in question
- }
+  }
+
+  | LogicalTyVar {  -- Type and kind variables with 'LogicalMode'
+        varName    :: !Name,
+        realUnique :: {-# UNPACK #-} !Unique,
+        varType    :: Kind
+  }
 
   | TcTyVar {                           -- Used only during type inference
                                         -- Used for kind variables during
                                         -- inference, as well
+        varName        :: !Name,
+        realUnique     :: {-# UNPACK #-} !Unique,
+        varType        :: Kind,
+        tc_tv_details  :: TcTyVarDetails
+  }
+
+  | LogicalTcTyVar {                    -- 'TcTyVar' with 'LogicalMode'
         varName        :: !Name,
         realUnique     :: {-# UNPACK #-} !Unique,
         varType        :: Kind,
@@ -278,14 +304,19 @@ data Var
         realUnique :: {-# UNPACK #-} !Unique,
         varType    :: Type,
         varMult    :: Mult,             -- See Note [Multiplicity of let binders]
-        idScope    :: IdScope,
+        idScope    :: !IdScope,
         id_details :: IdDetails,        -- Stable, doesn't change
         id_info    :: IdInfo }          -- Unstable, updated by simplifier
 
--- | Identifier Scope
-data IdScope    -- See Note [GlobalId/LocalId]
+-- | Identifier scope and termination mode packed as a nullary enumeration.
+-- See Note [GlobalId/LocalId].
+data IdScope
   = GlobalId
-  | LocalId ExportFlag
+  | GlobalLogicalId
+  | LocalIdNotExported
+  | LocalIdExported
+  | LocalLogicalNotExported
+  | LocalLogicalExported
 
 data ExportFlag   -- See Note [ExportFlag on binders]
   = NotExported   -- ^ Not exported: may be discarded as dead code.
@@ -358,7 +389,15 @@ instance Outputable Var where
                      | debug
                      -> brackets (text "tv")
 
+                  (LogicalTyVar {})
+                     | debug
+                     -> brackets (text "tv")
+
                   (TcTyVar {tc_tv_details = d})
+                     | dumpStyle sty || debug
+                     -> brackets (pprTcTyVarDetails d)
+
+                  (LogicalTcTyVar {tc_tv_details = d})
                      | dumpStyle sty || debug
                      -> brackets (pprTcTyVarDetails d)
 
@@ -376,9 +415,12 @@ instance Outputable Var where
                  -> ppr (varName var) <> ppr_var
 
 ppr_id_scope :: IdScope -> SDoc
-ppr_id_scope GlobalId              = text "gid"
-ppr_id_scope (LocalId Exported)    = text "lidx"
-ppr_id_scope (LocalId NotExported) = text "lid"
+ppr_id_scope GlobalId                = text "gid"
+ppr_id_scope GlobalLogicalId         = text "gid"
+ppr_id_scope LocalIdExported         = text "lidx"
+ppr_id_scope LocalLogicalExported    = text "lidx"
+ppr_id_scope LocalIdNotExported      = text "lid"
+ppr_id_scope LocalLogicalNotExported = text "lid"
 
 instance NamedThing Var where
   getName = varName
@@ -467,111 +509,423 @@ updateVarTypeM upd var
 *                                                                      *
 ********************************************************************* -}
 
--- | ForAllTyFlag
---
--- Is something required to appear in source Haskell ('Required'),
--- permitted by request ('Specified') (visible type application), or
--- prohibited entirely from appearing in source Haskell ('Inferred')?
--- See Note [VarBndrs, ForAllTyBinders, TyConBinders, and visibility] in "GHC.Core.TyCo.Rep"
-data ForAllTyFlag = Invisible !Specificity
-                  | Required
+-- | The visibility, specificity, and termination mode of an erased binder.
+-- Represented as a 6-constructor nullary enum so every value is static and
+-- pointer-tagged with zero heap allocation.
+-- See Note [Comparing visibility] in GHC.Core.TyCo.Compare.
+data ForAllTyFlag
+  = FafRequiredProg
+  | FafSpecifiedProg
+  | FafInferredProg
+  | FafRequiredLog
+  | FafSpecifiedLog
+  | FafInferredLog
   deriving (Data)
-  -- No Eq or Ord instances: compare ForAllTyFlags only with
-  -- `eqForAllVis` and `cmpForAllVis`.
-  -- See Note [Comparing visibility] in GHC.Core.TyCo.Compare
+  -- No Eq or Ord instances. Most Core comparisons ignore specificity.
+
+splitInvisibleForAll :: ForAllTyFlag -> Maybe (TerminationMode, Specificity)
+splitInvisibleForAll FafSpecifiedProg = Just (ProgrammaticMode, SpecifiedSpec)
+splitInvisibleForAll FafInferredProg  = Just (ProgrammaticMode, InferredSpec)
+splitInvisibleForAll FafSpecifiedLog  = Just (LogicalMode, SpecifiedSpec)
+splitInvisibleForAll FafInferredLog   = Just (LogicalMode, InferredSpec)
+splitInvisibleForAll _                = Nothing
+{-# INLINE splitInvisibleForAll #-}
+
+splitRequiredForAll :: ForAllTyFlag -> Maybe TerminationMode
+splitRequiredForAll FafRequiredProg = Just ProgrammaticMode
+splitRequiredForAll FafRequiredLog  = Just LogicalMode
+splitRequiredForAll _               = Nothing
+{-# INLINE splitRequiredForAll #-}
+
+splitInvisibleProg :: ForAllTyFlag -> Maybe Specificity
+splitInvisibleProg FafSpecifiedProg = Just SpecifiedSpec
+splitInvisibleProg FafInferredProg  = Just InferredSpec
+splitInvisibleProg _                = Nothing
+{-# INLINE splitInvisibleProg #-}
+
+pattern InvisibleForAll :: TerminationMode -> Specificity -> ForAllTyFlag
+pattern InvisibleForAll mode spec <- (splitInvisibleForAll -> Just (mode, spec))
+  where
+    InvisibleForAll ProgrammaticMode SpecifiedSpec = FafSpecifiedProg
+    InvisibleForAll ProgrammaticMode InferredSpec  = FafInferredProg
+    InvisibleForAll LogicalMode      SpecifiedSpec = FafSpecifiedLog
+    InvisibleForAll LogicalMode      InferredSpec  = FafInferredLog
+
+pattern RequiredForAll :: TerminationMode -> ForAllTyFlag
+pattern RequiredForAll mode <- (splitRequiredForAll -> Just mode)
+  where
+    RequiredForAll ProgrammaticMode = FafRequiredProg
+    RequiredForAll LogicalMode      = FafRequiredLog
+
+{-# COMPLETE InvisibleForAll, RequiredForAll #-}
+
+-- These patterns construct and match only the programmatic default.
+-- Use the full constructors or the shape predicates to inspect any mode.
+pattern Invisible :: Specificity -> ForAllTyFlag
+pattern Invisible spec <- (splitInvisibleProg -> Just spec)
+  where
+    Invisible SpecifiedSpec = FafSpecifiedProg
+    Invisible InferredSpec  = FafInferredProg
+
+pattern Required :: ForAllTyFlag
+pattern Required = FafRequiredProg
 
 pattern Inferred, Specified :: ForAllTyFlag
-pattern Inferred  = Invisible InferredSpec
-pattern Specified = Invisible SpecifiedSpec
+pattern Inferred  = FafInferredProg
+pattern Specified = FafSpecifiedProg
 
-{-# COMPLETE Required, Specified, Inferred #-}
+-- | Read the termination obligation of an erased argument.
+forAllTermMode :: ForAllTyFlag -> TerminationMode
+forAllTermMode FafRequiredProg  = ProgrammaticMode
+forAllTermMode FafSpecifiedProg = ProgrammaticMode
+forAllTermMode FafInferredProg  = ProgrammaticMode
+forAllTermMode FafRequiredLog   = LogicalMode
+forAllTermMode FafSpecifiedLog  = LogicalMode
+forAllTermMode FafInferredLog   = LogicalMode
+{-# INLINE forAllTermMode #-}
+
+-- | Replace the termination mode while preserving visibility and specificity.
+setForAllTermMode :: TerminationMode -> ForAllTyFlag -> ForAllTyFlag
+setForAllTermMode ProgrammaticMode FafRequiredLog   = FafRequiredProg
+setForAllTermMode ProgrammaticMode FafSpecifiedLog  = FafSpecifiedProg
+setForAllTermMode ProgrammaticMode FafInferredLog   = FafInferredProg
+setForAllTermMode LogicalMode      FafRequiredProg  = FafRequiredLog
+setForAllTermMode LogicalMode      FafSpecifiedProg = FafSpecifiedLog
+setForAllTermMode LogicalMode      FafInferredProg  = FafInferredLog
+setForAllTermMode _                flag             = flag
+{-# INLINE setForAllTermMode #-}
 
 instance Outputable ForAllTyFlag where
-  ppr Required  = text "[req]"
-  ppr Specified = text "[spec]"
-  ppr Inferred  = text "[infrd]"
+  ppr flag = ppr_vis flag <+> pprTerminationMode (forAllTermMode flag)
+    where
+      ppr_vis FafRequiredProg  = text "[req]"
+      ppr_vis FafRequiredLog   = text "[req]"
+      ppr_vis FafSpecifiedProg = text "[spec]"
+      ppr_vis FafSpecifiedLog  = text "[spec]"
+      ppr_vis FafInferredProg  = text "[infrd]"
+      ppr_vis FafInferredLog   = text "[infrd]"
 
 instance Binary ForAllTyFlag where
-  put_ bh Required  = putByte bh 0
-  put_ bh Specified = putByte bh 1
-  put_ bh Inferred  = putByte bh 2
+  put_ bh FafRequiredProg  = putByte bh 0
+  put_ bh FafSpecifiedProg = putByte bh 1
+  put_ bh FafInferredProg  = putByte bh 2
+  put_ bh FafRequiredLog   = putByte bh 3
+  put_ bh FafSpecifiedLog  = putByte bh 4
+  put_ bh FafInferredLog   = putByte bh 5
 
   get bh = do
     h <- getByte bh
     case h of
-      0 -> return Required
-      1 -> return Specified
-      _ -> return Inferred
+      0 -> return FafRequiredProg
+      1 -> return FafSpecifiedProg
+      2 -> return FafInferredProg
+      3 -> return FafRequiredLog
+      4 -> return FafSpecifiedLog
+      5 -> return FafInferredLog
+      _ -> fail "Unknown ForAllTyFlag tag"
 
 instance NFData ForAllTyFlag where
-  rnf (Invisible spec) = rnf spec
-  rnf Required = ()
+  rnf flag = flag `seq` ()
 
 -- | Does this 'ForAllTyFlag' classify an argument that is written in Haskell?
 isVisibleForAllTyFlag :: ForAllTyFlag -> Bool
-isVisibleForAllTyFlag af = not (isInvisibleForAllTyFlag af)
+isVisibleForAllTyFlag FafRequiredProg = True
+isVisibleForAllTyFlag FafRequiredLog  = True
+isVisibleForAllTyFlag _               = False
+{-# INLINE isVisibleForAllTyFlag #-}
 
 -- | Does this 'ForAllTyFlag' classify an argument that is not written in Haskell?
 isInvisibleForAllTyFlag :: ForAllTyFlag -> Bool
-isInvisibleForAllTyFlag (Invisible {}) = True
-isInvisibleForAllTyFlag Required       = False
+isInvisibleForAllTyFlag FafRequiredProg = False
+isInvisibleForAllTyFlag FafRequiredLog  = False
+isInvisibleForAllTyFlag _               = True
+{-# INLINE isInvisibleForAllTyFlag #-}
 
 isInferredForAllTyFlag :: ForAllTyFlag -> Bool
 -- More restrictive than isInvisibleForAllTyFlag
-isInferredForAllTyFlag (Invisible InferredSpec) = True
-isInferredForAllTyFlag _                        = False
+isInferredForAllTyFlag FafInferredProg = True
+isInferredForAllTyFlag FafInferredLog  = True
+isInferredForAllTyFlag _               = False
+{-# INLINE isInferredForAllTyFlag #-}
 
 isSpecifiedForAllTyFlag :: ForAllTyFlag -> Bool
 -- More restrictive than isInvisibleForAllTyFlag
-isSpecifiedForAllTyFlag (Invisible SpecifiedSpec) = True
-isSpecifiedForAllTyFlag _                         = False
+isSpecifiedForAllTyFlag FafSpecifiedProg = True
+isSpecifiedForAllTyFlag FafSpecifiedLog  = True
+isSpecifiedForAllTyFlag _                = False
+{-# INLINE isSpecifiedForAllTyFlag #-}
 
 coreTyLamForAllTyFlag :: ForAllTyFlag
--- ^ The ForAllTyFlag on a (Lam a e) term, where `a` is a type variable.
--- If you want other ForAllTyFlag, use a cast.
--- See Note [Required foralls in Core] in GHC.Core.TyCo.Rep
+-- ^ The default ForAllTyFlag on a (Lam a e) term binding a type variable.
+-- A logical binder keeps the specified shape and its own mode.
+-- See Note [Required foralls in Core] in GHC.Core.TyCo.Rep.
 coreTyLamForAllTyFlag = Specified
 
+-- | Does the flag have the invisible shape permitted on a Core type lambda?
 isCoreTyLamForAllTyFlag :: ForAllTyFlag -> Bool
--- ^ Is this flag the same as 'coreTyLamForAllTyFlag', according to `eqForAllVis`?
--- Since 'coreTyLamForAllTyFlag' is 'Specified', this is true of any invisible flag;
--- so this function is the same as 'isInvisibleForAllTyFlag', but its name
--- documents its purpose. See Note [Comparing visibility] in GHC.Core.TyCo.Compare
-isCoreTyLamForAllTyFlag (Invisible {}) = True
-isCoreTyLamForAllTyFlag Required       = False
+isCoreTyLamForAllTyFlag = isInvisibleForAllTyFlag
 
--- | Do these denote the same level of visibility? 'Required'
--- arguments are visible, others are not. So this function
--- equates 'Specified' and 'Inferred'.
--- See Note [Comparing visibility] in GHC.Core.TyCo.Compare
+-- | Compare visibility and termination mode, ignoring specificity.
+-- See Note [Comparing visibility] in GHC.Core.TyCo.Compare.
 eqForAllVis :: ForAllTyFlag -> ForAllTyFlag -> Bool
-eqForAllVis Required      Required      = True
-eqForAllVis (Invisible _) (Invisible _) = True
-eqForAllVis _             _             = False
+eqForAllVis a b = isInvisibleForAllTyFlag a == isInvisibleForAllTyFlag b
+               && forAllTermMode a == forAllTermMode b
 
--- | Compare levels of visibility. 'Required' arguments are visible,
--- others are not. So this function equates 'Specified' and 'Inferred'.
--- See Note [Comparing visibility] in GHC.Core.TyCo.Compare
+-- | Order visibility before termination mode, ignoring specificity.
 cmpForAllVis :: ForAllTyFlag -> ForAllTyFlag -> Ordering
-cmpForAllVis Required      Required       = EQ
-cmpForAllVis Required      (Invisible {}) = LT
-cmpForAllVis (Invisible _) Required       = GT
-cmpForAllVis (Invisible _) (Invisible _)  = EQ
+cmpForAllVis a b = compare (isInvisibleForAllTyFlag a, forAllTermMode a)
+                           (isInvisibleForAllTyFlag b, forAllTermMode b)
 
--- | Compare 'ForAllTyFlag's /exactly/, distinguishing 'Specified' from 'Inferred'
--- (unlike 'cmpForAllVis').  The order is Inferred < Specified < Required.
--- Use this only when you really need an exact comparison, e.g. for deduplication
--- in interface files; see Note [Ord instance of IfaceType] in GHC.Iface.Type.
--- Otherwise use 'eqForAllVis' or 'cmpForAllVis';
--- see Note [Comparing visibility] in GHC.Core.TyCo.Compare
+-- | Compare specificity, visibility, and mode. The visibility order is
+-- inferred, specified, required. Use this for interface deduplication.
+-- See Note [Ord instance of IfaceType] in GHC.Iface.Type.
 cmpForAllTyFlagExactly :: ForAllTyFlag -> ForAllTyFlag -> Ordering
-cmpForAllTyFlagExactly Inferred  Inferred  = EQ
-cmpForAllTyFlagExactly Inferred  _         = LT
-cmpForAllTyFlagExactly Specified Inferred  = GT
-cmpForAllTyFlagExactly Specified Specified = EQ
-cmpForAllTyFlagExactly Specified Required  = LT
-cmpForAllTyFlagExactly Required  Required  = EQ
-cmpForAllTyFlagExactly Required  _         = GT
+cmpForAllTyFlagExactly a b = compare (visibility a, forAllTermMode a)
+                                    (visibility b, forAllTermMode b)
+  where
+    visibility FafInferredProg  = 0 :: Int
+    visibility FafInferredLog   = 0
+    visibility FafSpecifiedProg = 1
+    visibility FafSpecifiedLog  = 1
+    visibility FafRequiredProg  = 2
+    visibility FafRequiredLog   = 2
+
+-- | Selects checking and elimination at the source existential binder.
+data ExistsTyFlag = ExplicitExists | ImplicitExists
+  deriving (Eq, Ord, Data)
+
+-- | Print the source binder and payload with the selected separator.
+pprExistsTy :: ExistsTyFlag -> SDoc -> SDoc -> SDoc
+pprExistsTy flag binder payload =
+  text "exists" <+> (case flag of
+    ExplicitExists -> binder <+> vbar
+    ImplicitExists -> binder <> dot) <+> payload
+
+-- | The termination obligation on an argument.
+-- See Note [Termination modes on retained binders].
+data TerminationMode = ProgrammaticMode | LogicalMode
+  deriving (Eq, Ord, Data, Show)
+
+-- | Read the termination mode of a binding occurrence.
+varTermMode :: Var -> TerminationMode
+varTermMode (LogicalTyVar {})   = LogicalMode
+varTermMode (LogicalTcTyVar {}) = LogicalMode
+varTermMode (Id { idScope = s }) = case s of
+  GlobalLogicalId         -> LogicalMode
+  LocalLogicalNotExported -> LogicalMode
+  LocalLogicalExported    -> LogicalMode
+  _                       -> ProgrammaticMode
+varTermMode _ = ProgrammaticMode
+{-# INLINE varTermMode #-}
+
+-- | Set the mode on a binding occurrence. A use site gets its obligation
+-- from the binding in its lexical context.
+setVarTermMode :: TerminationMode -> Var -> Var
+setVarTermMode ProgrammaticMode v = case v of
+  LogicalTyVar n u t     -> TyVar n u t
+  LogicalTcTyVar n u t d -> TcTyVar n u t d
+  Id n u t m s d i -> case s of
+    GlobalLogicalId         -> Id n u t m GlobalId d i
+    LocalLogicalNotExported -> Id n u t m LocalIdNotExported d i
+    LocalLogicalExported    -> Id n u t m LocalIdExported d i
+    _                       -> v
+  _ -> v
+setVarTermMode LogicalMode v = case v of
+  TyVar n u t     -> LogicalTyVar n u t
+  TcTyVar n u t d -> LogicalTcTyVar n u t d
+  Id n u t m s d i -> case s of
+    GlobalId           -> Id n u t m GlobalLogicalId d i
+    LocalIdNotExported -> Id n u t m LocalLogicalNotExported d i
+    LocalIdExported    -> Id n u t m LocalLogicalExported d i
+    _                  -> v
+  _ -> v
+
+instance NFData TerminationMode where
+  rnf mode = mode `seq` ()
+
+-- | Print a source annotation when a binder requires a logical argument.
+pprTerminationMode :: TerminationMode -> SDoc
+pprTerminationMode ProgrammaticMode = empty
+pprTerminationMode LogicalMode      = text "%L"
+
+-- | Source visibility, specificity and termination mode of a retained binder.
+-- Represented as a 6-constructor nullary enum so every value is static and
+-- pointer-tagged with zero heap allocation.
+data DepFunTyFlag
+  = DffVisibleProg
+  | DffVisibleLog
+  | DffInferredProg
+  | DffSpecifiedProg
+  | DffInferredLog
+  | DffSpecifiedLog
+  deriving (Eq, Ord, Data)
+
+splitVisibleDepFun :: DepFunTyFlag -> Maybe TerminationMode
+splitVisibleDepFun DffVisibleProg = Just ProgrammaticMode
+splitVisibleDepFun DffVisibleLog  = Just LogicalMode
+splitVisibleDepFun _              = Nothing
+{-# INLINE splitVisibleDepFun #-}
+
+splitInvisibleDepFun :: DepFunTyFlag -> Maybe (TerminationMode, Specificity)
+splitInvisibleDepFun DffSpecifiedProg = Just (ProgrammaticMode, SpecifiedSpec)
+splitInvisibleDepFun DffInferredProg  = Just (ProgrammaticMode, InferredSpec)
+splitInvisibleDepFun DffSpecifiedLog  = Just (LogicalMode, SpecifiedSpec)
+splitInvisibleDepFun DffInferredLog   = Just (LogicalMode, InferredSpec)
+splitInvisibleDepFun _                = Nothing
+{-# INLINE splitInvisibleDepFun #-}
+
+splitDepFunInvisibleSpec :: DepFunTyFlag -> Maybe Specificity
+splitDepFunInvisibleSpec DffSpecifiedProg = Just SpecifiedSpec
+splitDepFunInvisibleSpec DffInferredProg  = Just InferredSpec
+splitDepFunInvisibleSpec _                = Nothing
+{-# INLINE splitDepFunInvisibleSpec #-}
+
+pattern VisibleDepFun :: TerminationMode -> DepFunTyFlag
+pattern VisibleDepFun mode <- (splitVisibleDepFun -> Just mode)
+  where
+    VisibleDepFun ProgrammaticMode = DffVisibleProg
+    VisibleDepFun LogicalMode      = DffVisibleLog
+
+pattern InvisibleDepFun :: TerminationMode -> Specificity -> DepFunTyFlag
+pattern InvisibleDepFun mode spec <- (splitInvisibleDepFun -> Just (mode, spec))
+  where
+    InvisibleDepFun ProgrammaticMode SpecifiedSpec = DffSpecifiedProg
+    InvisibleDepFun ProgrammaticMode InferredSpec  = DffInferredProg
+    InvisibleDepFun LogicalMode      SpecifiedSpec = DffSpecifiedLog
+    InvisibleDepFun LogicalMode      InferredSpec  = DffInferredLog
+
+{-# COMPLETE VisibleDepFun, InvisibleDepFun #-}
+
+{- Note [Termination modes on retained binders]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A binder's mode states an obligation on its argument. Visibility records
+how the caller supplies the argument. Both visible and invisible retained
+binders consume a value in Core. The visibility patterns below construct
+and match the programmatic default. When transforming a type, retain the original
+flag or copy its mode if the visibility changes.
+
+Nominal type comparison and TypeMap keys distinguish the modes. A coercion
+can change visibility at representational role but must retain the mode.
+In particular, subsumption of a logical term into programmatic code does
+not supply a symmetric equality of function types.
+-}
+
+pattern DepFunVisible :: DepFunTyFlag
+pattern DepFunVisible = DffVisibleProg
+
+pattern DepFunInvisibleSpec :: Specificity -> DepFunTyFlag
+pattern DepFunInvisibleSpec spec <- (splitDepFunInvisibleSpec -> Just spec)
+  where
+    DepFunInvisibleSpec SpecifiedSpec = DffSpecifiedProg
+    DepFunInvisibleSpec InferredSpec  = DffInferredProg
+
+-- | Read the obligation for an argument at this binder.
+depFunTermMode :: DepFunTyFlag -> TerminationMode
+depFunTermMode DffVisibleProg   = ProgrammaticMode
+depFunTermMode DffInferredProg  = ProgrammaticMode
+depFunTermMode DffSpecifiedProg = ProgrammaticMode
+depFunTermMode DffVisibleLog    = LogicalMode
+depFunTermMode DffInferredLog   = LogicalMode
+depFunTermMode DffSpecifiedLog  = LogicalMode
+{-# INLINE depFunTermMode #-}
+
+-- | Replace the termination mode while preserving visibility and specificity.
+setDepFunTermMode :: TerminationMode -> DepFunTyFlag -> DepFunTyFlag
+setDepFunTermMode ProgrammaticMode DffVisibleLog    = DffVisibleProg
+setDepFunTermMode ProgrammaticMode DffInferredLog   = DffInferredProg
+setDepFunTermMode ProgrammaticMode DffSpecifiedLog  = DffSpecifiedProg
+setDepFunTermMode LogicalMode      DffVisibleProg   = DffVisibleLog
+setDepFunTermMode LogicalMode      DffInferredProg  = DffInferredLog
+setDepFunTermMode LogicalMode      DffSpecifiedProg = DffSpecifiedLog
+setDepFunTermMode _                flag             = flag
+{-# INLINE setDepFunTermMode #-}
+
+instance Show DepFunTyFlag where
+  show DffVisibleProg   = "DepFunVisible"
+  show DffVisibleLog    = "DepFunVisible %L"
+  show DffSpecifiedProg = "DepFunInvisible"
+  show DffSpecifiedLog  = "DepFunInvisible %L"
+  show DffInferredProg  = "DepFunInferred"
+  show DffInferredLog   = "DepFunInferred %L"
+
+pattern DepFunInvisible :: DepFunTyFlag
+pattern DepFunInvisible <- (splitDepFunInvisibleSpec -> Just _)
+  where
+    DepFunInvisible = DffSpecifiedProg
+
+pattern DepFunInferred :: DepFunTyFlag
+pattern DepFunInferred = DffInferredProg
+
+-- | Test whether a 'DepFunTyFlag' is invisible in source syntax.
+isInvisibleDepFunFlag :: DepFunTyFlag -> Bool
+isInvisibleDepFunFlag DffVisibleProg = False
+isInvisibleDepFunFlag DffVisibleLog  = False
+isInvisibleDepFunFlag _              = True
+{-# INLINE isInvisibleDepFunFlag #-}
+
+-- | Test whether an invisible 'DepFunTyFlag' has 'InferredSpec'.
+isInferredDepFunFlag :: DepFunTyFlag -> Bool
+isInferredDepFunFlag DffInferredProg = True
+isInferredDepFunFlag DffInferredLog  = True
+isInferredDepFunFlag _               = False
+{-# INLINE isInferredDepFunFlag #-}
+
+-- | Compare visibility and mode, ignoring invisible specificity.
+-- See Note [Termination modes on retained binders].
+eqDepFunVis :: DepFunTyFlag -> DepFunTyFlag -> Bool
+eqDepFunVis l r = depFunTermMode l == depFunTermMode r
+               && isInvisibleDepFunFlag l == isInvisibleDepFunFlag r
+
+-- | Order binders according to the same distinctions as 'eqDepFunVis'.
+cmpDepFunVis :: DepFunTyFlag -> DepFunTyFlag -> Ordering
+cmpDepFunVis l r =
+  case compare (isInvisibleDepFunFlag l) (isInvisibleDepFunFlag r) of
+    EQ -> compare (depFunTermMode l) (depFunTermMode r)
+    ord -> ord
+
+-- | Canonicalize invisible specificity for 'TypeMap' keys.
+normalizeDepFunVis :: DepFunTyFlag -> DepFunTyFlag
+normalizeDepFunVis DffInferredProg = DffSpecifiedProg
+normalizeDepFunVis DffInferredLog  = DffSpecifiedLog
+normalizeDepFunVis flag            = flag
+
+-- | Print a retained quantifier binder and body using the source delimiter
+-- for its visibility and specificity.
+pprDepFunTy :: DepFunTyFlag -> SDoc -> SDoc -> SDoc
+pprDepFunTy DffVisibleProg   binder_inner body =
+  sep [text "foreach" <+> parens binder_inner, arrow <+> body]
+pprDepFunTy DffVisibleLog    binder_inner body =
+  sep [text "foreach" <+> parens binder_inner, arrow <+> body]
+pprDepFunTy DffSpecifiedProg binder_inner body =
+  sep [text "foreach" <+> parens binder_inner <> dot, body]
+pprDepFunTy DffSpecifiedLog  binder_inner body =
+  sep [text "foreach" <+> parens binder_inner <> dot, body]
+pprDepFunTy DffInferredProg  binder_inner body =
+  sep [text "foreach" <+> braces binder_inner <> dot, body]
+pprDepFunTy DffInferredLog   binder_inner body =
+  sep [text "foreach" <+> braces binder_inner <> dot, body]
+
+instance Binary DepFunTyFlag where
+  put_ bh DffVisibleProg   = putByte bh 0
+  put_ bh DffSpecifiedProg = putByte bh 1
+  put_ bh DffInferredProg  = putByte bh 2
+  put_ bh DffVisibleLog    = putByte bh 3
+  put_ bh DffSpecifiedLog  = putByte bh 4
+  put_ bh DffInferredLog   = putByte bh 5
+
+  get bh = do
+    tag <- getByte bh
+    case tag of
+      0 -> return DffVisibleProg
+      1 -> return DffSpecifiedProg
+      2 -> return DffInferredProg
+      3 -> return DffVisibleLog
+      4 -> return DffSpecifiedLog
+      5 -> return DffInferredLog
+      _ -> fail ("DepFunTyFlag: invalid tag " ++ show tag)
+
+instance NFData DepFunTyFlag where
+  rnf flag = flag `seq` ()
 
 {- *********************************************************************
 *                                                                      *
@@ -589,9 +943,21 @@ data FunTyFlag
   | FTF_T_C           -- (-=>) Type -> Constraint
   | FTF_C_T           -- (=>)  Constraint -> Type
   | FTF_C_C           -- (==>) Constraint -> Constraint
+  | FTF_Logical       -- (%L ->) Type -> Type
   deriving (Eq, Ord, Data)
 
+-- | Recover the argument obligation of an ordinary arrow.
+funTyTermMode :: FunTyFlag -> TerminationMode
+funTyTermMode FTF_Logical = LogicalMode
+funTyTermMode _           = ProgrammaticMode
+
+-- | Recover the cached classification of the two endpoint kinds.
+funTyShape :: FunTyFlag -> FunTyFlag
+funTyShape FTF_Logical = FTF_T_T
+funTyShape af          = af
+
 instance Outputable FunTyFlag where
+  ppr FTF_Logical = text "[%L ->]"
   ppr FTF_T_T  = text "[->]"
   ppr FTF_T_C  = text "[-=>]"
   ppr FTF_C_T  = text "[=>]"
@@ -602,6 +968,7 @@ instance Binary FunTyFlag where
   put_ bh FTF_T_C = putByte bh 1
   put_ bh FTF_C_T = putByte bh 2
   put_ bh FTF_C_C = putByte bh 3
+  put_ bh FTF_Logical = putByte bh 4
 
   get bh = do
     h <- getByte bh
@@ -609,13 +976,16 @@ instance Binary FunTyFlag where
       0 -> return FTF_T_T
       1 -> return FTF_T_C
       2 -> return FTF_C_T
-      _ -> return FTF_C_C
+      3 -> return FTF_C_C
+      4 -> return FTF_Logical
+      _ -> fail ("FunTyFlag: invalid tag " ++ show h)
 
 instance NFData FunTyFlag where
   rnf FTF_T_T = ()
   rnf FTF_T_C = ()
   rnf FTF_C_T = ()
   rnf FTF_C_C = ()
+  rnf FTF_Logical = ()
 
 mkFunTyFlag :: TypeOrConstraint -> TypeOrConstraint -> FunTyFlag
 mkFunTyFlag TypeLike       torc = visArg torc
@@ -645,23 +1015,27 @@ isInvisibleFunArg :: FunTyFlag -> Bool
 isInvisibleFunArg af = not (isVisibleFunArg af)
 
 isVisibleFunArg :: FunTyFlag -> Bool
+isVisibleFunArg FTF_Logical = True
 isVisibleFunArg FTF_T_T = True
 isVisibleFunArg FTF_T_C = True
 isVisibleFunArg _       = False
 
 isFUNArg :: FunTyFlag -> Bool
 -- This one, FUN, or (->), has an extra multiplicity argument
+isFUNArg FTF_Logical = True
 isFUNArg FTF_T_T = True
 isFUNArg _       = False
 
 funTyFlagArgTypeOrConstraint :: FunTyFlag -> TypeOrConstraint
 -- Whether it /takes/ a type or a constraint
+funTyFlagArgTypeOrConstraint FTF_Logical = TypeLike
 funTyFlagArgTypeOrConstraint FTF_T_T = TypeLike
 funTyFlagArgTypeOrConstraint FTF_T_C = TypeLike
 funTyFlagArgTypeOrConstraint _       = ConstraintLike
 
 funTyFlagResultTypeOrConstraint :: FunTyFlag -> TypeOrConstraint
 -- Whether it /returns/ a type or a constraint
+funTyFlagResultTypeOrConstraint FTF_Logical = TypeLike
 funTyFlagResultTypeOrConstraint FTF_T_T = TypeLike
 funTyFlagResultTypeOrConstraint FTF_C_T = TypeLike
 funTyFlagResultTypeOrConstraint _       = ConstraintLike
@@ -674,8 +1048,10 @@ FunTyFlag is used principally in the FunTy constructor of Type.
   FunTy FTF_T_C t1 t2   means   t1 -=> t2
   FunTy FTF_C_C t1 t2   means   t1 ==> t2
 
-However, the FunTyFlag in a FunTy is just redundant, cached
-information.  In (FunTy { ft_af = af, ft_arg = t1, ft_res = t2 })
+For programmatic arrows, FunTyFlag is cached information about the
+endpoint kinds. For a logical arrow, funTyShape recovers that cache.
+The argument obligation must survive splitting and reconstruction.
+See Note [Logical function type constructor] in GHC.Builtin.WiredIn.Prim.  In (FunTy { ft_af = af, ft_arg = t1, ft_res = t2 })
   ---------------------------------------------
   (isPredTy t1)   (isPredTy ty)     FunTyFlag
   ---------------------------------------------
@@ -840,9 +1216,14 @@ mapVarBndrs :: (var -> var') -> [VarBndr var flag] -> [VarBndr var' flag]
 mapVarBndrs f = map (mapVarBndr f)
 
 instance Outputable tv => Outputable (VarBndr tv ForAllTyFlag) where
-  ppr (Bndr v Required)  = ppr v
-  ppr (Bndr v Specified) = char '@' <> ppr v
-  ppr (Bndr v Inferred)  = braces (ppr v)
+  ppr (Bndr v flag)
+    | isVisibleForAllTyFlag flag   = binder
+    | isSpecifiedForAllTyFlag flag = char '@' <> binder
+    | otherwise                    = braces binder
+    where
+      binder = case forAllTermMode flag of
+        ProgrammaticMode -> ppr v
+        LogicalMode -> parens (ppr v <+> pprTerminationMode LogicalMode)
 
 instance Outputable tv => Outputable (VarBndr tv Specificity) where
   ppr = ppr . tyVarSpecToBinder
@@ -881,9 +1262,7 @@ data PiTyBinder
 
 instance Outputable PiTyBinder where
   ppr (Anon ty af) = ppr af <+> ppr ty
-  ppr (Named (Bndr v Required))  = ppr v
-  ppr (Named (Bndr v Specified)) = char '@' <> ppr v
-  ppr (Named (Bndr v Inferred))  = braces (ppr v)
+  ppr (Named bndr) = ppr bndr
 
 -- | 'PiTyVarBinder' is like 'PiTyBinder', but there can only be 'TyVar'
 -- in the 'Named' field.
@@ -1170,7 +1549,7 @@ updateTyVarKindM update tv
 mkTyVar :: Name -> Kind -> TyVar
 mkTyVar name kind = TyVar { varName    = name
                           , realUnique = nameUnique name
-                          , varType  = kind
+                          , varType    = kind
                           }
 
 mkTcTyVar :: Name -> Kind -> TcTyVarDetails -> TyVar
@@ -1184,9 +1563,11 @@ mkTcTyVar name kind details
 
 tcTyVarDetails :: TyVar -> TcTyVarDetails
 -- See Note [TcTyVars and TyVars in the typechecker] in GHC.Tc.Utils.TcType
-tcTyVarDetails (TcTyVar { tc_tv_details = details }) = details
+tcTyVarDetails (TcTyVar { tc_tv_details = details })        = details
+tcTyVarDetails (LogicalTcTyVar { tc_tv_details = details }) = details
 -- MP: This should never happen, but it does. Future work is to turn this into a panic.
-tcTyVarDetails (TyVar {})                            = vanillaSkolemTvUnk
+tcTyVarDetails (TyVar {})                                   = vanillaSkolemTvUnk
+tcTyVarDetails (LogicalTyVar {})                            = vanillaSkolemTvUnk
 tcTyVarDetails var = pprPanic "tcTyVarDetails" (ppr var <+> dcolon <+> pprKind (tyVarKind var))
 
 setTcTyVarDetails :: TyVar -> TcTyVarDetails -> TyVar
@@ -1218,20 +1599,20 @@ mkGlobalVar details name ty info
 
 mkLocalVar :: IdDetails -> Name -> Mult -> Type -> IdInfo -> Id
 mkLocalVar details name w ty info
-  = mk_id name w ty (LocalId NotExported) details  info
+  = mk_id name w ty LocalIdNotExported details info
 
 mkCoVar :: Name -> Type -> CoVar
 -- Coercion variables have no IdInfo
-mkCoVar name ty = mk_id name manyDataConTy ty (LocalId NotExported) coVarDetails vanillaIdInfo
+mkCoVar name ty = mk_id name manyDataConTy ty LocalIdNotExported coVarDetails vanillaIdInfo
 
 -- | Exported 'Var's will not be removed as dead code
 mkExportedLocalVar :: IdDetails -> Name -> Type -> IdInfo -> Id
 mkExportedLocalVar details name ty info
-  = mk_id name manyDataConTy ty (LocalId Exported) details info
+  = mk_id name manyDataConTy ty LocalIdExported details info
   -- There is no support for exporting linear variables. See also [mkGlobalVar]
 
 mk_id :: Name -> Mult -> Type -> IdScope -> IdDetails -> IdInfo -> Id
-mk_id name !w ty scope details info
+mk_id name !w ty !scope details info
   = Id { varName    = name,
          realUnique = nameUnique name,
          varMult    = w,
@@ -1249,19 +1630,33 @@ setIdDetails id details = id { id_details = details }
 
 globaliseId :: Id -> Id
 -- ^ If it's a local, make it global
-globaliseId id = id { idScope = GlobalId }
+globaliseId id@(Id { idScope = s }) = case s of
+  GlobalId                -> id
+  GlobalLogicalId         -> id
+  LocalIdNotExported      -> id { idScope = GlobalId }
+  LocalIdExported         -> id { idScope = GlobalId }
+  LocalLogicalNotExported -> id { idScope = GlobalLogicalId }
+  LocalLogicalExported    -> id { idScope = GlobalLogicalId }
+globaliseId other = pprPanic "globaliseId" (ppr other)
 
 setIdExported :: Id -> Id
 -- ^ Exports the given local 'Id'. Can also be called on global 'Id's, such as data constructors
 -- and class operations, which are born as global 'Id's and automatically exported
-setIdExported id@(Id { idScope = LocalId {} }) = id { idScope = LocalId Exported }
-setIdExported id@(Id { idScope = GlobalId })   = id
-setIdExported tv                               = pprPanic "setIdExported" (ppr tv)
+setIdExported id@(Id { idScope = s }) = case s of
+  LocalIdNotExported      -> id { idScope = LocalIdExported }
+  LocalLogicalNotExported -> id { idScope = LocalLogicalExported }
+  _                       -> id
+setIdExported tv = pprPanic "setIdExported" (ppr tv)
 
 setIdNotExported :: Id -> Id
 -- ^ We can only do this to LocalIds
-setIdNotExported id = assert (isLocalId id) $
-                      id { idScope = LocalId NotExported }
+setIdNotExported id@(Id { idScope = s }) = case s of
+  LocalIdExported         -> id { idScope = LocalIdNotExported }
+  LocalLogicalExported    -> id { idScope = LocalLogicalNotExported }
+  LocalIdNotExported      -> id
+  LocalLogicalNotExported -> id
+  _                       -> assertPpr False (ppr id) id
+setIdNotExported tv = pprPanic "setIdNotExported" (ppr tv)
 
 -----------------------
 updateIdTypeButNotMult :: (Type -> Type) -> Id -> Id
@@ -1301,13 +1696,13 @@ setIdMult id !r | isId id = id { varMult = r }
 -- | Is this a type-level (i.e., computationally irrelevant, thus erasable)
 -- variable? Satisfies @isTyVar = not . isId@.
 isTyVar :: Var -> Bool        -- True of both TyVar and TcTyVar
-isTyVar (TyVar {})   = True
-isTyVar (TcTyVar {}) = True
-isTyVar _            = False
+isTyVar (Id {}) = False
+isTyVar _       = True
 
 isTcTyVar :: Var -> Bool      -- True of TcTyVar only
-isTcTyVar (TcTyVar {}) = True
-isTcTyVar _            = False
+isTcTyVar (TcTyVar {})        = True
+isTcTyVar (LogicalTcTyVar {}) = True
+isTcTyVar _                   = False
 
 isTyCoVar :: Var -> Bool
 isTyCoVar v = isTyVar v || isCoVar v
@@ -1331,12 +1726,20 @@ isNonCoVarId (Id { id_details = details }) = not (isCoVarDetails details)
 isNonCoVarId _                             = False
 
 isLocalId :: Var -> Bool
-isLocalId (Id { idScope = LocalId _ }) = True
-isLocalId _                            = False
+isLocalId (Id { idScope = s }) = case s of
+  GlobalId        -> False
+  GlobalLogicalId -> False
+  _               -> True
+isLocalId _ = False
 
 isLocalId_maybe :: Var -> Maybe ExportFlag
-isLocalId_maybe (Id { idScope = LocalId ef }) = Just ef
-isLocalId_maybe _                             = Nothing
+isLocalId_maybe (Id { idScope = s }) = case s of
+  LocalIdNotExported      -> Just NotExported
+  LocalLogicalNotExported -> Just NotExported
+  LocalIdExported         -> Just Exported
+  LocalLogicalExported    -> Just Exported
+  _                       -> Nothing
+isLocalId_maybe _ = Nothing
 
 -- | 'isLocalVar' returns @True@ for type variables as well as local 'Id's
 -- These are the variables that we need to pay attention to when finding free
@@ -1345,8 +1748,11 @@ isLocalVar :: Var -> Bool
 isLocalVar v = not (isGlobalId v)
 
 isGlobalId :: Var -> Bool
-isGlobalId (Id { idScope = GlobalId }) = True
-isGlobalId _                           = False
+isGlobalId (Id { idScope = s }) = case s of
+  GlobalId        -> True
+  GlobalLogicalId -> True
+  _               -> False
+isGlobalId _ = False
 
 -- | 'mustHaveLocalBinding' returns @True@ of 'Id's and 'TyVar's
 -- that must have a binding in this module.  The converse
@@ -1358,6 +1764,8 @@ mustHaveLocalBinding var = isLocalVar var
 
 -- | 'isExportedIdVar' means \"don't throw this away\"
 isExportedId :: Var -> Bool
-isExportedId (Id { idScope = GlobalId })        = True
-isExportedId (Id { idScope = LocalId Exported}) = True
+isExportedId (Id { idScope = s }) = case s of
+  LocalIdNotExported      -> False
+  LocalLogicalNotExported -> False
+  _                       -> True
 isExportedId _ = False

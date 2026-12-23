@@ -1,0 +1,4 @@
+(Proxy :: Proxy (3 :: Int)) :: Proxy 3
+(Proxy :: Proxy (-2 :: Int)) :: Proxy (-2)
+Maybe (Proxy (7 :: Int)) :: *
+= Maybe (Proxy 7)

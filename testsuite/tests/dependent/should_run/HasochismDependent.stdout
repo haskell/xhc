@@ -1,0 +1,21 @@
+-- vtake / vtrunc / varity
+'a' :> 'b' :> V0
+1 :> 2 :> V0
+7
+-- applicative, matrices, monad
+[[1,4],[2,5],[3,6]]
+[[1,0,0],[0,1,0],[0,0,1]]
+1 :> 20 :> V0
+-- merge sort with runtime Nats
+1 :< 1 :< 2 :< 3 :< 4 :< 5 :< 6 :< 9 :< ONil
+-- procrustes to runtime lengths
+'a' :> 'b' :> 'c' :> 'd' :> 'e' :> '.' :> '.' :> V0
+'a' :> 'b' :> V0
+-- boxes from runtime strings, then a runtime crop
+|hello    |
+|dependent|
+|haskell  |
+|world    |
+cropped to 2 1 6 2:
+|penden|
+|skell |

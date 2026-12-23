@@ -1,0 +1,16 @@
+NativeClosedComputedPair.hs:12:10: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘F.pick’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+
+NativeClosedComputedPair.hs:12:20: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘F.pick’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+
+NativeClosedComputedPair.hs:15:18: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘F.pick’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+
+NativeClosedComputedPair.hs:15:37: error: [GHC-83605]
+    GHC cannot use the checked equation for ‘F.pick’ with the current rewrite rules.
+    Use -fno-enable-rewrite-rules in the module that needs this equation.
+

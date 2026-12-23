@@ -3,5 +3,5 @@ T10604_no_PolyKinds.hs:8:35: error: [GHC-62016]
         Class ‘Generic1’ expects an argument of kind ‘* -> *’
     • In the data type declaration for ‘F’
     Suggested fix:
-      Perhaps you intended to use the ‘PolyKinds’ extension
+      Perhaps you intended to use the ‘PolyKinds’ extension (implied by ‘DependentTypes’)
 

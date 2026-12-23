@@ -1,0 +1,4 @@
+PASS source-hidden retained and erased clients -O0 (True,17,27,True,True)
+REJECT partial retained index -O0 | GHC-89317
+PASS source-hidden retained and erased clients -O2 (True,17,27,True,True)
+REJECT partial retained index -O2 | GHC-89317

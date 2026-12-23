@@ -20,6 +20,9 @@ import GHC.Cmm.ProcPoint
 import GHC.Cmm.Sink
 import GHC.Cmm.Switch.Implement
 import GHC.Cmm.ThreadSanitizer
+import GHC.Cmm.Vectorise
+
+import GHC.Runtime.Heap.Layout (arrWordsHdrSize)
 
 import GHC.Types.Unique.Supply
 import GHC.Types.Unique.DSM
@@ -143,6 +146,15 @@ cpsTop logger platform cfg dus proc =
       g <- {-# SCC "sink" #-} -- See Note [Sinking after stack layout]
            condPass (cmmOptSink cfg) (cmmSink platform) l g
                     Opt_D_dump_cmm_sink "Sink assignments"
+
+      ------------- Vectorise counted loops -----------------------------------
+      (g, dus) <- if cmmOptVectorise cfg
+        then do
+          let header = arrWordsHdrSize (cmmProfile cfg)
+              (g', dus') = runUniqueDSM dus (cmmVectorise header g)
+          dump Opt_D_dump_cmm_sink "Vectorise counted loops" l g'
+          return (g', dus')
+        else return (g, dus)
 
       ------------- CAF analysis ----------------------------------------------
       let cafEnv = {-# SCC "cafAnal" #-} cafAnal platform call_pps l g

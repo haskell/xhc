@@ -1,0 +1,14 @@
+DependentRecordMultiWitnessRnFail.hs:14:18: error: [GHC-45510]
+    • Term variable ‘bfLen’ cannot be used here
+        (term variables cannot be promoted)
+    • In the first argument of ‘Vec’, namely ‘bfLen’
+      In the type ‘Vec bfLen Int’
+      In the definition of data constructor ‘MkBadForward’
+
+DependentRecordMultiWitnessRnFail.hs:20:16: error: [GHC-45510]
+    • Term variable ‘bcB’ cannot be used here
+        (term variables cannot be promoted)
+    • In the first argument of ‘Vec’, namely ‘bcB’
+      In the definition of data constructor ‘MkBadCycle’
+      In the data type declaration for ‘BadCycle’
+

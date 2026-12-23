@@ -715,6 +715,147 @@ Options affecting code generation
     depend on the optimisation level. Any definitions which are already included in
     an interface file (via an unfolding for an exported identifier) are reused.
 
+.. ghc-flag:: -fwrite-source-equations
+    :shortdesc: Write checked source equations for eligible functions.
+    :type: dynamic
+    :reverse: -fno-write-source-equations
+    :default: off
+    :since: 10.2
+
+    Check functions for type-level use and write their accepted equations
+    to the module interface. The checker accepts a limited fragment. For
+    example, a function can match each list constructor and pass its tail
+    directly to a recursive call. Rewrite rules can make a function
+    ineligible. GHC compiles unsupported definitions for ordinary use.
+
+    This option lets an ordinary producer publish equations without enabling
+    :extension:`DependentTypes` in that module. It works with
+    stripped interfaces and with :ghc-flag:`-fno-code` when GHC writes an
+    interface. A client that names the term in a type still needs the
+    extension. Clients can use imported type aliases in ordinary signatures.
+
+.. ghc-flag:: -fchecked-native-nat-transport
+    :shortdesc: Compile a checked native Nat transport or boxed equality.
+    :type: dynamic
+    :reverse: -fno-checked-native-nat-transport
+    :default: off
+    :category: codegen
+
+    Select the experimental native transport producer for a module that uses
+    :extension:`DependentTypes` and :extension:`LogicalTypes`. Enable both
+    extensions in the producer.
+    The producer requires a complete transport signature with an erased
+    logical Nat index, an exported transport function, and a retained
+    induction proof. Write the body as ``transport xs = reflectEq (proof n) xs``.
+    The spelling ``proof (type n)`` is also accepted. GHC checks the actual
+    signature, proof and family premises before writing the interface and
+    object. A change to this option forces the producer to be checked again.
+
+    To export the boxed equality itself, give the binding a signature with
+    one specified erased logical index over a supported Nat or list spine
+    and a result of type
+    ``left :~: right`` from ``Data.Type.Equality``. Define its body as
+    ``theorem = reflectEq (proof n) Refl``. GHC checks the same induction
+    premises and emits the resolved ``Refl`` constructor. The result remains
+    a boxed value that a client can evaluate or match.
+
+    A branching algebraic datatype can also supply the erased index. Define
+    the datatype and its operations in an ordinary module. In the proof
+    module, give one clause for each constructor and use the proof for each
+    immediate recursive field. A local arithmetic lemma can supply evidence
+    for the constructor step. The producer checks that lemma and the
+    finiteness of its operands before emitting the boxed equality.
+    For example, a theorem at an unknown tree of kind ``Tree Bool`` can show
+    that mirroring the tree preserves its size. The native producer checks
+    the library's constructor and function definitions through their interface.
+
+    The module can also export the retained proof. In that case GHC compiles
+    the proof as an ordinary function with a retained logical argument. A
+    client can apply the proof to a finite constructor expression. The
+    erased transport has no runtime dependency on the proof.
+
+    The module may also define one ordinary nonrecursive value or function.
+    Its body must be independent of the checked binding and the retained
+    proof. An exported helper uses the ordinary Haskell compilation path.
+
+    Use a module pragma to select the producer in a mixed ``--make`` build::
+
+        {-# OPTIONS_GHC -fchecked-native-nat-transport #-}
+
+    Generating code requires GHC's non-profiling native code generator and
+    persistent interface and object files. The producer also supports
+    :ghc-flag:`-fno-code` on the command line or in an ``OPTIONS_GHC`` pragma.
+    GHC checks the same source and induction premises in that mode. Modules
+    in a ``--make`` build can import the checked type
+    from an in-memory interface. Check-only compilation leaves existing
+    interfaces and objects in place and refuses ``-fwrite-interface``.
+
+    The producer does not support bytecode or HIE output. Use an ordinary
+    ``.hs`` source file without CPP or a custom preprocessor. Separate
+    ``-hidir`` and ``-odir`` paths are supported. Each output path must have
+    one writer during the build, as in ordinary GHC compilation.
+
+.. ghc-flag:: -ftotality-scope=⟨scope⟩
+    :shortdesc: Select whole-module or logical scope for totality reports.
+    :type: dynamic
+    :default: all
+    :since: 10.2
+
+    Use ``all`` to keep the ordinary totality scan when a flag or pragma
+    requests it. This is the default.
+    Use ``logical`` to disable the ordinary binding scan requested by
+    :ghc-flag:`-fwrite-totality`, :ghc-flag:`-ddump-totality`, and
+    :ghc-flag:`-Wnon-total-bindings`.
+    These options can be set on the command line or in an ``OPTIONS_GHC``
+    pragma. The last scope setting wins. A module pragma can override the
+    command-line setting for that module.
+    A scope change triggers recompilation.
+
+    In logical scope, ``-ddump-totality`` reports checked logical definitions
+    under their declared premises. It also reports whether GHC skipped the
+    ordinary binding scan. A skipped binding has no ordinary verdict.
+    Logical argument checks, :extension:`Logical` definition checks, and
+    :extension:`LogicalData` datatype checks retain their normal obligations.
+    :ghc-flag:`-Wnon-positive-datatypes` also keeps its own analysis.
+    The finite-input result certification used by :extension:`LogicalTypes`
+    still checks definitions under its existing rules. Importers rely on
+    these certificates for logical use.
+
+    An explicit ``TOTAL`` pragma or a transitive assumption audit
+    (:ghc-flag:`-Wterminating-pragmas` or ``-Wtrusted-pragmas``)
+    still runs the whole-module binding analysis, including unrelated
+    bindings. With ``-fwrite-totality``, GHC writes the verdicts for the
+    explicit ``TOTAL`` targets in logical scope.
+    :ghc-flag:`-fchecked-native-nat-transport` still checks the totality of
+    its retained proof before erasure.
+
+.. ghc-flag:: -fwrite-totality
+    :shortdesc: Write totality verdicts to the interface.
+    :type: dynamic
+    :reverse: -fno-write-totality
+    :default: off
+    :since: 10.2
+
+    Write the verdict of the totality check
+    (see :ghc-flag:`-Wnon-total-bindings`) for each binding to the module
+    interface, so that importing modules can use it. In the default
+    :ghc-flag:`-ftotality-scope=⟨scope⟩`, GHC runs the check for this flag
+    also when no totality warning is enabled. A verdict holds
+    only the kind of the reason and the name of the function or type that
+    it names, so moving code does not change the interface.
+
+    GHC can also record that a function invokes a unary callback only on
+    proper constructor subterms of one input. An importing module can use
+    this fact when checking a recursive callback, even when the interface
+    omits the function body. The caller must still establish a decrease
+    from its own parameters. For example, scanning the elements of a
+    caller's list can establish a decrease; scanning a singleton built
+    from the caller's argument cannot.
+
+    The flag is off by default, also for modules that use
+    :extension:`DependentTypes`. A module without the flag gets the same
+    interface as before.
+
 .. ghc-flag:: -fwrite-if-self-recomp
     :shortdesc: Write information for self-recompilation checking in an interface file
     :type: dynamic

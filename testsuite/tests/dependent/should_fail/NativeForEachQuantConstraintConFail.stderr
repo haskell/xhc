@@ -1,0 +1,7 @@
+NativeForEachQuantConstraintConFail.hs:22:39: error: [GHC-83605]
+    • In a constructor with a ‘foreach’ field, a context after the fields can contain only class and equality constraints.
+      The constraint ‘forall (a :: k0).
+                      (?x::Int) =>
+                      NoInst a (Vec n a)’ is not supported here.
+    • In the definition of data constructor ‘MkBadIPBox’
+      In the data type declaration for ‘BadIPBox’

@@ -42,8 +42,28 @@ packageArgs = do
     stageVersion <- readVersion <$> (expr $ ghcVersionStage stage)
 
     mconcat
+        --------------------------- library Core ---------------------------
+        -- Write the simplified Core of every function of a library into its
+        -- interface. A module with -XDependentTypes builds the source table
+        -- of a library function from this Core. See Note [Source tables of
+        -- imported functions] in GHC.Tc.Gen.ImportedTable. The modules with
+        -- -XDependentTypes publish their own tables, and GHC does not write
+        -- the simplified Core of a module with retained dependent types.
+        [ notStage0 ? libraryPackage ? notM (packageOneOf [compiler]) ?
+          builder (Ghc CompileHs) ? notM (inputs ["**/GHC/Exists.hs", "**/GHC/Sigma.hs"]) ?
+          arg "-fwrite-if-simplified-core"
+
+        -------------------------- boot totality ---------------------------
+        -- Write totality verdicts into the interfaces of ghc-internal and
+        -- base so standard Prelude functions and instances (such as ($), id,
+        -- (.), const, not, and Num Int) carry verified totality verdicts.
+        -- Never pass this to stage0 because the bootstrap compiler does not
+        -- recognize -fwrite-totality.
+        , notStage0 ? packageOneOf [ghcInternal, base] ?
+          builder (Ghc CompileHs) ? arg "-fwrite-totality"
+
         --------------------------------- base ---------------------------------
-        [ package base ? mconcat
+        , package base ? mconcat
           [ -- This fixes the 'unknown symbol stat' issue.
             -- See: https://github.com/snowleopard/hadrian/issues/259.
             builder (Ghc CompileCWithGhc) ? arg "-optc-O2" ]

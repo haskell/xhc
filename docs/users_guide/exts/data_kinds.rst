@@ -89,14 +89,31 @@ give rise to the following kinds and type constructors: ::
 Virtually all data constructors, even those with rich kinds, can be promoted.
 There are only a couple of exceptions to this rule:
 
--  Data family instance constructors cannot be promoted at the moment. GHC's
-   type theory just isn’t up to the task of promoting data families, which
-   requires full dependent types.
+-  Data family instance constructors require :extension:`DependentTypes` for
+   promotion. After GHC has checked the instance, it can promote an
+   instance constructor with no written context. This includes unlifted
+   data and newtype instances and representation-polymorphic newtype
+   instances. Fields can have types such as ``Int#`` and ``Word#``. A
+   retained field can also appear in a GADT-style data instance::
 
--  Data constructors with contexts cannot be promoted. For example::
+     data family Envelope a
+     data instance Envelope Bool where
+       Wrap :: foreach (b :: Bool) -> Envelope Bool
+
+     type family Unwrap (x :: Envelope Bool) :: Bool where
+       Unwrap ('Wrap b) = b
+
+   A promoted positional telescope with a retained field requires lazy fields.
+   The runtime constructor can still unpack a strict indexed product payload.
+
+-  Data constructors with class contexts cannot be promoted. For example::
 
      data Foo :: Type -> Type where
        MkFoo :: Show a => Foo a    -- not promotable
+
+   Promotion with ``DataKinds`` alone also rejects written equality contexts.
+   :extension:`DependentTypes` permits nominal equalities after a retained
+   field.
 
 The following kinds and promoted data constructors can be used even when
 :extension:`DataKinds` is not enabled:
@@ -371,8 +388,11 @@ Constraint tuples may be mixed with conventional syntax: ::
 
 The new type constructors are exported from the library
 ``ghc-experimental``, by the modules ``Data.Tuple.Experimental``,
-``Data.Sum.Experimental`` and ``Prelude.Experimental``.
-Following `CLC Proposal #442 <https://github.com/haskell/core-libraries-committee/issues/442>`__ a subset of type constructors is also exported from the module ``Data.Tuple`` in the library ``base``.
+``Data.Sum.Experimental`` and ``Prelude.Experimental``. ``List`` is also
+exported by ``GHC.Types`` in ``ghc-prim`` and by ``Data.List`` in ``base``, and
+``Unit`` and ``Tuple2`` by ``GHC.Tuple`` in ``ghc-prim``.
+The module ``Data.Tuple`` also exports tuple type constructors in ``base``.
+See `CLC proposal #442 <https://github.com/haskell/core-libraries-committee/issues/442>`__.
 
 
 Please refer to `GHC Proposal #475 <https://github.com/ghc-proposals/ghc-proposals/blob/master/proposals/0475-tuple-syntax.rst>`__ for the full specification of effects and interactions.

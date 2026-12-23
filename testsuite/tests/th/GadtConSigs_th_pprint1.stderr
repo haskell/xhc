@@ -5,3 +5,4 @@ data G_0 a_1 where
             forall c_11 d_12 .
             forall e_13 {f_14} g_15 .
             G_0 (a_9, b_10, c_11, d_12, e_13, f_14, g_15)
+    G4_16 :: forall a_17 -> @('GHC.Internal.Types.Unmatchable) G_0 a_17

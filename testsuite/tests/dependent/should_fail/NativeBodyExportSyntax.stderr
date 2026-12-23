@@ -1,0 +1,3 @@
+NativeBodyExportSyntax.hs:2:32: error: [GHC-18208]
+    Expecting a type constructor but found a variable, ‘f’.
+

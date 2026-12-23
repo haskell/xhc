@@ -22,7 +22,6 @@ import GHC.Types.Id.Info
 import GHC.Types.InlinePragma ( activeInFinalPhase, isOpaquePragma )
 import GHC.Types.Demand
 import GHC.Types.Cpr
-import GHC.Types.Unique.MemoFun
 
 import GHC.Core
 import GHC.Core.FamInstEnv
@@ -235,6 +234,19 @@ cprAnal' env (Tick t e)
   where
     (cpr_ty, e') = cprAnal env e
 
+-- Pack exposes the lifted value and hides its constructor type.
+cprAnal' env (Pack schema witness payload)
+  = (topCprType, Pack schema witness payload')
+  where
+    (_, payload') = cprAnal env payload
+
+-- The body result has a type independent of the opened binders.
+cprAnal' env (Unpack witness payload package body)
+  = (body_ty, Unpack witness payload package' body')
+  where
+    (_, package') = cprAnal env package
+    (body_ty, body') = cprAnal (extendSigEnv env payload topCprSig) body
+
 cprAnal' env e@(Var{})
   = cprAnalApp env e []
 cprAnal' env e@(App{})
@@ -290,8 +302,10 @@ cprAnalAlt env scrut_ty (Alt con bndrs rhs)
             | let sig = mkCprSig 0 field_cpr
             -> extendSigEnvAllSame env ids sig
           ForeachField field_cprs
-            | let sigs = zipWith (mkCprSig . idArity) ids field_cprs
-            -> extendSigEnvList env (zipEqual ids sigs)
+            | let (rep_ids, virt_cvs) = splitAt (length field_cprs) ids
+                  sigs = zipWith (mkCprSig . idArity) rep_ids field_cprs
+                  env_rep = extendSigEnvList env (zipEqual rep_ids sigs)
+            -> extendSigEnvAllSame env_rep virt_cvs topCprSig
       | otherwise
       = extendSigEnvAllSame env ids topCprSig
     (rhs_ty, rhs') = cprAnal env_alt rhs
@@ -704,7 +718,7 @@ emptyAnalEnv fam_envs
   { ae_sigs = SE emptyUnVarSet emptyVarEnv
   , ae_virgin = True
   , ae_fam_envs = fam_envs
-  , ae_rec_dc = memoiseUniqueFun (isRecDataCon fam_envs fuel)
+  , ae_rec_dc = isRecDataCon fam_envs fuel
   } where
     fuel = 3 -- If we can unbox more than 3 constructors to find a
              -- recursive occurrence, then we can just as well unbox it

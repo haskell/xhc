@@ -20,6 +20,7 @@ import GHC.Unit.Module.ModIface
 
 import GHC.Linker.Types ( Linkable, WholeCoreBindingsLinkable, linkableIsNativeCodeOnly, ModuleByteCode, LinkableWith )
 
+import GHC.Utils.Binary (BinData)
 import GHC.Utils.Fingerprint
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
@@ -45,6 +46,9 @@ data HscBackendAction
           -- ^ Module info
         , hscs_partial_iface  :: !PartialModIface
           -- ^ Partial interface
+        , hscs_definitions    :: !(Maybe BinData)
+          -- ^ Optional local cache for the primary interface file only.
+          -- See Note [Stored definitions] in GHC.Tc.Reuse.File.
         , hscs_old_iface_hash :: !(Maybe Fingerprint)
           -- ^ Old interface hash for this compilation, if an old interface file
           -- exists. Pass to `hscMaybeWriteIface` when writing the interface to
@@ -68,7 +72,7 @@ instance Outputable HscRecompStatus where
 
 instance Outputable HscBackendAction where
   ppr (HscUpdate mi) = text "Update:" <+> (ppr (mi_module mi))
-  ppr (HscRecomp _ ml _mi _mf) = text "Recomp:" <+> ppr ml
+  ppr HscRecomp{hscs_mod_location = ml} = text "Recomp:" <+> ppr ml
 
 instance Outputable RecompLinkables where
   ppr (RecompLinkables l1 l2) = ppr l1 $$ ppr l2

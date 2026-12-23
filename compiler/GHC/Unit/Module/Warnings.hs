@@ -97,6 +97,7 @@ data WarningCategorySet =
   | CofiniteWarningCategorySet (S.Set WarningCategory)
       -- ^ The set of warning categories is infinite, so the constructor stores
       -- its (finite) complement.
+  deriving Show
 
 -- | The empty set of warning categories.
 emptyWarningCategorySet :: WarningCategorySet

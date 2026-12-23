@@ -4,6 +4,8 @@
 module GHC.HsToCore.Errors.Ppr where
 
 import GHC.Core.Predicate (isEvId)
+import GHC.Core.Termination (LogicalIndexedFailure (..))
+import GHC.Core.TyCon (isClassTyCon)
 import GHC.Core.Type
 import GHC.Driver.Flags
 import GHC.Hs
@@ -13,6 +15,7 @@ import GHC.Types.Basic (pprRuleName)
 import GHC.Types.Error
 import GHC.Types.Error.Codes
 import GHC.Types.Id (idType)
+import GHC.Types.InlinePragma (inlinePragmaName)
 import GHC.Types.SrcLoc
 import GHC.Utils.Misc
 import GHC.Utils.Outputable
@@ -25,6 +28,18 @@ instance Diagnostic DsMessage where
   diagnosticMessage opts = \case
     DsUnknownMessage (UnknownDiagnostic f _ m)
       -> diagnosticMessage (f opts) m
+    DsLinearRetainedPackageRows
+      -> mkSimpleDecorated $
+           vcat [ text "These equations require separate matches of a linear retained package."
+                , text "Match each retained constructor once, then match the remaining fields inside that branch." ]
+    DsLinearRetainedIndexBang
+      -> mkSimpleDecorated $
+           vcat [ text "A bang pattern cannot force this linear argument while its value is used as a retained index."
+                , text "Use an exhaustive constructor case to force the argument and refine the index in each branch." ]
+    DsRetainedInlinePragma binding pragma
+      -> mkSimpleDecorated $
+           text "The" <+> inlinePragmaName pragma <+> text "unfolding of"
+             <+> quotes (ppr binding) <+> text "contains unsupported retained Core."
     DsEmptyEnumeration
       -> mkSimpleDecorated $ text "Enumeration is empty"
     DsIdentitiesFound conv_fn type_of_conv
@@ -62,13 +77,14 @@ instance Diagnostic DsMessage where
                $$ bullet <+> text "Redundant clauses might be reported as inaccessible"
                $$ bullet <+> text "Patterns reported as unmatched might actually be matched")
            ]
-    DsNonExhaustivePatterns kind _flag maxPatterns vars nablas
+    DsNonExhaustivePatterns kind _flag maxPatterns args nablas
       -> mkSimpleDecorated $
            pprContext False kind (text "are non-exhaustive") $ \_ ->
-             case vars of -- See #11245
+             case args of -- See #11245
                   [] -> text "Guards do not cover entire pattern space"
-                  _  -> let us = map (\nabla -> pprUncovered nabla vars) nablas
-                            pp_tys = pprQuotedList $ map idType vars
+                  _  -> let vars = map fst args
+                            us = map (\nabla -> pprUncovered nabla vars) nablas
+                            pp_tys = pprQuotedList $ map snd args
                         in  hang
                               (text "Patterns of type" <+> pp_tys <+> text "not matched:")
                               4
@@ -150,6 +166,31 @@ instance Diagnostic DsMessage where
           hang (text "A lazy (~) pattern cannot bind variables of unlifted type." $$
                 text "Unlifted variables:")
              2 (vcat (map (\id -> ppr id <+> dcolon <+> ppr (idType id)) unlifted_bndrs))
+    DsUnusedLogicalProof proof -> mkSimpleDecorated $ vcat
+      [ text "Nothing uses the logical proof" <+> quotes (ppr proof) <> text ", so it protects nothing."
+      , text "Give it to the unsafe operation that needs it, with requires#."
+      , text "If no operation needs it, write requires#" <+> ppr proof <+> text "before the result." ]
+    DsLogicalDefinition name failure unmarked -> mkSimpleDecorated $
+      (text "Cannot check the logical definition of" <+> quotes (ppr name) <> dot) $$
+      case failure of
+        Nothing -> empty
+        Just LogicalIndexedSignature ->
+          text "An indexed logical definition requires visible unrestricted logical indices and a supported indexed data result."
+        Just LogicalIndexedBody ->
+          text "The definition does not establish a checked value for the indexed result under its declared premises."
+        Just LogicalIndexedRecursive ->
+          text "The checker cannot prove that the recursive calls decrease on checked inductive inputs."
+        Just LogicalIndexedRecursionLimit ->
+          text "The size-change analysis could not prove termination within its call-graph limit."
+        Just LogicalIndexedRule ->
+          text "An active rewrite rule can replace this indexed logical definition."
+      $$ case unmarked of
+        [] -> empty
+        callee : _ ->
+          text "It uses" <+> quotes (ppr callee) <> text ", which GHC has not checked."
+          $$ text "Write %L in its signature, so that GHC checks it too:" <+> ppr callee <+> text ":: %L .."
+    DsLogicalHpcOperand -> mkSimpleDecorated $
+      text "Coverage instrumentation (-fhpc) is not supported on a logical argument."
     DsNotYetHandledByTH reason
       -> case reason of
              ThAmbiguousRecordUpdates fld
@@ -164,8 +205,22 @@ instance Diagnostic DsMessage where
                -> mkMsg "MINIMAL pragmas" empty
              ThSCCPragmas
                -> mkMsg "SCC pragmas" empty
+             ThTerminatingPragmas
+               -> mkMsg "TERMINATING pragmas" empty
+             ThTotalPragmas
+               -> mkMsg "TOTAL pragmas" empty
+             ThPartialPragmas
+               -> mkMsg "PARTIAL pragmas" empty
+             ThCoinductivePragmas
+               -> mkMsg "COINDUCTIVE pragmas" empty
+             ThTrustedPragmas
+               -> mkMsg "TRUSTED pragmas" empty
+             ThProgrammaticPragmas
+               -> mkMsg "PROGRAMMATIC pragmas" empty
              ThNoUserInline
                -> mkMsg "NOUSERINLINE" empty
+             ThTypeCase
+               -> mkMsg "Type case syntax" empty
              ThExoticFormOfType ty
                -> mkMsg "Exotic form of type" (ppr ty)
              ThAmbiguousRecordSelectors e
@@ -199,6 +254,11 @@ instance Diagnostic DsMessage where
                -> mkMsg "Non-linear fields in data constructors" empty
              ThDataConVisibleForall
                -> mkMsg "Visible forall in data constructors" empty
+             ThErasedBinderModifier
+               -> mkMsg "Modifiers on erased forall binders" empty
+             ThUnclassifiedArrowModifier (L _ modifier)
+               -> mkMsg "A modifier of unknown kind" $
+                    text "Add a Multiplicity or Matchability kind annotation to" <+> pprHsModifier modifier
              ThUnexpectedModifier mods
                -> mkMsg "Modifier" $ text "At most one modifier is supported" $$ pprLHsModifiers mods
              ThUnexpectedModifierExpr mods
@@ -249,9 +309,57 @@ instance Diagnostic DsMessage where
            2
            (hsep $ punctuate comma $
             map ppr (take maxCons cons) ++ [ ellipsis | lengthExceeds cons maxCons ])
+    DsNonPositiveDatatype tc -> mkSimpleDecorated $
+      text (if isClassTyCon tc then "Class" else "Datatype")
+        <+> quotes (ppr tc) <+> text "is not strictly positive."
+    DsNonTotalBinding name reason -> mkSimpleDecorated $
+      text "Binding" <+> quotes (ppr name)
+        <+> text "could not be verified as total:" <+> reason <> dot
+    DsAssumedTermination name assumed mb_reason -> mkSimpleDecorated $ case mb_reason of
+      Nothing ->
+        text "Binding" <+> quotes (ppr name)
+          <+> text "is total assuming TERMINATING"
+          <> (if null assumed
+              then empty
+              else space <> parens (pprWithCommas (quotes . ppr) assumed))
+          <> dot
+      Just reason ->
+        text "Binding" <+> quotes (ppr name)
+          <+> text "has a TERMINATING pragma, but could not be verified as total:"
+          <+> reason <> dot
+    DsAssumedTrusted subject assumed mb_reason -> mkSimpleDecorated $ case subject of
+      TrustedModule mod_nm ->
+        text "Module" <+> quotes (ppr mod_nm) <+> text "carries a TRUSTED pragma."
+      TrustedTyCon name ->
+        text "Datatype" <+> quotes (ppr name)
+          <+> text "is positive assuming TRUSTED"
+          <> (if null assumed
+              then empty
+              else space <> parens (pprWithCommas (quotes . ppr) assumed))
+          <> dot
+      TrustedBinding name -> case mb_reason of
+        Nothing ->
+          text "Binding" <+> quotes (ppr name)
+            <+> text "is total assuming TRUSTED"
+            <> (if null assumed
+                then empty
+                else space <> parens (pprWithCommas (quotes . ppr) assumed))
+            <> dot
+        Just reason ->
+          text "Binding" <+> quotes (ppr name)
+            <+> text "has a TRUSTED pragma, but could not be verified as total:"
+            <+> reason <> dot
+    DsTotalPragmaFailed name reason -> mkSimpleDecorated $
+      text "Binding" <+> quotes (ppr name)
+        <+> text "has a TOTAL pragma, but could not be verified as total:" <+> reason <> dot
+    DsFunExtProofFailed reason -> mkSimpleDecorated $
+      text "The proof argument of funext could not be verified:" <+> reason <> dot
 
   diagnosticReason = \case
     DsUnknownMessage m          -> diagnosticReason m
+    DsLinearRetainedPackageRows -> ErrorWithoutFlag
+    DsLinearRetainedIndexBang  -> ErrorWithoutFlag
+    DsRetainedInlinePragma{}    -> ErrorWithoutFlag
     DsEmptyEnumeration          -> WarningWithFlag Opt_WarnEmptyEnumerations
     DsIdentitiesFound{}         -> WarningWithFlag Opt_WarnIdentities
     DsOverflowedLiterals{}      -> WarningWithFlag Opt_WarnOverflowedLiterals
@@ -269,6 +377,9 @@ instance Diagnostic DsMessage where
     DsRuleBindersNotBound{}                     -> WarningWithoutFlag
     DsLazyPatCantBindVarsOfUnliftedType{}       -> ErrorWithoutFlag
     DsNotYetHandledByTH{}                       -> ErrorWithoutFlag
+    DsLogicalDefinition{}                       -> ErrorWithoutFlag
+    DsUnusedLogicalProof{}                      -> WarningWithFlag Opt_WarnUnusedLogicalProofs
+    DsLogicalHpcOperand{}                       -> ErrorWithoutFlag
     DsAggregatedViewExpressions{}               -> WarningWithoutFlag
     DsUnbangedStrictPatterns{}                  -> WarningWithFlag Opt_WarnUnbangedStrictPatterns
     DsCannotMixPolyAndUnliftedBindings{}        -> ErrorWithoutFlag
@@ -278,9 +389,18 @@ instance Diagnostic DsMessage where
     DsRuleMightInlineFirst{}                    -> WarningWithFlag Opt_WarnInlineRuleShadowing
     DsAnotherRuleMightFireFirst{}               -> WarningWithFlag Opt_WarnInlineRuleShadowing
     DsIncompleteRecordSelector{}                -> WarningWithFlag Opt_WarnIncompleteRecordSelectors
+    DsNonPositiveDatatype{}                     -> WarningWithFlag Opt_WarnNonPositiveDatatypes
+    DsNonTotalBinding{}                         -> WarningWithFlag Opt_WarnNonTotalBindings
+    DsAssumedTermination{}                      -> WarningWithFlag Opt_WarnTerminatingPragmas
+    DsAssumedTrusted{}                          -> WarningWithFlag Opt_WarnTrustedPragmas
+    DsTotalPragmaFailed{}                       -> ErrorWithoutFlag
+    DsFunExtProofFailed{}                       -> ErrorWithoutFlag
 
   diagnosticHints = \case
     DsUnknownMessage m          -> diagnosticHints m
+    DsLinearRetainedPackageRows -> noHints
+    DsLinearRetainedIndexBang  -> noHints
+    DsRetainedInlinePragma{}    -> noHints
     DsEmptyEnumeration          -> noHints
     DsIdentitiesFound{}         -> noHints
     DsOverflowedLiterals i _tc bounds usingNegLiterals
@@ -304,6 +424,9 @@ instance Diagnostic DsMessage where
     DsRuleBindersNotBound{}                     -> noHints
     DsLazyPatCantBindVarsOfUnliftedType{}       -> noHints
     DsNotYetHandledByTH{}                       -> noHints
+    DsLogicalDefinition{}                       -> noHints
+    DsUnusedLogicalProof{}                      -> noHints
+    DsLogicalHpcOperand{}                       -> noHints
     DsAggregatedViewExpressions{}               -> noHints
     DsUnbangedStrictPatterns{}                  -> noHints
     DsCannotMixPolyAndUnliftedBindings{}        -> [SuggestAddTypeSignatures UnnamedBinding]
@@ -313,6 +436,12 @@ instance Diagnostic DsMessage where
     DsRuleMightInlineFirst _ lhs_id rule_act    -> [SuggestAddInlineOrNoInlinePragma lhs_id rule_act]
     DsAnotherRuleMightFireFirst _ bad_rule _    -> [SuggestAddPhaseToCompetingRule bad_rule]
     DsIncompleteRecordSelector{}                -> noHints
+    DsNonPositiveDatatype{}                     -> noHints
+    DsNonTotalBinding{}                         -> noHints
+    DsAssumedTermination{}                      -> noHints
+    DsAssumedTrusted{}                          -> noHints
+    DsTotalPragmaFailed{}                       -> noHints
+    DsFunExtProofFailed{}                       -> noHints
 
   diagnosticCode = constructorCode @GHC
 

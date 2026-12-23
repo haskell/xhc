@@ -16,6 +16,7 @@ module GHC.HsToCore.Pmc.Solver.Types (
 
         -- ** Looking up 'VarInfo'
         lookupVarInfo, lookupVarInfoNT, trvVarInfo,
+        setTmFact, registerRetUsers, buildRetUsers,
 
         -- ** Caching residual COMPLETE sets
         CompleteMatch, ResidualCompleteMatches(..), getRcm, isRcmInitialised,
@@ -42,6 +43,8 @@ import GHC.Prelude
 import GHC.Data.Bag
 import GHC.Data.FastString
 import GHC.Types.Id
+import GHC.Types.Var (isNonCoVarId)
+import GHC.Types.Var.Env (VarEnv, emptyVarEnv, alterVarEnv)
 import GHC.Types.Var.Set
 import GHC.Types.Unique.DSet
 import GHC.Types.Unique.SDFM
@@ -70,6 +73,8 @@ import GHC.Types.SourceText
 import GHC.Hs.Extension (GhcTc)
 import GHC.Hs.Lit
 
+import Data.Functor.Const (Const(..))
+import Data.Monoid (Endo(..))
 import Numeric (fromRat)
 import Data.Ratio
 import Data.List( find )
@@ -121,14 +126,37 @@ instance Monoid Nablas where
 -- | The type oracle state. An 'GHC.Tc.Solver.Monad.InertSet' that we
 -- incrementally add local type constraints to, together with a sequence
 -- number that counts the number of times we extended it with new facts.
-data TyState = TySt { ty_st_n :: !Int, ty_st_inert :: !InertSet }
+data TyState = TySt
+  { ty_st_n             :: !Int
+  , ty_st_inert         :: !InertSet
+  , ty_st_ret_equiv     :: !(Maybe (Id -> Id, VarEnv [Type], VarSet))
+  -- ^ Cached equivalence classes and promoted-constructor bindings from
+  -- nominal irreducible Givens on retained runtime Ids, paired with the
+  -- set of runtime Ids occurring in those irreds.
+  , ty_st_ret_n         :: !Int
+  -- ^ Monotonic counter incremented only when the runtime-Id irreds in
+  -- 'ty_st_inert' change.
+  , ty_st_ret_irreds    :: ![PredType]
+  -- ^ Snapshot of the runtime-Id irred predicates in 'ty_st_inert', used to
+  -- avoid recomputing 'ty_st_ret_equiv' or bumping 'ty_st_ret_n' when an
+  -- unrelated Given is added.
+  , ty_st_given_ret_ids :: !VarSet
+  -- ^ Retained Ids that have appeared in any type fact added to the oracle.
+  }
 
 -- | Not user-facing.
 instance Outputable TyState where
-  ppr (TySt n inert) = ppr n <+> ppr inert
+  ppr TySt{ ty_st_n = n, ty_st_inert = inert } = ppr n <+> ppr inert
 
 initTyState :: TyState
-initTyState = TySt 0 (emptyInertSet topTcLevel)
+initTyState = TySt
+  { ty_st_n             = 0
+  , ty_st_inert         = emptyInertSet topTcLevel
+  , ty_st_ret_equiv     = Nothing
+  , ty_st_ret_n         = 0
+  , ty_st_ret_irreds    = []
+  , ty_st_given_ret_ids = emptyVarSet
+  }
 
 -- | The term oracle state. Stores 'VarInfo' for encountered 'Id's. These
 -- entries are possibly shared when we figure out that two variables must be
@@ -137,16 +165,20 @@ initTyState = TySt 0 (emptyInertSet topTcLevel)
 -- See Note [TmState invariants] in "GHC.HsToCore.Pmc.Solver".
 data TmState
   = TmSt
-  { ts_facts :: !(UniqSDFM Id VarInfo)
+  { ts_facts     :: !(UniqSDFM Id VarInfo)
   -- ^ Facts about term variables. Deterministic env, so that we generate
   -- deterministic error messages.
-  , ts_reps  :: !(CoreMap Id)
+  , ts_reps      :: !(CoreMap Id)
   -- ^ An environment for looking up whether we already encountered semantically
   -- equivalent expressions that we want to represent by the same 'Id'
   -- representative.
-  , ts_dirty :: !DIdSet
+  , ts_dirty     :: !DIdSet
   -- ^ Which 'VarInfo' needs to be checked for inhabitants because of new
   -- negative constraints (e.g. @x ≁ ⊥@ or @x ≁ K@).
+  , ts_ret_users :: !(Maybe (VarEnv DIdSet))
+  -- ^ Lazy reverse index from each retained Id to term variables in 'ts_facts'
+  -- whose type mentions that retained Id. Stays 'Nothing' on non-dependent code
+  -- so ordinary pattern-match checking pays zero indexing overhead.
   }
 
 -- | Information about an 'Id'. Stores positive ('vi_pos') facts, like @x ~ Just 42@,
@@ -199,6 +231,9 @@ data VarInfo
   -- possible constructors of each COMPLETE set. So, if it's not in here, we
   -- can't possibly match on it. Complementary to 'vi_neg'. We still need it
   -- to recognise completion of a COMPLETE set efficiently for large enums.
+
+  , vi_opening :: !(Maybe (Type, TyVar, Id))
+  -- ^ Schema, witness and payload from a prior opening of this package.
   }
 
 data PmAltConApp
@@ -226,12 +261,12 @@ instance Outputable BotInfo where
 
 -- | Not user-facing.
 instance Outputable TmState where
-  ppr (TmSt state reps dirty) = ppr state $$ ppr reps $$ ppr dirty
+  ppr (TmSt state reps dirty _) = ppr state $$ ppr reps $$ ppr dirty
 
 -- | Not user-facing.
 instance Outputable VarInfo where
-  ppr (VI x pos neg bot cache)
-    = braces (hcat (punctuate comma [pp_x, pp_pos, pp_neg, ppr bot, pp_cache]))
+  ppr (VI x pos neg bot cache opening)
+    = braces (hcat (punctuate comma [pp_x, pp_pos, pp_neg, ppr bot, pp_cache, ppr opening]))
     where
       pp_x = ppr x <> dcolon <> ppr (idType x)
       pp_pos
@@ -247,7 +282,7 @@ instance Outputable VarInfo where
 
 -- | Initial state of the term oracle.
 initTmState :: TmState
-initTmState = TmSt emptyUSDFM emptyCoreMap emptyDVarSet
+initTmState = TmSt emptyUSDFM emptyCoreMap emptyDVarSet Nothing
 
 -- | A data type that caches for the 'VarInfo' of @x@ the results of querying
 -- 'dsGetCompleteMatches' and then striking out all occurrences of @K@ for
@@ -297,11 +332,40 @@ emptyVarInfo x
   -- in GHC.HsToCore.Pmc.Solver
   , vi_bot = MaybeBot
   , vi_rcm = emptyRCM
+  , vi_opening = Nothing
   }
 
 lookupVarInfo :: TmState -> Id -> VarInfo
 -- (lookupVarInfo tms x) tells what we know about 'x'
-lookupVarInfo (TmSt env _ _) x = fromMaybe (emptyVarInfo x) (lookupUSDFM env x)
+lookupVarInfo (TmSt env _ _ _) x = fromMaybe (emptyVarInfo x) (lookupUSDFM env x)
+
+-- | Register @y@ under every retained Id that occurs in @idType y@.
+registerRetUsers :: Id -> VarEnv DIdSet -> VarEnv DIdSet
+registerRetUsers y users
+  | anyFreeVarsOfType isNonCoVarId (idType y)
+  = foldl' add users (dVarSetElems (tyCoVarsOfTypeDSet (idType y)))
+  | otherwise = users
+  where
+    add acc v
+      | isNonCoVarId v && isNativeIndexId v
+      = alterVarEnv (Just . maybe (unitDVarSet y) (`extendDVarSet` y)) acc v
+      | otherwise = acc
+
+-- | Build the reverse index from retained Ids to term variables currently in @env@.
+buildRetUsers :: UniqSDFM Id VarInfo -> VarEnv DIdSet
+buildRetUsers env
+  = appEndo (getConst (traverseUSDFM (\vi -> Const (Endo (registerRetUsers (vi_id vi)))) env))
+            emptyVarEnv
+
+-- | Store a 'VarInfo' entry in 'TmState'. Maintain 'ts_ret_users' only after
+-- dependent retained-constructor tracking has activated it.
+setTmFact :: Id -> VarInfo -> TmState -> TmState
+setTmFact x vi ts@TmSt{ ts_facts = env, ts_ret_users = mb_users } = case mb_users of
+  Nothing    -> ts { ts_facts = addToUSDFM env x vi }
+  Just users -> ts { ts_facts     = addToUSDFM env x vi
+                   , ts_ret_users = Just $! if isNothing (lookupUSDFM env x)
+                                              then registerRetUsers (vi_id vi) users
+                                              else users }
 
 -- | Like @lookupVarInfo ts x@, but @lookupVarInfo ts x = (y, vi)@ also looks
 -- through newtype constructors. We have @x ~ N1 (... (Nk y))@ such that the
@@ -329,11 +393,11 @@ trvVarInfo :: Functor f => (VarInfo -> f (a, VarInfo)) -> Nabla -> Id -> f (a, N
 -- for the type class, but also for its 'f' function argument.
 -- Before the INLINE pragma it sometimes inlined and sometimes didn't,
 -- depending delicately on GHC's optimisations.  Better to use a pragma.
-trvVarInfo f nabla@MkNabla{ nabla_tm_st = ts@TmSt{ts_facts = env} } x
+trvVarInfo f nabla@MkNabla{ nabla_tm_st = ts } x
   = set_vi <$> f (lookupVarInfo ts x)
   where
     set_vi (a, vi') =
-      (a, nabla{ nabla_tm_st = ts{ ts_facts = addToUSDFM env (vi_id vi') vi' } })
+      (a, nabla{ nabla_tm_st = setTmFact (vi_id vi') vi' ts })
 
 ------------------------------------------------
 -- * Exported utility functions querying 'Nabla'

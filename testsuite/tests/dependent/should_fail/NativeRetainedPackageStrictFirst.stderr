@@ -1,0 +1,17 @@
+NativeRetainedPackageStrictFirst.hs:6:29: error: [GHC-05617]
+    • Could not deduce ‘strictFirst (Pair _ val) ~ _’
+      from the context: q ~ Pair _ val
+        bound by a pattern with constructor:
+                   Pair :: forall a (p :: a -> *).
+                           foreach (x :: a) -> p x -> DPair a p,
+                 in an equation for ‘secondStrict’
+        at NativeRetainedPackageStrictFirst.hs:6:1-31
+      Expected: p (strictFirst (Pair _ val))
+        Actual: p _
+    • In the expression: val
+      In an equation for ‘secondStrict’: secondStrict (Pair _ val) = val
+    • Relevant bindings include
+        val :: p _ (bound at NativeRetainedPackageStrictFirst.hs:6:22)
+        secondStrict :: foreach (q :: DPair a p) -> p (strictFirst q)
+          (bound at NativeRetainedPackageStrictFirst.hs:6:1)
+

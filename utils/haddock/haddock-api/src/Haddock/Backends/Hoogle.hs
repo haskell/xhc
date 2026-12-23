@@ -30,11 +30,13 @@ import Data.List (intercalate, isPrefixOf)
 import Data.Maybe
 import qualified Data.Text as T
 import Data.Version
-import GHC
+import GHC hiding (typeKind)
 import GHC.Core.InstEnv
+import GHC.Core.Type (typeKind)
 import qualified GHC.Driver.DynFlags as DynFlags
 import GHC.Driver.Ppr
 import GHC.Types.SourceText
+import GHC.Types.Var (DepFunTyFlag (..), ExistsTyFlag (..))
 import GHC.Unit.State
 import GHC.Utils.Outputable as Outputable
 import GHC.Utils.Panic
@@ -42,6 +44,7 @@ import System.Directory
 import System.FilePath
 
 import Documentation.Haddock.Markup
+import Haddock.Convert (hasPrivateTypeCase, synifyKindSig, synifyTypeCase)
 import Haddock.GhcUtils
 import Haddock.Types hiding (Version)
 import Haddock.Utils hiding (out)
@@ -97,6 +100,7 @@ dropHsDocTy = drop_sig_ty
     drop_lty (L src x) = L src (drop_ty x)
 
     drop_ty (HsForAllTy x a e) = HsForAllTy x a (drop_lty e)
+    drop_ty (HsForEachTy x bndrs e) = HsForEachTy x bndrs (drop_lty e)
     drop_ty (HsQualTy x a e) = HsQualTy x a (drop_lty e)
     drop_ty (HsAppTy x a b) = HsAppTy x (drop_lty a) (drop_lty b)
     drop_ty (HsAppKindTy x a b) = HsAppKindTy x (drop_lty a) (drop_lty b)
@@ -106,16 +110,31 @@ dropHsDocTy = drop_sig_ty
     drop_ty (HsOpTy x a b c) = HsOpTy x (drop_lty a) (drop_lty b) (drop_lty c)
     drop_ty (HsParTy x a) = HsParTy x (drop_lty a)
     drop_ty (HsKindSig x a b) = HsKindSig x (drop_lty a) b
+    drop_ty (XHsType (HsTypeExistsRn flag binder body)) =
+      XHsType (HsTypeExistsRn flag binder (drop_lty body))
     drop_ty (HsDocTy _ a _) = drop_ty $ unL a
     drop_ty x = x
 
 outHsSigType :: SDocContext -> HsSigType GhcRn -> String
-outHsSigType sDocContext = out sDocContext . reparenSigType . dropHsDocTy
+outHsSigType sDocContext =
+  outDoc sDocContext . pprHoogleSigType . reparenSigType . dropHsDocTy
 
 dropComment :: String -> String
 dropComment (' ' : '-' : '-' : ' ' : _) = []
 dropComment (x : xs) = x : dropComment xs
 dropComment [] = []
+
+outDoc :: SDocContext -> SDoc -> String
+outDoc sDocContext =
+  f
+    . unwords
+    . map (dropWhile isSpace)
+    . lines
+    . Outputable.renderWithContext sDocContext
+  where
+    f xs | " <document comment>" `isPrefixOf` xs = f $ drop 19 xs
+    f (x : xs) = x : f xs
+    f [] = []
 
 outWith :: Outputable a => (SDoc -> String) -> a -> [Char]
 outWith p =
@@ -132,6 +151,125 @@ outWith p =
 
 out :: Outputable a => SDocContext -> a -> String
 out sDocContext = outWith $ Outputable.renderWithContext sDocContext
+
+-- | Check whether a renamed type contains any @foreach@ binder with
+-- encoded multiplicity modifiers or inferred brace specificity.
+hasEncodedForEachL :: LHsType GhcRn -> Bool
+hasEncodedForEachL (L _ ty) = case ty of
+  HsForEachTy _ bndrs body ->
+    any encoded_bndr bndrs || hasEncodedForEachL body
+  HsForAllTy _ _ body -> hasEncodedForEachL body
+  HsQualTy _ (L _ (HsContext _ ctxt)) body ->
+    any hasEncodedForEachL ctxt || hasEncodedForEachL body
+  HsFunTy _ _ a b -> hasEncodedForEachL a || hasEncodedForEachL b
+  HsParTy _ a -> hasEncodedForEachL a
+  HsAppTy _ a b -> hasEncodedForEachL a || hasEncodedForEachL b
+  HsAppKindTy _ a b -> hasEncodedForEachL a || hasEncodedForEachL b
+  HsOpTy _ a op b -> hasEncodedForEachL a || hasEncodedForEachL op || hasEncodedForEachL b
+  HsListTy _ a -> hasEncodedForEachL a
+  HsTupleTy _ _ as -> any hasEncodedForEachL as
+  HsSumTy _ as -> any hasEncodedForEachL as
+  HsKindSig _ a k -> hasEncodedForEachL a || hasEncodedForEachL k
+  HsIParamTy _ _ a -> hasEncodedForEachL a
+  HsExplicitListTy _ _ as -> any hasEncodedForEachL as
+  HsExplicitTupleTy _ _ as -> any hasEncodedForEachL as
+  HsDocTy _ a _ -> hasEncodedForEachL a
+  XHsType (HsTypeExistsRn _ _ body) -> hasEncodedForEachL body
+  _ -> False
+  where
+    encoded_bndr (L _ bndr) =
+      let (mods, raw_kind) = splitForEachBndrModifiers bndr
+          kind_has = case raw_kind of
+            HsBndrNoKind _ -> False
+            HsBndrKind _ k -> hasEncodedForEachL k
+      in isInferredForEachBndr bndr || not (null mods) || kind_has
+
+-- | Render a renamed signature type for Hoogle, decoding encoded @foreach@
+-- binder modifiers and inferred braces.
+pprHoogleSigType :: HsSigType GhcRn -> SDoc
+pprHoogleSigType sig@(HsSig _ bndrs body)
+  | not (hasEncodedForEachL body) = ppr sig
+  | otherwise = case bndrs of
+      HsOuterImplicit{} -> pprHoogleLType body
+      HsOuterExplicit _ ma tvbs ->
+        sep
+          [ pprHsForAllTelescope ((mkHsForAllInvisTele noAnn tvbs){hsf_matchability = ma})
+          , pprHoogleLType body
+          ]
+
+pprHoogleLType :: LHsType GhcRn -> SDoc
+pprHoogleLType lty@(L _ ty)
+  | not (hasEncodedForEachL lty) = ppr lty
+  | otherwise = case ty of
+      HsForEachTy ann bndrs body ->
+        let binders = text "foreach" <+> hsep (map pprHoogleForEachBndr bndrs)
+            prefix_doc = case hsForEachVisibility ann of
+              DepFunVisible -> binders <+> arrow
+              DepFunInvisible -> binders Outputable.<> dot
+         in sep [prefix_doc, pprHoogleLType body]
+      HsForAllTy _ tele body ->
+        sep [pprHsForAll tele Nothing, pprHoogleLType body]
+      HsQualTy _ ctxt body ->
+        sep [pprLHsContext (Just ctxt), pprHoogleLType body]
+      HsFunTy _ mult a b ->
+        sep [pprHoogleLType a, pprHsModifiedFunArr mult <+> pprHoogleLType b]
+      HsParTy _ a ->
+        parens (pprHoogleLType a)
+      HsAppTy _ a b ->
+        pprHoogleLType a <+> pprHoogleLType b
+      HsAppKindTy _ a b ->
+        pprHoogleLType a <+> Outputable.char '@' Outputable.<> pprHoogleLType b
+      HsOpTy _ a op b ->
+        sep [pprHoogleLType a, pprHoogleLType op, pprHoogleLType b]
+      HsListTy _ a ->
+        brackets (pprHoogleLType a)
+      HsTupleTy _ sort as ->
+        case sort of
+          HsUnboxedTuple -> text "(#" <+> hsep (punctuate comma (map pprHoogleLType as)) <+> text "#)"
+          _ -> parens (hsep (punctuate comma (map pprHoogleLType as)))
+      HsSumTy _ as ->
+        text "(#" <+> hsep (punctuate (text "|") (map pprHoogleLType as)) <+> text "#)"
+      HsKindSig _ a k ->
+        pprHoogleLType a <+> dcolon <+> pprHoogleLType k
+      HsIParamTy _ n a ->
+        ppr n <+> dcolon <+> pprHoogleLType a
+      HsExplicitListTy _ prom as ->
+        let tick = case prom of { IsPromoted -> Outputable.char '\''; NotPromoted -> empty }
+         in tick Outputable.<> brackets (hsep (punctuate comma (map pprHoogleLType as)))
+      HsExplicitTupleTy _ prom as ->
+        let tick = case prom of { IsPromoted -> Outputable.char '\''; NotPromoted -> empty }
+         in tick Outputable.<> parens (hsep (punctuate comma (map pprHoogleLType as)))
+      HsDocTy _ a _ ->
+        pprHoogleLType a
+      XHsType (HsTypeExistsRn flag bndr body) ->
+        let sep_doc = case flag of
+              ExplicitExists -> Outputable.char '|'
+              ImplicitExists -> dot
+         in sep [text "exists" <+> ppr bndr Outputable.<> sep_doc, pprHoogleLType body]
+      _ -> ppr lty
+
+pprHoogleForEachBndr :: LHsTyVarBndr () GhcRn -> SDoc
+pprHoogleForEachBndr (L _ bndr) =
+  let (mods, raw_kind) = splitForEachBndrModifiers bndr
+      inferred = isInferredForEachBndr bndr
+      name_doc = case tvb_var bndr of
+        HsBndrVar _ n -> ppr n
+        HsBndrWildCard _ -> Outputable.char '_'
+      mods_doc = hsep (map ppr_mod mods)
+      ppr_mod (L _ (HsModifier ModifierPrintsAs1 _)) = text "%1"
+      ppr_mod (L _ (HsModifier _ ty)) =
+        Outputable.char '%' Outputable.<> pprHoogleLType (reparenLType ty)
+      bvar_mods
+        | null mods = name_doc
+        | otherwise = name_doc <+> mods_doc
+      inner = case raw_kind of
+        HsBndrNoKind _ -> bvar_mods
+        HsBndrKind _ k -> bvar_mods <+> dcolon <+> pprHoogleLType (reparenLType k)
+   in if inferred
+        then braces inner
+        else case raw_kind of
+          HsBndrNoKind _ | null mods -> inner
+          _ -> parens inner
 
 operator :: String -> String
 operator (x : xs) | not (isAlphaNum x) && x `notElem` ("_' ([{" :: String) = '(' : x : xs ++ ")"
@@ -276,6 +414,28 @@ ppInstance dflags unit_state x =
         }
 
 ppSynonym :: SDocContext -> TyClDecl GhcRn -> [String]
+ppSynonym sDocContext SynDecl{tcdLName = name, tcdTyVars = tyvars, tcdRhs = L _ (XHsType (HsCoreTyRn ty))}
+  | hasPrivateTypeCase ty =
+      [Outputable.renderWithContext sDocContext (header <+> rhs)]
+  where
+    header =
+      text "type" <+> pprPrefixOcc (unLoc name)
+        <+> hsep (map (ppr . reparenTyVar . unLoc) (hsq_explicit tyvars))
+    rhs
+      | Just (scrutinee, rows) <- synifyTypeCase ty =
+          equals <+> text "case" <+> ppr scrutinee <+> text "of"
+            <+> braces (hsep (punctuate semi (map row rows)))
+      | otherwise = dcolon <+> ppr (reparenLType (synifyKindSig (typeKind ty)))
+    row (pat, body) = ppr pat <+> arrow <+> ppr body
+ppSynonym sDocContext x@SynDecl{tcdLName = name, tcdTyVars = tyvars, tcdRhs = rhs}
+  | hasEncodedForEachL rhs =
+      [outDoc sDocContext (header <+> equals <+> pprHoogleLType (reparenLType rhs))]
+  | otherwise =
+      [out sDocContext x{tcdRhs = reparenLType rhs}]
+  where
+    header =
+      text "type" <+> pprPrefixOcc (unLoc name)
+        <+> hsep (map (ppr . reparenTyVar . unLoc) (hsq_explicit tyvars))
 ppSynonym sDocContext x = [out sDocContext x]
 
 ppData :: SDocContext -> TyClDecl GhcRn -> [(Name, DocForDecl Name)] -> [String]
@@ -295,23 +455,31 @@ ppCtor sDocContext dat subdocs con@ConDeclH98{con_args = con_args'} =
   -- AZ:TODO get rid of the concatMap
   concatMap (lookupCon sDocContext subdocs) [con_name con] ++ f con_args'
   where
-    f (PrefixCon _ args) = [typeSig name $ (map cdf_type args) ++ [resType]]
+    f (PrefixCon _ args) =
+      [typeSig name $ foldr
+        addPrefix
+        (funs $ map cdf_type args ++ [resType])
+        (con_telescope con)]
     f (InfixCon x a1 a2) = f $ PrefixCon x [a1, a2]
     f (RecCon _ (L _ recs)) =
       f (PrefixCon noExtField $ map (cdrf_spec . unLoc) recs)
         ++ concat
           [ (concatMap (lookupCon sDocContext subdocs . noLocA . unLoc . foLabel . unLoc) (cdrf_names r))
-            ++ [out sDocContext (map (foExt . unLoc) $ cdrf_names r) `typeSig` [resType, cdf_type $ cdrf_spec r]]
+            ++ [out sDocContext (map (foExt . unLoc) $ cdrf_names r) `typeSig` funs [resType, cdf_type $ cdrf_spec r]]
           | r <- map unLoc recs
           ]
 
     funs = foldr1 (\x y -> reL $ HsFunTy noExtField (HsModifiedFunArr noExtField [] $ HsStandardArr noExtField) x y)
     apps = foldl1 (\x y -> reL $ HsAppTy noExtField x y)
 
-    typeSig nm flds =
+    addPrefix (L _ (HsGadtForAll _ tele)) body = reL $ HsForAllTy noExtField tele body
+    addPrefix (L _ (HsGadtContext ctxt)) body = reL $ HsQualTy noExtField ctxt body
+    addPrefix (L _ HsGadtPar{}) body = reL $ HsParTy noAnn body
+
+    typeSig nm ty =
       operator nm
         ++ " :: "
-        ++ outHsSigType sDocContext (unL $ mkEmptySigType $ funs flds)
+        ++ outHsSigType sDocContext (unL $ mkEmptySigType ty)
 
     -- We print the constructors as comma-separated list. See GHC
     -- docs for con_names on why it is a list to begin with.
@@ -339,8 +507,7 @@ ppCtor
   ( ConDeclGADT
       { con_names = names
       , con_outer_bndrs = L _ outer_bndrs
-      , con_inner_bndrs = inner_bndrs
-      , con_cxts = cxts
+      , con_telescope = telescope
       , con_g_args = args
       , con_res_ty = res_ty
       }
@@ -350,9 +517,8 @@ ppCtor
       typeSig = operator name ++ " :: " ++ outHsSigType sDocContext con_sig_ty
       name = out sDocContext $ unL <$> names
       con_sig_ty = HsSig noExtField outer_bndrs $
-                   mkGadtArgTys inner_bndrs phi_ty
+                   mkGadtArgTys telescope tau_ty
         where
-          phi_ty = foldr mkQualTy tau_ty cxts
           tau_ty = foldr mkFunTy res_ty $
             case args of
               PrefixConGADT _ pos_args -> map cdf_type pos_args
@@ -370,6 +536,7 @@ ppCtor
             L l (HsForAllTy { hst_xforall = noExtField
                                , hst_tele = tele, hst_body = body })
           mkGadtArgTy (L l HsGadtPar{}) body = L l (HsParTy noAnn body)
+          mkGadtArgTy (L _ (HsGadtContext ctxt)) body = mkQualTy ctxt body
 
           mkGadtArgTys :: [LHsGadtTelescope GhcRn] -> LHsType GhcRn -> LHsType GhcRn
           mkGadtArgTys = flip (foldr mkGadtArgTy)

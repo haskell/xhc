@@ -1,0 +1,7 @@
+NativeScopedFamilyNonVarReceiver.hs:4:1: error: [GHC-83605]
+    • An opaque call index requires a local unrestricted function applied to value arguments of its declared domains.
+    • When checking the inferred type
+        direct :: (TaggedEntry
+                     GHC.Internal.Bignum.Natural.Natural
+                     (compareOrigin @Bool $dCollects True),
+                   GHC.Internal.Data.Proxy.Proxy 5)

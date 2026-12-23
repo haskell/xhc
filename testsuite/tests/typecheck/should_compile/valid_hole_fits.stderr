@@ -43,7 +43,9 @@ valid_hole_fits.hs:21:8: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Relevant bindings include
         test :: [Maybe a] -> [a] (bound at valid_hole_fits.hs:21:1)
       Valid hole fits include
-        test :: [Maybe a] -> [a] (bound at valid_hole_fits.hs:21:1)
+        test :: forall a. [Maybe a] -> [a]
+          with test @a
+          (bound at valid_hole_fits.hs:21:1)
         catMaybes :: forall a. [Maybe a] -> [a]
           with catMaybes @a
           (imported from ‘Data.Maybe’ at valid_hole_fits.hs:5:1-17
@@ -109,9 +111,9 @@ valid_hole_fits.hs:30:10: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Relevant bindings include
         f :: String (bound at valid_hole_fits.hs:30:1)
       Valid hole fits include
+        f :: String (bound at valid_hole_fits.hs:30:1)
         h :: String (bound at valid_hole_fits.hs:34:1)
         k :: Maybe Integer (defined at valid_hole_fits.hs:27:1)
-        f :: String (bound at valid_hole_fits.hs:30:1)
         otherwise :: Bool
           (imported from ‘Prelude’ at valid_hole_fits.hs:3:1-40
            (and originally defined in ‘GHC.Internal.Base’))
@@ -231,7 +233,9 @@ valid_hole_fits.hs:38:10: warning: [GHC-88464] [-Wtyped-holes (in -Wdefault)]
     • Relevant bindings include
         myCons :: a -> [a] -> [a] (bound at valid_hole_fits.hs:38:1)
       Valid hole fits include
-        myCons :: a -> [a] -> [a] (bound at valid_hole_fits.hs:38:1)
+        myCons :: forall a. a -> [a] -> [a]
+          with myCons @a
+          (bound at valid_hole_fits.hs:38:1)
         (:) :: forall a. a -> [a] -> [a]
           with (:) @a
           (bound at <wired into compiler>)

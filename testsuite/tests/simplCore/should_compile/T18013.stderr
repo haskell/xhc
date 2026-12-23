@@ -151,22 +151,22 @@ T18013.$wmapMaybeRule
         @(Maybe b)
         @s
         ww2
-        ((\ (s2 :: s)
+        ((\ (s1 :: s)
             (a1 :: Maybe a)
-            (s1 :: GHC.Internal.Prim.State# GHC.Internal.Prim.RealWorld) ->
+            (s2 :: GHC.Internal.Prim.State# GHC.Internal.Prim.RealWorld) ->
             case a1 of {
               Nothing ->
-                (# s1,
+                (# s2,
                    T18013a.Result
                      @s @(Maybe b) ww2 (GHC.Internal.Maybe.Nothing @b) #);
               Just x ->
-                case ((wild s2 x)
+                case ((wild s1 x)
                       `cast` (<Co:4>
                               :: IO (Result s b)
                                  ~R# (GHC.Internal.Prim.State# GHC.Internal.Prim.RealWorld
                                       -> (# GHC.Internal.Prim.State# GHC.Internal.Prim.RealWorld,
                                             Result s b #))))
-                       s1
+                       s2
                 of
                 { (# ipv, ipv1 #) ->
                 case ipv1 of { Result t2 c1 ->

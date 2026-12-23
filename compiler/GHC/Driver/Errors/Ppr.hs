@@ -229,6 +229,18 @@ instance Diagnostic DriverMessage where
                    <> (pprWithUnitState state $ ppr (moduleUnit m))
                    <> text ") the module resides in isn't trusted."
                ]
+    DriverUnsupportedRetainedRule rule level ->
+      mkSimpleDecorated $ vcat
+        [ text "The dependent optimizer cannot run the rewrite rule" <+> quotes (ftext rule) <+> (text "at -O" <> int level <> char '.')
+        , text "Compile this module with -O0." ]
+    DriverUnsupportedRetainedBinding binder level ->
+      mkSimpleDecorated $ vcat
+        [ text "The dependent optimizer does not support all Core forms"
+            <+> maybe (text "in this module") (\b -> text "in" <+> quotes (ppr b)) binder <+> (text "at -O" <> int level <> char '.')
+        , text "Compile this module with -O0." ]
+    DriverUnsupportedRetainedOption option ->
+      mkSimpleDecorated $
+        text "A module with retained dependent types does not support" <+> text option <> char '.'
     DriverRedirectedNoMain mod_name
       -> mkSimpleDecorated $ (text
                        ("Output was redirected with -o, " ++
@@ -364,6 +376,12 @@ instance Diagnostic DriverMessage where
       -> ErrorWithoutFlag
     DriverCannotImportFromUntrustedPackage{}
       -> ErrorWithoutFlag
+    DriverUnsupportedRetainedRule {}
+      -> ErrorWithoutFlag
+    DriverUnsupportedRetainedBinding {}
+      -> ErrorWithoutFlag
+    DriverUnsupportedRetainedOption {}
+      -> ErrorWithoutFlag
     DriverRedirectedNoMain {}
       -> ErrorWithoutFlag
     DriverHomePackagesNotClosed {}
@@ -442,6 +460,12 @@ instance Diagnostic DriverMessage where
     DriverMarkedTrustworthyButInferredSafe{}
       -> noHints
     DriverCannotImportFromUntrustedPackage{}
+      -> noHints
+    DriverUnsupportedRetainedRule {}
+      -> noHints
+    DriverUnsupportedRetainedBinding {}
+      -> noHints
+    DriverUnsupportedRetainedOption {}
       -> noHints
     DriverRedirectedNoMain {}
       -> noHints

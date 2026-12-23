@@ -26,9 +26,10 @@ core expression with (hopefully) improved usage information.
 -}
 
 module GHC.Core.Opt.OccurAnal (
-    OccurAnalOpts(..),
+    OccurAnalOpts(..), SimplCoreMode(..),
     occurAnalysePgm,
-    occurAnalyseExpr, occurAnalyseBndrsAndExpr,
+    occurAnalyseExpr, occurAnalyseExprWithMode, occurAnalyseBndrsAndExpr,
+    occurAnalyseNativeExpr, occurAnalyseNativeExprExcept, canDropNativeLocalBinding,
     occurAnalyseExpr_Prep,
     zapLambdaBndrs
   ) where
@@ -36,12 +37,14 @@ module GHC.Core.Opt.OccurAnal (
 import GHC.Prelude hiding ( head, init, last, tail )
 
 import GHC.Core
+import GHC.Core.Dependent ( hasExistentialExpr )
 import GHC.Core.FVs
-import GHC.Core.Utils   ( exprIsTrivial, isDefaultAlt, isExpandableApp,
+import GHC.Core.Utils   ( exprIsTrivial, exprType, isDefaultAlt, isExpandableApp,
                           mkCastMCo, mkTicks, BinderSwapDecision(..), scrutOkForBinderSwap )
 import GHC.Core.Opt.Arity   ( joinRhsArity, isOneShotBndr )
 import GHC.Core.Coercion
 import GHC.Core.Type
+import GHC.Core.TyCo.FVs    ( localIdVarsOfType, localIdVarsOfCo )
 
 import GHC.Data.Maybe( orElse )
 import GHC.Data.Graph.Directed ( SCC(..), Node(..)
@@ -68,7 +71,7 @@ import GHC.Utils.Misc
 import GHC.Builtin.KnownKeys( runRWKey )
 import GHC.Unit.Module( Module )
 
-import Data.List (mapAccumL)
+import Data.List (mapAccumL, mapAccumR)
 
 {-
 ************************************************************************
@@ -82,9 +85,131 @@ Here's the externally-callable interface:
 
 -- | Do occurrence analysis, and discard occurrence info returned
 occurAnalyseExpr :: CoreExpr -> CoreExpr
-occurAnalyseExpr expr = expr'
+occurAnalyseExpr = occurAnalyseExprWithMode OrdinaryCore
+
+-- | Occurrence-analyse a single expression under the active 'SimplCoreMode'.
+occurAnalyseExprWithMode :: SimplCoreMode -> CoreExpr -> CoreExpr
+occurAnalyseExprWithMode mode expr = expr'
   where
-    WUD _ expr' = occAnal initOccEnv expr
+    env = initOccEnv
+      { occ_opts = (occ_opts initOccEnv) { oa_core_mode = mode }
+      -- See Note [Annotation variables in OccurAnal]
+      , occ_ann_vars = case mode of
+          RetainedCore -> Just (exprAnnotationVars expr)
+          OrdinaryCore -> Nothing
+      }
+    WUD _ expr' = occAnal env expr
+
+-- | Remove unused lazy local bindings without rewriting dependent scope.
+-- See Note [Native dead local bindings].
+occurAnalyseNativeExpr :: CoreExpr -> CoreExpr
+occurAnalyseNativeExpr = occurAnalyseNativeExprExcept emptyVarSet
+
+-- | Like 'occurAnalyseNativeExpr', but keep every binding in the excluded set.
+occurAnalyseNativeExprExcept :: VarSet -> CoreExpr -> CoreExpr
+occurAnalyseNativeExprExcept protected expr
+  | hasExistentialExpr expr = expr  -- See Note [Native dead local bindings].
+  | otherwise = loop expr
+  where
+    opts = (occ_opts initOccEnv)
+             { oa_can_drop = \b -> canDropNativeLocalBinding b
+                                   && not (b `elemVarSet` protected) }
+
+    -- Repeat only when a pass dropped at least one binding, so chains of dead
+    -- local lets (such as nested pattern-match failure handlers) are removed.
+    loop e = case go (freeVars e) of
+      (True,  e') -> loop e'
+      (False, e') -> e'
+
+    -- | Rebuild the tree and remove eligible dead local bindings.
+    go :: CoreExprWithFVs -> (Bool, CoreExpr)
+    go (_, AnnLet (AnnNonRec b _) body)
+      | oa_can_drop opts b
+      , not (b `elemDVarSet` freeVarsOf body)
+      = let (_, body') = go body
+        in (True, body')
+    go (_, AnnLet bind body)
+      = let (d1, bind') = go_bind bind
+            (d2, body') = go body
+        in (d1 || d2, Let bind' body')
+    go (_, AnnVar v) = (False, Var v)
+    go (_, AnnLit lit) = (False, Lit lit)
+    go (_, AnnLam b body)
+      = let (d, body') = go body in (d, Lam b body')
+    go (_, AnnApp fun arg)
+      = let (d1, fun') = go fun
+            (d2, arg') = go arg
+        in (d1 || d2, App fun' arg')
+    go (_, AnnCase scrut b ty alts)
+      = let (ds, scrut') = go scrut
+            (da, alts')  = mapAccumL go_alt False alts
+        in (ds || da, Case scrut' b ty alts')
+      where
+        go_alt acc (AnnAlt con bs rhs)
+          = let (d, rhs') = go rhs
+            in (acc || d, Alt con bs rhs')
+    go (_, AnnCast expr (_, co))
+      = let (d, expr') = go expr in (d, Cast expr' co)
+    go (_, AnnTick tick expr)
+      = let (d, expr') = go expr in (d, Tick tick expr')
+    go (_, AnnType ty) = (False, Type ty)
+    go (_, AnnCoercion co) = (False, Coercion co)
+    go e@(_, AnnPack{}) = (False, deAnnotate e)
+    go e@(_, AnnUnpack{}) = (False, deAnnotate e)
+
+    -- | Keep binding group order and visit each retained RHS.
+    go_bind :: CoreBindWithFVs -> (Bool, CoreBind)
+    go_bind (AnnNonRec b rhs)
+      = let (d, rhs') = go rhs in (d, NonRec b rhs')
+    go_bind (AnnRec pairs)
+      = let (d, pairs') = mapAccumL go_pair False pairs
+        in (d, Rec pairs')
+      where
+        go_pair acc (b, rhs)
+          = let (d, rhs') = go rhs
+            in (acc || d, (b, rhs'))
+
+-- | Check whether removing a lazy local binding preserves protected metadata.
+canDropNativeLocalBinding :: Var -> Bool
+canDropNativeLocalBinding b
+  = isId b && not (isCoVar b) && isLocalId b
+    && definitelyLiftedType (idType b) && isManyTy (idMult b)
+    && not (isExportedId b) && not (isJoinId b)
+    && not (isStableUnfolding (idUnfolding b))
+    && not (idHasRules b)
+    && isAlwaysActive (idInlineActivation b)
+    && not (isWeakLoopBreaker (idOccInfo b))
+
+{- Note [Native dead local bindings]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Native index occurrences in types record scope dependencies, not runtime
+demand. Use the existing freeVars annotations and Note [The FVAnn invariant]
+in GHC.Core.FVs. They include deep types, multiplicities, case results,
+coercions, binder telescopes, rules and stable unfoldings. A runtime-only
+collector would discard bindings that surviving annotations still need.
+
+Remove a NonRec only if its Id is absent from the original body annotation
+and oa_can_drop permits removal. See Note [Controlling elimination of dead
+bindings in occurrence analysis]. Require a lifted Many binding. Unlifted
+bindings can be strict. Protect joins and stable or rule-bearing metadata.
+The same rule applies to an unused scalar index or function head: their
+eligible domains do not make an unused lazy binding necessary.
+
+Keep an RHS that contains Pack or Unpack intact. Restricted SimpleOpt
+checks witness scope before it removes an adjacent pair of operations.
+
+Reconstruct every other node with its original binders and annotations.
+Do not infer occurrence counts, swap case binders, create joins or split
+recursive groups. If a pass drops at least one binding, run the pass again on
+the smaller expression so chained dead bindings (such as nested pattern-match
+failure handlers) are also removed. Each pass keeps the original annotations
+until the next pass recomputes freeVars, so it can never omit a surviving
+dependency.
+
+Agda separates complete free-variable queries from runtime usage analysis; see
+Choudhury et al. (POPL 2021) and Note [The binder-swap substitution].
+That distinction does not justify changing Haskell evaluation or eta rules.
+-}
 
 occurAnalyseBndrsAndExpr :: [Var] -> CoreExpr -> ([Var], CoreExpr)
 -- Occur-anal (\bs.e), but taking and returning `bs` and `e` separately
@@ -103,9 +228,15 @@ occurAnalyseExpr_Prep expr = expr'
   where
     WUD _ expr' = occAnal (initOccEnv { occ_allow_weak_joins = True }) expr
 
+-- | Select the scope and substitution invariants of the Core simplifier.
+-- See Note [Retained Core in the Gentle simplifier] in GHC.Driver.Main.Passes.
+data SimplCoreMode = OrdinaryCore | RetainedCore
+  deriving Eq
+
 -- | Options for occurrence analysis of a program
 data OccurAnalOpts = OccurAnalOpts
-  { oa_active_unf     :: Id -> Bool              -- ^ Active unfoldings
+  { oa_core_mode      :: !SimplCoreMode
+  , oa_active_unf     :: Id -> Bool              -- ^ Active unfoldings
   , oa_active_rule    :: ActivationGhc -> Bool   -- ^ Active rules
   , oa_can_drop       :: Id -> Bool
       -- ^ Can we drop this Id if it is dead?
@@ -125,7 +256,13 @@ occurAnalysePgm this_mod opts imp_rules binds
   = warnPprTrace True "Glomming in" (hang (ppr this_mod <> colon) 2 (ppr final_usage))
     occ_anald_glommed_binds
   where
-    init_env = initOccEnv { occ_opts = opts }
+    init_env = initOccEnv
+      { occ_opts = opts
+      -- See Note [Annotation variables in OccurAnal]
+      , occ_ann_vars = case oa_core_mode opts of
+          RetainedCore -> Just (bindsAnnotationVars binds)
+          OrdinaryCore -> Nothing
+      }
 
     WUD final_usage occ_anald_binds = go binds init_env
     WUD _ occ_anald_glommed_binds = occAnalRecBind init_env TopLevel
@@ -1092,7 +1229,10 @@ occAnalBind env lvl ire (Rec pairs) thing_inside combine
 occAnalBind !env lvl ire (NonRec bndr rhs) thing_inside combine
   | isTyVar bndr      -- A type let; we don't gather usage info
   = let !(WUD body_uds res) = addInScopeOne env bndr thing_inside
-    in WUD body_uds (combine [NonRec bndr rhs] res)
+        refs | RetainedCore <- oa_core_mode (occ_opts env)
+             , Type ty <- rhs = occTypeUses env ty `unionVarSet` occBinderAnnUses env bndr
+             | otherwise = emptyVarSet
+    in WUD (addManyOccs body_uds refs) (combine [NonRec bndr rhs] res)
 
   -- /Existing/ non-recursive join points
   -- See Note [Occurrence analysis for join points]
@@ -1147,16 +1287,19 @@ occAnalNonRecRhs !env lvl imp_rule_edges mb_join bndr rhs
   | null rules, null imp_rule_infos
   =  -- Fast path for common case of no rules. This is only worth
      -- 0.1% perf on average, but it's also only a line or two of code
-    ( adj_rhs_uds `orUDs` adj_unf_uds
+    ( scope_uds
     , final_bndr_no_rules, final_rhs )
 
   | otherwise
-  = ( foldl' orUDs (adj_rhs_uds `orUDs` adj_unf_uds) adj_rule_uds
+  = ( foldl' orUDs scope_uds adj_rule_uds
     , final_bndr_with_rules, final_rhs )
 
     -- orUDs: Combine the RHS, (stable) unfolding, and RULES with orUDs
     --        See Note [Unfoldings and RULES]
   where
+    scope_uds = addManyOccs (adj_rhs_uds `orUDs` adj_unf_uds)
+                           (occBinderAnnUses env bndr)
+
     --------- Right hand side ---------
     -- For join points, set occ_encl to OccVanilla, via setTailCtxt.  If we have
     --    join j = Just (f x) in ...
@@ -1839,7 +1982,8 @@ makeNode !env imp_rule_edges bndr_set (bndr, rhs)
     -- NB: Both adj_unf_uds and adj_rule_uds have been adjusted to match the
     --     JoinArity rhs_ja of unadj_rhs_uds.
     unadj_inl_uds   = unadj_rhs_uds `andUDs` adj_unf_uds
-    unadj_scope_uds = unadj_inl_uds `andUDs` adj_rule_uds
+    unadj_scope_uds = addManyOccs (unadj_inl_uds `andUDs` adj_rule_uds)
+                                  (occBinderAnnUses env bndr)
                    -- Note [Rules are extra RHSs]
                    -- Note [Rule dependency info]
     scope_fvs = udFreeVars bndr_set unadj_scope_uds
@@ -2086,6 +2230,8 @@ cheapExprSize e
     go1 n (Coercion {})   = n
     go1 n (Tick _ e)      = go1 n e
     go1 n (Cast e _)      = go1 n e
+    go1 n (Pack _ _ e)    = go (n+1) e
+    go1 n (Unpack _ _ p e) = go (go (n+1) p) e
     go1 n (App f a)       = go (go1 n f) a
     go1 n (Lam b e)
       | isTyVar b         = go1 n e
@@ -2332,15 +2478,23 @@ occ_anal_lam_tail env expr@(Lam {})
             -- See Note [Strictness in the occurrence analyser]
             wrap_lam !body !bndr = let !bndr' = tagLamBinder usage bndr
                                    in Lam bndr' body
-        in WUD (usage `addLamCoVarOccs` rev_bndrs)
-               (foldl' wrap_lam body' rev_bndrs)
+            -- Inner binder types can mention an outer runtime binder. Add
+            -- those uses before assigning occurrence info to the outer binder.
+            wrap_indexed (!uses, !body) !bndr =
+              let (uses', !bndr') = tagRetainedBinder env uses bndr
+              in (uses', Lam bndr' body)
+        in if oa_core_mode (occ_opts env) == RetainedCore
+           then case foldl' wrap_indexed (usage, body') rev_bndrs of
+                  (uses, expr') -> WUD uses expr'
+           else WUD (usage `addLamCoVarOccs` rev_bndrs)
+                    (foldl' wrap_lam body' rev_bndrs)
 
 -- For casts, keep going in the same lambda-group
 -- See Note [Occurrence analysis for lambda binders]
 occ_anal_lam_tail env (Cast expr co)
   = let  WUD usage expr' = occ_anal_lam_tail env expr
          -- usage1: see Note [Gather occurrences of coercion variables]
-         usage1 = addManyOccs usage (coVarsOfCo co)
+         usage1 = addManyOccs usage (occCoercionUses env co)
 
          -- usage2: see Note [Occ-anal and cast worker/wrapper]
          usage2 = case expr of
@@ -2408,7 +2562,8 @@ occAnalUnfolding !env unf
               -- scope remain in scope; there is no cloning etc.
 
       unf@(DFunUnfolding { df_bndrs = bndrs, df_args = args })
-        -> let WUD uds args' = addInScopeList env bndrs $ \ env ->
+        -> let env_dfun = env { occ_ann_vars = Nothing }
+               WUD uds args' = addInScopeList env_dfun bndrs $ \ env ->
                                occAnalList env args
            in WTUD (TUD 0 uds) (unf { df_args = args' })
               -- No need to use tagLamBinders because we
@@ -2421,9 +2576,12 @@ occAnalRule :: OccEnv
              -> (CoreRule,         -- Each (non-built-in) rule
                  UsageDetails,     -- Usage details for LHS
                  TailUsageDetails) -- Usage details for RHS
-occAnalRule env rule@(Rule { ru_bndrs = bndrs, ru_args = args, ru_rhs = rhs })
+occAnalRule env0 rule@(Rule { ru_bndrs = bndrs, ru_args = args, ru_rhs = rhs })
   = (rule', lhs_uds', TUD rhs_ja rhs_uds')
   where
+    -- 'bindsAnnotationVars' does not inspect rules.
+    -- See Note [Annotation variables in OccurAnal].
+    env = env0 { occ_ann_vars = Nothing }
     rule' = rule { ru_args = args', ru_rhs = rhs' }
 
     WUD lhs_uds args' = addInScopeList env bndrs $ \env ->
@@ -2579,10 +2737,10 @@ occAnal env expr@(Var _) = occAnalApp env (expr, [], [])
     -- rules in them, so the *specialised* versions looked as if they
     -- weren't used at all.
 
-occAnal _ expr@(Type ty)
-  = WUD (addManyOccs emptyDetails (coVarsOfType ty)) expr
-occAnal _ expr@(Coercion co)
-  = WUD (addManyOccs emptyDetails (coVarsOfCo co)) expr
+occAnal env expr@(Type ty)
+  = WUD (addManyOccs emptyDetails (occTypeUses env ty)) expr
+occAnal env expr@(Coercion co)
+  = WUD (addManyOccs emptyDetails (occCoercionUses env co)) expr
         -- See Note [Gather occurrences of coercion variables]
 
 {- Note [Gather occurrences of coercion variables]
@@ -2654,11 +2812,39 @@ occAnal env (Tick tickish body)
       | otherwise
       = usage1
 
+-- Pack carries the representation of its payload. Treat the payload as
+-- non-tail until join-point lowering can see through the erased package.
+-- Neither Pack nor Unpack duplicates evaluation, so markAllNonTail suffices
+-- while static type/witness references stay Many via addManyOccs.
+occAnal env (Pack schema witness payload)
+  = WUD (addManyOccs (markAllNonTail usage) static) (Pack schema witness payload')
+  where
+    WUD usage payload' = occAnal (setNonTailCtxt OccVanilla env) payload
+    static = occTypeUses env schema `unionVarSet` occTypeUses env witness
+
+-- The package is a lazy binding for the body. Only the body sees the
+-- witness and payload binders, and only the body is in tail position.
+-- Mark package occurrences Many and non-tail so strict let-bound packages
+-- stay outside Unpack for CorePrep demand lowering and never become join points.
+occAnal env (Unpack witness payload package body)
+  = WUD (markAllManyNonTail package_usage `andUDs` body_usage)
+        (Unpack witness payload' package' body')
+  where
+    WUD package_usage package' = occAnal (setNonTailCtxt OccVanilla env) package
+    WUD body_usage (payload', body') =
+      addInScopeList env [witness, payload] $ \body_env ->
+        let WUD usage body' = occAnal body_env body
+            !payload' = tagLamBinder usage payload
+            static = occTypeUses env (varType witness)
+                     `unionVarSet` occTypeUses env (idMult payload)
+                     `unionVarSet` occTypeUses body_env (varType payload)
+        in WUD (addManyOccs usage static) (payload', body')
+
 occAnal env (Cast expr co)
   = let
       WUD usage expr' = occAnal env expr
       -- usage1: see Note [Gather occurrences of coercion variables]
-      usage1 = addManyOccs usage (coVarsOfCo co)
+      usage1 = addManyOccs usage (occCoercionUses env co)
       -- usage2: see (JCT1) in Note [Join points, casts, and ticks] in GHC.Core.
       usage2 = markAllNonTail_CastOrTick env usage1
     in
@@ -2673,22 +2859,34 @@ occAnal env expr@(Lam {})
 
 occAnal env (Case scrut bndr ty alts)
   = let
-      WUD scrut_usage scrut' = occAnal (setScrutCtxt env alts) scrut
+      WUD scrut_usage scrut' = occAnal (setScrutCtxt scrut_env alts) scrut
 
       WUD alts_usage (tagged_bndr, alts')
          = addInScopeOne env bndr $ \env ->
-           let alt_env = addBndrSwap scrut' bndr $
+           let alt_env = addBndrSwap scrut' bndr result_uses alts $
                          setTailCtxt env  -- Kill off OccRhs
                WUD alts_usage alts' = do_alts alt_env alts
                !tagged_bndr = tagLamBinder alts_usage bndr
                -- See Note [Strictness in the occurrence analyser]
            in WUD alts_usage (tagged_bndr, alts')
 
-      total_usage = markAllNonTail scrut_usage `andUDs` alts_usage
+      total_usage = addManyOccs (markAllNonTail scrut_usage `andUDs` alts_usage) refs
                     -- Alts can have tail calls, but the scrutinee can't
+      result_uses = occTypeUses env ty
+      refs | RetainedCore <- oa_core_mode (occ_opts env)
+           = result_uses `unionVarSet` occBinderAnnUses env bndr
+           | otherwise = emptyVarSet
 
     in WUD total_usage (Case scrut' tagged_bndr ty alts')
   where
+    scrut_env
+      | RetainedCore <- oa_core_mode (occ_opts env)
+      , not (noBinderSwaps env)
+      , any (\alt -> isNativeIndexAlt alt || isNativeIndexAliasAlt alt) alts
+      = env { occ_bs_env = emptyVarEnv, occ_bs_rng = emptyVarSet }
+          -- See Note [Binder swaps and native index evidence].
+      | otherwise = env
+
     do_alts :: OccEnv -> [CoreAlt] -> WithUsageDetails [CoreAlt]
     do_alts _   []         = WUD emptyDetails []
     do_alts env (alt:alts) = WUD (uds1 `orUDs` uds2) (alt':alts')
@@ -2699,15 +2897,44 @@ occAnal env (Case scrut bndr ty alts)
     do_alt !env (Alt con bndrs rhs)
       = addInScopeList env bndrs $ \ env ->
         let WUD rhs_usage rhs' = occAnal env rhs
-            !tagged_bndrs = tagLamBinders rhs_usage bndrs
-                           -- See Note [Strictness in the occurrence analyser]
+            (uses, !tagged_bndrs)
+              | RetainedCore <- oa_core_mode (occ_opts env)
+              = mapAccumR (tagRetainedBinder env) rhs_usage bndrs
+              | otherwise = (rhs_usage, tagLamBinders rhs_usage bndrs)
+                            -- See Note [Strictness in the occurrence analyser]
         in                 -- See Note [Binders in case alternatives]
-        WUD rhs_usage (Alt con tagged_bndrs rhs')
+        WUD uses (Alt con tagged_bndrs rhs')
 
 occAnal env (Let bind body)
   -- TODO: Would be nice to use a strict version of mkLets here
   = occAnalBind env NotTopLevel noImpRuleEdges bind
                 (\env -> occAnal env body) mkLets
+
+-- | Collect scope uses in a binder annotation in retained mode.
+occBinderAnnUses :: OccEnv -> Var -> VarSet
+occBinderAnnUses env bndr
+  | RetainedCore <- oa_core_mode (occ_opts env)
+  = occTypeUses env (varType bndr) `unionVarSet`
+    maybe emptyVarSet (occTypeUses env) (varMultMaybe bndr)
+  | otherwise = emptyVarSet
+
+-- | Tag one binder before adding its annotation's uses to the outer scope.
+-- Process a telescope from right to left.
+tagRetainedBinder :: OccEnv -> UsageDetails -> Var -> (UsageDetails, Var)
+tagRetainedBinder env usage bndr =
+    (addManyOccs usage (occBinderAnnUses env bndr), tagLamBinder usage bndr)
+
+-- | Count runtime indices in a type as scope uses.
+occTypeUses :: OccEnv -> Type -> VarSet
+occTypeUses env ty
+  | oa_core_mode (occ_opts env) == RetainedCore = localIdVarsOfType ty
+  | otherwise = coVarsOfType ty
+
+-- | Count runtime indices in a coercion as scope uses.
+occCoercionUses :: OccEnv -> Coercion -> VarSet
+occCoercionUses env co
+  | oa_core_mode (occ_opts env) == RetainedCore = localIdVarsOfCo co
+  | otherwise = coVarsOfCo co
 
 occAnalArgs :: OccEnv -> CoreExpr -> [CoreExpr]
             -> [OneShots]  -- Very commonly empty, notably prior to dmd anal
@@ -2855,12 +3082,20 @@ occAnalApp env (fun, args, ticks)
     !(WUD args_uds app') = occAnalArgs env fun' args []
     !(WUD fun_uds fun')  = go_fun env fun args
 
-    -- See (A2) in Note [occAnal for applications]
-    go_fun env (Lam bndr body) (_ : args)
+    -- See (A2) in Note [occAnal for applications] and
+    -- Note [Retained join points and beta-reduction] in
+    -- GHC.Core.Opt.Simplify.Iteration.
+    go_fun env (Lam bndr body) (arg : args)
       = addInScopeOne env bndr $ \ env' ->
         let !(WUD body_uds body') = go_fun env' body args
             !bndr' = tagLamBinder body_uds bndr
-        in WUD body_uds (Lam bndr' body')
+            !body_uds'
+              | oa_core_mode (occ_opts env) == RetainedCore
+              , retainedBetaMayNotReduce env bndr body arg
+              = markAllNonTail body_uds
+              | otherwise
+              = body_uds
+        in WUD body_uds' (Lam bndr' body')
     go_fun env fun args
       | null args
       = occAnal env fun
@@ -2868,6 +3103,19 @@ occAnalApp env (fun, args, ticks)
       = let !env' = addAppCtxt env args
             !(WUD fun_uds fun') = occAnal env' fun
         in WUD (markAllNonTail fun_uds) fun'
+
+    retainedBetaMayNotReduce env bndr body arg
+      | isId bndr, not (isCoVar bndr)
+      , not (is_simple_var arg)
+      = bndr `elemVarSet` tyCoVarsOfType (exprType body)
+        || (not (isManyTy (idMult bndr))
+            && maybe True (bndr `elemVarSet`) (occ_ann_vars env))
+      | otherwise = False
+
+    is_simple_var (Var v) = (isLocalId v && not (isJoinId v))
+                            || isNativeNamedOpaqueValueId v
+                            || isNativeNamedOpaqueFunctionId v
+    is_simple_var _       = False
 
 addAppCtxt :: OccEnv -> [Arg CoreBndr] -> OccEnv
 -- See (A3) in Note [occAnal for applications]
@@ -3040,6 +3288,10 @@ data OccEnv
            , occ_nested_lets :: IdSet    -- Non-top-level, non-rec-bound lets
                 -- I tried making this field strict, but doing so increased
                 -- compile-time allocation very slightly: 0.1% on average
+
+           , occ_ann_vars :: !(Maybe VarSet)
+                -- ^ Every variable named in annotations of the analysed input.
+                -- See Note [Annotation variables in OccurAnal].
            }
 
 type JoinPointInfo = IdEnv OccInfoEnv
@@ -3088,10 +3340,12 @@ initOccEnv
            , occ_bs_env = emptyVarEnv
            , occ_bs_rng = emptyVarSet
            , occ_nested_lets = emptyVarSet
+           , occ_ann_vars = Nothing
              -- To be conservative, we say that all
              -- inlines and rules are active
            , occ_opts = OccurAnalOpts
-              { oa_active_rule  = \_ -> True
+              { oa_core_mode = OrdinaryCore
+              , oa_active_rule  = \_ -> True
               , oa_active_unf  = \_ -> True
               , oa_can_drop = \_ -> True
               }
@@ -3638,13 +3892,19 @@ doesn't use it. So this is only to satisfy the perhaps-over-picky Lint.
 
 -}
 
-addBndrSwap :: OutExpr -> Id -> OccEnv -> OccEnv
+addBndrSwap :: OutExpr -> Id -> VarSet -> [CoreAlt] -> OccEnv -> OccEnv
 -- See Note [Binder swap]
 -- See Note [The binder-swap substitution]
-addBndrSwap scrut case_bndr
+-- See Note [Annotation variables in OccurAnal]
+addBndrSwap scrut case_bndr result_uses alts
             env@(OccEnv { occ_bs_env = swap_env, occ_bs_rng = rng_vars })
   | DoBinderSwap scrut_var mco <- scrutOkForBinderSwap scrut
   , scrut_var /= case_bndr
+  , oa_core_mode (occ_opts env) /= RetainedCore
+      || not (isGlobalId scrut_var
+              || scrut_var `elemVarSet` result_uses
+              || (maybe True (scrut_var `elemVarSet`) (occ_ann_vars env)
+                  && any (usesIndex scrut_var) alts))
       -- Consider: case x of x { ... }
       -- Do not add [x :-> x] to occ_bs_env, else lookupBndrSwap will loop
   = env { occ_bs_env = extendVarEnv swap_env scrut_var (case_bndr', mkSymMCo mco)
@@ -3654,8 +3914,65 @@ addBndrSwap scrut case_bndr
   | otherwise
   = env
   where
+    usesIndex v (Alt _ bs rhs) =
+      any (hasFreeVarInCoreAnnotations v . Var) bs
+        || hasFreeVarInCoreAnnotations v rhs
     case_bndr' = zapIdOccInfo case_bndr
                  -- See Note [Zap case binders in proxy bindings]
+
+{- Note [Annotation variables in OccurAnal]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In RetainedCore mode, 'addBndrSwap' skips a binder swap for 'scrut_var' when
+'scrut_var' occurs free in the case result type or an annotation in 'alts'.
+Consider the Core generated for a 'seq' application.
+
+    case x return Box b x of wild { DEFAULT -> make @b x b }
+
+The result of the retained application depends on its value operand. No
+annotation in the alternative has to mention x. Swapping the operand for
+wild gives the alternative type `Box b wild`, but the case result type
+remains `Box b x`. Occurrence analysis already collects the variables in
+the case result type, so reuse that set for this check.
+
+Scanning 'alts' at every case expression takes time quadratic in the nesting
+depth of case expressions and the size of their type and coercion annotations.
+
+'occurAnalysePgm' and 'occurAnalyseExprWithMode' therefore store a lazy
+'VarSet' in 'occ_ann_vars' containing every variable named in annotations of
+the input program or expression ('bindsAnnotationVars' / 'exprAnnotationVars').
+Occurrence analysis never clones binders or modifies types or coercions, so a
+variable absent from 'occ_ann_vars' cannot occur free in any annotation of
+'alts'. 'occAnalRule' and the 'DFunUnfolding' branch of 'occAnalUnfolding'
+clear 'occ_ann_vars' to 'Nothing' because 'bindsAnnotationVars' does not walk
+rules or DFun unfoldings.
+See Note [Annotation variables of the input program] in
+GHC.Core.Opt.Simplify.Env.
+
+'occ_ann_vars' and 'hasFreeVarInCoreAnnotations' track only local Ids (see
+'scopedTermOccurrence' in GHC.Core.TyCo.FVs). An annotation can also reference
+a global Id: a named opaque value or function after the simplifier inlines a
+local alias (see Note [Normalising retained runtime indices] in
+GHC.Core.FamInstEnv), a nullary constructor worker, or a certified source
+function head. For example:
+     case opTrue of wild { MkOp b co -> k @opTrue opTrue Refl b }
+A swap gives (k @opTrue wild Refl b). The type of Refl still names opTrue,
+so the application is ill-typed. Thus 'addBndrSwap' skips every global
+scrutinee in RetainedCore mode.
+-}
+
+{- Note [Binder swaps and native index evidence]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A virtual coercion in a case alternative names the index of the scrutinee.
+Binder swaps rewrite expressions without substituting in types. For example,
+an outer `case Z of wild` can introduce a swap from the constructor worker Z
+to wild. An inner `case Z of ...` has a proof involving the promoted constructor
+'Z, which does not contain the worker Id. The annotation-use test in
+addBndrSwap therefore cannot detect this dependency.
+
+Process a proof-carrying case's scrutinee without the incoming binder swaps.
+The alternatives keep the usual swaps, subject to their annotation-use check.
+See Note [Native algebraic branch evidence] in GHC.Core.Lint.
+-}
 
 lookupBndrSwap :: OccEnv -> Id -> (CoreExpr, Id)
 -- See Note [The binder-swap substitution]

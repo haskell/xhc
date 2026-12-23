@@ -1,0 +1,7 @@
+:set -XHaskell2010
+:type ($)
+:type seq
+:type error
+:type undefined
+:type ($!)
+:info ($)

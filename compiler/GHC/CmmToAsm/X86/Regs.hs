@@ -350,16 +350,17 @@ xmm n = regSingle (firstxmm+n)
 
 
 -- | these are the regs which we cannot assume stay alive over a C call.
-callClobberedRegs       :: Platform -> [Reg]
+callClobberedRegs       :: Platform -> Bool -> [Reg]
 -- caller-saves registers
-callClobberedRegs platform
+callClobberedRegs platform wide
  | target32Bit platform = [eax,ecx,edx] ++ map regSingle (floatregnos platform)
  | platformOS platform == OSMinGW32
    = [rax,rcx,rdx,r8,r9,r10,r11]
-   -- Only xmm0-5 are caller-saves registers on 64-bit windows.
-   -- For details check the Win64 ABI:
+   -- Win64 preserves only the low 128 bits of XMM6–15. The allocators
+   -- use one register number for XMM, YMM and ZMM. When wider values
+   -- can be live, treat the whole register as volatile.
    -- https://docs.microsoft.com/en-us/cpp/build/x64-software-conventions
-   ++ map xmm [0 .. 5]
+   ++ map xmm [0 .. if wide then 15 else 5]
  | otherwise
     -- all xmm regs are caller-saves
     -- caller-saves registers

@@ -1068,6 +1068,7 @@ cmmPrimOpFunctions mop = do
     MO_I64X2_Max  -> unsupported
     MO_W64X2_Min  -> unsupported
     MO_W64X2_Max  -> unsupported
+    MO_VecMem{}   -> unsupported
 
     MO_ReleaseFence  -> unsupported
     MO_AcquireFence  -> unsupported
@@ -1522,6 +1523,11 @@ genMachOp _ op [x] = case op of
             all0s = LMLitVar $ LMVectorLit (replicate len all0)
         in negateVec vecty all0s LM_MO_FSub
 
+    MO_Simd {} -> Panic.sorry "The LLVM backend does not support native AVX-512 operations."
+    MO_V_Bitcast {} -> Panic.sorry "The LLVM backend does not support 512-bit vector bitcasts."
+    MO_VF_Bitcast {} -> Panic.sorry "The LLVM backend does not support 512-bit vector bitcasts."
+    MO_V_PopCnt len w -> intrinsCallVec (LMVector len (widthToLlvmInt w)) "ctpop" []
+
     MO_VS_Abs len w ->
       let elemTy = widthToLlvmInt w
           vecTy = LMVector len elemTy -- Should be the same type as `x`
@@ -1615,6 +1621,8 @@ genMachOp _ op [x] = case op of
     MO_VF_Min     _ _ -> panicOp
     MO_VF_Max     _ _ -> panicOp
 
+    MO_VU_Shr {} -> panicOp
+    MO_V_Shl {} -> panicOp
     MO_V_And {} -> panicOp
     MO_V_Or {}  -> panicOp
     MO_V_Xor {} -> panicOp
@@ -1796,6 +1804,8 @@ genMachOp_slow opt op [x, y] = case op of
     MO_V_Sub l w   -> genCastBinMach (LMVector l (widthToLlvmInt w)) LM_MO_Sub
     MO_V_Mul l w   -> genCastBinMach (LMVector l (widthToLlvmInt w)) LM_MO_Mul
 
+    MO_VU_Shr l w  -> genVecShift l w LM_MO_LShr
+    MO_V_Shl l w   -> genVecShift l w LM_MO_Shl
     MO_V_And l w   -> genCastBinMach (LMVector l (widthToLlvmInt w)) LM_MO_And
     MO_V_Or  l w   -> genCastBinMach (LMVector l (widthToLlvmInt w)) LM_MO_Or
     MO_V_Xor l w   -> genCastBinMach (LMVector l (widthToLlvmInt w)) LM_MO_Xor
@@ -1837,6 +1847,10 @@ genMachOp_slow opt op [x, y] = case op of
 
     MO_VF_Abs {} -> panicOp
     MO_VS_Abs {} -> panicOp
+    MO_Simd {} -> Panic.sorry "The LLVM backend does not support native AVX-512 operations."
+    MO_V_Bitcast {} -> panicOp
+    MO_VF_Bitcast {} -> panicOp
+    MO_V_PopCnt {} -> panicOp
 
     MO_VF_Sqrt {} -> panicOp
 
@@ -1903,6 +1917,25 @@ genMachOp_slow opt op [x, y] = case op of
         genBinCastYMach op = binLlvmOp getVarType (LlvmOp op) True
 
         genCastBinMach ty op = binCastLlvmOp ty (LlvmOp op)
+
+        -- LLVM shifts produce poison for an out-of-range count. Zero
+        -- both operands in those lanes before the shift.
+        genVecShift len w op = runExprData $ do
+            let elemTy = widthToLlvmInt w
+                vecTy = LMVector len elemTy
+                limit = LMIntLit (fromIntegral (widthInBits w)) elemTy
+                limits = LMLitVar (LMVectorLit (replicate len limit))
+            vx <- exprToVarW x
+            vy <- exprToVarW y
+            args <- castVarsW Unsigned [(vx, vecTy), (vy, vecTy)]
+            case args of
+              [value, counts] -> do
+                ok <- doExprW (LMVector len i1) $ Compare LM_CMP_Ult counts limits
+                mask <- doExprW vecTy $ Cast LM_Sext ok vecTy
+                v <- doExprW vecTy $ LlvmOp LM_MO_And value mask
+                n <- doExprW vecTy $ LlvmOp LM_MO_And counts mask
+                doExprW vecTy $ LlvmOp op v n
+              _ -> panic "genMachOp_slow: genVecShift"
 
         genMinMaxOp intrin x y = runExprData $ do
             vx <- exprToVarW x

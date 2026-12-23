@@ -1,0 +1,18 @@
+NativePatSynSourceWithheldFail.hs:14:16: error: [GHC-83865]
+    • Couldn't match type ‘gDiv Z’ with ‘Z’
+      Expected: gDiv Z :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘badDivClosed’: badDivClosed = Refl
+    Suggested fix:
+      No checked equations are available for this call to ‘gDiv’.
+      If the arguments are already closed where the call is written,
+      try importing its definition from another module.
+
+NativePatSynSourceWithheldFail.hs:17:15: error: [GHC-83865]
+    • Couldn't match type ‘fWithheld Z’ with ‘Z’
+      Expected: fWithheld Z :~: Z
+        Actual: Z :~: Z
+    • In the expression: Refl
+      In an equation for ‘badWithheld’: badWithheld = Refl
+

@@ -1,0 +1,5 @@
+NativeExistsPatSynResultFail.hs:13:10: error: [GHC-83865]
+    • Couldn't match expected type: Maybe Int
+                  with actual type: exists (a :: *) | Maybe a
+    • In the pattern: PBarEmpty
+      In an equation for ‘badMatch’: badMatch PBarEmpty = True

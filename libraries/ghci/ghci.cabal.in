@@ -69,7 +69,6 @@ library
             GHCi.StaticPtrTable
             GHCi.TH
             GHCi.Server
-            GHCi.Server.Threads
 
         if !arch(javascript)
           exposed-modules:
@@ -78,7 +77,6 @@ library
     exposed-modules:
         GHCi.BreakArray
         GHCi.Message
-        GHCi.Message.Async
         GHCi.ResolvedBCO
         GHCi.RemoteTypes
         GHCi.FFI
@@ -102,6 +100,7 @@ library
         stm              >= 2.4 && < 2.6
 
     if flag(bootstrap)
+      cpp-options: -DBOOTSTRAP_GHCI
       build-depends:
             ghc-boot-th-next  == @ProjectVersionMunged@
     else
@@ -110,8 +109,6 @@ library
 
     if !os(windows)
         Build-Depends: unix >= 2.7 && < 2.9
-    else
-        Build-Depends: process >= 1.6.20 && < 1.7
 
     if arch(wasm32)
         build-depends: ghc-experimental == @ProjectVersionForLib@.0

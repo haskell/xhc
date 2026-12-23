@@ -51,11 +51,19 @@ At point (17,12), we found:
 ┌
 │ $dTypeable at HieTypeable.hs:1:1, of type: Typeable (Thing -> Bool)
 │     is an evidence variable bound by a let, depending on: [$dTypeable,
-│                                                            $dTypeable, $dTypeable]
+│                                                            $dTypeable, $dTypeable, $dTypeable]
 │           with scope: ModuleScope
 │           
 │     Defined at <no location info>
 └
+|
++- ┌
+|  │ $dTypeable at HieTypeable.hs:1:1, of type: Typeable 'Unmatchable
+|  │     is an evidence variable bound by a let, depending on: [Typeable Unmatchable]
+|  │           with scope: ModuleScope
+|  │           
+|  │     Defined at <no location info>
+|  └
 |
 +- ┌
 |  │ $dTypeable at HieTypeable.hs:1:1, of type: Typeable 'Many

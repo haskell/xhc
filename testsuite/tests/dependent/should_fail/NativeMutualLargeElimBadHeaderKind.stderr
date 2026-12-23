@@ -1,0 +1,4 @@
+NativeMutualLargeElimBadHeaderKind.hs:8:1: error: [GHC-70566]
+    Cannot reduce the open call to ‘logVLam’ in a type.
+      This call forms a type dependency cycle through logVLam and HaltsV.
+

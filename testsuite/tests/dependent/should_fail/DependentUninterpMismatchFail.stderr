@@ -1,0 +1,2 @@
+    • Couldn't match type: fromIntB k
+    • Couldn't match type ‘fromIntA k1’ with ‘Z’

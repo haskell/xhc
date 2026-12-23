@@ -2,6 +2,7 @@
 
 module GHC.Driver.Config.Tidy
   ( initTidyOpts
+  , checkImportedPackageRule
   , initStaticPtrOpts
   )
 where
@@ -15,27 +16,32 @@ import GHC.Driver.DynFlags
 import GHC.Driver.Env
 import GHC.Driver.Backend
 
-import GHC.Core (bindersOfBinds)
+import GHC.Core (CoreProgram, CoreRule(..), bindersOfBinds)
+import GHC.Core.Dependent (supportsImportedUserRule)
+import GHC.Core.Lint (lintRule, trustLogicalEvidence)
+import GHC.Driver.Config.Core.Lint (initLintConfig)
 import GHC.Core.Make (getMkStringIds)
 import GHC.Builtin.KnownKeys
 import GHC.Builtin.Modules (usesEssentialsModule)
-import GHC.Data.Maybe (MaybeErr(..))
+import GHC.Data.Maybe (MaybeErr(..), isNothing)
 import GHC.Iface.Load (KnownEntitySource(..), loadKnownKeyOccMaps)
 import GHC.Tc.Utils.Env (lookupKnownKeyGlobal)
 import GHC.Tc.Utils.Monad (initIfaceLoad)
 import GHC.Types.Error (pprDiagnostic)
+import GHC.Types.Id (Id)
+import GHC.Types.Name (nameModule_maybe)
 import GHC.Types.Name.Env (emptyNameEnv)
 import GHC.Types.TyThing
 import GHC.Types.TypeEnv (typeEnvFromEntities)
-import GHC.Unit.Module (moduleName)
+import GHC.Unit.Module (Module, moduleName)
 import GHC.Unit.Module.ModGuts
 import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(..))
 import GHC.Platform.Ways
 
 import qualified GHC.LanguageExtensions as LangExt
 
-initTidyOpts :: HscEnv -> ModGuts -> IO TidyOpts
-initTidyOpts hsc_env guts = do
+initTidyOpts :: Bool -> Bool -> HscEnv -> ModGuts -> IO TidyOpts
+initTidyOpts native scoped hsc_env guts = do
   let dflags = hsc_dflags hsc_env
   static_ptr_opts <- if not (xopt LangExt.StaticPointers dflags)
     then pure Nothing
@@ -45,14 +51,41 @@ initTidyOpts hsc_env guts = do
     , opt_collect_ccs       = ways dflags `hasWay` WayProf
     , opt_unfolding_opts    = unfoldingOpts dflags
     , opt_expose_unfoldings = if | gopt Opt_OmitInterfacePragmas dflags -> ExposeNone
+                                 | scoped                               -> ExposeSome
                                  | gopt Opt_ExposeAllUnfoldings dflags  -> ExposeAll
                                  | gopt Opt_ExposeOverloadedUnfoldings dflags  -> ExposeOverloaded
                                  | otherwise                            -> ExposeSome
-    , opt_expose_rules      = not (gopt Opt_OmitInterfacePragmas dflags)
-    , opt_trim_ids          = gopt Opt_OmitInterfacePragmas dflags
+    , opt_expose_rules      = not (gopt Opt_OmitInterfacePragmas dflags || scoped)
+    , opt_trim_ids          = gopt Opt_OmitInterfacePragmas dflags || scoped
     , opt_static_ptr_opts   = static_ptr_opts
+    , opt_has_retained_core = native
+    , opt_has_scoped_dict_core = scoped
+    , opt_check_imported_rule = checkImportedUserRule hsc_env (mg_module guts) (mg_binds guts)
     , opt_keep_auto_rules   = gopt Opt_KeepAutoRules dflags
+    , opt_keep_internal_prags = xopt LangExt.DependentTypes dflags
+                                && gopt Opt_WriteSourceEquations dflags
     }
+
+-- | Resolve an imported rule head in the loaded type environment and lint both sides.
+-- See Note [Imported heads of erased package rules] in GHC.Core.Dependent.
+checkImportedPackageRule :: HscEnv -> Module -> CoreProgram -> CoreRule -> IO Bool
+checkImportedPackageRule hsc_env owner binds rule =
+    maybe False snd <$> checkImportedUserRule hsc_env owner binds rule
+
+-- | Keep the head available to the export check even for a rule with an ordinary RHS.
+checkImportedUserRule :: HscEnv -> Module -> CoreProgram -> CoreRule -> IO (Maybe (Id, Bool))
+checkImportedUserRule hsc_env owner binds rule@Rule{ru_fn = name, ru_origin = origin}
+  | origin == owner, Just head_mod <- nameModule_maybe name, head_mod /= owner = do
+      thing <- lookupType hsc_env name
+      pure $ case thing of
+        Just (AnId fun) -> Just (fun, supportsImportedUserRule fun rule &&
+          isNothing (lintRule lint_config fun rule))
+        _ -> Nothing
+  where
+    -- The optimiser has changed the rule since GHC judged its evidence.
+    -- See Note [Judging logical evidence one time] in GHC.Core.Lint.
+    lint_config = trustLogicalEvidence (initLintConfig (hsc_dflags hsc_env) (bindersOfBinds binds))
+checkImportedUserRule _ _ _ _ = pure Nothing
 
 initStaticPtrOpts :: HscEnv -> ModGuts -> IO StaticPtrOpts
 initStaticPtrOpts hsc_env guts = do

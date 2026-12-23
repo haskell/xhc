@@ -1,0 +1,2 @@
+GAcoDTsRigidUnlifted.hs:6:18: [GHC-67213]
+A codata observation must return a lifted type.

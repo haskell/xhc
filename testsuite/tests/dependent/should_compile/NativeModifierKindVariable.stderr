@@ -1,0 +1,18 @@
+NativeModifierKindVariable.hs:13:17: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)]
+    • Unrecognised modifier %f
+    • In the type ‘(Int %f -> Bool)’
+      In the definition of data constructor ‘MkT’
+      In the data type declaration for ‘T’
+
+NativeModifierKindVariable.hs:15:32: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)]
+    • Unrecognised modifier %f
+    • In the type ‘(Int %f -> Bool)’
+      In the definition of data constructor ‘MkU’
+      In the data type declaration for ‘U’
+
+NativeModifierKindVariable.hs:15:32: warning: [GHC-49969] [-Wunrecognised-modifiers (in -Wdefault)]
+    • Unrecognised modifier %f
+    • In the type ‘(Int %f -> Bool)’
+      In the definition of data constructor ‘MkU’
+      In the data type declaration for ‘U’
+

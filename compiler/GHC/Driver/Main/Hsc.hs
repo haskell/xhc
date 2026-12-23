@@ -35,15 +35,22 @@ module GHC.Driver.Main.Hsc
         -- * Low-level exports for hooks(?)
     , hscSimpleIface
     , hscSimpleIface'
+    , hscSimpleIfaceWithStamps
     , writeInterfaceOnlyMode
     , genModDetails
+    , nativeOptLevel
+    , checkNativeDependentModule
+    , hasNativeDependentModuleBody
 
     ) where
 
 import GHC.Prelude
 
+import Data.Maybe (isNothing, maybeToList)
+
 import GHC.Driver.Plugins
 import GHC.Driver.Session
+import GHC.Driver.DynFlags ( optLevelFlags )
 import GHC.Driver.Backend
 import GHC.Driver.Env
 import GHC.Driver.Env.KnotVars
@@ -57,6 +64,7 @@ import GHC.Driver.Hooks
 import GHC.Runtime.Context
 
 import GHC.IfaceToCore  ( typecheckIface )
+import GHC.Iface.DefinitionStamp ( DefinitionStamps, noDefinitionStamps )
 import GHC.Iface.Load   ( ifaceStats )
 import GHC.Iface.Make
 import GHC.Iface.Tidy
@@ -64,9 +72,18 @@ import GHC.Iface.Tidy
 import GHC.HsToCore.Breakpoints.Types (ModBreaks)
 
 import GHC.Core
+import GHC.Core.Dependent
+    ( hasNativeDependentProgram
+    , hasNativeDependentExpr, hasRetainedRuleHead )
+import GHC.Core.DataCon ( dataConWorkId, dataConWrapId_maybe )
+import GHC.Core.TyCon ( TyCon, isTypeDataTyCon, tyConDataCons_maybe )
+import GHC.Types.Id ( idType )
+import GHC.Types.TyThing ( TyThing(AnId) )
 
 import GHC.Parser.Errors.Types
+import GHC.Platform ( platformArch, Arch(ArchJavaScript) )
 
+import GHC.Tc.Gen.ImportedTable ( certifyImportedModule )
 import GHC.Tc.Utils.Monad
 
 import GHC.Unit
@@ -80,6 +97,8 @@ import GHC.Unit.Home.PackageTable
 import qualified GHC.Unit.Home.Graph as HUG
 
 import GHC.Types.SourceError
+import GHC.Types.SrcLoc ( noSrcSpan )
+import GHC.Utils.Error ( mkPlainErrorMsgEnvelope )
 import GHC.Types.SafeHaskell
 import GHC.Types.Error
 import GHC.Types.Name.Cache ( newNameCache )
@@ -133,7 +152,11 @@ newHscEnvWithHUG top_dir top_dynflags cur_unit home_unit_graph = do
                   , hsc_interp         = Nothing
                   , hsc_unit_env       = unit_env
                   , hsc_plugins        = emptyPlugins
-                  , hsc_hooks          = emptyHooks
+                  -- Install the imported source-table hook in newHscEnvWithHUG.
+                  -- Direct callers of newHscEnv or initHscEnv (such as ghcide)
+                  -- then certify imported source tables automatically.
+                  -- See Note [Source tables of imported functions] in GHC.Tc.Gen.ImportedTable.
+                  , hsc_hooks          = emptyHooks { importedSourceTablesHook = Just certifyImportedModule }
                   , hsc_tmpfs          = tmpfs
                   , hsc_llvm_config    = llvm_config
                   }
@@ -152,6 +175,72 @@ initHscEnv mb_top_dir = do
 
 
 -- -----------------------------------------------------------------------------
+
+-- | Check the supported options for a module containing native dependent Core.
+-- Return whether the module needs the checked native pipeline.
+checkNativeDependentModule :: HscEnv -> CoreProgram -> [CoreRule] -> [TyCon] -> IO Bool
+checkNativeDependentModule hsc_env binds rules tycons = do
+  let native_body = hasNativeDependentModuleBody binds rules tycons
+  -- A closed user rule can mention its imported retained function only
+  -- through ru_fn. See Note [Rules at a retained function head].
+  retained_heads <- if native_body then pure [] else
+    fmap concat $ forM [fn | Rule{ru_auto = False, ru_fn = fn} <- rules] $ \name -> do
+      thing <- GHC.Driver.Env.lookupType hsc_env name
+      pure [Type (idType fun) | Just (AnId fun) <- [thing], hasRetainedRuleHead fun]
+  let native = native_body || not (null retained_heads)
+      dflags = hsc_dflags hsc_env
+      opt_level = nativeOptLevel dflags
+      -- An unsupported option is a user error, not a compiler bug.
+      unsupported option = throwOneError (initSourceErrorContext dflags) $
+        mkPlainErrorMsgEnvelope noSrcSpan (GhcDriverMessage (DriverUnsupportedRetainedOption option))
+  when native $ do
+    -- See Note [Compiling native dependent modules] in GHC.Driver.Main.Passes.
+    unless (backendGeneratesCode (backend dflags) || gopt Opt_WriteIfSimplifiedCore dflags) $
+      unsupported "compilation without an object or bytecode backend"
+    when (backendUseJSLinker (backend dflags) || platformArch (targetPlatform dflags) == ArchJavaScript) $
+      unsupported "the JavaScript backend"
+    when (usesOptimizedFlags dflags && isNothing opt_level) $
+      unsupported "these optimisation flags (use -O0, or -O1 or -O2 with a native object backend)"
+  return native
+
+-- | Detect retained Core in the checked module, including implicit constructors.
+hasNativeDependentModuleBody :: CoreProgram -> [CoreRule] -> [TyCon] -> Bool
+hasNativeDependentModuleBody binds rules tycons =
+  hasNativeDependentProgram binds rules || any hasNativeDependentExpr (nativeDependentConstructors tycons)
+
+nativeDependentConstructors :: [TyCon] -> [CoreExpr]
+nativeDependentConstructors tycons =
+  [ Type (idType cid)
+  | tc <- tycons
+  , not (isTypeDataTyCon tc)
+  , Just dcs <- [tyConDataCons_maybe tc]
+  , dc <- dcs
+  , cid <- dataConWorkId dc : maybeToList (dataConWrapId_maybe dc) ]
+
+-- | Select a retained optimization level when optimization passes are active.
+-- See Note [Disabling rewrite rules in retained modules].
+nativeOptLevel :: DynFlags -> Maybe Int
+nativeOptLevel dflags
+  | usesOptimizedFlags dflags
+  = Just (if uses_o2_flag then 2 else 1)
+  | otherwise = Nothing
+  where
+    uses_o2_flag =
+      any (\(levels, flag) -> 2 `elem` levels && 1 `notElem` levels && gopt flag dflags)
+          optLevelFlags
+
+{- Note [Disabling rewrite rules in retained modules]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A module can use an imported source equation with user rewrite rules
+disabled. Its proof may also bind a runtime value. Such a module needs
+the retained simplifier at -O1 or -O2. core2coreRetained uses the module's
+DynFlags to build the pass schedule and set sm_rules. Recognise this flag
+combination here and pass the original DynFlags to the simplifier.
+-}
+
+usesOptimizedFlags :: DynFlags -> Bool
+usesOptimizedFlags dflags =
+    any (\(levels, flag) -> 0 `notElem` levels && gopt flag dflags) optLevelFlags
 
 getDiagnostics :: Hsc (Messages GhcMessage)
 getDiagnostics = Hsc $ \_ w -> return (w, w)
@@ -324,12 +413,22 @@ hscSimpleIface :: HscEnv
 hscSimpleIface hsc_env mb_core_program mb_modBreaks tc_result summary
     = runHsc hsc_env $ hscSimpleIface' mb_core_program mb_modBreaks tc_result summary
 
+-- | Variant of 'hscSimpleIface' with the definitions that the stored proofs of the module use.
+hscSimpleIfaceWithStamps :: DefinitionStamps -> HscEnv -> Maybe CoreProgram -> Maybe ModBreaks
+                         -> TcGblEnv -> ModSummary -> IO (ModIface, ModDetails)
+hscSimpleIfaceWithStamps stamps hsc_env mb_core_program mb_modBreaks tc_result summary
+    = runHsc hsc_env $ simpleIface stamps mb_core_program mb_modBreaks tc_result summary
+
 hscSimpleIface' :: Maybe CoreProgram
                 -> Maybe ModBreaks
                 -> TcGblEnv
                 -> ModSummary
                 -> Hsc (ModIface, ModDetails)
-hscSimpleIface' mb_core_program mb_modBreaks tc_result summary = do
+hscSimpleIface' = simpleIface noDefinitionStamps
+
+simpleIface :: DefinitionStamps -> Maybe CoreProgram -> Maybe ModBreaks -> TcGblEnv -> ModSummary
+            -> Hsc (ModIface, ModDetails)
+simpleIface stamps mb_core_program mb_modBreaks tc_result summary = do
     hsc_env   <- getHscEnv
     logger    <- getLogger
     details   <- liftIO $ mkBootModDetailsTc logger tc_result
@@ -337,7 +436,7 @@ hscSimpleIface' mb_core_program mb_modBreaks tc_result summary = do
     new_iface
         <- {-# SCC "MkFinalIface" #-}
            liftIO $
-               mkIfaceTc hsc_env safe_mode details summary mb_core_program mb_modBreaks tc_result
+               mkIfaceTcWithStamps stamps hsc_env safe_mode details summary mb_core_program mb_modBreaks tc_result
     -- And the answer is ...
     liftIO $ dumpIfaceStats hsc_env
     return (new_iface, details)

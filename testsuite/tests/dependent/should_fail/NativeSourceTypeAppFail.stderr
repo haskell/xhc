@@ -1,0 +1,13 @@
+NativeSourceTypeAppFail.hs:9:25: error: [GHC-83865]
+    • Expected kind ‘Int’, but ‘Bool’ has kind ‘*’
+    • In the type signature: badKind :: localId @Int Bool
+
+NativeSourceTypeAppFail.hs:12:27: error: [GHC-20967]
+    • Cannot apply function of kind ‘forall a. a -> a’
+      to visible kind argument ‘Bool’
+    • In the type signature: tooMany :: localId @Type @Bool Int
+
+NativeSourceTypeAppFail.hs:18:16: error: [GHC-20967]
+    • Cannot apply function of kind ‘* -> *’
+      to visible kind argument ‘Type’
+    • In the type signature: monoTypeApp :: localTypeId @Type Int

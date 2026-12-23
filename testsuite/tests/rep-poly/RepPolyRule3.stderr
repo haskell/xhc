@@ -1,15 +1,15 @@
 RepPolyRule3.hs:17:11: warning: [GHC-69441]
     RULE left-hand side too complicated to desugar
       Optimised lhs: ((g @WordRep @a)
-                      `cast` (GRefl representational a
-                                  (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
-                              ->_R <a>_R
+                      `cast` (Sub (GRefl nominal a
+                                       (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
+                                   ->_N <a>_N)
                               :: Coercible (a -> a) (a -> a)))
                        x
       Orig lhs: ((g @WordRep @a)
-                 `cast` (GRefl representational a
-                             (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
-                         ->_R <a>_R
+                 `cast` (Sub (GRefl nominal a
+                                  (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
+                              ->_N <a>_N)
                          :: Coercible (a -> a) (a -> a)))
                   (x
                    `cast` (Sub (Sym (GRefl nominal a
@@ -21,15 +21,15 @@ RepPolyRule3.hs:17:11: warning: [GHC-69441]
 RepPolyRule3.hs:23:11: warning: [GHC-69441]
     RULE left-hand side too complicated to desugar
       Optimised lhs: ((h @WordRep @a)
-                      `cast` (GRefl representational a
-                                  (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
-                              ->_R <a>_R
+                      `cast` (Sub (GRefl nominal a
+                                       (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
+                                   ->_N <a>_N)
                               :: Coercible (a -> a) (a -> a)))
                        x
       Orig lhs: ((h @WordRep @a)
-                 `cast` (GRefl representational a
-                             (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
-                         ->_R <a>_R
+                 `cast` (Sub (GRefl nominal a
+                                  (TYPE Univ(nominal (zapped)[] :: F WordRep~# IntRep))_N
+                              ->_N <a>_N)
                          :: Coercible (a -> a) (a -> a)))
                   (x
                    `cast` (Sub (Sym (GRefl nominal a

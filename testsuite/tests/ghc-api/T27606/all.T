@@ -28,6 +28,8 @@ test('T27606c',
 test('T27606c_purge',
      [extra_run_opts(f'"{config.libdir}" purge'),
       extra_files(['T27606c.hs', 'Common.hs', 'B.hs']),
+      # GHCi runs this program with the compiler's own interpreter.
+      when(ghc_dynamic(), use_specs({'stderr': 'T27606c_purge.dynamic.stderr'})),
       req_rts_linker,
       when(arch('wasm32'), skip)],
      multimod_compile_and_run,

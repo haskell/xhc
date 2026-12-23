@@ -1,0 +1,23 @@
+TotalityLargeProjectionDiagFail.hs:38:1: error: [GHC-92844]
+    Binding ‘bad1’ has a TOTAL pragma, but could not be verified as total: calls ‘not1’, which is not total (calls ‘down1’, which is not total) at 38:8.
+
+TotalityLargeProjectionDiagFail.hs:49:1: error: [GHC-92844]
+    Binding ‘up2’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Fix2’.
+
+TotalityLargeProjectionDiagFail.hs:53:1: error: [GHC-92844]
+    Binding ‘down2’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Fix2’.
+
+TotalityLargeProjectionDiagFail.hs:64:1: error: [GHC-92844]
+    Binding ‘bad2’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘R2’.
+
+TotalityLargeProjectionDiagFail.hs:71:1: error: [GHC-92844]
+    Binding ‘up3’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Fix2’.
+
+TotalityLargeProjectionDiagFail.hs:75:1: error: [GHC-92844]
+    Binding ‘down3’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Fix2’.
+
+TotalityLargeProjectionDiagFail.hs:86:1: error: [GHC-92844]
+    Binding ‘bad3’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘R2’.
+
+TotalityLargeProjectionDiagFail.hs:92:1: error: [GHC-92844]
+    Binding ‘viaGiven’ has a TOTAL pragma, but could not be verified as total: uses the non-positive type ‘Rep’.

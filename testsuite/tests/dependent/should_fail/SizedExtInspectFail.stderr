@@ -1,0 +1,14 @@
+SizedExtInspectFail.hs:8:3: error: [GHC-92853]
+    • Illegal inspection of 'Size' or 'ExtSize' in instance or family equation for ‘InspectInfty’.
+      Pattern ‘Infty’ matches a size constructor or expression.
+      Size parameters must be linear type variables.
+    • In the equations for closed type family ‘InspectInfty’
+      In the type family declaration for ‘InspectInfty’
+
+SizedExtInspectFail.hs:11:3: error: [GHC-92853]
+    • Illegal inspection of 'Size' or 'ExtSize' in instance or family equation for ‘InspectFin’.
+      Pattern ‘Fin i’ matches a size constructor or expression.
+      Size parameters must be linear type variables.
+    • In the equations for closed type family ‘InspectFin’
+      In the type family declaration for ‘InspectFin’
+

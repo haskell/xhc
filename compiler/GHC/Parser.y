@@ -43,6 +43,10 @@ import qualified Data.List.NonEmpty as NE
 import qualified Prelude -- for happy-generated code
 
 import GHC.Hs
+import GHC.Hs.Type (HsTypeGhcPsExt(HsTypeRange, HsTypeListComp, HsTypeLambda, HsTypeLet, HsTypeCase, HsTypeExists, HsTypeSome,
+                                  HsTypeIf, HsTypeSectionL, HsTypeSectionR, HsTypeLamCase, HsTypeSumArm),
+                    HsTypeQualifier(..), HsTypeCaseAlt(..), HsTypeLamCaseAlt(..),
+                    HsTypeLetBind(..), HsTypeLetPair(..), HsTypeLetPat(..))
 import GHC.Hs.Decls.Overlap ( OverlapMode(..) )
 
 import GHC.Driver.Backpack.Syntax
@@ -64,7 +68,9 @@ import GHC.Prelude hiding ( head, init, last, tail )
 import qualified GHC.Data.Strict as Strict
 
 import GHC.Types.Name.Reader
-import GHC.Types.Name.Occurrence ( varName, dataName, tcClsName, tvName, occNameFS, occNameString, mkVarOccFS )
+import GHC.Utils.Lexeme        ( isLexCon )
+import GHC.Types.Name.Occurrence ( varName, dataName, tcClsName, tvName, occNameFS, occNameString,
+                                   mkVarOccFS, emptyOccSet, elemOccSet, extendOccSet )
 import GHC.Types.UnresolvedImport ( ImportDeclOrigin(..) )
 import GHC.Types.SrcLoc
 import GHC.Types.Basic
@@ -85,6 +91,7 @@ import GHC.Parser.PostProcess.Haddock
 import GHC.Parser.Lexer
 import GHC.Parser.HaddockLex
 import GHC.Parser.Annotation
+import GHC.Parser.Types        ( ExplicitNamespaceKeyword(ExplicitDataNamespace, ExplicitTypeNamespace) )
 import GHC.Parser.Errors.Types
 import GHC.Parser.Errors.Ppr ()
 import GHC.Parser.String
@@ -618,6 +625,9 @@ are the most common patterns, rewritten as regular expressions for clarity:
  'where'        { L _ ITwhere }
 
  'forall'       { L _ (ITforall _) }                -- GHC extension keywords
+ 'foreach'      { L _ ITforeach }
+ 'exists'       { L _ ITexists }
+ 'some'         { L _ ITsome }
  'foreign'      { L _ ITforeign }
  'export'       { L _ ITexport }
  'label'        { L _ ITlabel }
@@ -656,6 +666,12 @@ are the most common patterns, rewritten as regular expressions for clarity:
  '{-# SOURCE'             { L _ (ITsource_prag _) }
  '{-# RULES'              { L _ (ITrules_prag _) }
  '{-# SCC'                { L _ (ITscc_prag _)}
+ '{-# TERMINATING'        { L _ (ITterminating_prag _)}
+ '{-# TOTAL'              { L _ (ITtotal_prag _)}
+ '{-# PARTIAL'            { L _ (ITpartial_prag _)}
+ '{-# COINDUCTIVE'        { L _ (ITcoinductive_prag _)}
+ '{-# TRUSTED'            { L _ (ITtrusted_prag _)}
+ '{-# PROGRAMMATIC'       { L _ (ITprogrammatic_prag _)}
  '{-# DEPRECATED'         { L _ (ITdeprecated_prag _) }
  '{-# WARNING'            { L _ (ITwarning_prag _) }
  '{-# UNPACK'             { L _ (ITunpack_prag _) }
@@ -877,19 +893,19 @@ unitdecls :: { OrdList (LHsUnitDecl PackageName) }
         | unitdecl              { unitOL $1 }
 
 unitdecl :: { LHsUnitDecl PackageName }
-        : 'module' maybe_src modid maybe_warning_pragma maybeexports 'where' body
+        : 'module' maybe_src modid maybe_module_pragmas maybeexports 'where' body
              -- XXX not accurate
              { sL1 $1 $ DeclD
                  (case snd $2 of
                    NotBoot -> HsSrcFile
                    IsBoot  -> HsBootFile)
                  (reLoc $3)
-                 (sL1 $1 (HsModule (XModulePs noAnn (thdOf3 $7) $4 Nothing) (Just (fmap toHsModuleName $3)) (snd $5) (fst $ sndOf3 $7) (snd $ sndOf3 $7))) }
-        | 'signature' modid maybe_warning_pragma maybeexports 'where' body
+                 (sL1 $1 (HsModule (XModulePs noAnn (thdOf3 $7) (fst $4) (snd $4) Nothing) (Just (fmap toHsModuleName $3)) (snd $5) (fst $ sndOf3 $7) (snd $ sndOf3 $7))) }
+        | 'signature' modid maybe_module_pragmas maybeexports 'where' body
              { sL1 $1 $ DeclD
                  HsigFile
                  (reLoc $2)
-                 (sL1 $1 (HsModule (XModulePs noAnn (thdOf3 $6) $3 Nothing) (Just (fmap toHsModuleName $2)) (snd $4) (fst $ sndOf3 $6) (snd $ sndOf3 $6))) }
+                 (sL1 $1 (HsModule (XModulePs noAnn (thdOf3 $6) (fst $3) (snd $3) Nothing) (Just (fmap toHsModuleName $2)) (snd $4) (fst $ sndOf3 $6) (snd $ sndOf3 $6))) }
         | 'dependency' unitid mayberns
              { sL1 $1 $ IncludeD (IncludeDecl { idUnitId = $2
                                               , idModRenaming = $3
@@ -910,21 +926,21 @@ unitdecl :: { LHsUnitDecl PackageName }
 -- know what they are doing. :-)
 
 signature :: { Located (HsModule GhcPs) }
-       : 'signature' hsmodid maybe_warning_pragma maybeexports 'where' body
+       : 'signature' hsmodid maybe_module_pragmas maybeexports 'where' body
              {% fileSrcSpan >>= \ loc ->
                 acs loc (\loc cs-> (L loc (HsModule (XModulePs
                                                      (EpAnn (spanAsAnchor loc) (AnnsModule (epTok $1) noEpTok (epTok $5) (fst $4) (fstOf3 $6) [] Nothing) cs)
-                                               (thdOf3 $6) $3 Nothing)
+                                               (thdOf3 $6) (fst $3) (snd $3) Nothing)
                                            (Just $2) (snd $4) (fst $ sndOf3 $6)
                                             (snd $ sndOf3 $6)))
                     ) }
 
 module :: { Located (HsModule GhcPs) }
-       : 'module' hsmodid maybe_warning_pragma maybeexports 'where' body
+       : 'module' hsmodid maybe_module_pragmas maybeexports 'where' body
              {% fileSrcSpan >>= \ loc ->
                 acsFinal (\cs eof -> (L loc (HsModule (XModulePs
                                                        (EpAnn (spanAsAnchor loc) (AnnsModule noEpTok (epTok $1) (epTok $5) (fst $4) (fstOf3 $6) [] eof) cs)
-                                                     (thdOf3 $6) $3 Nothing)
+                                                     (thdOf3 $6) (fst $3) (snd $3) Nothing)
                                              (Just $2) (snd $4) (fst $ sndOf3 $6)
                                                   (snd $ sndOf3 $6))
                     )) }
@@ -932,7 +948,7 @@ module :: { Located (HsModule GhcPs) }
                 {% fileSrcSpan >>= \ loc ->
                    acsFinal (\cs eof -> (L loc (HsModule (XModulePs
                                                          (EpAnn (spanAsAnchor loc) (AnnsModule noEpTok noEpTok noEpTok (noEpTok, noEpTok, []) (fstOf3 $1) [] eof) cs)
-                                                        (thdOf3 $1) Nothing Nothing)
+                                                        (thdOf3 $1) Nothing Nothing Nothing)
                                                      Nothing Nothing
                                                      (fst $ sndOf3 $1) (snd $ sndOf3 $1)))) }
 
@@ -968,23 +984,23 @@ top1    :: { ([LImportDecl GhcPs], [LHsDecl GhcPs]) }
 -- Module declaration & imports only
 
 header  :: { Located (HsModule GhcPs) }
-        : 'module' hsmodid maybe_warning_pragma maybeexports 'where' header_body
+        : 'module' hsmodid maybe_module_pragmas maybeexports 'where' header_body
                 {% fileSrcSpan >>= \ loc ->
                    acs loc (\loc cs -> (L loc (HsModule (XModulePs
                                                          (EpAnn (spanAsAnchor loc) (AnnsModule noEpTok (epTok  $1) (epTok $5) (fst $4) [] [] Nothing) cs)
-                                                   EpNoLayout $3 Nothing)
+                                                   EpNoLayout (fst $3) (snd $3) Nothing)
                                                (Just $2) (snd $4) $6 []
                           ))) }
-        | 'signature' hsmodid maybe_warning_pragma maybeexports 'where' header_body
+        | 'signature' hsmodid maybe_module_pragmas maybeexports 'where' header_body
                 {% fileSrcSpan >>= \ loc ->
                    acs loc (\loc cs -> (L loc (HsModule (XModulePs
                                                          (EpAnn (spanAsAnchor loc) (AnnsModule noEpTok (epTok $1) (epTok $5) (fst $4) [] [] Nothing) cs)
-                                                   EpNoLayout $3 Nothing)
+                                                   EpNoLayout (fst $3) (snd $3) Nothing)
                                                (Just $2) (snd $4) $6 []
                           ))) }
         | header_body2
                 {% fileSrcSpan >>= \ loc ->
-                   return (L loc (HsModule (XModulePs noAnn EpNoLayout Nothing Nothing) Nothing Nothing $1 [])) }
+                   return (L loc (HsModule (XModulePs noAnn EpNoLayout Nothing Nothing Nothing) Nothing Nothing $1 [])) }
 
 header_body :: { [LImportDecl GhcPs] }
         :  '{'            header_top            { $2 }
@@ -1348,6 +1364,10 @@ ty_decl :: { LTyClDecl GhcPs }
                 -- infix type constructors to be declared
                 {% mkTySynonym (comb2 $1 $4) $2 $4 (epTok $1) (epTok $3) }
 
+           -- See Note [Type declarations in where clauses] in GHC.Parser.PostProcess.
+        | 'type' type '=' ktype tdecl_block
+                {% mkTySynonym (comb2 $1 $4) $2 (whereTypeLet (unLoc $5) $4) (epTok $1) (epTok $3) }
+
            -- type family declarations
         | 'type' 'family' type opt_tyfam_kind_sig opt_injective_info
                           where_type_family
@@ -1371,6 +1391,16 @@ ty_decl :: { LTyClDecl GhcPs }
                              }}
                                    -- We need the location on tycl_hdr in case
                                    -- constrs and deriving are both empty
+
+          -- See Note [Type declarations in where clauses] in GHC.Parser.PostProcess.
+        | type_data_or_newtype capi_ctype tycl_hdr constrs maybe_derivings tdecl_block
+            {% do { let { (tdata, tnewtype, ttype) = fstOf3 $ unLoc $1}
+                  ; let { tequal = fst $ unLoc $4 }
+                  ; mkTyData (comb4 $1 $3 $4 $5) (sndOf3 $ unLoc $1) (thdOf3 $ unLoc $1) $2 $3
+                           Nothing (map (whereConDecl (unLoc $6)) (reverse (snd $ unLoc $4)))
+                                   (fmap reverse $5)
+                           (AnnDataDefn [] [] ttype tnewtype tdata noEpTok noEpUniTok noEpTok noAnn tequal)
+                             }}
 
           -- ordinary GADT declaration
         | type_data_or_newtype capi_ctype tycl_hdr opt_kind_sig
@@ -1554,12 +1584,12 @@ ty_fam_inst_eqns :: { Located [LTyFamInstEqn GhcPs] }
         | {- empty -}                 { noLoc [] }
 
 ty_fam_inst_eqn :: { LTyFamInstEqn GhcPs }
-        : 'forall' tv_bndrs '.' type '=' ktype
+        : 'forall' tv_bndrs '.' forall_matchability type '=' ktype
               {% do { hintExplicitForall $1
                     ; tvbs <- fromSpecTyVarBndrs $2
                     ; let loc = comb2 $1 $>
                     ; !cs <- getCommentsFor loc
-                    ; mkTyFamInstEqn loc (mkHsOuterExplicit (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3) cs) tvbs) $4 $6 (epTok $5) }}
+                    ; mkTyFamInstEqn loc ((mkHsOuterExplicit (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3, fst (unLoc $4)) cs) tvbs) { hso_matchability = snd (unLoc $4) }) $5 $7 (epTok $6) }}
         | type '=' ktype
               {% mkTyFamInstEqn (comb2 $1 $>) mkHsOuterImplicit $1 $3 (epTok $2) }
               -- Note the use of type for the head; this allows
@@ -1693,18 +1723,18 @@ tycl_hdr :: { Located (Maybe (LHsContext GhcPs), LHsType GhcPs) }
         | type                      { sL1 $1 (Nothing, $1) }
 
 datafam_inst_hdr :: { Located (Maybe (LHsContext GhcPs), HsOuterFamEqnTyVarBndrs GhcPs, LHsType GhcPs) }
-        : 'forall' tv_bndrs '.' context '=>' type   {% hintExplicitForall $1
+        : 'forall' tv_bndrs '.' forall_matchability context '=>' type   {% hintExplicitForall $1
                                                        >> fromSpecTyVarBndrs $2
                                                          >>= \tvbs ->
                                                              (acs (comb2 $1 $>) (\loc cs -> (L loc
-                                                                                  (Just ( addTrailingDarrowA $4 (epUniTok $5) cs)
-                                                                                        , mkHsOuterExplicit (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3) emptyComments) tvbs, $6))))
+                                                                                  (Just ( addTrailingDarrowA $5 (epUniTok $6) cs)
+                                                                                        , (mkHsOuterExplicit (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3, fst (unLoc $4)) emptyComments) tvbs) { hso_matchability = snd (unLoc $4) }, $7))))
                                                     }
-        | 'forall' tv_bndrs '.' type   {% do { hintExplicitForall $1
+        | 'forall' tv_bndrs '.' forall_matchability type   {% do { hintExplicitForall $1
                                              ; tvbs <- fromSpecTyVarBndrs $2
                                              ; let loc = comb2 $1 $>
                                              ; !cs <- getCommentsFor loc
-                                             ; return (sL loc (Nothing, mkHsOuterExplicit (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3) cs) tvbs, $4))
+                                             ; return (sL loc (Nothing, (mkHsOuterExplicit (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3, fst (unLoc $4)) cs) tvbs) { hso_matchability = snd (unLoc $4) }, $5))
                                        } }
         | context '=>' type         {% acs (comb2 $1 $>) (\loc cs -> (L loc (Just (addTrailingDarrowA $1 (epUniTok $2) cs), mkHsOuterImplicit, $3))) }
         | type                      { sL1 $1 (Nothing, mkHsOuterImplicit, $1) }
@@ -1762,32 +1792,43 @@ role : VARID             { sL1 $1 $ Just $ getVARID $1 }
 -- Glasgow extension: pattern synonyms
 pattern_synonym_decl :: { LHsDecl GhcPs }
         : 'pattern' pattern_synonym_lhs '=' pat_syn_pat
-         {%      let (name, args) = $2 in
+         {%      let (name, args, type_args) = $2 in
                  amsA' (sLL $1 $> . ValD noExtField $ mkPatSynBind name args $4
                                                     ImplicitBidirectional
-                      (AnnPSB (epTok $1) Nothing (Just (epTok $3)) Nothing)) }
+                      (AnnPSB (epTok $1) Nothing (Just (epTok $3)) Nothing type_args)) }
 
         | 'pattern' pattern_synonym_lhs '<-' pat_syn_pat
-         {%    let (name, args) = $2 in
+         {%    let (name, args, type_args) = $2 in
                amsA' (sLL $1 $> . ValD noExtField $ mkPatSynBind name args $4 Unidirectional
-                       (AnnPSB (epTok $1) (Just (epUniTok $3)) Nothing Nothing)) }
+                       (AnnPSB (epTok $1) (Just (epUniTok $3)) Nothing Nothing type_args)) }
 
         | 'pattern' pattern_synonym_lhs '<-' pat_syn_pat where_decls
-            {% do { let (name, args) = $2
+            {% do { let (name, args, type_args) = $2
                   ; mg <- mkPatSynMatchGroup name $5
                   ; amsA' (sLL $1 $> . ValD noExtField $
                            mkPatSynBind name args $4 (ExplicitBidirectional mg)
-                            (AnnPSB (epTok $1) (Just (epUniTok $3)) Nothing (Just (sndOf3 $ unLoc $5)) ))
+                            (AnnPSB (epTok $1) (Just (epUniTok $3)) Nothing (Just (sndOf3 $ unLoc $5)) type_args))
                    }}
 
-pattern_synonym_lhs :: { (LocatedN RdrName, HsPatSynDetails GhcPs) }
-        : con vars0 { ($1, PrefixCon noExtField $2) }
-        | varid conop varid { ($2, InfixCon noExtField $1 $3) }
-        | con '{' cvars1 '}' { ($1, RecCon (epTok $2, epTok $4) $3) }
+pattern_synonym_lhs :: { (LocatedN RdrName, HsPatSynDetails GhcPs, [Int]) }
+        : con pat_syn_args0 { ($1, PrefixCon noExtField (map fst $2)
+                                 , [i | (i, (_, True)) <- zip [0..] $2]) }
+        | varid conop varid { ($2, InfixCon noExtField $1 $3, []) }
+        | con '{' cvars1 '}' { ($1, RecCon (epTok $2, epTok $4) $3, []) }
 
-vars0 :: { [LocatedN RdrName] }
+pat_syn_args0 :: { [(LocatedN RdrName, Bool)] }
         : {- empty -}                 { [] }
-        | varid vars0                 { $1 : $2 }
+        | pat_syn_arg pat_syn_args0   { $1 : $2 }
+
+pat_syn_arg :: { (LocatedN RdrName, Bool) }
+        : varid                       { ($1, False) }
+        | '_'                         { (sL1n $1 (mkUnqual varName (fsLit "_")), False) }
+        | '(' 'type' varid ')'        {% do { requireTypeHerald (epTok $2)
+                                            ; pure (sLLa $1 $> (unLoc $3), True) } }
+        | '(' 'type' '_' ')'          {% do { requireTypeHerald (epTok $2)
+                                            ; pure (sLLa $1 $> (mkUnqual varName (fsLit "_")), True) } }
+        | PREFIX_AT tyvarid           { (sLLa $1 $> (unLoc $2), False) }
+        | PREFIX_AT '_'               { (sLLa $1 $> (mkUnqual tvName (fsLit "_")), False) }
 
 cvars1 :: { [RecordPatSynField GhcPs] }
        : var                          { [RecordPatSynField (mkFieldOcc $1) $1] }
@@ -1819,15 +1860,18 @@ qvarcon :: { LocatedN RdrName }
 --
 decl_cls  :: { LHsDecl GhcPs }
 decl_cls  : at_decl_cls                 { $1 }
-          | decl                        { $1 }
+          | sigdecl_cls                 { $1 }
+          | infixexp opt_sig rhs        {% mkValDefDecl $1 $2 $3 }
+          | pattern_synonym_decl        { $1 }
+          | splice_exp                  { mkSpliceDecl $1 }
 
           -- A 'default' signature used with the generic-programming extension
           | 'default' infixexp '::' sigtype
                     {% runPV (unECP $2) >>= \ $2 ->
-                       do { v <- checkValSigLhs $2
+                       do { (v, mb_hdr) <- checkValSigLhsWithHeader True $2
                           ; let err = text "in default signature" <> colon <+>
                                       quotes (ppr $2)
-                          ; amsA' (sLL $1 $> $ SigD noExtField $ ClassOpSig (AnnSig (epUniTok $3) Nothing (Just (epTok $1))) True [v] $4) }}
+                          ; amsA' (sLL $1 $> $ SigD noExtField $ ClassOpSig (ClassOpSigAnn (AnnSig (epUniTok $3) Nothing (Just (epTok $1))) mb_hdr) True [v] $4) }}
 
 decls_cls :: { Located ([EpToken ";"],OrdList (LHsDecl GhcPs)) }  -- Reversed
           : decls_cls ';' decl_cls      {% if isNilOL (snd $ unLoc $1)
@@ -1917,7 +1961,7 @@ where_inst :: { Located ((EpToken "where", AnnList)
 -- Declarations in binding groups other than classes and instances
 --
 decls   :: { Located (EpaLocation, [EpToken ";"], OrdList (LHsDecl GhcPs)) }
-        : decls ';' decl    {% if isNilOL (thdOf3 $ unLoc $1)
+        : decls ';' decl_bind {% if isNilOL (thdOf3 $ unLoc $1)
                                  then return (sLL $2 $> (glR $3, (sndOf3 $ unLoc $1) ++ (msemiA $2)
                                                         , unitOL $3))
                                  else case (thdOf3 $ unLoc $1) of
@@ -1935,8 +1979,12 @@ decls   :: { Located (EpaLocation, [EpToken ";"], OrdList (LHsDecl GhcPs)) }
                                     SnocOL hs t -> do
                                        t' <- addTrailingSemiA t (epTok $2)
                                        return (sLZ $1 $> (glEEz $1 $2, sndOf3 $ unLoc $1, snocOL hs t')) }
-        | decl                          { sL1 $1 (glR $1,  [], unitOL $1) }
+        | decl_bind                     { sL1 $1 (glR $1,  [], unitOL $1) }
         | {- empty -}                   { noLoc (noAnn, [],nilOL) }
+
+decl_bind :: { LHsDecl GhcPs }
+        : decl                  { $1 }
+        | 'type' type '=' ktype {% liftM mkTyClD (mkLocalTySynonym (comb2 $1 $4) $2 $4 (epTok $1) (epTok $3)) }
 
 decllist :: { Located (AnnList,Located (OrdList (LHsDecl GhcPs))) }
         : '{'            decls '}'     { sLL $1 $> (AnnList (EpExplicitBraces (epTok $1) (epTok $3)) (sndOf3 $ unLoc $2)
@@ -1953,9 +2001,9 @@ binds   ::  { LHsLocalBinds GhcPs }
                                          -- May have implicit parameters
                                          -- No type declarations
         : decllist          {% do { let { (ann, decls) = unLoc $1 }
-                                  ; val_binds <- cvBindGroup ann (unLoc $ decls)
+                                  ; val_binds <- cvBindGroup (unLoc $ decls)
                                   ; !cs <- getCommentsFor (gl $1)
-                                  ; return (L (EpAnn (glR $1) noAnn cs) $ HsValBinds noEpTok (L (noAnnSrcSpan $ gl $1) val_binds))} }
+                                  ; return (L (EpAnn (glR $1) noAnn cs) $ HsValBinds (ann, noEpTok) val_binds)} }
 
         | '{'            dbinds '}'     {% amsA' (sLL $1 $>
                                              $ HsIPBinds (AnnList (EpExplicitBraces (epTok $1) (epTok $3)) [], noEpTok) (IPBinds noExtField (reverse $ unLoc $2))) }
@@ -2055,7 +2103,7 @@ rule_vars :: { [LRuleTyTmVar] }
 
 rule_var :: { LRuleTyTmVar }
         : varid                         { sL1a $1 (RuleTyTmVar noAnn $1 Nothing) }
-        | '(' varid '::' ctype ')'      {% amsA' (sLL $1 $> (RuleTyTmVar (AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3)) $2 (Just $4))) }
+        | '(' varid '::' ctype ')'      {% amsA' (sLL $1 $> (RuleTyTmVar (AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3) []) $2 (Just $4))) }
 
 {- Note [Parsing explicit foralls in Rules]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2083,16 +2131,30 @@ to varid (used for rule_vars), 'checkRuleTyVarBndrNames' must be updated.
 -----------------------------------------------------------------------------
 -- Warnings and deprecations (c.f. rules)
 
-maybe_warning_pragma :: { Maybe (LWarningTxt GhcPs) }
+warning_pragma :: { LWarningTxt GhcPs }
         : '{-# DEPRECATED' strings '#-}'
-                            {% fmap Just $ amsA' (sLL $1 $> $
+                            {% amsA' (sLL $1 $> $
                                 DeprecatedTxt (getDEPRECATED_PRAGs $1, AnnWarningTxt (glR $1) (epTok $3) (fst $ unLoc $2))
                                               (snd $ unLoc $2))}
         | '{-# WARNING' warning_category strings '#-}'
-                            {% fmap Just $ amsA' (sLL $1 $> $
+                            {% amsA' (sLL $1 $> $
                                 WarningTxt (getWARNING_PRAGs $1, AnnWarningTxt (glR $1) (epTok $4) (fst $ unLoc $3))
                                            $2 (snd $ unLoc $3))}
-        |  {- empty -}      { Nothing }
+
+maybe_warning_pragma :: { Maybe (LWarningTxt GhcPs) }
+        : warning_pragma    { Just $1 }
+        | {- empty -}       { Nothing }
+
+trusted_mod_pragma :: { LocatedA ModuleTrustedPragma }
+        : '{-# TRUSTED' '#-}'
+          {% amsA' (sLL $1 $> (ModuleTrustedPragma ((glR $1, epTok $2), getTRUSTED_PRAGs $1))) }
+
+maybe_module_pragmas :: { (Maybe (LWarningTxt GhcPs), Maybe (LocatedA ModuleTrustedPragma)) }
+        : {- empty -}                        { (Nothing, Nothing) }
+        | warning_pragma                     { (Just $1, Nothing) }
+        | trusted_mod_pragma                 { (Nothing, Just $1) }
+        | warning_pragma trusted_mod_pragma  { (Just $1, Just $2) }
+        | trusted_mod_pragma warning_pragma  { (Just $2, Just $1) }
 
 warning_category :: { Maybe (LocatedA (InWarningCategory GhcPs)) }
         : 'in' STRING                  { Just (reLoc $ sLL $1 $> $ InWarningCategory (epTok $1, getSTRINGs $2)
@@ -2270,14 +2332,25 @@ unpackedness :: { Located UnpackednessPragma }
         : '{-# UNPACK' '#-}'   { sLL $1 $> (UnpackednessPragma (glR $1, epTok $2) (getUNPACK_PRAGs $1) SrcUnpack) }
         | '{-# NOUNPACK' '#-}' { sLL $1 $> (UnpackednessPragma (glR $1, epTok $2) (getNOUNPACK_PRAGs $1) SrcNoUnpack) }
 
+-- The annotation is atomic, as in visible type application.
+forall_matchability :: { Located (Maybe (EpToken "@"), Maybe (LHsType GhcPs)) }
+        : PREFIX_AT atype { sLL $1 $> (Just (epTok $1), Just $2) }
+        | {- empty -}     { noLoc (Nothing, Nothing) }
+
 forall_telescope :: { Located (HsForAllTelescope GhcPs) }
-        : 'forall' tv_bndrs '.'  {% do { hintExplicitForall $1
-                                       ; acs (comb2 $1 $>) (\loc cs -> (L loc $
-                                           mkHsForAllInvisTele (EpAnn (glEE $1 $>) (epUniTok $1,epTok $3) cs) $2 )) }}
-        | 'forall' tv_bndrs '->' {% do { hintExplicitForall $1
-                                       ; req_tvbs <- fromSpecTyVarBndrs $2
-                                       ; acs (comb2 $1 $>) (\loc cs -> (L loc $
-                                           mkHsForAllVisTele (EpAnn (glEE $1 $>) (epUniTok $1,epUniTok $3) cs) req_tvbs )) }}
+        : 'forall' forall_bndrs '.' forall_matchability
+             {% do { hintExplicitForall $1
+                   ; acs (comb3 $1 $3 $4) (\loc cs -> L loc $
+                       (mkHsForAllInvisTele
+                         (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3, fst (unLoc $4)) cs) $2)
+                         { hsf_matchability = snd (unLoc $4) }) }}
+        | 'forall' forall_bndrs '->' forall_matchability
+             {% do { hintExplicitForall $1
+                   ; req_tvbs <- fromSpecTyVarBndrs $2
+                   ; acs (comb3 $1 $3 $4) (\loc cs -> L loc $
+                       (mkHsForAllVisTele
+                         (EpAnn (glEE $1 $3) (epUniTok $1, epUniTok $3, fst (unLoc $4)) cs) req_tvbs)
+                         { hsf_matchability = snd (unLoc $4) }) }}
 
 -- A ktype is a ctype, possibly with a kind annotation
 ktype :: { LHsType GhcPs }
@@ -2290,6 +2363,28 @@ ctype   :: { LHsType GhcPs }
                                               HsForAllTy { hst_tele = unLoc $1
                                                          , hst_xforall = noExtField
                                                          , hst_body = $2 } }
+        | 'exists' tv_bndrs1 exists_separator ctype
+                                     {% mkHsExistsTelescope $1 $2 $3 $4 }
+        | 'foreach' foreach_bndrs foreach_separator ctype
+                                     {% do { bndrs <- checkForEachBndrs $3 $2
+                                           ; amsA' (sLL $1 $> $
+                                               HsForEachTy { hst_xforeach = (epTok $1, $3)
+                                                           , hst_bndrs = bndrs
+                                                           , hst_body = $4 }) } }
+        | '\\' type_lambda_binders '->' ctype
+                                     {% amsA' (sLL $1 $> $
+                                          XHsType (HsTypeLambda (epTok $1, epUniTok $3) $2 $4)) }
+        | '\\' 'lcase' type_lambda_alts(type_lambda_case_pat)
+                                     {% let (L _ (ann, rows)) = $3 in
+                                          amsA' (sLL $1 $> $ XHsType
+                                            (HsTypeLamCase (epTok $1, Left (epTok $2)) ann rows)) }
+        | '\\' 'lcases' type_lambda_alts(type_lambda_cases_pats)
+                                     {% let (L _ (ann, rows)) = $3 in
+                                          amsA' (sLL $1 $> $ XHsType
+                                            (HsTypeLamCase (epTok $1, Right (epTok $2)) ann rows)) }
+        | 'data' atype               {% mkHsDataHeraldTy (comb2 $1 $>) (epTok $1) $2 }
+        | 'some' some_bndrs1 some_separator ctype
+                                     {% mkHsSomeTelescope $1 $2 $3 $4 }
         | context '=>' ctype          {% acsA (comb2 $1 $>) (\loc cs -> (L loc $
                                             HsQualTy { hst_ctxt = addTrailingDarrowA $1 (epUniTok $2) cs
                                                      , hst_xqual = NoExtField
@@ -2331,6 +2426,28 @@ is connected to the first type too.
 type :: { LHsType GhcPs }
         -- See Note [%shift: type -> btype]
         : btype %shift                 { $1 }
+        | 'if' ctype optSemi 'then' ctype optSemi 'else' ctype
+                                       {% do { checkDoAndIfThenElse PsErrSemiColonsInCondType
+                                                   $2 (snd $3) $5 (snd $6) $8
+                                             ; amsA' (sLL $1 $> $ XHsType
+                                                 (HsTypeIf ((epTok $1, epTok $4, epTok $7), (fst $3, fst $6))
+                                                           $2 $5 $8)) } }
+        | 'case' ctype 'of' vocurly typecase_alts close
+                                       {% amsA' (sLL $1 $5 $ XHsType
+                                           (HsTypeCase (epTok $1, epTok $3) Nothing
+                                                $2 (reverse (unLoc $5)))) }
+        | 'case' ctype 'of' '{' typecase_alts '}'
+                                       {% amsA' (sLL $1 $6 $ XHsType
+                                           (HsTypeCase (epTok $1, epTok $3) (Just (epTok $4, epTok $6))
+                                                $2 (reverse (unLoc $5)))) }
+        | 'let' vocurly typelet_binds close 'in' ctype
+                                       {% amsA' (sLL $1 $> $ XHsType
+                                            (HsTypeLet (epTok $1, epTok $5) Nothing Nothing
+                                               (NE.reverse (unLoc $3)) $6)) }
+        | 'let' '{' typelet_binds '}' 'in' ctype
+                                       {% amsA' (sLL $1 $> $ XHsType
+                                            (HsTypeLet (epTok $1, epTok $5) (Just (epTok $2, epTok $4)) Nothing
+                                               (NE.reverse (unLoc $3)) $6)) }
         | btype '->' ctype             {% let arr = HsModifiedFunArr noExtField
                                                                      []
                                                                      (HsStandardArr $ EpArrow $ epUniTok $2)
@@ -2349,6 +2466,123 @@ type :: { LHsType GhcPs }
                                                                      (HsLinearArr $ epTok $3)
                                           in amsA' (sLL $1 $> $ HsFunTy noExtField arr $1 $4) }
 
+-- A where block of type declarations, in source order.
+-- See Note [Type declarations in where clauses] in GHC.Parser.PostProcess.
+tdecl_block :: { Located (NonEmpty (LocatedA HsTypeLetBind)) }
+        : 'where' '{' typelet_binds '}'      { sLL $1 $> (NE.reverse (unLoc $3)) }
+        | 'where' vocurly typelet_binds close { sLL $1 $3 (NE.reverse (unLoc $3)) }
+
+-- In reverse source order. Literal separators belong to the preceding binding.
+typelet_binds :: { Located (NonEmpty (LocatedA HsTypeLetBind)) }
+        : typelet_bind                   { sL1 $1 (NE.singleton $1) }
+        | typelet_binds ';' typelet_bind {% case unLoc $1 of
+              b :| bs -> do { b' <- addTrailingSemiA b (mzEpTok $2)
+                            ; return (sLL $1 $> ($3 :| b' : bs)) } }
+        | typelet_binds ';'              {% case unLoc $1 of
+              b :| bs -> do { b' <- addTrailingSemiA b (mzEpTok $2)
+                            ; return (sLL $1 $> (b' :| bs)) } }
+
+typelet_bind :: { LocatedA HsTypeLetBind }
+        : tyvar '=' ctype                {% amsA' (sLL $1 $> (HsTypeLetBind Nothing $1 (epTok $2) $3)) }
+        | tyvar '::' kind ';' tyvar '=' ctype
+                                         {% do { when (unLoc $1 /= unLoc $5) $
+                                                   addError $ mkPlainErrorMsgEnvelope (locA (getLoc $1)) $
+                                                     PsErrTypeLetSignatureMismatch (unLoc $1) (unLoc $5)
+                                               ; amsA' (sLL $1 $> (HsTypeLetBind
+                                                   (Just ($1, epUniTok $2, $3, mzEpTok $4)) $5 (epTok $6) $7)) } }
+        | typelet_pair '=' ctype          {% do { checkTypeLetPairBinders (unLoc $1)
+                                               ; amsA' (sLL $1 $> (HsTypeLetPairBind
+                                                   (unLoc $1) (epTok $2) $3)) } }
+        -- See Note [Upper-case type let binders] in GHC.Hs.Type.
+        | qconid '=' ctype                {% do { unless (isUnqual (unLoc $1)) $
+                                                   addError $ mkPlainErrorMsgEnvelope (getLocA $1) $
+                                                     PsErrUnexpectedQualifiedConstructor (unLoc $1)
+                                               ; amsA' (sLL $1 $> (HsTypeLetBind Nothing
+                                                   (fmap (`setRdrNameSpace` tcClsName) $1) (epTok $2) $3)) } }
+        -- See Note [Upper-case type let binders] in GHC.Hs.Type.
+        | qconid type_lambda_binders '=' ctype
+                                         {% do { unless (isUnqual (unLoc $1)) $
+                                                   addError $ mkPlainErrorMsgEnvelope (getLocA $1) $
+                                                     PsErrUnexpectedQualifiedConstructor (unLoc $1)
+                                               ; amsA' (sLL $1 $> (HsTypeLetSynBind
+                                                   (fmap (`setRdrNameSpace` tcClsName) $1) $2 (epTok $3) $4)) } }
+        -- See Note [Parenthesised product patterns in type lets] in GHC.Hs.Type.
+        | '(' qconid typelet_fields ')' '=' ctype
+                                         {% do { checkTypeLetBinders (NE.toList $3)
+                                               ; amsA' (sLL $1 $> (HsTypeLetProductBind (epTok $1, epTok $4)
+                                                   $2 $3 (epTok $5) $6)) } }
+
+typelet_pair :: { Located HsTypeLetPair }
+        : '(' typelet_pair_field ',' typelet_pair_field ')'
+                                         { sLL $1 $> (HsTypeLetPair (epTok $1, epTok $3, epTok $5) $2 $4) }
+
+typelet_pair_field :: { HsTypeLetPat }
+        : typelet_field                  { $1 }
+        | typelet_pair                   { HsTypeLetPatPair $1 }
+
+typelet_field :: { HsTypeLetPat }
+        : tyvar                          { HsTypeLetPatVar $1 }
+        | '_'                            { HsTypeLetPatWild (epTok $1) }
+
+typelet_fields :: { NonEmpty HsTypeLetPat }
+        : typelet_field                  { NE.singleton $1 }
+        | typelet_field typelet_fields   { $1 NE.<| $2 }
+
+typecase_alts :: { Located [LocatedA HsTypeCaseAlt] }
+        : typecase_alt                   { sL1 $1 [$1] }
+        | typecase_alts ';' typecase_alt {% case unLoc $1 of
+              a:as -> do { a' <- addTrailingSemiA a (mzEpTok $2)
+                         ; return (sLL $1 $> ($3 : a' : as)) }
+              [] -> return (sL1 $3 [$3]) }
+        | typecase_alts ';'              {% case unLoc $1 of
+              a:as -> do { a' <- addTrailingSemiA a (mzEpTok $2)
+                         ; return (sLL $1 $> (a' : as)) }
+              [] -> return $1 }
+
+typecase_alt :: { LocatedA HsTypeCaseAlt }
+        : btype '->' ctype               {% amsA' (sLL $1 $> (HsTypeCaseAlt $1 (epUniTok $2) $3)) }
+
+type_lambda_alts(PATS) :: { Located (AnnList, [LocatedA HsTypeLamCaseAlt]) }
+        : '{' type_lambda_items(PATS) '}'
+                                         { let (semis, rows) = unLoc $2 in
+                                           sLL $1 $> (AnnList (EpExplicitBraces (epTok $1) (epTok $3)) semis,
+                                                      reverse rows) }
+        | vocurly type_lambda_items(PATS) close
+                                         { let (semis, rows) = unLoc $2 in
+                                           sLL $1 $2 (pal $ AnnList (epVirtualBraces (glR $1) $2) semis, reverse rows) }
+
+type_lambda_items(PATS) :: { Located ([EpToken ";"], [LocatedA HsTypeLamCaseAlt]) }
+        : type_lambda_rows(PATS)         { sL1 $1 ([], unLoc $1) }
+        | ';' type_lambda_items(PATS)    { let (semis, rows) = unLoc $2 in
+                                           sLL $1 $> (mzEpTok $1 : semis, rows) }
+        | {- empty -}                   { noLoc ([], []) }
+
+-- In reverse source order. Literal separators belong to the preceding row.
+type_lambda_rows(PATS) :: { Located [LocatedA HsTypeLamCaseAlt] }
+        : type_lambda_row(PATS)          { sL1 $1 [$1] }
+        | type_lambda_rows(PATS) ';' type_lambda_row(PATS)
+                                         {% case unLoc $1 of
+                                               a:as -> do { a' <- addTrailingSemiA a (mzEpTok $2)
+                                                          ; return (sLL $1 $> ($3 : a' : as)) }
+                                               [] -> return (sL1 $3 [$3]) }
+        | type_lambda_rows(PATS) ';'     {% case unLoc $1 of
+                                               a:as -> do { a' <- addTrailingSemiA a (mzEpTok $2)
+                                                          ; return (sLL $1 $> (a' : as)) }
+                                               [] -> return $1 }
+
+type_lambda_row(PATS) :: { LocatedA HsTypeLamCaseAlt }
+        : PATS '->' ctype                {% let row = HsTypeLamCaseAlt $1 (epUniTok $2) $3 in
+                                           amsA' (case $1 of
+                                             pat:_ -> sLL pat $3 row
+                                             [] -> sLL $2 $3 row) }
+
+type_lambda_case_pat :: { [LHsType GhcPs] }
+        : btype                          { [$1] }
+
+type_lambda_cases_pats :: { [LHsType GhcPs] }
+        : atype type_lambda_cases_pats   { $1 : $2 }
+        | {- empty -}                   { [] }
+
 btype :: { LHsType GhcPs }
         : infixtype                     {% runPV $1 }
 
@@ -2362,9 +2596,22 @@ infixtype :: { forall b. DisambTD b => PV (LocatedA b) }
         | unpackedness infixtype        { $2 >>= \ $2 ->
                                           mkUnpackednessPV $1 $2 }
 
+-- A left section has the same operator spine as an infix type, but ends in
+-- an operator. Continue the spine here so a trailing operator is detected
+-- before infixtype has to decide whether to shift it as another infix use.
+infixtype_lsection :: { PV (LHsType GhcPs, LHsType GhcPs) }
+        : ftype tyop                    { fmap (,$2) $1 }
+        | ftype tyop infixtype_lsection { do { lhs <- $1
+                                             ; (rhs, op) <- $3
+                                             ; when (looksLikeMult lhs $2 rhs) $ hintLinear (getLocA $2)
+                                             ; body <- mkHsOpTyPV lhs $2 rhs
+                                             ; return (body, op) } }
+
 ftype :: { forall b. DisambTD b => PV (LocatedA b) }
         : atype                         { mkHsAppTyHeadPV $1 }
-        | tyop                          { failOpFewArgs $1 }
+        | tyop %shift                   { failOpFewArgs $1 }
+          -- If an operand follows an operator immediately inside parentheses,
+          -- shift it into the right section instead of reporting a bare operator.
         | ftype tyarg                   { $1 >>= \ $1 ->
                                           mkHsAppTyPV $1 $2 }
         | ftype PREFIX_AT atype         { $1 >>= \ $1 ->
@@ -2407,7 +2654,24 @@ atype :: { LHsType GhcPs }
                                             ; amsA' (sLL $1 $> $ HsTupleTy (AnnParensHash (epTok $1) (epTok $3)) HsUnboxedTuple $2) } }
         | '(#' bar_types2 '#)'        {% do { requireLTPuns PEP_SumSyntaxType $1 $>
                                       ; amsA' (sLL $1 $> $ HsSumTy (AnnParensHash (epTok $1) (epTok $3)) $2) } }
+        | '(#' unboxed_sum_arm '#)'  {% let (before, payload, after) = $2
+                                       in amsA' (sLL $1 $> $ XHsType $ HsTypeSumArm
+                                            (AnnParensHash (epTok $1) (epTok $3)) before payload after) }
+        | '[' ktype '..' ktype ']'
+                {% amsA' (sLL $1 $> (XHsType (HsTypeRange (epTok $1, epTok $3, epTok $5)
+                                               $2 Nothing $4))) }
+        | '[' ktype ',' ktype '..' ktype ']'
+                {% amsA' (sLL $1 $> (XHsType (HsTypeRange (epTok $1, epTok $5, epTok $7)
+                                               $2 (Just (epTok $3, $4)) $6))) }
+        | '[' ktype '|' type_comprehension_quals ']'
+                {% amsA' (sLL $1 $> (XHsType (HsTypeListComp (epTok $1, epTok $3, epTok $5) $2 $4))) }
         | '[' ktype ']'               {% amsA' . sLL $1 $> =<< (mkListSyntaxTy1 (epTok $1) $2 (epTok $3)) }
+        | '(' infixtype_lsection ')' {% do { (lhs, op) <- runPV $2
+                                            ; amsA' (sLL $1 $> $ XHsType
+                                                (HsTypeSectionL (epTok $1, epTok $3) lhs op)) } }
+        | '(' tyop btype ')'         {% do { checkTypeRightSection $2
+                                            ; amsA' (sLL $1 $> $ XHsType
+                                                (HsTypeSectionR (epTok $1, epTok $4) $2 $3)) } }
         | '(' ktype ')'               {% amsA' (sLL $1 $> $ HsParTy (epTok $1, epTok $3) $2) }
                                       -- see Note [Promotion] for the followings
         | SIMPLEQUOTE '(' ')'         {% do { requireLTPuns PEP_QuoteDisambiguation $1 $>
@@ -2453,6 +2717,15 @@ deriv_types :: { [LHsSigType GhcPs] }
         | sigktype ',' deriv_types      {% do { h <- addTrailingCommaA $1 (epTok $2)
                                            ; return (h : $3) } }
 
+type_comprehension_quals :: { NonEmpty (LocatedA HsTypeQualifier) }
+        : type_comprehension_qual { $1 :| [] }
+        | type_comprehension_qual ',' type_comprehension_quals
+               {% do { q <- addTrailingCommaA $1 (epTok $2); return (q NE.<| $3) } }
+
+type_comprehension_qual :: { LocatedA HsTypeQualifier }
+        : ktype '<-' ktype {% amsA' (sLL $1 $> (HsTypeGenerator $1 (epUniTok $2) $3)) }
+        | ktype            { sL1a $1 (HsTypeGuard $1) }
+
 comma_types0  :: { [LHsType GhcPs] }  -- Zero or more:  ty,ty,ty
         : comma_types1                  { $1 }
         | {- empty -}                   { [] }
@@ -2468,19 +2741,145 @@ bar_types2    :: { [LHsType GhcPs] }  -- Two or more:  ty|ty|ty
         | ktype  '|' bar_types2        {% do { h <- addTrailingVbarA $1 (epTok $2)
                                              ; return (h : $3) }}
 
+-- See Note [Parsing data constructors is hard] in GHC.Parser.PostProcess.
+unboxed_sum_arm :: { ([EpToken "|"], LHsType GhcPs, [EpToken "|"]) }
+        : ktype bars                  { ([], $1, fst $2) }
+        | bars ktype bars0            { (fst $1, $2, fst $3) }
+
+forall_bndrs :: { [LHsTyVarBndr Specificity GhcPs] }
+         : tv_bndr_group forall_bndrs { $1 ++ $2 }
+         | '(' tyvar_wc modifiers1 '::' kind ')' forall_bndrs
+             {% do { bndr <- amsA' (sLL $1 $6
+                       (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $6] noAnn (epUniTok $4)
+                                             (reverse (unLoc $3))
+                              , tvb_flag = SpecifiedSpec
+                              , tvb_var  = unLoc $2
+                              , tvb_kind = HsBndrKind noExtField $5 }))
+                   ; return (bndr : $7) } }
+         | {- empty -}                { [] }
+
 tv_bndrs :: { [LHsTyVarBndr Specificity GhcPs] }
-         : tv_bndr tv_bndrs             { $1 : $2 }
+         : tv_bndr_group tv_bndrs       { $1 ++ $2 }
          | {- empty -}                  { [] }
+
+tv_bndrs1 :: { [LHsTyVarBndr Specificity GhcPs] }
+         : tv_bndr_group tv_bndrs       { $1 ++ $2 }
+
+tv_bndr_group :: { [LHsTyVarBndr Specificity GhcPs] }
+         : tv_bndr                      { [$1] }
+         | '(' tyvar_wc tyvar_wcs1 '::' kind ')'
+             {% mapM (\v -> amsA' (sL1 v
+                  (HsTvb { tvb_ext  = noAnn
+                         , tvb_flag = SpecifiedSpec
+                         , tvb_var  = unLoc v
+                         , tvb_kind = HsBndrKind noExtField $5 })))
+                ($2 : $3) }
+         | '{' tyvar tyvars1 '}'
+             {% mapM (\v -> amsA' (sL1 v
+                  (HsTvb { tvb_ext  = noAnn
+                         , tvb_flag = InferredSpec
+                         , tvb_var  = HsBndrVar noExtField v
+                         , tvb_kind = HsBndrNoKind noExtField })))
+                ($2 : $3) }
+         | '{' tyvar tyvars1 '::' kind '}'
+             {% mapM (\v -> amsA' (sL1 v
+                  (HsTvb { tvb_ext  = noAnn
+                         , tvb_flag = InferredSpec
+                         , tvb_var  = HsBndrVar noExtField v
+                         , tvb_kind = HsBndrKind noExtField $5 })))
+                ($2 : $3) }
+
+tyvar_wcs1 :: { [Located (HsBndrVar GhcPs)] }
+         : tyvar_wc                     { [$1] }
+         | tyvar_wc tyvar_wcs1          { $1 : $2 }
+
+tyvars1 :: { [LocatedN RdrName] }
+         : tyvar                        { [$1] }
+         | tyvar tyvars1                { $1 : $2 }
+
+exists_separator :: { Either (EpToken "|") (EpToken ".") }
+         : '|' { Left (epTok $1) }
+         | '.' { Right (epTok $1) }
+
+some_bndrs1 :: { [(EpToken "(", LocatedN RdrName, EpUniToken "::" "\8759", LHsType GhcPs, EpToken ")")] }
+         : some_bndr_group              { $1 }
+         | some_bndr_group some_bndrs1  { $1 ++ $2 }
+
+some_bndr_group :: { [(EpToken "(", LocatedN RdrName, EpUniToken "::" "\8759", LHsType GhcPs, EpToken ")")] }
+         : '(' tyvar '::' ctype ')'
+             { [(epTok $1, $2, epUniTok $3, $4, epTok $5)] }
+         | '(' tyvar tyvars1 '::' ctype ')'
+             { [ (epTok $1, v, epUniTok $4, $5, epTok $6) | v <- $2 : $3 ] }
+
+some_separator :: { EpToken "|" }
+         : '|'                          { epTok $1 }
+         | '.'                          { EpTok (EpaSpan (gl $1)) }
+
+foreach_separator :: { Either TokRarrow (EpToken ".") }
+         : '->' { Left (epUniTok $1) }
+         | '.'  { Right (epTok $1) }
+
+foreach_bndrs :: { [LHsTyVarBndr Specificity GhcPs] }
+         : foreach_bndr_group foreach_bndrs { $1 ++ $2 }
+         | {- empty -}                      { [] }
+
+foreach_bndr_group :: { [LHsTyVarBndr Specificity GhcPs] }
+         : foreach_bndr                     { [$1] }
+         | '(' tyvar_wc tyvar_wcs1 '::' kind ')'
+             {% mapM (\v -> amsA' (sL1 v
+                  (HsTvb { tvb_ext  = noAnn
+                         , tvb_flag = SpecifiedSpec
+                         , tvb_var  = unLoc v
+                         , tvb_kind = HsBndrKind noExtField $5 })))
+                ($2 : $3) }
+         | '(' tyvar_wc tyvar_wcs1 modifiers1 '::' kind ')'
+             {% do { hintLinear (getLoc $4)
+                   ; mapM (\v -> mkModifiedForEachBndr (getLoc v) [] [] SpecifiedSpec
+                                   (unLoc v) $4 (Just (noAnn, $6)))
+                          ($2 : $3) } }
+         | '{' tyvar tyvars1 '}'
+             {% mapM (\v -> amsA' (sL1 v
+                  (HsTvb { tvb_ext  = noAnn
+                         , tvb_flag = InferredSpec
+                         , tvb_var  = HsBndrVar noExtField v
+                         , tvb_kind = HsBndrNoKind noExtField })))
+                ($2 : $3) }
+         | '{' tyvar tyvars1 '::' kind '}'
+             {% mapM (\v -> amsA' (sL1 v
+                  (HsTvb { tvb_ext  = noAnn
+                         , tvb_flag = InferredSpec
+                         , tvb_var  = HsBndrVar noExtField v
+                         , tvb_kind = HsBndrKind noExtField $5 })))
+                ($2 : $3) }
+
+foreach_bndr :: { LHsTyVarBndr Specificity GhcPs }
+         : tv_bndr                          { $1 }
+         | '(' tyvar_wc modifiers1 '::' kind ')'
+             {% do { hintLinear (getLoc $3)
+                   ; mkModifiedForEachBndr (comb2 $1 $>) [glR $1] [glR $6] SpecifiedSpec
+                       (unLoc $2) $3 (Just (epUniTok $4, $5)) } }
+         | '(' tyvar_wc modifiers1 ')'
+             {% do { hintLinear (getLoc $3)
+                   ; mkModifiedForEachBndr (comb2 $1 $>) [glR $1] [glR $4] SpecifiedSpec
+                       (unLoc $2) $3 Nothing } }
+         | '{' tyvar modifiers1 '::' kind '}'
+             {% do { hintLinear (getLoc $3)
+                   ; mkModifiedForEachBndr (comb2 $1 $>) [glR $1] [glR $6] InferredSpec
+                       (HsBndrVar noExtField $2) $3 (Just (epUniTok $4, $5)) } }
+         | '{' tyvar modifiers1 '}'
+             {% do { hintLinear (getLoc $3)
+                   ; mkModifiedForEachBndr (comb2 $1 $>) [glR $1] [glR $4] InferredSpec
+                       (HsBndrVar noExtField $2) $3 Nothing } }
 
 tv_bndr :: { LHsTyVarBndr Specificity GhcPs }
         : tv_bndr_no_braces             { $1 }
         | '{' tyvar '}'                 {% amsA' (sLL $1 $>
-                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $3] noAnn noAnn
+                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $3] noAnn noAnn []
                                                        , tvb_flag = InferredSpec
                                                        , tvb_var  = HsBndrVar noExtField $2
                                                        , tvb_kind = HsBndrNoKind noExtField })) }
         | '{' tyvar '::' kind '}'       {% amsA' (sLL $1 $>
-                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3)
+                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3) []
                                                        , tvb_flag = InferredSpec
                                                        , tvb_var  = HsBndrVar noExtField $2
                                                        , tvb_kind = HsBndrKind noExtField $4 })) }
@@ -2492,7 +2891,7 @@ tv_bndr_no_braces :: { LHsTyVarBndr Specificity GhcPs }
                                                        , tvb_var  = unLoc $1
                                                        , tvb_kind = HsBndrNoKind noExtField })) }
         | '(' tyvar_wc '::' kind ')'    {% amsA' (sLL $1 $>
-                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3)
+                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3) []
                                                        , tvb_flag = SpecifiedSpec
                                                        , tvb_var  = unLoc $2
                                                        , tvb_kind = HsBndrKind noExtField $4 })) }
@@ -2564,19 +2963,26 @@ gadt_constrlist :: { Located ((EpToken "where", AnnList)
         : 'where' '{'        gadt_constrs '}'    {% checkEmptyGADTs $
                                                       L (comb2 $1 $4)
                                                         ((epTok $1, AnnList (EpExplicitBraces (epTok $2) (epTok $4)) [])
-                                                        , unLoc $3) }
+                                                        , gadtTypeDecls (unLoc $3)) }
         | 'where' vocurly    gadt_constrs close  {% checkEmptyGADTs $
                                                       L (comb2 $1 $3)
                                                         ((epTok $1,  pal $ AnnList (epVirtualBraces (glR $2) $3) [])
-                                                        , unLoc $3) }
+                                                        , gadtTypeDecls (unLoc $3)) }
         | {- empty -}                            { noLoc (noAnn,[]) }
 
-gadt_constrs :: { Located [LConDecl GhcPs] }
-        : gadt_constr ';' gadt_constrs
-                  {% do { h <- addTrailingSemiA $1 (epTok $2)
-                        ; return (L (comb2 $1 $3) (h : unLoc $3)) }}
-        | gadt_constr                   { L (glA $1) [$1] }
+gadt_constrs :: { Located [Either (LocatedA HsTypeLetBind) (LConDecl GhcPs)] }
+        : gadt_item ';' gadt_constrs
+                  {% do { h <- either (fmap Left . flip addTrailingSemiA (epTok $2))
+                                      (fmap Right . flip addTrailingSemiA (epTok $2)) $1
+                        ; return (L (either (`comb2` $3) (`comb2` $3) $1) (h : unLoc $3)) }}
+        | gadt_item                     { L (either glA glA $1) [$1] }
         | {- empty -}                   { noLoc [] }
+
+-- See Note [Type declarations in where clauses] in GHC.Parser.PostProcess.
+gadt_item :: { Either (LocatedA HsTypeLetBind) (LConDecl GhcPs) }
+        : gadt_constr                   { Right $1 }
+        | tyvar '::' sigtype            {% fmap Right (mkObservationDecl (comb2 $1 $3) $1 (epUniTok $2) $3) }
+        | tyvar '=' ctype               {% fmap Left (amsA' (sLL $1 $> (HsTypeLetBind Nothing $1 (epTok $2) $3))) }
 
 -- We allow the following forms in 'gadt_constr'.
 --
@@ -2646,36 +3052,31 @@ constrs1 :: { Located [LConDecl GhcPs] }
 constr :: { LConDecl GhcPs }
         : modifiers forall context '=>' constr_stuff
                 {% unless (null $ unLoc $1) (hintModifiers (getLoc $1))
-                >> amsA' (let (con,details) = unLoc $5 in
-                  (L (comb5 $1 $2 $3 $4 $5) (mkConDeclH98
-                                                       (epUniTok $4,(fst $ unLoc $2))
-                                                       (reverse $ unLoc $1)
-                                                       con
-                                                       (snd $ unLoc $2)
-                                                       (Just $3)
-                                                       details))) }
+                >> amsA' (let { (con,details) = unLoc $5
+                             ; ctxt = addTrailingDarrowA $3 (epUniTok $4) emptyComments }
+                          in L (comb5 $1 $2 $3 $4 $5)
+                               (mkConDeclH98 (reverse $ unLoc $1) con
+                                 (unLoc $2 ++ [mkHsGadtContext ctxt]) details)) }
         | modifiers forall constr_stuff
                 {% unless (null $ unLoc $1) (hintModifiers (getLoc $1))
-                >> amsA' (let (con,details) = unLoc $3 in
-                  (L (comb3 $1 $2 $3) (mkConDeclH98 (noAnn, fst $ unLoc $2)
-                                                      (reverse $ unLoc $1)
-                                                      con
-                                                      (snd $ unLoc $2)
-                                                      Nothing   -- No context
-                                                      details))) }
+                >> amsA' (let (con,details) = unLoc $3
+                          in L (comb3 $1 $2 $3)
+                               (mkConDeclH98 (reverse $ unLoc $1) con (unLoc $2) details)) }
 
-forall :: { Located ((TokForall, EpToken "."), Maybe [LHsTyVarBndr Specificity GhcPs]) }
-        : 'forall' tv_bndrs '.'       { sLL $1 $> ((epUniTok $1,epTok $3), Just $2) }
-        | {- empty -}                 { noLoc (noAnn, Nothing) }
+forall :: { Located [LHsGadtTelescope GhcPs] }
+        : 'forall' tv_bndrs '.' forall_matchability forall
+            {% do { checkConForallNesting $5
+                  ; acs (comb4 $1 $3 $4 $5) (\loc cs -> L loc $
+                      L (noAnnSrcSpan (comb3 $1 $3 $4))
+                        (HsGadtForAll noExtField
+                          ((mkHsForAllInvisTele
+                            (EpAnn (glEE $1 $3) (epUniTok $1, epTok $3, fst (unLoc $4)) cs) $2)
+                            { hsf_matchability = snd (unLoc $4) })) : unLoc $5) }}
+        | {- empty -} { noLoc [] }
 
 constr_stuff :: { Located (LocatedN RdrName, HsConDeclH98Details GhcPs) }
         : infixtype       {% do { b <- runPV $1
                                 ; return (sL1 b (dataConBuilderCon b, dataConBuilderDetails b)) }}
-        | '(#' usum_constr '#)' {% let (t, tag, arity) = $2 in pure (sLL $1 $3 $ mkUnboxedSumCon t tag arity)}
-
-usum_constr :: { (LHsType GhcPs, Int, Int) } -- constructor for the data decls SumN#
-         : ktype bars { ($1, 1, (snd $2 + 1)) }
-         | bars ktype bars0 { ($2, snd $1 + 1, snd $1 + snd $3 + 1) }
 
 fielddecls :: { Located [LHsConDeclRecField GhcPs] }
         : {- empty -}     { noLoc [] }
@@ -2764,17 +3165,7 @@ There's an awkward overlap with a type signature.  Consider
 decl_no_th :: { LHsDecl GhcPs }
         : sigdecl               { $1 }
 
-        | infixexp opt_sig rhs  {% runPV (unECP $1) >>= \ $1 ->
-                                       do { let { l = comb2 $1 $> }
-                                          ; r <- checkValDef l $1 $2 $3;
-                                        -- Depending upon what the pattern looks like we might get either
-                                        -- a FunBind or PatBind back from checkValDef; and attached modifiers
-                                        -- may get moved from the pattern to the binding. See
-                                        -- Note [FunBind vs PatBind] in Language.Haskell.Syntax.Binds and
-                                        -- Note [Modifiers on patterns vs bindings] in
-                                        -- Language.Haskell.Syntax.Pat.
-                                          ; !cs <- getCommentsFor l
-                                          ; return $! (sL (commentsA l cs) $ ValD noExtField r) } }
+        | infixexp opt_sig rhs  {% mkValDefDecl $1 $2 $3 }
         | pattern_synonym_decl  { $1 }
 
 decl    :: { LHsDecl GhcPs }
@@ -2809,14 +3200,50 @@ sigdecl :: { LHsDecl GhcPs }
         :
         -- See Note [Declaration/signature overlap] for why we need infixexp here
           infixexp     '::' sigtype
+                        {% mkValSigDecl False $1 $2 [] $3 }
+        | sigdecl_mode  { $1 }
+        | sigdecl_rest  { $1 }
+
+-- Declaration modes apply to value definitions. Class signatures use
+-- sigdecl_cls, which has no declaration-mode prefix.
+sigdecl_mode :: { LHsDecl GhcPs }
+        : infixexp     '::' modifiers1 sigtype
+                        {% mkValSigDecl False $1 $2 (reverse (unLoc $3)) $4 }
+        | infixexp     '::' modifiers1 sigtype tdecl_block
                         {% do { $1 <- runPV (unECP $1)
                               ; v <- checkValSigLhs $1
-                              ; amsA' (sLL $1 $> $ SigD noExtField $
-                                  TypeSig (AnnSig (epUniTok $2) Nothing Nothing) [] [v] (mkHsWildCardBndrs $3))} }
+                              ; amsA' (sLL $1 $5 $ SigD noExtField $
+                                  TypeSig (AnnSig (epUniTok $2) Nothing Nothing, reverse (unLoc $3)) [] [v]
+                                    (mkHsWildCardBndrs (whereSigType (unLoc $5) $4)))} }
+
+        | var ',' sig_vars '::' modifiers1 sigtype
+           {% do { v <- addTrailingCommaN $1 (gl $2)
+                 ; let sig = TypeSig (AnnSig (epUniTok $4) Nothing Nothing, reverse (unLoc $5))
+                                      []
+                                      (v : reverse (unLoc $3))
+                                      (mkHsWildCardBndrs $6)
+                 ; amsA' (sLL $1 $> $ SigD noExtField sig ) }}
+
+sigdecl_cls :: { LHsDecl GhcPs }
+        :
+        -- See Note [Declaration/signature overlap] for why we need infixexp here
+          infixexp     '::' sigtype
+                        {% mkValSigDecl True $1 $2 [] $3 }
+        | sigdecl_rest  { $1 }
+
+sigdecl_rest :: { LHsDecl GhcPs }
+        :
+        -- See Note [Type declarations in where clauses] in GHC.Parser.PostProcess.
+          infixexp     '::' sigtype tdecl_block
+                        {% do { $1 <- runPV (unECP $1)
+                              ; v <- checkValSigLhs $1
+                              ; amsA' (sLL $1 $4 $ SigD noExtField $
+                                  TypeSig (AnnSig (epUniTok $2) Nothing Nothing, []) [] [v]
+                                    (mkHsWildCardBndrs (whereSigType (unLoc $4) $3)))} }
 
         | var ',' sig_vars '::' sigtype
            {% do { v <- addTrailingCommaN $1 (gl $2)
-                 ; let sig = TypeSig (AnnSig (epUniTok $4) Nothing Nothing)
+                 ; let sig = TypeSig (AnnSig (epUniTok $4) Nothing Nothing, [])
                                       []
                                       (v : reverse (unLoc $3))
                                       (mkHsWildCardBndrs $5)
@@ -2853,6 +3280,24 @@ sigdecl :: { LHsDecl GhcPs }
                             (mkOpaquePragma (getOPAQUE_PRAGs $1)))) }
         | '{-# SCC' qvar '#-}'
           {% amsA' (sLL $1 $> (SigD noExtField (SCCFunSig ((glR $1, epTok $3), (getSCC_PRAGs $1)) $2 Nothing))) }
+
+        | '{-# TERMINATING' qvar '#-}'
+          {% amsA' (sLL $1 $> (SigD noExtField (TerminatingSig ((glR $1, epTok $3), (getTERMINATING_PRAGs $1)) $2))) }
+
+        | '{-# TOTAL' qvar '#-}'
+          {% amsA' (sLL $1 $> (SigD noExtField (TotalSig ((glR $1, epTok $3), (getTOTAL_PRAGs $1)) $2))) }
+
+        | '{-# PARTIAL' qvar '#-}'
+          {% amsA' (sLL $1 $> (SigD noExtField (PartialSig ((glR $1, epTok $3), (getPARTIAL_PRAGs $1)) $2))) }
+
+        | '{-# COINDUCTIVE' oqtycon '#-}'
+          {% amsA' (sLL $1 $> (SigD noExtField (CoinductiveSig ((glR $1, epTok $3), (getCOINDUCTIVE_PRAGs $1)) $2))) }
+
+        | '{-# TRUSTED' qcname '#-}'
+          {% amsA' (sLL $1 $> (SigD noExtField (TrustedSig ((glR $1, epTok $3), (getTRUSTED_PRAGs $1)) $2))) }
+
+        | '{-# PROGRAMMATIC' qcname '#-}'
+          {% amsA' (sLL $1 $> (SigD noExtField (ProgrammaticSig ((glR $1, epTok $3), (getPROGRAMMATIC_PRAGs $1)) $2))) }
 
         | '{-# SCC' qvar STRING '#-}'
           {% do { scc <- getSCC $3
@@ -2951,6 +3396,11 @@ exp_gen(IEXP) :: { ECP }
 
         -- Embed types into expressions and patterns for required type arguments
         | 'type' atype             { ECP $ mkHsEmbTyPV (comb2 $1 $>) (epTok $1) $2 }
+        | 'data' aexp              {% do { requireDataHerald (epTok $1)
+                                         ; return $ ECP $
+                                             unECP $2 >>= \ inner ->
+                                             fmap markDataHeraldLoc
+                                                  (mkHsParPV (comb2 $1 inner) noEpTok inner noEpTok) } }
 
 infixexp2s :: { ECP }
 infixexp2s
@@ -3002,6 +3452,15 @@ infixexp2 :: { ECP }
                                 { ECP $
                                   unECP $2 >>= \ $2 ->
                                   mkHsForallPV (comb2 $1 $>) (unLoc $1) $2 }
+        | 'foreach' foreach_bndrs foreach_separator ctype
+                                {% do { bndrs <- checkForEachBndrs $3 $2
+                                      ; ty <- amsA' (sLL $1 $> $
+                                          HsForEachTy { hst_xforeach = (epTok $1, $3)
+                                                      , hst_bndrs = bndrs
+                                                      , hst_body = $4 })
+                                      ; return $ ECP $ mkHsEmbTyPV (comb2 $1 $>) noEpTok ty } }
+        -- 'exists' and 'some' are ordinary variables in term syntax.
+        -- See Note [Type-syntax keywords exists and some].
 
 infixexp :: { ECP }
         : exp10 { $1 }
@@ -4075,6 +4534,22 @@ qvaropm :: { LocatedN RdrName }
 -----------------------------------------------------------------------------
 -- Type variables
 
+type_lambda_binders :: { [LHsTyVarBndr () GhcPs] }
+        : type_lambda_bndr                      { [$1] }
+        | type_lambda_bndr type_lambda_binders  { $1 : $2 }
+
+type_lambda_bndr :: { LHsTyVarBndr () GhcPs }
+        : tyvar_wc                      {% amsA' (sL1 $1
+                                                (HsTvb { tvb_ext  = noAnn
+                                                       , tvb_flag = ()
+                                                       , tvb_var  = unLoc $1
+                                                       , tvb_kind = HsBndrNoKind noExtField })) }
+        | '(' tyvar_wc '::' kind ')'    {% amsA' (sLL $1 $>
+                                                (HsTvb { tvb_ext  = AnnTyVarBndr [glR $1] [glR $5] noAnn (epUniTok $3) []
+                                                       , tvb_flag = ()
+                                                       , tvb_var  = unLoc $2
+                                                       , tvb_kind = HsBndrKind noExtField $4 })) }
+
 tyvar   :: { LocatedN RdrName }
 tyvar   : tyvarid               { $1 }
 
@@ -4129,9 +4604,28 @@ varid :: { LocatedN RdrName }
         | 'interruptible'  { sL1n $1 $! mkUnqual varName (fsLit "interruptible")}
         | 'family'         { sL1n $1 $! mkUnqual varName (fsLit "family") }
         | 'role'           { sL1n $1 $! mkUnqual varName (fsLit "role") }
+        | 'exists'         { sL1n $1 $! mkUnqual varName (fsLit "exists") }
+        | 'some'           { sL1n $1 $! mkUnqual varName (fsLit "some") }
         -- If this changes relative to tyvarid, update 'checkRuleTyVarBndrNames'
         -- in GHC.Parser.PostProcess
         -- See Note [Parsing explicit foralls in Rules]
+        -- See Note [Type-syntax keywords exists and some]
+
+{- Note [Type-syntax keywords exists and some]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+With DependentTypes, the lexer gives ITexists and ITsome for exists and some.
+Type syntax uses them as keywords: ctype accepts exists and some telescopes,
+and tyvarid does not accept them. Term syntax uses them as ordinary
+variables: varid accepts them. Thus import Control.Applicative (some) and
+a local function exists keep working. GHC Proposal #378 (section 4.1) says
+that every Haskell program is a Dependent Haskell program. Its section 5
+names only forall "(and perhaps foreach)" as term-level variable names that
+Dependent Haskell takes away. So foreach stays a keyword in both syntaxes.
+
+A required type argument in term syntax can use an exists or some type only
+with the type herald, as in f (type (exists n. Vec n Int)). A visible type
+application f @(exists n. Vec n Int) uses type syntax.
+-}
 
 qvarsym :: { LocatedN RdrName }
         : varsym                { $1 }
@@ -4370,6 +4864,12 @@ getRULES_PRAGs        (L _ (ITrules_prag        src)) = src
 getWARNING_PRAGs      (L _ (ITwarning_prag      src)) = src
 getDEPRECATED_PRAGs   (L _ (ITdeprecated_prag   src)) = src
 getSCC_PRAGs          (L _ (ITscc_prag          src)) = src
+getTERMINATING_PRAGs  (L _ (ITterminating_prag  src)) = src
+getTOTAL_PRAGs        (L _ (ITtotal_prag        src)) = src
+getPARTIAL_PRAGs      (L _ (ITpartial_prag      src)) = src
+getCOINDUCTIVE_PRAGs  (L _ (ITcoinductive_prag  src)) = src
+getTRUSTED_PRAGs      (L _ (ITtrusted_prag      src)) = src
+getPROGRAMMATIC_PRAGs (L _ (ITprogrammatic_prag src)) = src
 getUNPACK_PRAGs       (L _ (ITunpack_prag       src)) = src
 getNOUNPACK_PRAGs     (L _ (ITnounpack_prag     src)) = src
 getANN_PRAGs          (L _ (ITann_prag          src)) = src
@@ -4533,6 +5033,23 @@ fileSrcSpan = do
   let loc = mkSrcLoc (srcLocFile l) 1 1;
   return (mkSrcSpan loc loc)
 
+-- | Check the simultaneous binders in one type let pattern.
+checkTypeLetPairBinders :: HsTypeLetPair -> P ()
+checkTypeLetPairBinders (HsTypeLetPair _ left right) = checkTypeLetBinders [left, right]
+
+checkTypeLetBinders :: [HsTypeLetPat] -> P ()
+checkTypeLetBinders = check emptyOccSet
+  where
+    check _ [] = pure ()
+    check seen (field : rest) = case field of
+      HsTypeLetPatWild{} -> check seen rest
+      HsTypeLetPatPair (L _ (HsTypeLetPair _ l r)) -> check seen (l : r : rest)
+      HsTypeLetPatVar (L loc name) -> do
+        let occ = rdrNameOcc name
+        when (elemOccSet occ seen) $
+          addError $ mkPlainErrorMsgEnvelope (locA loc) $ PsErrTypeLetDuplicatePairField name
+        check (extendOccSet seen occ) rest
+
 -- Hint about linear types. These can be parsed given either -XLinearTypes or
 -- -XModifiers.
 hintLinear :: MonadP m => SrcSpan -> m ()
@@ -4583,6 +5100,24 @@ hintExplicitForall tok = do
     unless (explicit_forall_enabled || in_rule_prag) $
       addError $ mkPlainErrorMsgEnvelope (getLoc tok) $
         PsErrExplicitForall (isUnicode tok)
+
+-- | A Haskell 98 data constructor can have several forall telescopes only
+-- with DependentTypes. Without it, report a later telescope as a parse error
+-- on its forall token, as GHC does without this syntax. Like upstream, the
+-- first telescope needs no ExplicitForAll: the renamer reports a missing
+-- ExistentialQuantification instead.
+-- See Note [Constructor telescope contexts] in GHC.Hs.Decls.
+checkConForallNesting :: Located [LHsGadtTelescope GhcPs] -> P ()
+checkConForallNesting (L _ (L _ (HsGadtForAll _ HsForAllInvis { hsf_xinvis = ann }) : _))
+  | (tok@(EpUniTok _ uni), _, _) <- anns ann
+  = do { dependent <- getBit DependentTypesBit
+       ; unless dependent $
+           addFatalError $ mkPlainErrorMsgEnvelope (getHasLoc tok) $
+             PsErrParse (tok_str uni) (PsErrParseDetails False False False False False) }
+  where
+    tok_str UnicodeSyntax = "∀"
+    tok_str NormalSyntax  = "forall"
+checkConForallNesting _ = return ()
 
 -- Hint about qualified-do
 hintQualifiedDo :: Located Token -> P ()
@@ -4853,6 +5388,198 @@ combineHasLocs a b = combineSrcSpans (getHasLoc a) (getHasLoc b)
 fromTrailingN :: SrcSpanAnnN -> SrcSpanAnnA
 fromTrailingN (EpAnn anc ann cs)
     = EpAnn anc (nann_trailing ann) cs
+
+-- | Build a @foreach@ binder carrying multiplicity modifiers without changing
+-- the 'HsTyVarBndr' constructor layout.
+-- See Note [Multiplicity annotations on retained foreach binders] in GHC.Rename.HsType.
+mkModifiedForEachBndr :: SrcSpan
+                      -> [EpaLocation] -> [EpaLocation]
+                      -> Specificity
+                      -> HsBndrVar GhcPs
+                      -> Located [LHsModifier GhcPs]
+                      -> Maybe (TokDcolon, LHsKind GhcPs)
+                      -> P (LHsTyVarBndr Specificity GhcPs)
+mkModifiedForEachBndr span opens closes spec bvar mods mb_kind =
+  amsA' $ L (noAnnSrcSpan span) $
+    HsTvb { tvb_ext  = AnnTyVarBndr opens closes (EpTok (EpaDelta noSrcSpan (SameLine tag) [])) dcol []
+          , tvb_flag = spec
+          , tvb_var  = bvar
+          , tvb_kind = HsBndrKind noExtField payload }
+  where
+    unit_ty = noLocA (HsTupleTy noAnn HsBoxedOrConstraintTuple [])
+    arr     = HsModifiedFunArr noExtField (reverse (unLoc mods)) (HsStandardArr (EpColon noAnn))
+    (tag, dcol, dom) = case mb_kind of
+      Just (dc, k) -> (if spec == InferredSpec then 3 else 2, dc, k)
+      Nothing      -> (if spec == InferredSpec then 5 else 4, noAnn, unit_ty)
+    payload = L (noAnnSrcSpan span) (HsFunTy noExtField arr dom unit_ty)
+
+-- | Validate specificity annotations on a parsed @foreach@ binder list.
+-- Reject @InferredSpec@ braces on visible @foreach ->@ telescopes, and record
+-- @InferredSpec@ in @atv_tv@ on invisible @foreach .@ binders.
+-- See Note [Proposal #378 DependentTypes bundle and telescopes] in GHC.Driver.Session.
+checkForEachBndrs :: Either TokRarrow (EpToken ".")
+                  -> [LHsTyVarBndr Specificity GhcPs]
+                  -> P [LHsTyVarBndr () GhcPs]
+checkForEachBndrs (Left _)  bndrs = fromSpecTyVarBndrs bndrs
+checkForEachBndrs (Right _) bndrs = pure
+  [ L loc (b { tvb_ext  = case atv_tv (tvb_ext b) of
+                            EpTok (EpaDelta _ (SameLine n) _) | n >= 2 -> tvb_ext b
+                            _ -> case tvb_flag b of
+                              InferredSpec  -> (tvb_ext b) { atv_tv = EpTok (EpaDelta noSrcSpan (SameLine 1) []) }
+                              SpecifiedSpec -> (tvb_ext b) { atv_tv = noEpTok }
+             , tvb_flag = () })
+  | L loc b <- bndrs ]
+
+-- | Fold a non-empty @exists@ binder list right-associatively into nested 'HsTypeExists' nodes.
+-- See Note [Proposal #378 DependentTypes bundle and telescopes] in GHC.Driver.Session.
+mkHsExistsTelescope :: Located Token
+                    -> [LHsTyVarBndr Specificity GhcPs]
+                    -> Either (EpToken "|") (EpToken ".")
+                    -> LHsType GhcPs
+                    -> P (LHsType GhcPs)
+mkHsExistsTelescope kw bndrs sep body = case bndrs of
+  [b] -> amsA' (sLL kw body (XHsType (HsTypeExists (epTok kw, sep) b body)))
+  b : rest -> do
+    inner <- go rest
+    amsA' (sLL kw body (XHsType (HsTypeExists (epTok kw, sep) b inner)))
+  [] -> panic "mkHsExistsTelescope: empty"
+  where
+    go [b] = amsA' (L (comb2 b body) (XHsType (HsTypeExists (noEpTok, sep) b body)))
+    go (b : rest) = do
+      inner <- go rest
+      amsA' (L (comb2 b body) (XHsType (HsTypeExists (noEpTok, sep) b inner)))
+    go [] = panic "mkHsExistsTelescope.go: empty"
+
+-- | Fold a non-empty @some@ binder list right-associatively into nested 'HsTypeSome' nodes.
+-- See Note [Proposal #378 DependentTypes bundle and telescopes] in GHC.Driver.Session.
+mkHsSomeTelescope :: Located Token
+                  -> [(EpToken "(", LocatedN RdrName, EpUniToken "::" "\8759", LHsType GhcPs, EpToken ")")]
+                  -> EpToken "|"
+                  -> LHsType GhcPs
+                  -> P (LHsType GhcPs)
+mkHsSomeTelescope kw bndrs sep body = case bndrs of
+  [(lpar, v, dcol, dom, rpar)] ->
+    amsA' (sLL kw body $ XHsType (HsTypeSome (epTok kw, lpar, dcol, rpar, sep) v dom body))
+  (lpar, v, dcol, dom, rpar) : rest -> do
+    inner <- go rest
+    amsA' (sLL kw body $ XHsType (HsTypeSome (epTok kw, lpar, dcol, rpar, sep) v dom inner))
+  [] -> panic "mkHsSomeTelescope: empty"
+  where
+    go [(lpar, v, dcol, dom, rpar)] =
+      amsA' (L (comb2 v body) $ XHsType (HsTypeSome (noEpTok, lpar, dcol, rpar, sep) v dom body))
+    go ((lpar, v, dcol, dom, rpar) : rest) = do
+      inner <- go rest
+      amsA' (L (comb2 v body) $ XHsType (HsTypeSome (noEpTok, lpar, dcol, rpar, sep) v dom inner))
+    go [] = panic "mkHsSomeTelescope.go: empty"
+
+-- | Require @-XExplicitNamespaces@ at an explicit @data@ herald keyword.
+requireDataHerald :: EpToken "data" -> P ()
+requireDataHerald data_tok = do
+  allowed <- getBit ExplicitNamespacesBit
+  unless allowed $
+    addError $ mkPlainErrorMsgEnvelope (getEpTokenSrcSpan data_tok) $
+      PsErrIllegalExplicitNamespace (ExplicitDataNamespace data_tok)
+
+-- | Require @-XExplicitNamespaces@ at an explicit @type@ herald keyword.
+requireTypeHerald :: EpToken "type" -> P ()
+requireTypeHerald type_tok = do
+  allowed <- getBit ExplicitNamespacesBit
+  unless allowed $
+    addError $ mkPlainErrorMsgEnvelope (getEpTokenSrcSpan type_tok) $
+      PsErrIllegalExplicitNamespace (ExplicitTypeNamespace type_tok)
+
+-- | Rewrite a parsed type atom under an explicit @data@ herald so the renamer
+-- resolves constructors and variables in the data/value namespace first.
+-- See Note [Explicit data herald in type syntax] in GHC.Rename.HsType.
+mkHsDataHeraldTy :: SrcSpan -> EpToken "data" -> LHsType GhcPs -> P (LHsType GhcPs)
+mkHsDataHeraldTy span data_tok lty = do
+  requireDataHerald data_tok
+  let L _ rewritten = rewrite lty
+  amsA' (L (noAnnSrcSpan span) rewritten)
+  where
+    herald_ann :: EpToken "'"
+    herald_ann = EpTok (EpaDelta noSrcSpan (SameLine 1) [])
+
+    rewrite :: LHsType GhcPs -> LHsType GhcPs
+    rewrite (L l ty) = L l $ case ty of
+      HsParTy ann inner -> HsParTy ann (rewrite inner)
+      HsAppTy x f a -> HsAppTy x (rewrite f) (rewrite a)
+      HsAppKindTy x f k -> HsAppKindTy x (rewrite f) k
+      HsOpTy x lhs op rhs -> HsOpTy x (rewrite lhs) (rewrite op) (rewrite rhs)
+      HsKindSig x body k -> HsKindSig x (rewrite body) k
+      HsDocTy x body doc -> HsDocTy x (rewrite body) doc
+      HsListTy (o, c) elem_ty ->
+        HsExplicitListTy (noEpTok, o, c) IsPromoted [rewrite elem_ty]
+      HsExplicitListTy ann_list _ elems ->
+        HsExplicitListTy ann_list IsPromoted (map rewrite elems)
+      HsTupleTy (AnnParens o c) HsBoxedOrConstraintTuple elems ->
+        HsExplicitTupleTy (noEpTok, AnnParens o c) IsPromoted (map rewrite elems)
+      HsExplicitTupleTy ann_tup _ elems ->
+        HsExplicitTupleTy ann_tup IsPromoted (map rewrite elems)
+      HsTyVar ann prom (L nloc rdr)
+        | NotPromoted <- prom -> rewrite_var nloc rdr
+        | otherwise           -> HsTyVar ann prom (L nloc rdr)
+      other -> other
+
+    rewrite_var :: SrcSpanAnnN -> RdrName -> HsType GhcPs
+    rewrite_var nloc rdr
+      | rdr == nameRdrName listTyConName
+      = HsTyVar herald_ann IsPromoted (L nloc (getRdrName nilDataCon))
+      | NameAnnCommas (NameParens _ _) commas _ <- anns nloc
+      = HsTyVar herald_ann IsPromoted
+          (L nloc (getRdrName (tupleDataCon Boxed (length commas + 1))))
+      | isUnqual rdr || isQual rdr
+      = let occ = rdrNameOcc rdr
+        in if isLexCon (occNameFS occ)
+           then HsTyVar herald_ann IsPromoted (L nloc (setRdrNameSpace rdr dataName))
+           else HsTyVar herald_ann NotPromoted (L nloc (setRdrNameSpace rdr varName))
+      | otherwise
+      = HsTyVar herald_ann NotPromoted (L nloc rdr)
+
+-- | Attach a @data@-herald marker to a synthesized parenthesized expression or
+-- pattern so 'expr_to_type' skips pun-ambiguity rejection under @data@.
+-- See Note [Explicit data herald in type syntax] in GHC.Rename.HsType.
+markDataHeraldLoc :: LocatedA b -> LocatedA b
+markDataHeraldLoc (L (EpAnn anc items cs) node) =
+  L (EpAnn anc (mark : items) cs) node
+  where
+    mark = AddSemiAnn (EpTok (EpaDelta noSrcSpan (SameLine 1) []))
+
+-- | Build a value binding declaration from a parsed LHS, optional result
+-- signature, and RHS.
+-- Depending upon what the pattern looks like, 'checkValDef' returns either a
+-- 'FunBind' or a 'PatBind', and moves attached modifiers from the pattern to
+-- the binding. See Note [FunBind vs PatBind] in Language.Haskell.Syntax.Binds
+-- and Note [Modifiers on patterns vs bindings] in Language.Haskell.Syntax.Pat.
+mkValDefDecl :: ECP
+             -> Maybe (EpUniToken "::" "\8759", LHsType GhcPs)
+             -> Located (GRHSs GhcPs (LHsExpr GhcPs))
+             -> P (LHsDecl GhcPs)
+mkValDefDecl lhs_ecp opt_sig rhs = do
+  lhs <- runPV (unECP lhs_ecp)
+  let l = comb2 lhs rhs
+  r <- checkValDef l lhs opt_sig rhs
+  !cs <- getCommentsFor l
+  return $! (sL (commentsA l cs) $ ValD noExtField r)
+
+-- | Build a value signature or class method header signature declaration.
+-- Set @in_cls@ to 'True' inside a class body so a method header without
+-- @-XClassMethodHeaders@ reports 'PsErrInvalidTypeSig_ClassMethodHeader'.
+mkValSigDecl :: Bool
+             -> ECP
+             -> Located Token
+             -> [LHsModifier GhcPs]
+             -> LHsSigType GhcPs
+             -> P (LHsDecl GhcPs)
+mkValSigDecl in_cls lhs_ecp dcolon_tok mode sig_ty = do
+  lhs <- runPV (unECP lhs_ecp)
+  (v, mb_hdr) <- checkValSigLhsWithHeader in_cls lhs
+  let ann = AnnSig (epUniTok dcolon_tok) Nothing Nothing
+  case mb_hdr of
+    Nothing -> amsA' (sLL lhs sig_ty $ SigD noExtField $
+      TypeSig (ann, mode) [] [v] (mkHsWildCardBndrs sig_ty))
+    Just hdr -> amsA' (sLL lhs sig_ty $ SigD noExtField $
+      ClassOpSig (ClassOpSigAnn ann (Just hdr)) False [v] sig_ty)
 
 startLocSpan ::EpaLocation -> EpaLocation
 startLocSpan l@(EpaDelta{}) = l

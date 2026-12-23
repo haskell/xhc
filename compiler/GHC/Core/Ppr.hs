@@ -42,8 +42,11 @@ import GHC.Types.Demand
 import GHC.Types.Cpr
 import GHC.Core.DataCon
 import GHC.Core.TyCon
+import GHC.Core.Type ( typeKind )
+import GHC.Core.TyCo.Compare ( eqType )
 import GHC.Core.TyCo.Ppr
 import GHC.Core.Coercion
+import GHC.Data.Pair ( Pair(..) )
 import GHC.Types.Basic
 import GHC.Utils.Misc
 import GHC.Utils.Outputable
@@ -300,7 +303,15 @@ pprOptCo co = sdocOption sdocSuppressCoercionTypes $ \case
                True  -> pprParendCo co
                False -> parens (sep [pprCo co, dcolon <+> pp_co_type])
   where
-    pp_co_type = ppr (coercionType co)
+    (Pair t1 t2, r) = coercionKindRole co
+    -- A Cast coercion can relate types whose kinds differ (for example via a
+    -- type-family RuntimeRep). Avoid calling coercionType when kinds differ.
+    pp_co_type
+      | typeKind t1 `eqType` typeKind t2 = ppr (coercionType co)
+      | otherwise = sep [pprType t1, ppr_role r, pprType t2]
+    ppr_role Nominal          = text "~#"
+    ppr_role Representational = text "~R#"
+    ppr_role Phantom          = text "~P#"
 
 ppr_id_occ :: (SDoc -> SDoc) -> Id -> SDoc
 ppr_id_occ add_par id
@@ -319,6 +330,14 @@ ppr_expr add_par (Var id)      = ppr_id_occ add_par id
 ppr_expr add_par (Type ty)     = add_par (text "TYPE:" <+> ppr ty)       -- Weird
 ppr_expr add_par (Coercion co) = add_par (text "CO:" <+> ppr co)
 ppr_expr add_par (Lit lit)     = pprLiteral add_par lit
+
+ppr_expr add_par (Pack package_ty witness payload)
+  = add_par $ hang (text "pack" <+> pprParendType witness) 2
+                     (pprParendExpr payload <+> dcolon <+> ppr package_ty)
+ppr_expr add_par (Unpack witness payload package body)
+  = add_par $ hang (text "unpack" <+> pprParendExpr package <+> text "as"
+                     <+> pprBndr LambdaBind witness <+> pprBndr LambdaBind payload <+> text "in")
+                    2 (pprCoreExpr body)
 
 ppr_expr add_par (Cast expr co)
   = add_par $ sep [pprParendExpr expr, text "`cast`" <+> pprOptCo co]

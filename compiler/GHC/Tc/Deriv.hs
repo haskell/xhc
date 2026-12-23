@@ -285,7 +285,9 @@ renameDeriv inst_infos bagBinds
     -- KindSignatures
     setXOptM LangExt.TypeAbstractions $
     setXOptM LangExt.TypeApplications $
-    -- GND/DerivingVia uses TypeAbstractions & TypeApplications in generated code
+    setXOptM LangExt.RequiredTypeArguments $
+    -- GND/DerivingVia uses TypeAbstractions, TypeApplications, and
+    -- RequiredTypeArguments in generated code
     -- (See Note [Newtype-deriving instances] in GHC.Tc.Deriv.Generate)
     unsetXOptM LangExt.RebindableSyntax $
     -- See Note [Avoid RebindableSyntax when deriving]
@@ -296,13 +298,13 @@ renameDeriv inst_infos bagBinds
         -- before renaming the instances themselves
         ; traceTc "rnd" (vcat (map (\i -> pprInstInfoDetails i $$ text "") inst_infos))
         ; let (aux_binds, aux_sigs) = unzipBag bagBinds
-              aux_val_binds = ValBinds noAnn (map VbBind (bagToList aux_binds) ++ map VbSig (bagToList aux_sigs))
+              aux_val_binds = ValBinds noExtField (map VbBind (bagToList aux_binds) ++ map VbSig (bagToList aux_sigs))
         -- Importantly, we use rnLocalValBindsLHS, not rnTopBindsLHS, to rename
         -- auxiliary bindings as if they were defined locally.
         -- See Note [Auxiliary binders] in GHC.Tc.Deriv.Generate.
         ; (bndrs, (binds', sigs')) <- rnLocalValBindsLHS emptyMiniFixityEnv aux_val_binds
         ; bindLocalNames bndrs $
-    do  { (rn_aux, dus_aux) <- rnLocalValBindsRHS (mkNameSet bndrs) (makeRnValBinds noAnn binds' sigs')
+    do  { (rn_aux, dus_aux) <- rnLocalValBindsRHS (mkNameSet bndrs) (makeRnValBinds noExtField binds' sigs')
         ; (rn_inst_infos, fvs_insts) <- mapAndUnzipM rn_inst_info inst_infos
         ; return (listToBag rn_inst_infos, rn_aux,
                   dus_aux `plusDU` usesOnly (plusFNs fvs_insts)) } }
@@ -816,11 +818,11 @@ tcStandaloneDerivInstType ctxt
                         , sig_bndrs = outer_bndrs
                         , sig_body  = rho }
        let (tvs, _theta, cls, inst_tys) = tcSplitDFunTy dfun_ty
-       pure (tvs, InferContext (Just (locA wc_span)), cls, inst_tys)
+       pure (map snd tvs, InferContext (Just (locA wc_span)), cls, inst_tys)
   | otherwise
   = do dfun_ty <- tcHsClsInstType ctxt deriv_ty
        let (tvs, theta, cls, inst_tys) = tcSplitDFunTy dfun_ty
-       pure (tvs, SupplyContext theta, cls, inst_tys)
+       pure (map snd tvs, SupplyContext theta, cls, inst_tys)
 
 warnUselessTypeable :: TcM ()
 warnUselessTypeable = addDiagnosticTc TcRnUselessTypeable
@@ -843,7 +845,7 @@ deriveTyData :: TyCon -> [Type] -- LHS of data or data instance
 deriveTyData tc tc_args mb_deriv_strat deriv_tvs cls cls_tys cls_arg_kind
    = do {  -- Given data T a b c = ... deriving( C d ),
            -- we want to drop type variables from T so that (C d (T a)) is well-kinded
-          let (arg_kinds, _)  = splitFunTys cls_arg_kind
+          let (_mas, arg_kinds, _)  = splitFunTys cls_arg_kind
               n_args_to_drop  = length arg_kinds
               n_args_to_keep  = length tc_args - n_args_to_drop
                                 -- See Note [tc_args and tycon arity]
@@ -1888,6 +1890,14 @@ However, we must watch out for three things:
     type at the Core level. See #14728, comment:3 for a sketch of how this
     might work. Until then, we disallow this featurette wholesale.
 
+(e) A marked family equation must form its right-hand side using the owning
+    class constraint. For the generated equation above, C x y (N a) must
+    provide C x y <rep-type>. The derived instance context can construct the
+    first dictionary, but callers cannot recover that context from it.
+    checkValidCoAxBranch checks the generated equation before genFamInsts
+    returns it. See Note [Class evidence in associated family equations]
+    in GHC.Tc.Validity.
+
 The same criteria apply to DerivingVia.
 
 ************************************************************************
@@ -1989,6 +1999,9 @@ genInstBinds spec@(DS { ds_tvs = tyvars, ds_mechanism = mechanism
           -- Skip unboxed tuples checking for derived instances when imported
           -- in a different module, see #20524
         , LangExt.UnboxedTuples
+          -- GND/DerivingVia applies visible class variables via HsEmbTy
+          -- See Note [Class method headers] in GHC.Types.Id.Make
+        , LangExt.RequiredTypeArguments
         ]
       | otherwise
       = []
@@ -2056,7 +2069,7 @@ genFamInsts spec@(DS { ds_tvs = tyvars, ds_mechanism = mechanism
       DerivSpecVia{dsm_via_ty = via_ty}
         -> gen_newtype_or_via via_ty
   where
-    gen_newtype_or_via ty = gen_Newtype_fam_insts loc clas tyvars inst_tys ty
+    gen_newtype_or_via = gen_Newtype_fam_insts loc clas tyvars inst_tys
 
 -- Set the SrcSpan and error context for an action that uses a DerivSpec.
 set_spec_span_and_ctxt :: DerivSpec theta -> TcM a -> TcM a

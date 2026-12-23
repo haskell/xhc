@@ -1,0 +1,33 @@
+IndexedLargeElimExpandLimit.hs:24:6: error: [GHC-83865]
+    • Couldn't match type ‘f (MkW
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False
+                                False)’
+                     with ‘Bool’
+      Expected: f (MkW
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False
+                     False)
+                :~: Bool
+        Actual: Bool :~: Bool
+    • In the expression: Refl
+      In an equation for ‘pM’: pM = Refl
+

@@ -1,0 +1,2 @@
+NativePromotedSugarDisabled.hs:4:17:
+Type-level if requires -XDependentTypes.
