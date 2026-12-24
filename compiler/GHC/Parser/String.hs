@@ -1,6 +1,3 @@
-{-# LANGUAGE PatternSynonyms #-}
-{-# LANGUAGE ViewPatterns #-}
-
 module GHC.Parser.String (
   StringLexError (..),
   lexString,
@@ -15,17 +12,25 @@ module GHC.Parser.String (
   isSingleSmartQuote,
 ) where
 
-import GHC.Prelude hiding (getChar)
+import GHC.Prelude
 
 import Language.Haskell.Syntax.Module.Name
-import Control.Arrow ((>>>))
-import Control.Monad (when)
+import Language.Haskell.Syntax.Text (HText, shortByteStringToHText)
+
+import Data.Bifunctor (first)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BSC
+import qualified Data.ByteString.Internal as BS (c2w, unsafeCreateUptoN', w2c)
+import qualified Data.ByteString.Short as SBS
+import qualified Data.ByteString.Unsafe as BS
 import Data.Char (chr, ord)
 import Data.Data (Data)
-import qualified Data.Foldable1 as Foldable1
-import qualified Data.List.NonEmpty as NonEmpty
-import Data.Maybe (listToMaybe, mapMaybe)
-import GHC.Data.OrdList (fromOL, nilOL, snocOL)
+import qualified Data.List as List
+import Data.Maybe (listToMaybe)
+import Data.Word (Word8)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (pokeByteOff)
 import GHC.Data.StringBuffer (StringBuffer)
 import qualified GHC.Data.StringBuffer as StringBuffer
 import GHC.Parser.CharClass (
@@ -43,14 +48,6 @@ type BufPos = Int
 data StringLexError = StringLexError LexErr BufPos
   deriving (Show, Eq)
 
-lexString :: Int -> StringBuffer -> Either StringLexError String
-lexString = lexStringWith processChars processChars
-  where
-    processChars :: HasChar c => [c] -> Either (c, LexErr) [c]
-    processChars =
-          collapseGaps
-      >>> resolveEscapes
-
 -- -----------------------------------------------------------------------------
 -- Lexing interface
 
@@ -63,210 +60,202 @@ some post processing of the string, namely:
 1. Collapse string gaps
 2. Resolve escape characters
 
-The problem: 'lexemeToString' is more performant than manually reading
-characters from the StringBuffer. However, that completely erases the position
-of each character, which we need in order to report the correct position for
-error messages (e.g. when resolving escape characters).
+We do this directly on the UTF-8 bytes of the source buffer, without decoding
+them into a String. This works because all characters with a special meaning
+(backslashes, escape codes, newlines, ...) are ASCII, and in UTF-8 an ASCII byte
+is never part of the encoding of another character. All other bytes are copied
+as they are.
 
-So what we'll do is do two passes. The first pass is optimistic; just convert
-to a plain String and process it. If this results in an error, we do a second
-pass, this time where each character is annotated with its position. Now, the
-error has all the information it needs.
+* Most strings don't contain any backslash. Then there is nothing to do, and we
+  just copy the bytes out of the buffer.
 
-Ideally, lexStringWith would take a single (forall c. HasChar c => ...) function,
-but to help the specializer, we pass it in twice to concretize it for the two
-types we actually use.
+* Otherwise 'resolveEscapes' does both steps in one pass. An escape is never
+  shorter than the UTF-8 encoding of the character it stands for (the tightest
+  case is "\0", which we encode in two bytes as C0 80), so the output always fits
+  into a buffer of the size of the input.
+
+An escape can be lexically valid but out of range, e.g. "\x110000". We need to
+report the position of the offending digit, which is simply its offset in the
+input.
 -}
 
--- | See Note [Lexing strings]
-lexStringWith ::
-  ([Char] -> Either (Char, LexErr) [Char])
-  -> ([CharPos] -> Either (CharPos, LexErr) [CharPos])
-  -> Int
-  -> StringBuffer
-  -> Either StringLexError String
-lexStringWith processChars processCharsPos len buf =
-  case processChars $ bufferChars buf len of
-    Right s -> Right s
-    Left _ ->
-      case processCharsPos $ bufferLocatedChars buf len of
-        Right _ -> panic "expected lex error on second pass"
-        Left ((_, pos), e) -> Left $ StringLexError e pos
-
-class HasChar c where
-  getChar :: c -> Char
-  setChar :: Char -> c -> c
-
-instance HasChar Char where
-  getChar = id
-  setChar = const
-
-instance HasChar (Char, x) where
-  getChar = fst
-  setChar c (_, x) = (c, x)
-
-pattern Char :: HasChar c => Char -> c
-pattern Char c <- (getChar -> c)
-{-# COMPLETE Char #-}
-
-bufferChars :: StringBuffer -> Int -> [Char]
-bufferChars = StringBuffer.lexemeToString
-
-type CharPos = (Char, BufPos)
-
-bufferLocatedChars :: StringBuffer -> Int -> [CharPos]
-bufferLocatedChars initialBuf len = go initialBuf
+-- | Process the given number of bytes, which are the contents of a string
+-- without its delimiters. See Note [Lexing strings]
+lexString :: Int -> StringBuffer -> Either StringLexError HText
+lexString len buf
+  | hasBackslash content = first (toStringLexError buf) $ resolveEscapes content
+  | otherwise            = Right $! StringBuffer.lexemeToText buf len
   where
-    go buf
-      | atEnd buf = []
-      | otherwise  =
-          let (c, buf') = StringBuffer.nextChar buf
-           in (c, StringBuffer.cur buf) : go buf'
+    content = StringBuffer.lexemeToByteString buf len
 
-    atEnd buf = StringBuffer.byteDiff initialBuf buf >= len
+-- | An error, and its offset in the bytes that were processed.
+type LexErrAt = (Int, LexErr)
 
--- -----------------------------------------------------------------------------
--- Lexing phases
+toStringLexError :: StringBuffer -> LexErrAt -> StringLexError
+toStringLexError buf (offset, e) = StringLexError e (StringBuffer.cur buf + offset)
 
--- | Collapse all string gaps in the given input.
+hasBackslash :: ByteString -> Bool
+hasBackslash = BS.elem backslash
+
+backslash :: Word8
+backslash = BS.c2w '\\'
+
+is_space_byte :: Word8 -> Bool
+is_space_byte = is_space . BS.w2c
+
+-- | Whether a backslash followed by this byte starts a string gap, assuming the
+-- string is lexically valid. Gaps may contain Unicode spaces, while no escape
+-- code starts with a non-ASCII character.
+startsGap :: Word8 -> Bool
+startsGap w = is_space_byte w || w >= 0x80
+
+-- | Drop string gaps, and replace escape codes by the character they stand for.
 --
--- Iterates through the input in `go` until we encounter a backslash. The
--- @stringchar Alex regex only allows backslashes in two places: escape codes
--- and string gaps.
---
---   * If the next character is a space, it has to be the start of a string gap
---     AND it must end, since the @gap Alex regex will only match if it ends.
---     Collapse the gap and continue the main iteration loop.
---
---   * Otherwise, this is an escape code. If it's an escape code, there are
---     ONLY three possibilities (see the @escape Alex regex):
---       1. The escape code is "\\"
---       2. The escape code is "\^\"
---       3. The escape code does not have a backslash, other than the initial
---          backslash
---
---     In the first two possibilities, just skip them and continue the main
---     iteration loop ("skip" as in "keep in the list as-is"). In the last one,
---     we can just skip the backslash, then continue the main iteration loop.
---     the rest of the escape code will be skipped as normal characters in the
---     string; no need to fully parse a proper escape code.
-collapseGaps :: HasChar c => [c] -> [c]
-collapseGaps = go
+-- See Note [Lexing strings]
+resolveEscapes :: ByteString -> Either LexErrAt HText
+resolveEscapes input =
+  case BS.unsafeCreateUptoN' len (go 0 0) of
+    (_, Just err)    -> Left err
+    (output, Nothing) -> Right $! shortByteStringToHText (SBS.toShort output)
   where
-    go = \case
-      -- Match the start of a string gap + drop gap
-      -- #25784: string gaps are semantically equivalent to "\&"
-      c1@(Char '\\') : Char c : cs
-        | is_space c -> c1 : setChar '&' c1 : go (dropGap cs)
-      -- Match all possible escape characters that include a backslash
-      c1@(Char '\\') : c2@(Char '\\') : cs
-        -> c1 : c2 : go cs
-      c1@(Char '\\') : c2@(Char '^') : c3@(Char '\\') : cs
-        -> c1 : c2 : c3 : go cs
-      -- Otherwise, just keep looping
-      c : cs -> c : go cs
-      [] -> []
+    len = BS.length input
 
-    dropGap = \case
-      Char '\\' : cs -> cs
-      _ : cs -> dropGap cs
-      -- Unreachable since gaps must end; see docstring
-      [] -> panic "gap unexpectedly ended"
+    -- i: offset in the input, o: offset in the output
+    go :: Int -> Int -> Ptr Word8 -> IO (Int, Maybe LexErrAt)
+    go !i !o !out
+      | i >= len = pure (o, Nothing)
+      | w == backslash =
+          case resolveEscape (BS.unsafeDrop (i + 1) input) of
+            EscapeChar c n -> do
+              written <- pokeChar out o c
+              go (i + 1 + n) (o + written) out
+            EscapeEmpty n -> go (i + 1 + n) o out
+            EscapeOutOfRange n -> pure (0, Just (i + 1 + n, LexNumEscapeRange))
+      | otherwise = pokeByteOff out o w >> go (i + 1) (o + 1) out
+      where
+        w = BS.unsafeIndex input i
 
-resolveEscapes :: HasChar c => [c] -> Either (c, LexErr) [c]
-resolveEscapes = go nilOL
+-- | Write a character in Modified UTF-8, and return the number of bytes.
+pokeChar :: Ptr Word8 -> Int -> Char -> IO Int
+pokeChar out o c
+  | x > 0 && x <= 0x7f = put 0 x >> pure 1
+  | x <= 0x7ff = do -- includes NUL, see "GHC.Utils.Encoding.UTF8"
+      put 0 (0xC0 .|. (x `shiftR` 6))
+      put 1 (continuation x)
+      pure 2
+  | x <= 0xffff = do
+      put 0 (0xE0 .|. (x `shiftR` 12))
+      put 1 (continuation (x `shiftR` 6))
+      put 2 (continuation x)
+      pure 3
+  | otherwise = do
+      put 0 (0xF0 .|. (x `shiftR` 18))
+      put 1 (continuation (x `shiftR` 12))
+      put 2 (continuation (x `shiftR` 6))
+      put 3 (continuation x)
+      pure 4
   where
-    go !acc = \case
-      [] -> pure $ fromOL acc
-      Char '\\' : Char '&' : cs -> go acc cs
-      backslash@(Char '\\') : cs ->
-        case resolveEscapeChar cs of
-          Right (esc, cs') -> go (acc `snocOL` setChar esc backslash) cs'
-          Left (c, e) -> Left (c, e)
-      c : cs -> go (acc `snocOL` c) cs
+    x = ord c
+    continuation y = 0x80 .|. (y .&. 0x3F)
+    put i y = pokeByteOff out (o + i) (fromIntegral y :: Word8)
 
 -- -----------------------------------------------------------------------------
 -- Escape characters
 
--- | Resolve a escape character, after having just lexed a backslash.
--- Assumes escape character is valid.
-resolveEscapeChar :: HasChar c => [c] -> Either (c, LexErr) (Char, [c])
-resolveEscapeChar = \case
-  Char 'a'  : cs -> pure ('\a', cs)
-  Char 'b'  : cs -> pure ('\b', cs)
-  Char 'f'  : cs -> pure ('\f', cs)
-  Char 'n'  : cs -> pure ('\n', cs)
-  Char 'r'  : cs -> pure ('\r', cs)
-  Char 't'  : cs -> pure ('\t', cs)
-  Char 'v'  : cs -> pure ('\v', cs)
-  Char '\\' : cs -> pure ('\\', cs)
-  Char '"'  : cs -> pure ('\"', cs)
-  Char '\'' : cs -> pure ('\'', cs)
-  -- escape codes
-  Char 'x' : cs -> parseNum is_hexdigit 16 hexDigit cs
-  Char 'o' : cs -> parseNum is_octdigit 8 octDecDigit cs
-  cs@(Char c : _) | is_decdigit c -> parseNum is_decdigit 10 octDecDigit cs
-  -- control characters (e.g. '\^M')
-  Char '^' : Char c : cs -> pure (chr $ ord c - ord '@', cs)
-  -- long form escapes (e.g. '\NUL')
-  cs | Just (esc, cs') <- parseLongEscape cs -> pure (esc, cs')
-  -- shouldn't happen
-  Char c : _ -> panic $ "found unexpected escape character: " ++ show c
-  [] -> panic "escape character unexpectedly ended"
+-- | What follows after a backslash. All numbers are relative to the byte after
+-- the backslash.
+data Escape
+  = EscapeChar !Char !Int  -- ^ character, and the length of its escape code
+  | EscapeEmpty !Int       -- ^ length of a string gap or "\&"
+  | EscapeOutOfRange !Int  -- ^ offset of the digit that made it too large
+
+-- | Resolve an escape code or string gap, after having just lexed a backslash.
+-- Assumes it is valid.
+resolveEscape :: ByteString -> Escape
+resolveEscape cs = case BS.uncons cs of
+  Nothing -> panic "escape character unexpectedly ended"
+  Just (w, rest) -> case BS.w2c w of
+    '&'  -> EscapeEmpty 1
+    'a'  -> EscapeChar '\a' 1
+    'b'  -> EscapeChar '\b' 1
+    'f'  -> EscapeChar '\f' 1
+    'n'  -> EscapeChar '\n' 1
+    'r'  -> EscapeChar '\r' 1
+    't'  -> EscapeChar '\t' 1
+    'v'  -> EscapeChar '\v' 1
+    '\\' -> EscapeChar '\\' 1
+    '"'  -> EscapeChar '\"' 1
+    '\'' -> EscapeChar '\'' 1
+    -- escape codes
+    'x'  -> parseNum 1 is_hexdigit 16 hexDigit
+    'o'  -> parseNum 1 is_octdigit 8 octDecDigit
+    c | is_decdigit c -> parseNum 0 is_decdigit 10 octDecDigit
+    -- control characters (e.g. '\^M')
+    '^' | Just (c, _) <- BSC.uncons rest -> EscapeChar (chr $ ord c - ord '@') 2
+    -- long form escapes (e.g. '\NUL')
+    _ | Just (esc, n) <- parseLongEscape cs -> EscapeChar esc n
+      | startsGap w -> EscapeEmpty (gapLength cs)
+    -- shouldn't happen
+    c -> panic $ "found unexpected escape character: " ++ show c
   where
-    parseNum isDigit base toDigit =
-      let go x = \case
-            ch@(Char c) : cs | isDigit c -> do
+    parseNum :: Int -> (Char -> Bool) -> Int -> (Char -> Int) -> Escape
+    parseNum start isDigit base toDigit = go start 0
+      where
+        go !i !x
+          | i < BS.length cs, let c = BS.w2c (BS.unsafeIndex cs i), isDigit c =
               let x' = x * base + toDigit c
-              when (x' > 0x10ffff) $ Left (ch, LexNumEscapeRange)
-              go x' cs
-            cs -> pure (chr x, cs)
-       in go 0
+               in if x' > 0x10ffff then EscapeOutOfRange i else go (i + 1) x'
+          | otherwise = EscapeChar (chr x) i
 
-parseLongEscape :: HasChar c => [c] -> Maybe (Char, [c])
-parseLongEscape cs = listToMaybe (mapMaybe tryParse longEscapeCodes)
-  where
-    tryParse (code, esc) =
-      case splitAt (length code) cs of
-        (pre, cs') | map getChar pre == code -> Just (esc, cs')
-        _ -> Nothing
+-- | The length of a string gap, given the input after its first backslash.
+-- Includes the closing backslash.
+gapLength :: ByteString -> Int
+gapLength cs = case BS.elemIndex backslash cs of
+  Just n -> n + 1
+  -- Unreachable since the @gap Alex regex will only match if it ends.
+  Nothing -> panic "gap unexpectedly ended"
 
-    longEscapeCodes =
-      [ ("NUL", '\NUL')
-      , ("SOH", '\SOH')
-      , ("STX", '\STX')
-      , ("ETX", '\ETX')
-      , ("EOT", '\EOT')
-      , ("ENQ", '\ENQ')
-      , ("ACK", '\ACK')
-      , ("BEL", '\BEL')
-      , ("BS" , '\BS' )
-      , ("HT" , '\HT' )
-      , ("LF" , '\LF' )
-      , ("VT" , '\VT' )
-      , ("FF" , '\FF' )
-      , ("CR" , '\CR' )
-      , ("SO" , '\SO' )
-      , ("SI" , '\SI' )
-      , ("DLE", '\DLE')
-      , ("DC1", '\DC1')
-      , ("DC2", '\DC2')
-      , ("DC3", '\DC3')
-      , ("DC4", '\DC4')
-      , ("NAK", '\NAK')
-      , ("SYN", '\SYN')
-      , ("ETB", '\ETB')
-      , ("CAN", '\CAN')
-      , ("EM" , '\EM' )
-      , ("SUB", '\SUB')
-      , ("ESC", '\ESC')
-      , ("FS" , '\FS' )
-      , ("GS" , '\GS' )
-      , ("RS" , '\RS' )
-      , ("US" , '\US' )
-      , ("SP" , '\SP' )
-      , ("DEL", '\DEL')
-      ]
+parseLongEscape :: ByteString -> Maybe (Char, Int)
+parseLongEscape cs =
+  listToMaybe [(esc, BS.length code) | (code, esc) <- longEscapeCodes, code `BS.isPrefixOf` cs]
+
+longEscapeCodes :: [(ByteString, Char)]
+longEscapeCodes = map (first BSC.pack)
+  [ ("NUL", '\NUL')
+  , ("SOH", '\SOH')
+  , ("STX", '\STX')
+  , ("ETX", '\ETX')
+  , ("EOT", '\EOT')
+  , ("ENQ", '\ENQ')
+  , ("ACK", '\ACK')
+  , ("BEL", '\BEL')
+  , ("BS" , '\BS' )
+  , ("HT" , '\HT' )
+  , ("LF" , '\LF' )
+  , ("VT" , '\VT' )
+  , ("FF" , '\FF' )
+  , ("CR" , '\CR' )
+  , ("SO" , '\SO' )
+  , ("SI" , '\SI' )
+  , ("DLE", '\DLE')
+  , ("DC1", '\DC1')
+  , ("DC2", '\DC2')
+  , ("DC3", '\DC3')
+  , ("DC4", '\DC4')
+  , ("NAK", '\NAK')
+  , ("SYN", '\SYN')
+  , ("ETB", '\ETB')
+  , ("CAN", '\CAN')
+  , ("EM" , '\EM' )
+  , ("SUB", '\SUB')
+  , ("ESC", '\ESC')
+  , ("FS" , '\FS' )
+  , ("GS" , '\GS' )
+  , ("RS" , '\RS' )
+  , ("US" , '\US' )
+  , ("SP" , '\SP' )
+  , ("DEL", '\DEL')
+  ]
 
 -- -----------------------------------------------------------------------------
 -- Unicode Smart Quote detection (#21843)
@@ -349,106 +338,97 @@ to standard string literals for overlap checking, ensuring that
 
 -- | See Note [Multiline string literals]
 --
--- Assumes string is lexically valid. Skips the steps about splitting
--- and rejoining lines, and instead manually find newline characters,
--- for performance.
-lexMultilineString :: Int -> StringBuffer -> Either StringLexError String
-lexMultilineString = lexStringWith processChars processChars
+-- Assumes string is lexically valid.
+lexMultilineString :: Int -> StringBuffer -> Either StringLexError HText
+lexMultilineString len buf
+  | hasBackslash content = do
+      -- 'stripIndentation' changes the offsets, so look for errors in the
+      -- original input first. It does not touch any escape codes, so the
+      -- second pass can't fail if this one succeeded.
+      _ <- first (toStringLexError buf) $ resolveEscapes content
+      case resolveEscapes (stripIndentation content) of
+        Right s -> Right s
+        Left _ -> panic "unexpected lex error on second pass"
+  | otherwise =
+      Right $! shortByteStringToHText (SBS.toShort (stripIndentation content))
   where
-    processChars :: HasChar c => [c] -> Either (c, LexErr) [c]
-    processChars =
-          collapseGaps             -- Step 1
-      >>> normalizeEOL
-      >>> expandLeadingTabs        -- Step 3
-      >>> rmCommonWhitespacePrefix -- Step 4
-      >>> collapseOnlyWsLines      -- Step 5
-      >>> rmFirstNewline           -- Step 7a
-      >>> rmLastNewline            -- Step 7b
-      >>> resolveEscapes           -- Step 8
+    content = StringBuffer.lexemeToByteString buf len
 
-    -- Normalize line endings to LF. The spec dictates that lines should be
-    -- split on newline characters and rejoined with ``\n``. But because we
-    -- aren't actually splitting/rejoining, we'll manually normalize here
-    normalizeEOL :: HasChar c => [c] -> [c]
-    normalizeEOL =
-      let go = \case
-            Char '\r' : c@(Char '\n') : cs -> c : go cs
-            c@(Char '\r') : cs -> setChar '\n' c : go cs
-            c@(Char '\f') : cs -> setChar '\n' c : go cs
-            c : cs -> c : go cs
-            [] -> []
-       in go
+-- | Steps 1 to 7 in Note [Multiline string literals]
+stripIndentation :: ByteString -> ByteString
+stripIndentation =
+    rmLastNewline               -- Step 7b
+  . rmFirstNewline              -- Step 7a
+  . BS.intercalate newline      -- Step 6
+  . rmCommonWhitespacePrefix    -- Steps 4 and 5
+  . map expandLeadingTabs       -- Step 3
+  . splitLines                  -- Step 2
+  . collapseGaps                -- Step 1
+  where
+    newline = BSC.singleton '\n'
 
-    -- expands all tabs, since the lexer will verify that tabs can only appear
-    -- as leading indentation
-    expandLeadingTabs :: HasChar c => [c] -> [c]
-    expandLeadingTabs =
-      let go !col = \case
-            c@(Char '\t') : cs ->
-              let fill = 8 - (col `mod` 8)
-               in replicate fill (setChar ' ' c) ++ go (col + fill) cs
-            c : cs -> c : go (if getChar c == '\n' then 0 else col + 1) cs
-            [] -> []
-       in go 0
+    rmFirstNewline s = maybe s id $ BS.stripPrefix newline s
+    rmLastNewline s = maybe s id $ BS.stripSuffix newline s
 
-    rmCommonWhitespacePrefix :: HasChar c => [c] -> [c]
-    rmCommonWhitespacePrefix cs0 =
-      let commonWSPrefix = getCommonWsPrefix (map getChar cs0)
-          go = \case
-            c@(Char '\n') : cs -> c : go (dropLine commonWSPrefix cs)
-            c : cs -> c : go cs
-            [] -> []
-          -- drop x characters from the string, or up to a newline, whichever
-          -- comes first
-          dropLine !x = \case
-            cs | x <= 0 -> cs
-            cs@(Char '\n' : _) -> cs
-            _ : cs -> dropLine (x - 1) cs
-            [] -> []
-       in go cs0
-
-    collapseOnlyWsLines :: HasChar c => [c] -> [c]
-    collapseOnlyWsLines =
-      let go = \case
-            c@(Char '\n') : cs | Just cs' <- checkAllWs cs -> c : go cs'
-            c : cs -> c : go cs
-            [] -> []
-          checkAllWs = \case
-            -- got all the way to a newline or the end of the string, return
-            cs@(Char '\n' : _) -> Just cs
-            cs@[] -> Just cs
-            -- found whitespace, continue
-            Char c : cs | is_space c -> checkAllWs cs
-            -- anything else, stop
-            _ -> Nothing
-       in go
-
-    rmFirstNewline :: HasChar c => [c] -> [c]
-    rmFirstNewline = \case
-      Char '\n' : cs -> cs
-      cs -> cs
-
-    rmLastNewline :: HasChar c => [c] -> [c]
-    rmLastNewline =
-      let go = \case
-            [] -> []
-            [Char '\n'] -> []
-            c : cs -> c : go cs
-       in go
-
--- | See step 4 in Note [Multiline string literals]
+-- | Replace all string gaps by "\&", which is semantically equivalent (#25784).
 --
--- Assumes tabs have already been expanded.
-getCommonWsPrefix :: String -> Int
-getCommonWsPrefix s =
-  case NonEmpty.nonEmpty includedLines of
-    Nothing -> 0
-    Just ls -> Foldable1.minimum $ NonEmpty.map (length . takeWhile is_space) ls
+-- Backslashes appear in escape codes and string gaps only. An escape code can
+-- itself contain a second backslash, which doesn't start anything, in only two
+-- cases: "\\" and "\^\".
+collapseGaps :: ByteString -> ByteString
+collapseGaps input
+  | hasBackslash input = BS.concat (go input)
+  | otherwise = input
   where
-    includedLines =
-        filter (not . all is_space) -- ignore whitespace-only lines
-      . drop 1                      -- ignore first line in calculation
-      $ lines s
+    go cs = case BS.elemIndex backslash cs of
+      Nothing -> [cs]
+      Just i ->
+        let afterBackslash = BS.drop (i + 1) cs
+            keep n = BS.take (i + n) cs : go (BS.drop (i + n) cs)
+         in case BSC.unpack (BS.take 2 afterBackslash) of
+              '\\' : _ -> keep 2
+              ['^', '\\'] -> keep 3
+              c : _ | startsGap (BS.c2w c) ->
+                BS.take i cs : BSC.pack "\\&" : go (BS.drop (gapLength afterBackslash) afterBackslash)
+              _ -> keep 1
+
+-- | Split at all newline characters, treating "\r\n" as one.
+splitLines :: ByteString -> [ByteString]
+splitLines cs = case BSC.break (`elem` ['\n', '\r', '\f']) cs of
+  (line, rest) -> case BSC.uncons rest of
+    Nothing -> [line]
+    Just ('\r', rest') | Just ('\n', rest'') <- BSC.uncons rest' -> line : splitLines rest''
+    Just (_, rest') -> line : splitLines rest'
+
+-- | Expands all tabs in a line, since the lexer will verify that tabs can only
+-- appear as leading indentation.
+expandLeadingTabs :: ByteString -> ByteString
+expandLeadingTabs line
+  | BSC.elem '\t' line = BS.concat (go 0 line)
+  | otherwise = line
+  where
+    go !col cs = case BSC.break (== '\t') cs of
+      (pre, rest)
+        | BS.null rest -> [pre]
+        | otherwise ->
+            -- Only ASCII characters can precede a tab
+            let col' = col + BS.length pre
+                fill = 8 - (col' `mod` 8)
+             in pre : BSC.replicate fill ' ' : go (col' + fill) (BS.drop 1 rest)
+
+-- | Assumes tabs have already been expanded. The first line is left as it is.
+rmCommonWhitespacePrefix :: [ByteString] -> [ByteString]
+rmCommonWhitespacePrefix [] = []
+rmCommonWhitespacePrefix (firstLine : otherLines) = firstLine : map stripLine otherLines
+  where
+    isBlank = BS.all is_space_byte
+    indentation = BS.length . BS.takeWhile is_space_byte
+    commonIndentation = case map indentation (filter (not . isBlank) otherLines) of
+      [] -> 0
+      n : ns -> List.foldl' min n ns
+    stripLine line
+      | isBlank line = BS.empty
+      | otherwise = BS.drop commonIndentation line
 
 {-
 Note [Multiline string literals]

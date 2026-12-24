@@ -35,6 +35,7 @@ import GHC.Parser           ( parseHeader )
 import GHC.Parser.Lexer
 
 import GHC.Hs
+import Language.Haskell.Syntax.Text (unpackHText)
 import GHC.Builtin.Modules( mAIN_NAME, eSSENTIALS_NAME, pRELUDE_NAME, usesEssentialsModule )
 
 import GHC.Types.Basic ( convImportLevel )
@@ -313,7 +314,8 @@ getOptions' opts sec supported toks
     = parseToks toks
     where
           parseToks (open:close:xs)
-              | IToptions_prag str <- unLoc open
+              | IToptions_prag txt <- unLoc open
+              , let str = unpackHText txt
               , ITclose_prag       <- unLoc close
               = case toArgs starting_loc str of
                   Left _err -> optionsParseError sec str $   -- #15053
@@ -326,7 +328,7 @@ getOptions' opts sec supported toks
           parseToks (open:close:xs)
               | ITdocOptions str _ <- unLoc open
               , ITclose_prag       <- unLoc close
-              = fmap (map (L (getLoc open)) ["-haddock-opts", removeSpaces str] ++)
+              = fmap (map (L (getLoc open)) ["-haddock-opts", removeSpaces (unpackHText str)] ++)
                      (parseToks xs)
           parseToks (open:xs)
               | ITlanguage_prag <- unLoc open

@@ -15,6 +15,7 @@ import GHC.Driver.Ppr
 import GHC.Driver.Make
 import GHC.Utils.Outputable hiding (space)
 import System.Environment( getArgs )
+import Language.Haskell.Syntax.Text (unpackHText)
 import System.Exit
 import System.FilePath
 import System.IO
@@ -95,8 +96,8 @@ parseOneFile libdir fileName = do
 getPragmas :: Located (HsModule GhcPs) -> String
 getPragmas (L _ (HsModule { hsmodExt = XModulePs { hsmodAnn = anns' } })) = pragmaStr
   where
-    tokComment (L _ (EpaComment (EpaBlockComment s) _)) = s
-    tokComment (L _ (EpaComment (EpaLineComment  s) _)) = s
+    tokComment (L _ (EpaComment (EpaBlockComment s) _)) = unpackHText s
+    tokComment (L _ (EpaComment (EpaLineComment  s) _)) = unpackHText s
     tokComment _ = ""
 
     cmp (L l1 _) (L l2 _) = compare (epaLocationRealSrcSpan l1) (epaLocationRealSrcSpan l2)

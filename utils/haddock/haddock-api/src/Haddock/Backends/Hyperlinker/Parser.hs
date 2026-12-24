@@ -8,7 +8,7 @@ import Control.Applicative (Alternative (..))
 import Control.Monad.Trans.Class
 import Control.Monad.Trans.Maybe
 import qualified Data.ByteString as BS
-import Data.List (isPrefixOf, isSuffixOf)
+import qualified Data.ByteString.Char8 as BSC
 import GHC.Data.FastString (mkFastString, mkFastStringShortText)
 import GHC.Data.StringBuffer (StringBuffer, atEnd)
 import GHC.Parser.Errors.Ppr ()
@@ -30,6 +30,7 @@ import Haddock.Backends.Hyperlinker.Types as T
 import Haddock.GhcUtils
 
 import Language.Haskell.Syntax.Lit
+import Language.Haskell.Syntax.Text (bytesHText)
 
 -- | Turn source code string into a stream of more descriptive tokens.
 --
@@ -363,8 +364,9 @@ classify tok =
     -- following is a hammer: it smashes _all_ pragma-like block comments into
     -- pragmas.
     ITblockComment c _
-      | isPrefixOf "{-#" c
-      , isSuffixOf "#-}" c ->
+      | let bytes = bytesHText c
+      , BSC.pack "{-#" `BS.isPrefixOf` bytes
+      , BSC.pack "#-}" `BS.isSuffixOf` bytes ->
           TkPragma
       | otherwise -> TkComment
 

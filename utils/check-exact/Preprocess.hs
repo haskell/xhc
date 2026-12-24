@@ -35,6 +35,7 @@ import qualified GHC.Utils.Fingerprint as GHC
 import GHC.Types.SrcLoc (mkSrcSpan, mkSrcLoc)
 import GHC.Data.FastString (mkFastString)
 
+import Language.Haskell.Syntax.Text (packHText)
 import Data.List (isPrefixOf)
 import Data.Maybe
 import Types
@@ -165,7 +166,7 @@ getCppTokens directiveToks origSrcToks postCppToks = toks
     missingAsComments = map mkCommentTok missingToks
       where
         mkCommentTok :: (GHC.Located GHC.Token,String) -> (GHC.Located GHC.Token,String)
-        mkCommentTok (GHC.L l _,s) = (GHC.L l (GHC.ITlineComment s (makeBufSpan l)),s)
+        mkCommentTok (GHC.L l _,s) = (GHC.L l (GHC.ITlineComment (packHText s) (makeBufSpan l)),s)
 
     toks = mergeBy locFn directiveToks missingAsComments
 
@@ -259,7 +260,7 @@ getPreprocessorAsComments srcFile = do
   let directives = filter (\(_lineNum,line) -> case line of '#' : _ -> True; _ -> False)
                     $ zip [1..] (lines fcontents)
 
-  let mkTok (lineNum,line) = (GHC.L l (GHC.ITlineComment line (makeBufSpan l)),line)
+  let mkTok (lineNum,line) = (GHC.L l (GHC.ITlineComment (packHText line) (makeBufSpan l)),line)
        where
          start = GHC.mkSrcLoc (GHC.mkFastString srcFile) lineNum 1
          end   = GHC.mkSrcLoc (GHC.mkFastString srcFile) lineNum (length line)

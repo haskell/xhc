@@ -87,7 +87,7 @@ import qualified GHC.Data.Strict as Strict
 import Control.Monad
 import Control.Applicative
 import Data.Char
-import Data.List (stripPrefix, isInfixOf, partition)
+import Data.List (isInfixOf, partition)
 import Data.List.NonEmpty ( NonEmpty(..) )
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe
@@ -101,12 +101,19 @@ import qualified GHC.LanguageExtensions as LangExt
 
 -- bytestring
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BSC
+
+-- text
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as T
 
 -- containers
 import Data.Map (Map)
 import qualified Data.Map as Map
 
 -- compiler
+import GHC.Utils.Encoding (utf8UnconsByteString)
 import GHC.Utils.Error
 import GHC.Utils.Outputable
 import GHC.Utils.Panic
@@ -122,7 +129,6 @@ import GHC.Types.SrcLoc
 import GHC.Types.SourceText
 import GHC.Types.InlinePragma ( InlineSpec(..), RuleMatchInfo(..))
 
-import GHC.Hs.DocString (mkHsDocStringChunk)
 import GHC.Hs.Extension (GhcPs)
 import GHC.Hs.Lit
 
@@ -856,7 +862,7 @@ data Token
   | ITann_prag          SourceText
   | ITcomplete_prag     SourceText
   | ITclose_prag
-  | IToptions_prag String
+  | IToptions_prag !HText
   | ITlanguage_prag
   | ITminimal_prag      SourceText
   | IToverlappable_prag SourceText  -- instance overlap mode
@@ -977,15 +983,15 @@ data Token
   | ITLarrowtail IsUnicodeSyntax -- ^ @-<<@
   | ITRarrowtail IsUnicodeSyntax -- ^ @>>-@
 
-  | ITunknown String             -- ^ Used when the lexer can't make sense of it
+  | ITunknown !HText             -- ^ Used when the lexer can't make sense of it
   | ITeof                        -- ^ end of file token
 
   -- Documentation annotations. See Note [PsSpan in Comments]
   | ITdocComment   (HsDocString GhcPs) PsSpan -- ^ The HsDocString contains more details about what
                                               -- this is and how to pretty print it
-  | ITdocOptions   String              PsSpan -- ^ doc options (prune, ignore-exports, etc)
-  | ITlineComment  String              PsSpan -- ^ comment starting by "--"
-  | ITblockComment String              PsSpan -- ^ comment in {- -}
+  | ITdocOptions   !HText              PsSpan -- ^ doc options (prune, ignore-exports, etc)
+  | ITlineComment  !HText              PsSpan -- ^ comment starting by "--"
+  | ITblockComment !HText              PsSpan -- ^ comment in {- -}
 
   deriving Show
 
@@ -1214,9 +1220,9 @@ skip_two_varid :: (FastString -> Token) -> Action
 skip_two_varid f span buf len _buf2
   = return (L span $! f (lexemeToFastString (stepOn (stepOn buf)) (len-2)))
 
-strtoken :: (String -> Token) -> Action
-strtoken f span buf len _buf2 =
-  return (L span $! (f $! lexemeToString buf len))
+texttoken :: (HText -> Token) -> Action
+texttoken f span buf len _buf2 =
+  return (L span $! (f $! lexemeToText buf len))
 
 fstrtoken :: (FastString -> Token) -> Action
 fstrtoken f span buf len _buf2 =
@@ -1409,21 +1415,24 @@ alexOrPred p1 p2 userState in1 len in2
 multiline_doc_comment :: Action
 multiline_doc_comment span buf _len _buf2 = {-# SCC "multiline_doc_comment" #-} withLexedDocType worker
   where
-    worker input@(AI start_loc _) docType checkNextLine = go start_loc "" [] input
+    worker input@(AI start_loc start_buf) docType checkNextLine = go start_loc start_buf [] input
       where
-        go start_loc curLine prevLines input@(AI end_loc _) = case alexGetChar' input of
+        -- line_buf points at the start of the current line's content
+        go start_loc line_buf prevLines input@(AI end_loc end_buf) = case alexGetChar' input of
             Just ('\n', input')
               | checkNextLine -> case checkIfCommentLine input' of
-                Just input@(AI next_start _) ->  go next_start "" (locatedLine : prevLines) input -- Start a new line
+                Just input@(AI next_start next_buf) ->
+                  let !line = locatedLine
+                  in go next_start next_buf (line : prevLines) input -- Start a new line
                 Nothing -> endComment
               | otherwise -> endComment
-            Just (c, input) -> go start_loc (c:curLine) prevLines input
+            Just (_, input) -> go start_loc line_buf prevLines input
             Nothing -> endComment
           where
             lineSpan = mkSrcSpanPs $ mkPsSpan start_loc end_loc
-            locatedLine = L lineSpan (mkHsDocStringChunk $ reverse curLine)
+            locatedLine = L lineSpan $! lexemeToDocChunk line_buf (byteDiff line_buf end_buf)
             commentLines = NE.reverse $ locatedLine :| prevLines
-            endComment = docCommentEnd input (docType (\dec -> MultiLineDocString noExtField dec commentLines)) buf span
+            endComment = locatedLine `seq` docCommentEnd input (docType (\dec -> MultiLineDocString noExtField dec commentLines)) buf span
 
     -- Check if the next line of input belongs to this doc comment as well.
     -- A doc comment continues onto the next line when the following
@@ -1452,12 +1461,17 @@ multiline_doc_comment span buf _len _buf2 = {-# SCC "multiline_doc_comment" #-} 
             | otherwise -> input
           Nothing -> input
 
+-- | Copies the bytes, so that the result doesn't retain the source buffer.
+lexemeToDocChunk :: StringBuffer -> Int -> HsDocStringChunk
+lexemeToDocChunk buf len =
+  mkHsDocStringChunkUtf8ByteString $! BS.copy (lexemeToByteString buf len)
+
 lineCommentToken :: Action
 lineCommentToken span buf len buf2 = do
   b <- getBit RawTokenStreamBit
   if b then do
          lt <- getLastLocIncludingComments
-         strtoken (\s -> ITlineComment s lt) span buf len buf2
+         texttoken (\s -> ITlineComment s lt) span buf len buf2
        else lexToken
 
 
@@ -1466,63 +1480,59 @@ lineCommentToken span buf len buf2 = do
   using regular expressions.
 -}
 nested_comment :: Action
-nested_comment span buf len _buf2 = {-# SCC "nested_comment" #-} do
+nested_comment span buf _len _buf2 = {-# SCC "nested_comment" #-} do
   l <- getLastLocIncludingComments
-  let endComment input (L _ comment) = commentEnd lexToken input (Nothing, ITblockComment comment l) buf span
+  -- The comment text includes the opening and closing decorators. It is only
+  -- forced by 'commentEnd' if we keep the raw token stream.
+  let endComment input@(AI _ endBuf) _ =
+        commentEnd lexToken input (Nothing, ITblockComment (lexemeToText buf (byteDiff buf endBuf)) l) buf span
   input <- getInput
-  -- Include decorator in comment
-  let start_decorator = reverse $ lexemeToString buf len
-  nested_comment_logic endComment start_decorator input span
+  nested_comment_logic endComment input span
 
 nested_doc_comment :: Action
 nested_doc_comment span buf _len _buf2 = {-# SCC "nested_doc_comment" #-} withLexedDocType worker
   where
-    worker input@(AI start_loc _) docType _checkNextLine = nested_comment_logic endComment "" input (mkPsSpan start_loc (psSpanEnd span))
+    worker input@(AI start_loc startBuf) docType _checkNextLine = nested_comment_logic endComment input (mkPsSpan start_loc (psSpanEnd span))
       where
-        endComment input lcomment
-          = docCommentEnd input (docType (\d -> NestedDocString noExtField d (mkHsDocStringChunk . dropTrailingDec <$> lcomment))) buf span
-
-        dropTrailingDec [] = []
-        dropTrailingDec "-}" = ""
-        dropTrailingDec (x:xs) = x:dropTrailingDec xs
+        endComment input@(AI _ endBuf) cspan =
+          let !chunk = lexemeToDocChunk startBuf (byteDiff startBuf endBuf - 2) -- drop the trailing "-}"
+          in docCommentEnd input (docType (\d -> NestedDocString noExtField d (L cspan chunk))) buf span
 
 {-# INLINE nested_comment_logic #-}
--- | Includes the trailing '-}' decorators
--- drop the last two elements with the callback if you don't want them to be included
+-- | Find the end of a nested comment, whose opening decorator has already been
+-- consumed.
 nested_comment_logic
-  :: (AlexInput -> Located String -> P (PsLocated Token))  -- ^ Continuation that gets the rest of the input and the lexed comment
-  -> String -- ^ starting value for accumulator (reversed) - When we want to include a decorator '{-' in the comment
+  :: (AlexInput -> SrcSpan -> P (PsLocated Token))
+     -- ^ Continuation that gets the input after the trailing '-}', and the span
+     -- of the comment
   -> AlexInput
   -> PsSpan
   -> P (PsLocated Token)
-nested_comment_logic endComment commentAcc input span = go commentAcc (1::Int) input
+nested_comment_logic endComment input span = go (1::Int) input
   where
-    go commentAcc 0 input@(AI end_loc _) = do
-      let comment = reverse commentAcc
-          cspan = mkSrcSpanPs $ mkPsSpan (psSpanStart span) end_loc
-          lcomment = L cspan comment
-      endComment input lcomment
-    go commentAcc n input = case alexGetChar' input of
+    go 0 input@(AI end_loc _) =
+      endComment input (mkSrcSpanPs $ mkPsSpan (psSpanStart span) end_loc)
+    go n input = case alexGetChar' input of
       Nothing -> errBrace input (psRealSpan span)
       Just ('-',input) -> case alexGetChar' input of
         Nothing  -> errBrace input (psRealSpan span)
-        Just ('\125',input) -> go ('\125':'-':commentAcc) (n-1) input -- '}'
-        Just (_,_)          -> go ('-':commentAcc) n input
+        Just ('\125',input) -> go (n-1) input -- '}'
+        Just (_,_)          -> go n input
       Just ('\123',input) -> case alexGetChar' input of  -- '{' char
         Nothing  -> errBrace input (psRealSpan span)
-        Just ('-',input) -> go ('-':'\123':commentAcc) (n+1) input
-        Just (_,_)       -> go ('\123':commentAcc) n input
+        Just ('-',input) -> go (n+1) input
+        Just (_,_)       -> go n input
       -- See Note [Nested comment line pragmas]
       Just ('\n',input) -> case alexGetChar' input of
         Nothing  -> errBrace input (psRealSpan span)
-        Just ('#',_) -> do (parsedAcc,input) <- parseNestedPragma input
-                           go (parsedAcc ++ '\n':commentAcc) n input
-        Just (_,_)   -> go ('\n':commentAcc) n input
-      Just (c,input) -> go (c:commentAcc) n input
+        Just ('#',_) -> go n =<< parseNestedPragma input
+        Just (_,_)   -> go n input
+      Just (_,input) -> go n input
 
+-- | Returns the input after the pragma.
 -- See Note [Nested comment line pragmas]
-parseNestedPragma :: AlexInput -> P (String,AlexInput)
-parseNestedPragma input@(AI _ buf) = do
+parseNestedPragma :: AlexInput -> P AlexInput
+parseNestedPragma input = do
   origInput <- getInput
   setInput input
   setExts (.|. xbit InNestedCommentBit)
@@ -1530,13 +1540,10 @@ parseNestedPragma input@(AI _ buf) = do
   lt <- lexToken
   _ <- popLexState
   setExts (.&. complement (xbit InNestedCommentBit))
-  postInput@(AI _ postBuf) <- getInput
+  postInput <- getInput
   setInput origInput
   case unLoc lt of
-    ITcomment_line_prag -> do
-      let bytes = byteDiff buf postBuf
-          diff  = lexemeToString buf bytes
-      return (reverse diff, postInput)
+    ITcomment_line_prag -> return postInput
     lt' -> panic ("parseNestedPragma: unexpected token" ++ (show lt'))
 
 {-
@@ -1589,12 +1596,12 @@ withLexedDocType lexDocComment = do
       Nothing -> do setInput input; lexToken -- eof reached, lex it normally
 
     lexDocName :: AlexInput -> Maybe (String, AlexInput)
-    lexDocName = go ""
+    lexDocName input0@(AI _ startBuf) = go input0
       where
-        go acc input = case alexGetChar' input of
+        go input@(AI _ endBuf) = case alexGetChar' input of
           Just (c, input')
-            | isSpace c -> Just (reverse acc, input)
-            | otherwise -> go (c:acc) input'
+            | isSpace c -> Just (lexemeToString startBuf (byteDiff startBuf endBuf), input)
+            | otherwise -> go input'
           Nothing -> Nothing
 
 mkHdkCommentNext, mkHdkCommentPrev  :: PsSpan -> (HsDocStringDecorator -> HsDocString GhcPs) -> (HdkComment, Token)
@@ -1668,7 +1675,7 @@ commentEnd cont input (m_hdk_comment, hdk_token) buf span = do
   whenIsJust m_hdk_comment $ \hdk_comment ->
     P $ \s -> POk (s {hdk_comments = hdk_comments s `snocOL` L span' hdk_comment}) ()
   b <- getBit RawTokenStreamBit
-  if b then return (L span' hdk_token)
+  if b then return (L span' $! hdk_token)
        else cont
 
 {-# INLINE docCommentEnd #-}
@@ -1974,17 +1981,17 @@ decimal     = (10,octDecDigit)
 hexadecimal = (16,hexDigit)
 
 -- readSignificandExponentPair can understand negative rationals, exponents, everything.
-tok_frac :: Int -> (String -> Token) -> Action
+tok_frac :: Int -> (ByteString -> Token) -> Action
 tok_frac drop f span buf len _buf2 = do
   numericUnderscores <- getBit NumericUnderscoresBit  -- #14473
-  let src = lexemeToString buf (len-drop)
-  when ((not numericUnderscores) && ('_' `elem` src)) $ do
+  let src = lexemeToByteString buf (len-drop)
+  when ((not numericUnderscores) && ('_' `BSC.elem` src)) $ do
     pState <- getPState
     let msg = PsErrNumUnderscores NumUnderscore_Float
     addError $ mkPlainErrorMsgEnvelope (mkSrcSpanPs (last_loc pState)) msg
   return (L span $! (f $! src))
 
-tok_float, tok_primfloat, tok_primdouble, tok_prim_hex_float, tok_prim_hex_double :: String -> Token
+tok_float, tok_primfloat, tok_primdouble, tok_prim_hex_float, tok_prim_hex_double :: ByteString -> Token
 tok_float        str = ITrational   $! readFractionalLit str
 tok_hex_float    str = ITrational   $! readHexFractionalLit str
 tok_primfloat    str = ITprimfloat  $! readFractionalLit str
@@ -1992,19 +1999,19 @@ tok_primdouble   str = ITprimdouble $! readFractionalLit str
 tok_prim_hex_float  str = ITprimfloat $! readHexFractionalLit str
 tok_prim_hex_double str = ITprimdouble $! readHexFractionalLit str
 
-readFractionalLit, readHexFractionalLit :: String -> FractionalLit GhcPs
+readFractionalLit, readHexFractionalLit :: ByteString -> FractionalLit GhcPs
 readHexFractionalLit = readFractionalLitX readHexSignificandExponentPair Base2
 readFractionalLit = readFractionalLitX readSignificandExponentPair Base10
 
-readFractionalLitX :: (String -> (Integer, Integer))
+readFractionalLitX :: (ByteString -> (Integer, Integer))
                    -> FractionalExponentBase
-                   -> String -> FractionalLit GhcPs
+                   -> ByteString -> FractionalLit GhcPs
 readFractionalLitX readStr b str =
-  mkFractionalLitFromText str is_neg i e b
+  mkFractionalLitFromText (mkFastStringByteString str) is_neg i e b
   where
-    is_neg = case str of
-                    '-' : _ -> True
-                    _      -> False
+    is_neg = case BSC.uncons str of
+                    Just ('-', _) -> True
+                    _             -> False
     (i, e) = readStr str
 
 -- -----------------------------------------------------------------------------
@@ -2092,14 +2099,16 @@ do_layout_left span _buf _len _buf2 = do
 
 setLineAndFile :: Int -> Action
 setLineAndFile code (PsSpan span _) buf len _buf2 = do
-  let src = lexemeToString buf (len - 1)  -- drop trailing quotation mark
-      linenumLen = length $ head $ words src
+  let src = lexemeToByteString buf (len - 1)  -- drop trailing quotation mark
+      linenumLen = BS.length $ BSC.takeWhile (\c -> isDigit c || c == '_') src
       linenum = parseUnsignedInteger buf linenumLen 10 octDecDigit
-      file = mkFastString $ go $ drop 1 $ dropWhile (/= '"') src
+      file = mkFastStringByteString $ unescape $ BS.drop 1 $ BSC.dropWhile (/= '"') src
           -- skip everything through first quotation mark to get to the filename
-        where go ('\\':c:cs) = c : go cs
-              go (c:cs)      = c : go cs
-              go []          = []
+        where unescape = BS.concat . go
+              go bs = case BSC.elemIndex '\\' bs of
+                Just i | i + 1 < BS.length bs
+                  -> BS.take i bs : BS.take 1 (BS.drop (i+1) bs) : go (BS.drop (i+2) bs)
+                _ -> [bs]
               -- decode escapes in the filename.  e.g. on Windows
               -- when our filenames have backslashes in, gcc seems to
               -- escape the backslashes.  One symptom of not doing this
@@ -2119,12 +2128,10 @@ setLineAndFile code (PsSpan span _) buf len _buf2 = do
 
 setColumn :: Action
 setColumn (PsSpan span _) buf len _buf2 = do
-  let column =
-        case reads (lexemeToString buf len) of
-          [(column, _)] -> column
-          _ -> error "setColumn: expected integer" -- shouldn't happen
+  let columnLen = BS.length $ BSC.takeWhile isDigit $ lexemeToByteString buf len
+      column = parseUnsignedInteger buf columnLen 10 octDecDigit
   setSrcLoc (mkRealSrcLoc (srcSpanFile span) (srcSpanEndLine span)
-                          (fromIntegral (column :: Integer)))
+                          (fromIntegral column))
   _ <- popLexState
   lexToken
 
@@ -2138,25 +2145,25 @@ alrInitialLoc file = mkRealSrcSpan loc loc
 -- Options, includes and language pragmas.
 
 
-lex_string_prag :: (String -> Token) -> Action
+lex_string_prag :: (HText -> Token) -> Action
 lex_string_prag mkTok = lex_string_prag_comment mkTok'
   where
     mkTok' s _ = mkTok s
 
-lex_string_prag_comment :: (String -> PsSpan -> Token) -> Action
+lex_string_prag_comment :: (HText -> PsSpan -> Token) -> Action
 lex_string_prag_comment mkTok span _buf _len _buf2
-    = do input <- getInput
+    = do input@(AI _ startBuf) <- getInput
          start <- getParsedLoc
          l <- getLastLocIncludingComments
-         tok <- go l [] input
+         tok <- go l startBuf input
          end <- getParsedLoc
          return (L (mkPsSpan start end) tok)
-    where go l acc input
+    where go l startBuf input@(AI _ endBuf)
               = if isString input "#-}"
                    then do setInput input
-                           return (mkTok (reverse acc) l)
+                           return $! mkTok (lexemeToText startBuf (byteDiff startBuf endBuf)) l
                    else case alexGetChar input of
-                          Just (c,i) -> go l (c:acc) i
+                          Just (_,i) -> go l startBuf i
                           Nothing -> err input
           isString _ [] = True
           isString i (x:xs)
@@ -2172,21 +2179,37 @@ lex_string_prag_comment mkTok span _buf _len _buf2
 
 tok_string :: Action
 tok_string span buf len _buf2 = do
-  s <- lex_chars ("\"", "\"") span buf (if endsInHash then len - 1 else len)
+  s <- lex_chars 1 1 span buf (if endsInHash then len - 1 else len)
 
   if endsInHash
     then do
-      when (any (> '\xFF') s) $ do
+      let (bytes, allInRange) = hTextToLatin1 s
+      unless allInRange $ do
         pState <- getPState
         let msg = PsErrPrimStringInvalidChar
         let err = mkPlainErrorMsgEnvelope (mkSrcSpanPs (last_loc pState)) msg
         addError err
-      pure $ L span (ITprimstring src (unsafeMkByteString s))
+      pure $ L span (ITprimstring src bytes)
     else
-      pure $ L span (ITstring src defaultStrMeta (packHText s))
+      pure $ L span (ITstring src defaultStrMeta s)
   where
     src = SourceText $ lexemeToFastString buf len
     endsInHash = currentChar (offsetBytes (len - 1) buf) == '#'
+
+-- | Convert to one byte per character, truncating those above '\xFF'. Also
+-- returns whether all characters were in range.
+hTextToLatin1 :: HText -> (ByteString, Bool)
+hTextToLatin1 s
+  | BS.all (< 0x80) utf8 = (utf8, True)
+  | otherwise            = (latin1, all_in_range)
+  where
+    utf8 = bytesHText s
+    -- '\xFF' is encoded as C3 BF, and continuation bytes are at most BF
+    all_in_range = BS.all (<= 0xC3) utf8
+    (latin1, _)  = BS.unfoldrN (BS.length utf8) next utf8
+    next bs = case utf8UnconsByteString bs of
+      Just (c, rest) -> Just (fromIntegral (ord c), rest)
+      Nothing        -> Nothing
 
 {- Note [Lexing multiline strings]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2228,7 +2251,7 @@ tok_string_multi startSpan startBuf _len _buf2 = do
 
   setInput i'
   let meta = defaultStrMeta{strMetaMultiline = True}
-  pure $ L span $ ITstring src meta (packHText s)
+  pure $ L span $ ITstring src meta s
   where
     goContent i0 =
       case Lexer.String.alexScan i0 Lexer.String.string_multi_content of
@@ -2262,15 +2285,15 @@ tok_string_multi startSpan startBuf _len _buf2 = do
         Just (c, loc) -> throwSmartQuoteError c loc
         Nothing -> pure ()
 
-lex_chars :: (String, String) -> PsSpan -> StringBuffer -> Int -> P String
-lex_chars (startDelim, endDelim) span buf len =
+-- | Resolve the contents of a string or character literal, given the length of
+-- its delimiters. Delimiters must be ASCII, with 1 byte per Char.
+lex_chars :: Int -> Int -> PsSpan -> StringBuffer -> Int -> P HText
+lex_chars startDelimLen endDelimLen span buf len =
   either (throwStringLexError i0) pure $
     lexString contentLen contentBuf
   where
-    i0@(AI _ contentBuf) = advanceInputBytes (length startDelim) $ AI (psSpanStart span) buf
-
-    -- assumes delimiters are ASCII, with 1 byte per Char
-    contentLen = len - length startDelim - length endDelim
+    i0@(AI _ contentBuf) = advanceInputBytes startDelimLen $ AI (psSpanStart span) buf
+    contentLen = len - startDelimLen - endDelimLen
 
 throwStringLexError :: AlexInput -> StringLexError -> P a
 throwStringLexError i (StringLexError e pos) = setInput (advanceInputTo pos i) >> lexError e
@@ -2278,11 +2301,11 @@ throwStringLexError i (StringLexError e pos) = setInput (advanceInputTo pos i) >
 
 tok_quoted_label :: Action
 tok_quoted_label span buf len _buf2 = do
-  s <- lex_chars ("#\"", "\"") span buf len
-  pure $ L span (ITlabelvarid src (packHText s))
+  s <- lex_chars 2 1 span buf len
+  pure $ L span (ITlabelvarid src s)
   where
     -- skip leading '#'
-    src = SourceText . mkFastString . drop 1 $ lexemeToString buf len
+    src = SourceText $ lexemeToFastString (stepOn buf) (len - 1)
 
 -- See Note [Implementation of QualifiedStrings]
 tok_qstrings :: Action -> Action
@@ -2318,9 +2341,10 @@ tok_qstrings lex_str span0 buf0 len0 endBuf0 = do
 
 tok_char :: Action
 tok_char span buf len _buf2 = do
-  c <- lex_chars ("'", "'") span buf (if endsInHash then len - 1 else len) >>= \case
-    [c] -> pure c
-    s -> panic $ "tok_char expected exactly one character, got: " ++ show s
+  s <- lex_chars 1 1 span buf (if endsInHash then len - 1 else len)
+  c <- case utf8UnconsByteString (bytesHText s) of
+    Just (c, rest) | BS.null rest -> pure c
+    _ -> panic $ "tok_char expected exactly one character, got: " ++ show s
   pure . L span $
     if endsInHash
       then ITprimchar src c
@@ -2341,48 +2365,49 @@ lex_qquasiquote_tok span buf len _buf2 = do
       quoter_span_end   = foldl' advancePsLoc quoter_span_start
                             (take (len - 2) (repeat 'a'))
       quoter_span       = mkPsSpan quoter_span_start quoter_span_end
-  quote <- lex_quasiquote (psRealLoc quoteStart) ""
+  quote <- lex_quasiquote (psRealLoc quoteStart)
   end <- getParsedLoc
   return (L (mkPsSpan (psSpanStart span) end)
            (ITqQuasiQuote (qual,
                            quoter,
                            quoter_span,
-                           packHText (reverse quote),
+                           quote,
                            mkPsSpan quoteStart end)))
 
 lex_quasiquote_tok :: Action
 lex_quasiquote_tok span buf len _buf2 = do
-  let quoter = tail (lexemeToString buf (len - 1))
-                -- 'tail' drops the initial '[',
-                -- while the -1 drops the trailing '|'
+  let quoter = lexemeToFastString (stepOn buf) (len - 2)
+                -- 'stepOn' drops the initial '[',
+                -- while the -2 also accounts for the trailing '|'
   quoteStart <- getParsedLoc
   let quoter_span_start = advancePsLoc (psSpanStart span) '['
-      quoter_span_end   = foldl' advancePsLoc quoter_span_start quoter
+      quoter_span_end   = foldl' advancePsLoc quoter_span_start
+                            (replicate (lengthFS quoter) 'a')
       quoter_span       = mkPsSpan quoter_span_start quoter_span_end
-  quote <- lex_quasiquote (psRealLoc quoteStart) ""
+  quote <- lex_quasiquote (psRealLoc quoteStart)
   end <- getParsedLoc
   return (L (mkPsSpan (psSpanStart span) end)
-           (ITquasiQuote (mkFastString quoter,
+           (ITquasiQuote (quoter,
                           quoter_span,
-                          packHText (reverse quote),
+                          quote,
                           mkPsSpan quoteStart end)))
 
-lex_quasiquote :: RealSrcLoc -> String -> P String
-lex_quasiquote start s = do
-  i <- getInput
-  case alexGetChar' i of
-    Nothing -> quasiquote_error start
+lex_quasiquote :: RealSrcLoc -> P HText
+lex_quasiquote start = do
+  input@(AI _ startBuf) <- getInput
+  let go i@(AI _ endBuf) = case alexGetChar' i of
+        Nothing -> setInput i >> quasiquote_error start
 
-    -- NB: The string "|]" terminates the quasiquote,
-    -- with absolutely no escaping. See the extensive
-    -- discussion on #5348 for why there is no
-    -- escape handling.
-    Just ('|',i)
-        | Just (']',i) <- alexGetChar' i
-        -> do { setInput i; return s }
+        -- NB: The string "|]" terminates the quasiquote,
+        -- with absolutely no escaping. See the extensive
+        -- discussion on #5348 for why there is no
+        -- escape handling.
+        Just ('|',i)
+            | Just (']',i) <- alexGetChar' i
+            -> do { setInput i; return $! lexemeToText startBuf (byteDiff startBuf endBuf) }
 
-    Just (c, i) -> do
-         setInput i; lex_quasiquote start (c : s)
+        Just (_, i) -> go i
+  go input
 
 quasiquote_error :: RealSrcLoc -> P a
 quasiquote_error start = do
@@ -3501,21 +3526,21 @@ lexTokenStream opts buf loc = unP go initState{ options = opts' }
         L _ ITeof -> return []
         _ -> liftM (ltok:) go
 
-linePrags = Map.singleton "line" linePrag
+linePrags = pragmaMap [("line", linePrag)]
 
-fileHeaderPrags = Map.fromList([("options", lex_string_prag IToptions_prag),
+fileHeaderPrags = pragmaMap([("options", lex_string_prag IToptions_prag),
                                  ("options_ghc", lex_string_prag IToptions_prag),
                                  ("options_haddock", lex_string_prag_comment ITdocOptions),
                                  ("language", token ITlanguage_prag)])
 
-ignoredPrags = Map.fromList (map ignored pragmas)
+ignoredPrags = pragmaMap (map ignored pragmas)
                where ignored opt = (opt, nested_comment)
                      impls = ["hugs", "nhc98", "jhc", "yhc", "catch", "derive"]
                      options_pragmas = map ("options_" ++) impls
                      -- CFILES is a hugs-only thing.
                      pragmas = options_pragmas ++ ["cfiles", "contract"]
 
-oneWordPrags = Map.fromList [
+oneWordPrags = pragmaMap [
      ("rules", rulePrag),
      ("inline",
          fstrtoken (\s -> (ITinline_prag (SourceText s) Inline FunLike))),
@@ -3545,7 +3570,7 @@ oneWordPrags = Map.fromList [
      ("column", columnPrag)
      ]
 
-twoWordPrags = Map.fromList [
+twoWordPrags = pragmaMap [
      ("inline conlike",
          fstrtoken (\s -> (ITinline_prag (SourceText s) Inline ConLike))),
      ("notinline conlike",
@@ -3556,35 +3581,47 @@ twoWordPrags = Map.fromList [
          fstrtoken (\s -> (ITspec_inline_prag (SourceText s) False)))
      ]
 
-dispatch_pragmas :: Map String Action -> Action
+-- | Pragma actions by name, normalized as by 'clean_pragma'.
+type PragmaMap = Map T.Text Action
+
+pragmaMap :: [(String, Action)] -> PragmaMap
+pragmaMap prags = Map.fromList [ (T.pack name, act) | (name, act) <- prags ]
+
+dispatch_pragmas :: PragmaMap -> Action
 dispatch_pragmas prags span buf len buf2 =
-  case Map.lookup (clean_pragma (lexemeToString buf len)) prags of
+  case Map.lookup (clean_pragma buf len) prags of
     Just found -> found span buf len buf2
     Nothing -> lexError LexUnknownPragma
 
-known_pragma :: Map String Action -> AlexAccPred ExtsBitmap
+known_pragma :: PragmaMap -> AlexAccPred ExtsBitmap
 known_pragma prags _ (AI _ startbuf) _ (AI _ curbuf)
  = isKnown && nextCharIsNot curbuf pragmaNameChar
-    where l = lexemeToString startbuf (byteDiff startbuf curbuf)
-          isKnown = isJust $ Map.lookup (clean_pragma l) prags
+    where isKnown = clean_pragma startbuf (byteDiff startbuf curbuf) `Map.member` prags
           pragmaNameChar c = isAlphaNum c || c == '_'
 
-clean_pragma :: String -> String
-clean_pragma prag = canon_ws (map toLower (unprefix prag))
-                    where unprefix prag' = case stripPrefix "{-#" prag' of
-                                             Just rest -> rest
-                                             Nothing -> prag'
-                          canonical prag' = case prag' of
-                                              "noinline" -> "notinline"
-                                              "specialise" -> "specialize"
-                                              "constructorlike" -> "conlike"
-                                              _ -> prag'
-                          canon_ws s = unwords (map canonical (words s))
+-- | The normalized name of the pragma in the given lexeme.
+clean_pragma :: StringBuffer -> Int -> T.Text
+clean_pragma buf len = canon_ws (T.toLower (unprefix prag))
+  where
+    prag = T.decodeUtf8Lenient (lexemeToByteString buf len)
+    unprefix prag' = fromMaybe prag' (T.stripPrefix pragma_open prag')
+    canonical prag' = Map.findWithDefault prag' prag' pragma_synonyms
+    canon_ws s = T.unwords (map canonical (T.words s))
 
-warn_unknown_prag :: Map String Action -> Action
+pragma_open :: T.Text
+pragma_open = T.pack "{-#"
+
+pragma_synonyms :: Map T.Text T.Text
+pragma_synonyms = Map.fromList
+  [ (T.pack "noinline",        T.pack "notinline")
+  , (T.pack "specialise",      T.pack "specialize")
+  , (T.pack "constructorlike", T.pack "conlike")
+  ]
+
+warn_unknown_prag :: PragmaMap -> Action
 warn_unknown_prag prags span buf len buf2 = do
-  let uppercase    = map toUpper
-      unknown_prag = uppercase (clean_pragma (lexemeToString buf len))
+  let uppercase    = T.unpack . T.toUpper
+      unknown_prag = uppercase (clean_pragma buf len)
       suggestions  = map uppercase (Map.keys prags)
   addPsMessage (RealSrcSpan (psRealSpan span) Strict.Nothing) $
     PsWarnUnrecognisedPragma unknown_prag suggestions

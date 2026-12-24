@@ -39,6 +39,7 @@ import GHC.Parser.Lexer (allocateComments)
 import Data.Data hiding ( Fixity )
 import Data.List (sortBy, partition, unsnoc)
 
+import Language.Haskell.Syntax.Text
 import Debug.Trace
 import Types
 
@@ -488,9 +489,9 @@ splitCommentsStart p (EpaCommentsBalanced cs ts) = epaCommentsBalanced cs' ts'
 
 ghcCommentText :: LEpaComment -> String
 ghcCommentText (L _ (GHC.EpaComment (EpaDocComment s) _))      = exactPrintHsDocString s
-ghcCommentText (L _ (GHC.EpaComment (EpaDocOptions s) _))      = s
-ghcCommentText (L _ (GHC.EpaComment (EpaLineComment s) _))     = s
-ghcCommentText (L _ (GHC.EpaComment (EpaBlockComment s) _))    = s
+ghcCommentText (L _ (GHC.EpaComment (EpaDocOptions s) _))      = unpackHText s
+ghcCommentText (L _ (GHC.EpaComment (EpaLineComment s) _))     = unpackHText s
+ghcCommentText (L _ (GHC.EpaComment (EpaBlockComment s) _))    = unpackHText s
 
 tokComment :: LEpaComment -> [Comment]
 tokComment t@(L lt c) =
@@ -549,7 +550,7 @@ comment2LEpaComment :: Comment -> LEpaComment
 comment2LEpaComment (Comment s anc r _mk) = mkLEpaComment s anc r
 
 mkLEpaComment :: String -> NoCommentsLocation -> RealSrcSpan -> LEpaComment
-mkLEpaComment s loc r = (L loc (GHC.EpaComment (EpaLineComment s) r))
+mkLEpaComment s loc r = (L loc (GHC.EpaComment (EpaLineComment (packHText s)) r))
 
 mkComment :: String -> NoCommentsLocation -> RealSrcSpan -> Comment
 mkComment c loc r = Comment c loc r Nothing
