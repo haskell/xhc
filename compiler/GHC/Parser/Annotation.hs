@@ -98,6 +98,7 @@ import GHC.Types.SrcLoc
 import GHC.Hs.DocString () -- Required for Data, Eq, Show instances
 import GHC.Hs.Extension.Pass (GhcPs)
 import Language.Haskell.Syntax.Doc
+import Language.Haskell.Syntax.Text
 import GHC.Utils.Misc
 import GHC.Utils.Outputable hiding ( (<>) )
 import GHC.Utils.Panic
@@ -318,9 +319,9 @@ data EpaComment =
 data EpaCommentTok =
   -- Documentation annotations
     EpaDocComment      (HsDocString GhcPs) -- ^ a docstring that can be pretty printed using pprHsDocString
-  | EpaDocOptions      String     -- ^ doc options (prune, ignore-exports, etc)
-  | EpaLineComment     String     -- ^ comment starting by "--"
-  | EpaBlockComment    String     -- ^ comment in {- -}
+  | EpaDocOptions      HText      -- ^ doc options (prune, ignore-exports, etc)
+  | EpaLineComment     HText      -- ^ comment starting by "--"
+  | EpaBlockComment    HText      -- ^ comment in {- -}
     deriving (Eq, Data, Show)
 -- Note: these are based on the Token versions, but the Token type is
 -- defined in GHC.Parser.Lexer and bringing it in here would create a loop

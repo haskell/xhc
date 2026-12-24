@@ -43,6 +43,7 @@ module GHC.Data.StringBuffer
         lexemeToString,
         lexemeToFastString,
         lexemeToText,
+        lexemeToByteString,
         decodePrevNChars,
 
          -- * Parsing integers
@@ -401,6 +402,16 @@ lexemeToText (StringBuffer buf _ cur) len =
        -- Reads the Modified UTF-8 bytes as-is; surrogates are preserved.
        shortByteStringToHText <$> SBS.createFromPtr (ptr `plusPtr` cur) len
 
+
+-- | The first @n@ bytes of a 'StringBuffer', without copying.
+--
+-- The result shares (and so keeps alive) the whole buffer. Use
+-- 'Data.ByteString.copy' before storing it anywhere long-lived.
+lexemeToByteString :: StringBuffer
+                   -> Int         -- ^ @n@, the number of bytes
+                   -> ByteString
+lexemeToByteString (StringBuffer buf _ cur) len =
+  BS.BS (buf `plusForeignPtr` cur) len
 
 -- | Return the previous @n@ characters (or fewer if we are less than @n@
 -- characters into the buffer.

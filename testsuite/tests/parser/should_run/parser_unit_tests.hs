@@ -1,6 +1,8 @@
 import GHC.Data.StringBuffer (stringToStringBuffer)
 import qualified GHC.Data.StringBuffer as StringBuffer (StringBuffer (..))
-import GHC.Parser.String (lexString, lexMultilineString)
+import GHC.Parser.Errors.Types (LexErr (..))
+import GHC.Parser.String (StringLexError (..), lexString, lexMultilineString)
+import Language.Haskell.Syntax.Text (packHText)
 
 import qualified Control.Exception as E
 import Control.Monad (forM_, unless)
@@ -52,6 +54,8 @@ tests = concat
 stringTests :: [TestCase]
 stringTests = concat
   [ escapedBackslashTests
+  , escapeCodeTests
+  , escapeRangeTests
   ]
   where
     withBuf f s = let buf = stringToStringBuffer s in f (StringBuffer.len buf) buf
@@ -59,7 +63,7 @@ stringTests = concat
     -- Test all situations where backslashes can appear in escape characters (#25937)
     escapedBackslashTests =
       [ testCase label $ do
-          withBuf lexStr input `shouldBe` Right output
+          withBuf lexStr input `shouldBe` Right (packHText output)
       | (lexLabel, lexStr) <- [("strings", lexString), ("multiline strings", lexMultilineString)]
       , (label, input, output) <-
           [ ( "escaped backslashes in " ++ lexLabel ++ " not mistaken for string gaps"
@@ -78,5 +82,34 @@ stringTests = concat
             , ['\\', '^', '\\', ' ', '\\', 'n']
             , "\FS \n"
             )
+          ]
+      ]
+
+    -- Escape codes whose encoding is as long as they are, multi-byte
+    -- characters around escape codes, and gaps between escape codes
+    escapeCodeTests =
+      [ testCase (show input ++ " in " ++ lexLabel) $
+          withBuf lexStr input `shouldBe` Right (packHText output)
+      | (lexLabel, lexStr) <- [("strings", lexString), ("multiline strings", lexMultilineString)]
+      , (input, output) <-
+          [ ("\\0\\0", "\0\0")
+          , ("\\127\\128\\2047\\2048", "\127\128\2047\2048")
+          , ("\\xD800\\xffff\\x10000\\x10ffff", "\xD800\xffff\x10000\x10ffff")
+          , ("\955\\955\x1F600\\n", "\955\955\x1F600\n")
+          , ("\\SO\\&H\\SOH", "\SO\&H\SOH")
+          , ("\\SO\\  \\H", "\SO\&H")
+          , ("\\1\\ \n \\2", "\1\&2")
+          ]
+      ]
+
+    -- The error has to point to the digit that makes the number too large
+    escapeRangeTests =
+      [ testCase (show input ++ " in " ++ lexLabel) $
+          withBuf lexStr input `shouldBe` Left (StringLexError LexNumEscapeRange pos)
+      | (lexLabel, lexStr) <- [("strings", lexString), ("multiline strings", lexMultilineString)]
+      , (input, pos) <-
+          [ ("\\1114112", 7)
+          , ("\\x110000", 7)
+          , ("\955\n  \\n\\o4200000", 15)
           ]
       ]

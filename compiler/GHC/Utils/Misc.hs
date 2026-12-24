@@ -124,6 +124,9 @@ import GHC.Utils.Panic.Plain
 import GHC.Utils.Constants
 import GHC.Utils.Fingerprint
 
+import Data.ByteString  ( ByteString )
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BSC
 import Data.Data
 import qualified Data.List as List
 import Data.List.NonEmpty  ( NonEmpty(..), last, nonEmpty )
@@ -1085,7 +1088,9 @@ readSignificandExponentPair__ r = do
                | p x       =  let (ys,zs) = span' p xs' in (x:ys,zs)
                | otherwise =  ([],xs)
 
--- | Parse a string into a significand and exponent.
+-- | Parse a lexically valid decimal literal into a significand and exponent.
+-- Underscores are skipped (#14473).
+--
 -- A trivial example might be:
 --   ghci> readSignificandExponentPair "1E2"
 --   (1,2)
@@ -1093,18 +1098,37 @@ readSignificandExponentPair__ r = do
 -- which the user wrote. This is needed in order to use a Integer significand.
 --   ghci> readSignificandExponentPair "-1.11E5"
 --   (-111,3)
-readSignificandExponentPair :: String -> (Integer, Integer) -- NB: *does* handle a leading "-"
-readSignificandExponentPair top_s
-  = case top_s of
-      '-' : xs -> let (i, e) = read_me xs in (-i, e)
-      xs       -> read_me xs
+readSignificandExponentPair :: ByteString -> (Integer, Integer) -- NB: *does* handle a leading "-"
+readSignificandExponentPair str = negateSignificandIf is_neg (significand, toInteger e)
   where
-    read_me s
-      = case (do { (x,"") <- readSignificandExponentPair__ s ; return x }) of
-          [x] -> x
-          []  -> error ("readSignificandExponentPair: no parse:"        ++ top_s)
-          _   -> error ("readSignificandExponentPair: ambiguous parse:" ++ top_s)
+    (is_neg, digits) = splitLiteralSign str
+    (mantissa, expo) = BSC.break (\c -> c == 'e' || c == 'E') digits
+    (int, frac)      = BS.drop 1 <$> BSC.break (== '.') mantissa
+    significand      = readDecimalBytes str (BS.append int frac)
+    e                = readExponentBytes str expo - BS.length frac
 
+negateSignificandIf :: Bool -> (Integer, Integer) -> (Integer, Integer)
+negateSignificandIf is_neg (i, e) = (if is_neg then negate i else i, e)
+
+-- | Split off a leading @-@, and drop all underscores.
+splitLiteralSign :: ByteString -> (Bool, ByteString)
+splitLiteralSign str = case BSC.uncons str of
+  Just ('-', rest) -> (True,  drop_underscores rest)
+  _                -> (False, drop_underscores str)
+  where drop_underscores = BSC.filter (/= '_')
+
+-- | Read an exponent including its marker, e.g. @e+10@. Empty means no exponent.
+readExponentBytes :: ByteString -> ByteString -> Int
+readExponentBytes str expo
+  | BS.null expo = 0
+  | otherwise    = fromInteger (readDecimalBytes str (BS.drop 1 expo))
+
+-- | Read an optionally signed decimal number. The first argument is the whole
+-- literal, for the error message.
+readDecimalBytes :: ByteString -> ByteString -> Integer
+readDecimalBytes str digits = case BSC.readInteger digits of
+  Just (n, rest) | BS.null rest -> n
+  _ -> error ("readDecimalBytes: no parse: " ++ BSC.unpack str)
 
 readHexRational :: String -> Rational
 readHexRational str =
@@ -1161,8 +1185,8 @@ readHexRational__ ('0' : x : rest)
 
 readHexRational__ _ = Nothing
 
--- | Parse a string into a significand and exponent according to
--- the "Hexadecimal Floats in Haskell" proposal.
+-- | Parse a lexically valid literal into a significand and exponent according
+-- to the "Hexadecimal Floats in Haskell" proposal.
 -- A trivial example might be:
 --   ghci> readHexSignificandExponentPair "0x1p+1"
 --   (1,1)
@@ -1172,60 +1196,15 @@ readHexRational__ _ = Nothing
 --   (10,-4)
 --   ghci> readHexSignificandExponentPair "0x1.2p3"
 --   (18,-1)
-readHexSignificandExponentPair :: String -> (Integer, Integer)
-readHexSignificandExponentPair str =
-  case str of
-    '-' : xs -> let (i, e) = readMe xs in (-i, e)
-    xs       -> readMe xs
+readHexSignificandExponentPair :: ByteString -> (Integer, Integer)
+readHexSignificandExponentPair str = negateSignificandIf is_neg (significand, toInteger e)
   where
-  readMe as =
-    case readHexSignificandExponentPair__ as of
-      Just n -> n
-      _      -> error ("readHexSignificandExponentPair: no parse:" ++ str)
-
-
-readHexSignificandExponentPair__ :: String -> Maybe (Integer, Integer)
-readHexSignificandExponentPair__ ('0' : x : rest)
-  | x == 'X' || x == 'x' =
-  do let (front,rest2) = span' isHexDigit rest
-     guard (not (null front))
-     let frontNum = steps 16 0 front
-     case rest2 of
-       '.' : rest3 ->
-          do let (back,rest4) = span' isHexDigit rest3
-             guard (not (null back))
-             let backNum = steps 16 frontNum back
-                 exp1    = -4 * length back
-             case rest4 of
-               p : ps | isExp p -> fmap (mk backNum . (+ exp1)) (getExp ps)
-               _ -> return (mk backNum exp1)
-       p : ps | isExp p -> fmap (mk frontNum) (getExp ps)
-       _ -> Nothing
-
-  where
-  isExp p = p == 'p' || p == 'P'
-
-  getExp ('+' : ds) = dec ds
-  getExp ('-' : ds) = fmap negate (dec ds)
-  getExp ds         = dec ds
-
-  mk :: Integer -> Int -> (Integer, Integer)
-  mk n e = (n, fromIntegral e)
-
-  dec cs = case span' isDigit cs of
-             (ds,"") | not (null ds) -> Just (steps 10 0 ds)
-             _ -> Nothing
-
-  steps base n ds = foldl' (step base) n ds
-  step  base n d  = base * n + fromIntegral (digitToInt d)
-
-  span' _ xs@[]         =  (xs, xs)
-  span' p xs@(x:xs')
-            | x == '_'  = span' p xs'   -- skip "_"  (#14473)
-            | p x       =  let (ys,zs) = span' p xs' in (x:ys,zs)
-            | otherwise =  ([],xs)
-
-readHexSignificandExponentPair__ _ = Nothing
+    (is_neg, digits) = splitLiteralSign str
+    (mantissa, expo) = BSC.break (\c -> c == 'p' || c == 'P') (BS.drop 2 digits) -- drop "0x"
+    (int, frac)      = BS.drop 1 <$> BSC.break (== '.') mantissa
+    significand      = BSC.foldl' step (BSC.foldl' step 0 int) frac
+    step n d         = 16 * n + toInteger (digitToInt d)
+    e                = readExponentBytes str expo - 4 * BS.length frac
 
 
 -----------------------------------------------------------------------------

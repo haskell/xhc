@@ -531,14 +531,14 @@ mkFractionalLit = FL
 
 -- | The arguments should already be negated if they are negative.
 mkFractionalLitFromText ::
-  String ->
+  FastString ->
   Bool ->
   Integer ->
   Integer ->
   FractionalExponentBase ->
   FractionalLit (GhcPass p)
 mkFractionalLitFromText !str !b !r !i !ff =
-  FL (SourceText $ fsLit str) b (r % 1) i ff
+  FL (SourceText str) b (r % 1) i ff
 
 -- | The integer should already be negated if it's negative.
 mkFractionalLitFromInteger :: Bool -> Integer -> FractionalLit (GhcPass p)
@@ -748,7 +748,7 @@ integralFractionalLit = mkFractionalLitFromInteger
 
 {-# DEPRECATED mkSourceFractionalLit "Prefer mkFractionalLitFromText" #-}
 mkSourceFractionalLit ::
-  String ->
+  FastString ->
   Bool ->
   Integer ->
   Integer ->
