@@ -28,6 +28,7 @@ module GHC.Driver.DynFlags (
         ways,
         HasDynFlags(..), ContainsDynFlags(..),
         RtsOptsEnabled(..), haveRtsOptsFlags,
+        ParserImpl(..),
         GhcMode(..), isOneShot,
         GhcLink(..), isNoLink,
         isExecutableLink,
@@ -442,6 +443,8 @@ data DynFlags = DynFlags {
   useColor              :: OverridingBool,
   canUseColor           :: Bool,
   useErrorLinks         :: OverridingBool,
+  parserImpl            :: ParserImpl,
+    -- ^ The parser for Haskell source modules (@-fparser=@)
   canUseErrorLinks      :: Bool,
   colScheme             :: Col.Scheme,
 
@@ -730,6 +733,7 @@ defaultDynFlags mySettings =
         useColor = Auto,
         canUseColor = False,
         useErrorLinks = Auto,
+        parserImpl = ParserGhc,
         canUseErrorLinks = False,
         colScheme = Col.defaultScheme,
         profAuto = NoProfAuto,
@@ -951,6 +955,18 @@ data UnloadStrategy
   = UnloadStrategyUnload
   | UnloadStrategyPurge
   deriving Eq
+
+-- | The parser that reads Haskell source modules.
+data ParserImpl
+  = ParserGhc
+    -- ^ GHC's own parser (@-fparser=ghc@, the default)
+  | ParserAihc
+    -- ^ The experimental aihc-parser front end, with GHC's parser as the
+    -- fallback (@-fparser=aihc@). See "GHC.Driver.AihcParser".
+  | ParserCompare
+    -- ^ Parse with both and report where the trees differ
+    -- (@-fparser=compare@). GHC's tree is used.
+  deriving (Eq, Show)
 
 data RtsOptsEnabled
   = RtsOptsNone | RtsOptsIgnore | RtsOptsIgnoreAll | RtsOptsSafeOnly

@@ -486,6 +486,7 @@ Library
         GHC.Data.Word64Map.Lazy
         GHC.Data.Word64Map.Strict
         GHC.Data.Word64Map.Strict.Internal
+        GHC.Driver.AihcParser
         GHC.Driver.Backend
         GHC.Driver.Backend.Internal
         GHC.Driver.Backpack
@@ -671,6 +672,33 @@ Library
         GHC.Llvm.Syntax
         GHC.Llvm.Types
         GHC.Parser
+        GHC.Parser.Aihc
+        GHC.Parser.Aihc.Build
+        GHC.Parser.Aihc.Flat
+        GHC.Parser.Aihc.Internal.Flat
+        GHC.Parser.Aihc.Internal.Flat.Common
+        GHC.Parser.Aihc.Internal.Flat.Decl
+        GHC.Parser.Aihc.Internal.Flat.Expr
+        GHC.Parser.Aihc.Internal.Flat.Header
+        GHC.Parser.Aihc.Internal.Flat.Lexer
+        GHC.Parser.Aihc.Internal.Flat.Module
+        GHC.Parser.Aihc.Internal.Flat.Monad
+        GHC.Parser.Aihc.Internal.Flat.Parser
+        GHC.Parser.Aihc.Internal.Flat.Pattern
+        GHC.Parser.Aihc.Internal.Flat.Tokens
+        GHC.Parser.Aihc.Internal.Flat.Type
+        GHC.Parser.Aihc.Internal.Testing
+        GHC.Parser.Aihc.Internal.Types
+        GHC.Parser.Aihc.Lex
+        GHC.Parser.Aihc.Lex.Header
+        GHC.Parser.Aihc.Lex.Layout
+        GHC.Parser.Aihc.Lex.Numbers
+        GHC.Parser.Aihc.Lex.Pragmas
+        GHC.Parser.Aihc.Lex.Quoted
+        GHC.Parser.Aihc.Lex.Trivia
+        GHC.Parser.Aihc.Lex.Types
+        GHC.Parser.Aihc.Syntax
+        GHC.Parser.Aihc.Syntax.Core
         GHC.Parser.Annotation
         GHC.Parser.CharClass
         GHC.Parser.Errors.Basic
