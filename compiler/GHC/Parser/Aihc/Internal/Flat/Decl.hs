@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Decl.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Decl.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -8,30 +8,50 @@
 -- Description : Declarations for the flat parser
 --
 -- This module is a port of "GHC.Parser.Aihc.Internal.Decl". Each parser has the
--- name of the megaparsec parser that it copies, and it makes the same AST
--- with the same spans.
+-- name of the megaparsec parser that it copies. xhc's copy builds GHC's
+-- declarations.
 module GHC.Parser.Aihc.Internal.Flat.Decl
   ( declParser,
   )
 where
 
-import GHC.Parser.Aihc.Internal.Flat.Common
-import GHC.Parser.Aihc.Internal.Flat.Expr (equationRhsParser, exprParser, functionBindDecl, functionBindValue, functionHeadParser, startsWithTypeSig, typedBindingOrSignatureParser, typedSignaturePrefixParser)
-import GHC.Parser.Aihc.Internal.Flat.Monad
-import GHC.Parser.Aihc.Internal.Flat.Pattern (apatParser, binderNameParser, lpatParser, operatorUnqualifiedNameParser, patternParser)
-import GHC.Parser.Aihc.Internal.Flat.Tokens (lexTokenKind)
-import GHC.Parser.Aihc.Internal.Flat.Type (ContextMode (..), arrowKindParser, contextItemsParserWith, forallTelescopeParser, typeAppParser, typeAtomParser, typeInfixOperatorParser, typeInfixParser, typeParser, typeSignatureParser)
-import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
-import GHC.Parser.Aihc.Syntax
 import Control.Applicative qualified as A
 import Control.Monad (when)
 import Data.Char (isLower)
-import Data.Maybe (fromMaybe, isNothing, maybeToList)
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Builtin.WiredIn.Types (nilDataCon, sumDataCon, tupleDataCon)
+import GHC.Hs
+import GHC.Parser.Aihc.Build
+import GHC.Parser.Aihc.Internal.Flat.Common
+import GHC.Parser.Aihc.Internal.Flat.Expr (equationRhsParser, exprParser, functionHeadParser, startsWithTypeSig, typedBindingOrSignatureParser, typedSignaturePrefixParser)
+import GHC.Parser.Aihc.Internal.Flat.Monad
+import GHC.Parser.Aihc.Internal.Flat.Pattern (apatParser, binderNameParser, lpatParser, operatorUnqualifiedNameParser, patternParser)
+import GHC.Parser.Aihc.Internal.Flat.Tokens (lexTokenKind)
+import GHC.Parser.Aihc.Internal.Flat.Type (ContextMode (..), arrowKindParser, contextItemsParserWith, forallTelescopeParser, infixType, typeAppParser, typeAtomParser, typeInfixOperatorParser, typeInfixParser, typeParser, typeSignatureParser)
+import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
+import GHC.Parser.Aihc.Syntax (Extension (..), Pragma (..), PragmaType (..), PragmaUnpackKind (..))
+import GHC.Parser.Aihc.Syntax qualified as S
+import GHC.Types.ForeignCall
+import GHC.Types.InlinePragma (ActivationGhc, ActivationX (..))
+import GHC.Types.Name.Occurrence (isTcClsNameSpace, mkOccNameFS, mkVarOccFS, occNameFS, occNameSpace, tcClsName)
+import GHC.Types.Name.Reader (RdrName (..), getRdrName, isQual, isRdrTyVar, mkRdrUnqual, promoteRdrName)
+import GHC.Types.SourceText (SourceText (..))
+import GHC.Types.SrcLoc (GenLocated (..), SrcSpan, noLoc, noSrcSpan, unLoc)
+import Language.Haskell.Syntax.Basic qualified as Hs
+import Language.Haskell.Syntax.Decls.Overlap (OverlapMode (..))
+
+type LType = LHsType GhcPs
+
+-- | A declaration at its span.
+declAt :: P (HsDecl GhcPs) -> P PDecl
+declAt parser = withSpanAnn (\sp decl -> PDecl (atSpan sp decl)) parser
+{-# INLINE declAt #-}
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.declParser'.
-declParser :: P Decl
+declParser :: P PDecl
 declParser = do
   pending <- pendingPragmas
   case pending of
@@ -39,7 +59,7 @@ declParser = do
     _ -> pragmaDeclParser
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.ordinaryDeclParser'.
-ordinaryDeclParser :: P Decl
+ordinaryDeclParser :: P PDecl
 ordinaryDeclParser = do
   (tokKind, nextTokKind) <- lookAhead peekTwoTokenKinds
   let valueDecl = do
@@ -68,9 +88,9 @@ ordinaryDeclParser = do
     TkKeywordDefault -> defaultDeclParser
     TkKeywordDeriving -> region "while parsing deriving declaration" standaloneDerivingDeclParser
     TkKeywordForeign -> region "while parsing foreign declaration" foreignDeclParser
-    TkKeywordInfix -> region "while parsing fixity declaration" fixityDeclParser
-    TkKeywordInfixl -> region "while parsing fixity declaration" fixityDeclParser
-    TkKeywordInfixr -> region "while parsing fixity declaration" fixityDeclParser
+    TkKeywordInfix -> region "while parsing fixity declaration" fixityDecl
+    TkKeywordInfixl -> region "while parsing fixity declaration" fixityDecl
+    TkKeywordInfixr -> region "while parsing fixity declaration" fixityDecl
     TkKeywordInstance -> region "while parsing instance declaration" instanceDeclParser
     TkKeywordNewtype
       | nextTokKind == TkKeywordInstance -> region "while parsing newtype family instance" newtypeFamilyInstParser
@@ -99,6 +119,8 @@ ordinaryDeclParser = do
               nonBareVarPatternBindDeclParser <|> valueDecl
           | otherwise -> valueDecl
     _ -> fallbackDecl
+  where
+    fixityDecl = (\(L l sig) -> PDecl (L l (SigD noExtField sig))) <$> fixityDeclParser
 
 patternBindMayFollowVarId :: LexTokenKind -> Bool
 patternBindMayFollowVarId kind =
@@ -111,21 +133,20 @@ patternBindMayFollowVarId kind =
     _ -> False
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.nonBareVarPatternBindDeclParser'.
-nonBareVarPatternBindDeclParser :: P Decl
-nonBareVarPatternBindDeclParser = try $ withSpanAnn DeclSourceSpan $ do
+nonBareVarPatternBindDeclParser :: P PDecl
+nonBareVarPatternBindDeclParser = try $ declAt $ do
   pat <- patternParser
   case pat of
-    PVar {} -> failHere
+    L _ VarPat {} -> failHere
     _
       | startsWithNPlusK pat -> failHere
-    _ -> DeclValue . PatternBind NoMultiplicityTag pat <$> equationRhsParser
+    _ -> ValD noExtField . patternBind [] pat <$> equationRhsParser
 
-startsWithNPlusK :: Pattern -> Bool
-startsWithNPlusK pat =
+startsWithNPlusK :: LPat GhcPs -> Bool
+startsWithNPlusK (L _ pat) =
   case pat of
-    PSourceSpan _ sub -> startsWithNPlusK sub
-    PNPlusK {} -> True
-    PInfix lhs _ _ -> startsWithNPlusK lhs
+    NPlusKPat {} -> True
+    ConPat _ _ (InfixCon _ lhs _) -> startsWithNPlusK lhs
     _ -> False
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.exprDeclEnabled'.
@@ -140,83 +161,101 @@ exprDeclEnabled = do
 --
 -- Before @=@ or @|@, the expression is the start of a binding that has an
 -- error. This parser then fails, thus the error stays in the binding.
-exprDeclParser :: P Decl
-exprDeclParser = withSpanAnn DeclSourceSpan $ do
+exprDeclParser :: P PDecl
+exprDeclParser = declAt $ do
   expr <- exprParser
   next <- peekTokenKind
   case next of
     Just TkReservedEquals -> failHere
     Just TkReservedPipe -> failHere
-    _ -> pure (DeclSplice expr)
+    _ -> pure (SpliceD noExtField (spliceDecl expr))
+
+-- | A declaration splice. GHC's parser keeps the expression of @$(e)@ and
+-- @$x@, and takes any other expression as a bare splice.
+spliceDecl :: LHsExpr GhcPs -> SpliceDecl GhcPs
+spliceDecl expr =
+  case unLoc expr of
+    HsUntypedSplice _ (HsUntypedSpliceExpr _ body) -> splice body DollarSplice
+    HsTypedSplice _ (HsTypedSpliceExpr _ body) -> splice body DollarSplice
+    _ -> splice expr BareSplice
+  where
+    splice body = SpliceDecl noExtField (lA (HsUntypedSpliceExpr noAnn body))
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.patternBindDeclParser'.
-patternBindDeclParser :: P Decl
-patternBindDeclParser = try $ withSpanAnn DeclSourceSpan $ do
+patternBindDeclParser :: P PDecl
+patternBindDeclParser = try $ declAt $ do
   pat <- patternParser
-  DeclValue . PatternBind NoMultiplicityTag pat <$> equationRhsParser
+  ValD noExtField . patternBind [] pat <$> equationRhsParser
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeSigOrPatternTypeSigDeclParser'.
-typeSigOrPatternTypeSigDeclParser :: P Decl
-typeSigOrPatternTypeSigDeclParser =
-  withSpanAnn DeclSourceSpan $
-    typedBindingOrSignatureParser typeSignatureParser
+typeSigOrPatternTypeSigDeclParser :: P PDecl
+typeSigOrPatternTypeSigDeclParser = declAt (typedBindingOrSignatureParser typeSignatureParser)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.valueDeclParser'.
-valueDeclParser :: P Decl
+valueDeclParser :: P PDecl
 valueDeclParser = withSpan $ do
-  (headForm, name, pats) <- functionHeadParser
-  (\rhs span' -> DeclSourceSpan span' (functionBindDecl span' headForm name pats rhs)) <$> equationRhsParser
+  (fixity, name, pats) <- functionHeadParser
+  (\rhs span' -> PDecl (atSpan span' (ValD noExtField (functionBind span' fixity name pats rhs)))) <$> equationRhsParser
 
 -------------------------------------------------------------------------------
 -- Data and newtype declarations
 
+-- | A declaration head: the name, the binders and the fixity.
+data DeclHead = DeclHead !UnqualifiedName ![TyVarBinder] !LexicalFixity
+
+-- | The name of a type constructor, a class or a type family.
+lTcUName :: UnqualifiedName -> LocatedN RdrName
+lTcUName = lTcName . qualifyName Nothing
+
+qTyVars :: [TyVarBinder] -> LHsQTyVars GhcPs
+qTyVars params = HsQTvs noExtField (map toQTyVarBndr params)
+
+maybeContext :: [LType] -> Maybe (LHsContext GhcPs)
+maybeContext [] = Nothing
+maybeContext context = Just (hsContext context)
+
+-- | The definition of a data type. GHC's tree keeps a @CTYPE@ pragma; this
+-- parser does not.
+hsDataDefn :: [LType] -> Maybe LType -> DataDefnCons (LConDecl GhcPs) -> HsDeriving GhcPs -> HsDataDefn GhcPs
+hsDataDefn context kind cons derivs =
+  HsDataDefn noAnn (maybeContext context) Nothing kind cons derivs
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataDeclParser'.
-dataDeclParser :: P Decl
-dataDeclParser = withSpanAnn DeclSourceSpan $ do
+dataDeclParser :: P PDecl
+dataDeclParser = declAt $ do
   expectedTok TkKeywordData
-  ctypePragma <- takePragma Just
-  (context, typeHead, inlineKind) <- declHeadPreferringInlineKind typeDeclHeadParser
+  _ctypePragma <- takePragma Just
+  (context, DeclHead name params fixity, inlineKind) <- declHeadPreferringInlineKind typeDeclHeadParser
   (constructors, derivingClauses) <- gadtDataDeclParser <|> traditionalDataDeclParser
   pure $
-    DeclData
-      DataDecl
-        { dataDeclCTypePragma = ctypePragma,
-          dataDeclHead = typeHead,
-          dataDeclContext = fromMaybe [] context,
-          dataDeclKind = inlineKind,
-          dataDeclConstructors = constructors,
-          dataDeclDeriving = derivingClauses
-        }
+    TyClD noExtField $
+      DataDecl noExtField [] (lTcUName name) (qTyVars params) fixity $
+        hsDataDefn (fromMaybe [] context) inlineKind (DataTypeCons False constructors) derivingClauses
 
-traditionalDataDeclParser :: P ([DataConDecl], [DerivingClause])
+traditionalDataDeclParser :: P ([LConDecl GhcPs], HsDeriving GhcPs)
 traditionalDataDeclParser = do
   constructors <- optionalTokThen TkReservedEquals (dataConDeclParser `sepBy1` expectedTok TkReservedPipe)
   derivingClauses <- many derivingClauseParser
   pure (fromMaybe [] constructors, derivingClauses)
 
-gadtDataDeclParser :: P ([DataConDecl], [DerivingClause])
+gadtDataDeclParser :: P ([LConDecl GhcPs], HsDeriving GhcPs)
 gadtDataDeclParser = do
   constructors <- gadtWhereClauseParser
   derivingClauses <- many derivingClauseParser
   pure (constructors, derivingClauses)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.newtypeDeclParser'.
-newtypeDeclParser :: P Decl
-newtypeDeclParser = withSpanAnn DeclSourceSpan $ do
+newtypeDeclParser :: P PDecl
+newtypeDeclParser = declAt $ do
   expectedTok TkKeywordNewtype
-  ctypePragma <- takePragma Just
-  (context, typeHead, inlineKind) <- declHeadPreferringInlineKind typeDeclHeadParser
-  (constructor, derivingClauses) <- gadtStyleNewtypeDecl <|> traditionalStyleNewtypeDecl
+  _ctypePragma <- takePragma Just
+  (context, DeclHead name params fixity, inlineKind) <- declHeadPreferringInlineKind typeDeclHeadParser
+  (mConstructor, derivingClauses) <- gadtStyleNewtypeDecl <|> traditionalStyleNewtypeDecl
+  constructor <- maybe (unsupported "newtype without a constructor") pure mConstructor
   pure $
-    DeclNewtype
-      NewtypeDecl
-        { newtypeDeclCTypePragma = ctypePragma,
-          newtypeDeclHead = typeHead,
-          newtypeDeclContext = fromMaybe [] context,
-          newtypeDeclKind = inlineKind,
-          newtypeDeclConstructor = constructor,
-          newtypeDeclDeriving = derivingClauses
-        }
+    TyClD noExtField $
+      DataDecl noExtField [] (lTcUName name) (qTyVars params) fixity $
+        hsDataDefn (fromMaybe [] context) inlineKind (NewTypeCon constructor) derivingClauses
   where
     traditionalStyleNewtypeDecl = do
       constructor <- optionalTokThen TkReservedEquals dataConDeclParser
@@ -233,7 +272,7 @@ newtypeDeclParser = withSpanAnn DeclSourceSpan $ do
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.declHeadPreferringInlineKind'.
 {-# INLINE declHeadPreferringInlineKind #-}
-declHeadPreferringInlineKind :: P head -> P (Maybe [Type], head, Maybe Type)
+declHeadPreferringInlineKind :: P head -> P (Maybe [LType], head, Maybe LType)
 declHeadPreferringInlineKind headParser =
   try
     ( do
@@ -248,17 +287,17 @@ declHeadPreferringInlineKind headParser =
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.declHeadWithOptionalContext'.
 {-# INLINE declHeadWithOptionalContext #-}
-declHeadWithOptionalContext :: P head -> P (Maybe [Type], head)
+declHeadWithOptionalContext :: P head -> P (Maybe [LType], head)
 declHeadWithOptionalContext headParser =
   try (startsWithDeclContext *> ((,) . Just <$> (declContextParser <* expectedTok TkReservedDoubleArrow) <*> headParser))
     <|> ((Nothing,) <$> headParser)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.declContextParser'.
-declContextParser :: P [Type]
+declContextParser :: P [LType]
 declContextParser = contextItemsParserWith ContextPlain
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.contextPrefixDispatchList'.
-contextPrefixDispatchList :: P [Type]
+contextPrefixDispatchList :: P [LType]
 contextPrefixDispatchList =
   try (startsWithDeclContext *> declContextParser <* expectedTok TkReservedDoubleArrow) <|> pure []
 
@@ -279,9 +318,14 @@ startsWithDeclContext = tokenAhead test >>= guardP
         TkKeywordDeriving -> Just False
         _ -> Nothing
 
+-- | A Haskell 98 constructor.
+h98 :: [TyVarBinder] -> [LType] -> LocatedN RdrName -> HsConDeclH98Details GhcPs -> ConDecl GhcPs
+h98 foralls context name details =
+  ConDeclH98 noAnn [] name (not (null foralls)) (map toInvisibleTyVarBndr foralls) (maybeContext context) details Nothing
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataConDeclParser'.
-dataConDeclParser :: P DataConDecl
-dataConDeclParser = label "constructor" $ withSpanAnn DataConSourceSpan $ do
+dataConDeclParser :: P (LConDecl GhcPs)
+dataConDeclParser = label "constructor" $ withSpanAnn atSpan $ do
   (forallVars, context) <- dataConQualifiersParser
   tok <- peekToken
   case lexTokenKind tok of
@@ -297,7 +341,7 @@ dataConDeclParser = label "constructor" $ withSpanAnn DataConSourceSpan $ do
         <|> dataConRecordOrPrefixParser forallVars context
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataConQualifiersParser'.
-dataConQualifiersParser :: P ([TyVarBinder], [Type])
+dataConQualifiersParser :: P ([TyVarBinder], [LType])
 dataConQualifiersParser = do
   foralls <- forallBindersParser <|> pure []
   context <- contextPrefixDispatchList
@@ -311,35 +355,43 @@ forallBindersParser = do
   expectedTok (TkVarSym ".")
   pure binders
 
-listConDeclParser :: [TyVarBinder] -> [Type] -> P DataConDecl
+listConDeclParser :: [TyVarBinder] -> [LType] -> P (ConDecl GhcPs)
 listConDeclParser forallVars context = do
   expectedTok TkSpecialLBracket
   delimited (expectedTok TkSpecialRBracket)
-  pure (ListCon forallVars context)
+  pure (h98 forallVars context (lA (getRdrName nilDataCon)) (PrefixCon noExtField []))
+
+tupleCon :: [TyVarBinder] -> [LType] -> Boxity -> [BangTy] -> ConDecl GhcPs
+tupleCon forallVars context boxity fields =
+  h98 forallVars context (lA (getRdrName (tupleDataCon boxity (length fields)))) (PrefixCon noExtField (map conField fields))
+
+unboxedSumCon :: [TyVarBinder] -> [LType] -> Int -> Int -> BangTy -> ConDecl GhcPs
+unboxedSumCon forallVars context pos arity field =
+  h98 forallVars context (lA (getRdrName (sumDataCon pos arity))) (PrefixCon noExtField [conField field])
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.boxedTupleConDeclParser'.
-boxedTupleConDeclParser :: [TyVarBinder] -> [Type] -> P DataConDecl
+boxedTupleConDeclParser :: [TyVarBinder] -> [LType] -> P (ConDecl GhcPs)
 boxedTupleConDeclParser forallVars context = do
   expectedTok TkSpecialLParen
   delimited $ do
     closedImmediately <- optionalTok TkSpecialRParen
     if closedImmediately
-      then pure (TupleCon forallVars context Boxed [])
+      then pure (tupleCon forallVars context Boxed [])
       else do
         firstField <- constructorArgParser
         expectedTok TkSpecialComma
         rest <- constructorArgParser `sepBy1` expectedTok TkSpecialComma
         expectedTok TkSpecialRParen
-        pure (TupleCon forallVars context Boxed (firstField : rest))
+        pure (tupleCon forallVars context Boxed (firstField : rest))
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.unboxedConDeclParser'.
-unboxedConDeclParser :: [TyVarBinder] -> [Type] -> P DataConDecl
+unboxedConDeclParser :: [TyVarBinder] -> [LType] -> P (ConDecl GhcPs)
 unboxedConDeclParser forallVars context = do
   expectedTok TkSpecialUnboxedLParen
   delimited $ do
     closedImmediately <- optionalTok TkSpecialUnboxedRParen
     if closedImmediately
-      then pure (TupleCon forallVars context Unboxed [])
+      then pure (tupleCon forallVars context Unboxed [])
       else do
         leadingPipes <- many (try (expectedTok TkReservedPipe))
         if not (null leadingPipes)
@@ -349,26 +401,26 @@ unboxedConDeclParser forallVars context = do
             expectedTok TkSpecialUnboxedRParen
             let pos = length leadingPipes + 1
                 arity = length leadingPipes + 1 + length trailingPipes
-            pure (UnboxedSumCon forallVars context pos arity field)
+            pure (unboxedSumCon forallVars context pos arity field)
           else do
             firstField <- constructorArgParser
             mSep <- optional (try ((Left () <$ expectedTok TkSpecialComma) <|> (Right () <$ expectedTok TkReservedPipe)))
             case mSep of
               Nothing -> do
                 expectedTok TkSpecialUnboxedRParen
-                pure (TupleCon forallVars context Unboxed [firstField])
+                pure (tupleCon forallVars context Unboxed [firstField])
               Just (Left ()) -> do
                 rest <- constructorArgParser `sepBy1` expectedTok TkSpecialComma
                 expectedTok TkSpecialUnboxedRParen
-                pure (TupleCon forallVars context Unboxed (firstField : rest))
+                pure (tupleCon forallVars context Unboxed (firstField : rest))
               Just (Right ()) -> do
                 trailingPipes <- many (expectedTok TkReservedPipe)
                 expectedTok TkSpecialUnboxedRParen
                 let arity = 1 + 1 + length trailingPipes
-                pure (UnboxedSumCon forallVars context 1 arity firstField)
+                pure (unboxedSumCon forallVars context 1 arity firstField)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataConRecordOrPrefixParser'.
-dataConRecordOrPrefixParser :: [TyVarBinder] -> [Type] -> P DataConDecl
+dataConRecordOrPrefixParser :: [TyVarBinder] -> [LType] -> P (ConDecl GhcPs)
 dataConRecordOrPrefixParser forallVars context = do
   name <- constructorUnqualifiedNameParser <|> parens operatorUnqualifiedNameParser
   hasFields <- nextTokenIs TkSpecialLBrace
@@ -377,12 +429,12 @@ dataConRecordOrPrefixParser forallVars context = do
       then Just <$> recordFieldsParser
       else optional (try recordFieldsParserAfterLayoutSemicolon)
   case mRecordFields of
-    Just fields -> pure (RecordCon forallVars context name fields)
+    Just fields -> pure (h98 forallVars context (lUName name) (RecCon noAnn (lA fields)))
     Nothing -> do
       args <- many constructorArgParser
       followed <- optional (try (lookAhead constructorOperatorParser))
       guardP (isNothing followed)
-      pure (PrefixCon forallVars context name args)
+      pure (h98 forallVars context (lUName name) (PrefixCon noExtField (map conField args)))
   where
     -- The layout algorithm can put a virtual @;@ before a record block
     -- that starts a line.
@@ -390,13 +442,14 @@ dataConRecordOrPrefixParser forallVars context = do
       layoutSemicolon >>= guardP >> recordFieldsParser
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataConInfixParser'.
-dataConInfixParser :: [TyVarBinder] -> [Type] -> P DataConDecl
+dataConInfixParser :: [TyVarBinder] -> [LType] -> P (ConDecl GhcPs)
 dataConInfixParser forallVars context = do
   hasOperator <- tokenAhead startsOperator
   guardP hasOperator
   lhs <- infixConstructorArgParser
   op <- constructorOperatorUnqualifiedNameParser <|> backtickConstructorUnqualifiedParser
-  InfixCon forallVars context lhs op <$> infixConstructorArgParser
+  rhs <- infixConstructorArgParser
+  pure (h98 forallVars context (lUName op) (InfixCon noExtField (conField lhs) (conField rhs)))
   where
     -- Most constructors are not infix. Without this check, the parser would
     -- parse the constructor and its fields as a type first.
@@ -418,33 +471,28 @@ dataConInfixParser forallVars context = do
       pure name
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.recordFieldsParser'.
-recordFieldsParser :: P [FieldDecl]
+recordFieldsParser :: P [LHsConDeclRecField GhcPs]
 recordFieldsParser = do
   expectedTok TkSpecialLBrace
   braced (recordFieldDeclParser `sepEndBy` expectedTok TkSpecialComma <* expectedTok TkSpecialRBrace)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.recordFieldDeclParser'.
-recordFieldDeclParser :: P FieldDecl
-recordFieldDeclParser = withSpan $ do
+recordFieldDeclParser :: P (LHsConDeclRecField GhcPs)
+recordFieldDeclParser = withSpanAnn atSpan $ do
   names <- binderNameParser `sepBy1` expectedTok TkSpecialComma
   linearEnabled <- isExtensionEnabled LinearTypes
   mMult <- if linearEnabled then optional (expectedTok TkPrefixPercent *> typeAtomParser) else pure Nothing
   expectedTok TkReservedDoubleColon
   fieldTy <- bangTypeParserWith typeParser
-  pure $ \span' ->
-    FieldDecl
-      { fieldSourceSpan = span',
-        fieldNames = names,
-        fieldMultiplicity = mMult,
-        fieldType = fieldTy
-      }
+  let spec = (conField fieldTy) {cdf_multiplicity = multAnn (maybe ArrowUnrestricted ArrowExplicit mMult)}
+  pure (HsConDeclRecField noExtField (map (lA . fieldOcc . qualifyName Nothing) names) spec)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.constructorArgParser'.
-constructorArgParser :: P BangType
+constructorArgParser :: P BangTy
 constructorArgParser = try (notDeriving *> bangTypeParserWith typeAtomParser)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.infixConstructorArgParser'.
-infixConstructorArgParser :: P BangType
+infixConstructorArgParser :: P BangTy
 infixConstructorArgParser = try (notDeriving *> bangTypeParserWith typeAppParser)
 
 notDeriving :: P ()
@@ -452,28 +500,70 @@ notDeriving = do
   next <- peekTokenKind
   guardP (next /= Just TkKeywordDeriving)
 
+-- | A field type with its unpackedness and strictness marks.
+data BangTy = BangTy !SrcUnpackedness !SrcStrictness !LType
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.bangTypeParserWith'.
 {-# INLINE bangTypeParserWith #-}
-bangTypeParserWith :: P Type -> P BangType
-bangTypeParserWith typeP = withSpan $ withPragma unpackPragma $ \pragma -> do
+bangTypeParserWith :: P LType -> P BangTy
+bangTypeParserWith typeP = withPragma unpackPragma $ \unpack -> do
   strict <- optionalTok TkPrefixBang
   isLazy <- optionalTok TkPrefixTilde
   ty <- typeP
-  pure $ \span' ->
-    BangType
-      { bangSourceSpan = span',
-        bangPragmas = maybeToList pragma,
-        bangStrict = strict,
-        bangLazy = isLazy,
-        bangType = ty
-      }
+  let !strictness
+        | strict = SrcStrict
+        | isLazy = SrcLazy
+        | otherwise = NoSrcStrict
+  pure (BangTy (fromMaybe NoSrcUnpack unpack) strictness ty)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.unpackPragmaParser'.
-unpackPragma :: Pragma -> Maybe Pragma
+unpackPragma :: Pragma -> Maybe SrcUnpackedness
 unpackPragma p =
   case pragmaType p of
-    PragmaUnpack _ -> Just p
+    PragmaUnpack UnpackPragma -> Just SrcUnpack
+    PragmaUnpack NoUnpackPragma -> Just SrcNoUnpack
     _ -> Nothing
+
+-- | A field of a constructor.
+conField :: BangTy -> HsConDeclField GhcPs
+conField bt =
+  let (unpack, strictness, ty) = fieldBang bt
+   in CDF conFieldExt unpack strictness (multAnn ArrowUnrestricted) ty Nothing
+
+conFieldExt :: XConDeclField GhcPs
+conFieldExt = ((EpaSpan noSrcSpan, noAnn, EpaSpan noSrcSpan), NoSourceText)
+
+-- | The marks and the type of a field, as GHC's parser gives them. aihc
+-- reads a strictness mark before a whole field type; GHC's parser reads it
+-- before the first atom (as in @(!a) -> b@), and 'mkConDeclField' keeps the
+-- marks of the field only when the mark is on the whole type.
+fieldBang :: BangTy -> (SrcUnpackedness, SrcStrictness, LType)
+fieldBang (BangTy unpack strictness ty@(L l t))
+  | NoSrcStrict <- strictness = (unpack, NoSrcStrict, ty)
+  | otherwise =
+      case t of
+        HsFunTy x arrow lhs rhs -> moved (HsFunTy x arrow (leading lhs) rhs)
+        HsAppTy x fun arg -> moved (HsAppTy x (leading fun) arg)
+        HsAppKindTy x fun arg -> moved (HsAppKindTy x (leading fun) arg)
+        HsOpTy x lhs op rhs -> moved (HsOpTy x (leading lhs) op rhs)
+        HsQualTy x (L _ (HsContext _ context@(_ : _))) body ->
+          moved (HsQualTy x (hsContext [leading (contextTarget context)]) body)
+        _ -> (unpack, strictness, ty)
+  where
+    moved t' = (NoSrcUnpack, NoSrcStrict, L l t')
+    leading = leadingBanged unpack strictness
+    contextTarget [single] = single
+    contextTarget tys = lA (HsTupleTy noAnn HsBoxedOrConstraintTuple tys)
+
+leadingBanged :: SrcUnpackedness -> SrcStrictness -> LType -> LType
+leadingBanged unpack strictness ty@(L l t) =
+  case t of
+    HsAppTy x fun arg -> L l (HsAppTy x (leading fun) arg)
+    HsAppKindTy x fun arg -> L l (HsAppKindTy x (leading fun) arg)
+    HsOpTy x lhs op rhs -> L l (HsOpTy x (leading lhs) op rhs)
+    _ -> lA (XHsType (HsBangTy noAnn (HsSrcBang NoSourceText unpack strictness) ty))
+  where
+    leading = leadingBanged unpack strictness
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.constructorOperatorParser'.
 constructorOperatorParser :: P Name
@@ -494,17 +584,22 @@ constructorOperatorParser =
       pure op
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.gadtWhereClauseParser'.
-gadtWhereClauseParser :: P [DataConDecl]
+gadtWhereClauseParser :: P [LConDecl GhcPs]
 gadtWhereClauseParser = whereClauseItemsParser gadtConDeclParser
 
+-- | The body of a GADT constructor.
+data GadtBody
+  = GadtPrefixBody [(BangTy, ArrowKind)] LType
+  | GadtRecordBody [LHsConDeclRecField GhcPs] LType
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.gadtConDeclParser'.
-gadtConDeclParser :: P DataConDecl
-gadtConDeclParser = label "constructor" $ withSpanAnn DataConSourceSpan $ do
+gadtConDeclParser :: P (LConDecl GhcPs)
+gadtConDeclParser = label "constructor" $ withSpanAnn atSpan $ do
   names <- gadtConNameParser `sepBy1` expectedTok TkSpecialComma
   expectedTok TkReservedDoubleColon
   forallBinders <- many forallTelescopeParser
   context <- contextPrefixDispatchList
-  GadtCon forallBinders context names <$> (gadtRecordBodyParser <|> gadtPrefixBodyParser)
+  gadtConDecl forallBinders context names <$> (gadtRecordBodyParser <|> gadtPrefixBodyParser)
   where
     gadtRecordBodyParser = do
       fields <- recordFieldsParser
@@ -515,70 +610,144 @@ gadtConDeclParser = label "constructor" $ withSpanAnn DataConSourceSpan $ do
       firstBang <- gadtBangTypeParser
       rest <- many ((,) <$> arrowKindParser <*> gadtBangTypeParser)
       case rest of
-        [] -> pure (GadtPrefixBody [] (bangType firstBang))
+        [] -> pure (GadtPrefixBody [] (bangTyType firstBang))
         _ ->
           let allBangs = firstBang : map snd rest
               arrowKinds = map fst rest
-           in pure (GadtPrefixBody (zip (init allBangs) arrowKinds) (bangType (last allBangs)))
+           in pure (GadtPrefixBody (zip (init allBangs) arrowKinds) (bangTyType (last allBangs)))
 
     gadtBangTypeParser = bangTypeParserWith typeInfixParser
 
+bangTyType :: BangTy -> LType
+bangTyType (BangTy _ _ ty) = ty
+
+-- | A GADT constructor. GHC's parser parses the type after the @::@ as one
+-- signature type and splits it with 'splitLHsGadtTy' and 'splitHsFunType'
+-- (see 'GHC.Parser.PostProcess.mkGadtDecl'). This builds the same signature
+-- type from the parts and splits it the same way, so that parentheses and
+-- @forall@ telescopes end up where GHC puts them.
+gadtConDecl :: [Telescope] -> [LType] -> [UnqualifiedName] -> GadtBody -> ConDecl GhcPs
+gadtConDecl foralls context names body =
+  ConDeclGADT
+    { con_g_ext = noAnn,
+      con_modifiers = [],
+      con_names = gadtNames,
+      con_outer_bndrs = lA outerBndrs,
+      con_inner_bndrs = innerBndrs,
+      con_cxts = contexts,
+      con_g_args = args,
+      con_res_ty = resultTy,
+      con_doc = Nothing
+    }
+  where
+    gadtNames =
+      case map lUName names of
+        first : rest -> first :| rest
+        [] -> error "gadtConDecl: no names"
+    (outerBndrs, innerBndrs, contexts, rhoTy) =
+      splitLHsGadtTy (hsTypeToHsSigType (foldr forallTy (qualTy bodyTy) foralls))
+    forallTy tele inner = lA (HsForAllTy noExtField (forallTele tele) inner)
+    qualTy inner = maybe inner (\ctx -> lA (HsQualTy noExtField ctx inner)) (maybeContext context)
+    bodyTy =
+      case body of
+        GadtPrefixBody fields result ->
+          foldr (\(bt, arrow) rest -> lA (HsFunTy noExtField (multAnn arrow) (gadtArgType bt) rest)) result fields
+        GadtRecordBody fields result ->
+          lA (HsFunTy noExtField (multAnn ArrowUnrestricted) (lA (XHsType (HsRecTy noAnn (noLoc fields)))) result)
+    (args, resultTy) =
+      case rhoTy of
+        L _ (HsFunTy _ _ (L _ (XHsType (HsRecTy _ (L _ fields)))) result) -> (RecConGADT noAnn (lA fields), result)
+        _ ->
+          let (_, _, argTys, result) = splitHsFunType rhoTy
+           in (PrefixConGADT noExtField argTys, result)
+
+-- | An argument of a prefix GADT constructor, as GHC's parser parses it:
+-- strictness and unpackedness marks make an 'HsBangTy', which
+-- 'mkConDeclField' takes apart again.
+gadtArgType :: BangTy -> LType
+gadtArgType bt =
+  case fieldBang bt of
+    (NoSrcUnpack, NoSrcStrict, ty) -> ty
+    (unpack, strictness, ty) -> lA (XHsType (HsBangTy noAnn (HsSrcBang NoSourceText unpack strictness) ty))
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.derivingClauseParser'.
-derivingClauseParser :: P DerivingClause
-derivingClauseParser = do
+derivingClauseParser :: P (LHsDerivingClause GhcPs)
+derivingClauseParser = withSpanAnn atSpan $ do
   expectedTok TkKeywordDeriving
   strategy <- optional derivingStrategyWithoutViaParser
   classes <- (Right <$> parens (typeParser `sepEndBy` expectedTok TkSpecialComma)) <|> (Left <$> constructorNameParser)
-  viaStrategy <- optional (DerivingVia <$> derivingViaTypeParser)
+  viaStrategy <- optional (derivingVia <$> derivingViaTypeParser)
   case (strategy, viaStrategy) of
     (Just _, Just _) -> failHere
-    _ -> pure (DerivingClause (viaStrategy A.<|> strategy) classes)
+    _ -> pure (HsDerivingClause noAnn (viaStrategy A.<|> strategy) (lA (derivingClauseTys classes)))
+  where
+    derivingClauseTys classes =
+      case classes of
+        Left name -> DctSingle noExtField (toSigType (atSpan (nameSourceSpan name) (HsTyVar noAnn NotPromoted (lTypeName NotPromoted name))))
+        Right tys -> DctMulti noAnn (map toSigType tys)
 
-derivingViaTypeParser :: P Type
+derivingVia :: LType -> LDerivStrategy GhcPs
+derivingVia ty = lA (ViaStrategy (XViaStrategyPs noAnn (toSigType ty)))
+
+derivingViaTypeParser :: P LType
 derivingViaTypeParser = varIdTok "via" *> typeParser
 
-derivingStrategyParser :: P DerivingStrategy
+derivingStrategyParser :: P (LDerivStrategy GhcPs)
 derivingStrategyParser =
   derivingStrategyWithoutViaParser
-    <|> (DerivingVia <$> try derivingViaTypeParser)
+    <|> (derivingVia <$> try derivingViaTypeParser)
 
-derivingStrategyWithoutViaParser :: P DerivingStrategy
+derivingStrategyWithoutViaParser :: P (LDerivStrategy GhcPs)
 derivingStrategyWithoutViaParser =
-  (DerivingStock <$ varIdTok "stock")
-    <|> (DerivingNewtype <$ expectedTok TkKeywordNewtype)
-    <|> (DerivingAnyclass <$ varIdTok "anyclass")
+  withSpanAnn atSpan $
+    (StockStrategy noAnn <$ varIdTok "stock")
+      <|> (NewtypeStrategy noAnn <$ expectedTok TkKeywordNewtype)
+      <|> (AnyclassStrategy noAnn <$ varIdTok "anyclass")
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.standaloneDerivingDeclParser'.
-standaloneDerivingDeclParser :: P Decl
-standaloneDerivingDeclParser = withSpanAnn DeclSourceSpan $ do
+standaloneDerivingDeclParser :: P PDecl
+standaloneDerivingDeclParser = declAt $ do
   expectedTok TkKeywordDeriving
   strategy <- optional derivingStrategyParser
   expectedTok TkKeywordInstance
-  (overlapPragmas, warningText) <- overlapAndWarningPragmas
+  (overlap, warning) <- overlapAndWarningPragmas
   forallBinders <- optional explicitForallParser
   (context, derivingHead) <- declHeadWithOptionalContext typeInfixParser
+  when (isJust warning) (unsupported "deriving warning pragma")
   pure $
-    DeclStandaloneDeriving
-      StandaloneDerivingDecl
-        { standaloneDerivingStrategy = strategy,
-          standaloneDerivingPragmas = overlapPragmas,
-          standaloneDerivingWarning = warningText,
-          standaloneDerivingForall = fromMaybe [] forallBinders,
-          standaloneDerivingContext = fromMaybe [] context,
-          standaloneDerivingHead = derivingHead
-        }
+    DerivD noExtField $
+      DerivDecl
+        (Nothing, (noAnn, noAnn))
+        (HsWC noExtField (instanceSigType (fromMaybe [] forallBinders) (fromMaybe [] context) derivingHead))
+        strategy
+        overlap
+
+-- | The type of an instance or standalone deriving declaration.
+instanceSigType :: [TyVarBinder] -> [LType] -> LType -> LHsSigType GhcPs
+instanceSigType binders context headTy =
+  lA (HsSig noExtField outer body)
+  where
+    outer =
+      case binders of
+        [] -> HsOuterImplicit noExtField
+        _ -> HsOuterExplicit noAnn (map toInvisibleTyVarBndr binders)
+    body =
+      case context of
+        [] -> headTy
+        _ -> lA (HsQualTy noExtField (hsContext context) headTy)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.defaultDeclParser'.
-defaultDeclParser :: P Decl
-defaultDeclParser = withSpanAnn DeclSourceSpan $ do
+defaultDeclParser :: P PDecl
+defaultDeclParser = declAt $ do
   expectedTok TkKeywordDefault
-  DeclDefault <$> parens (typeParser `sepEndBy` expectedTok TkSpecialComma)
+  tys <- parens (typeParser `sepEndBy` expectedTok TkSpecialComma)
+  pure (DefD noExtField (DefaultDecl (noAnn, noAnn, noAnn) [] Nothing tys))
 
 -------------------------------------------------------------------------------
 -- Declaration heads
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.declHeadParserWith'.
-declHeadParserWith :: P UnqualifiedName -> P (BinderHead UnqualifiedName)
+declHeadParserWith :: P UnqualifiedName -> P DeclHead
 declHeadParserWith opParser =
   try parenthesizedInfixDeclHeadParser
     <|> try parenthesizedPrefixDeclHeadParser
@@ -588,26 +757,26 @@ declHeadParserWith opParser =
     prefixDeclHeadParser = do
       name <- constructorUnqualifiedNameParser <|> parens operatorUnqualifiedNameParser
       params <- many declTypeParamParser
-      pure (PrefixBinderHead name params)
+      pure (DeclHead name params Prefix)
 
     infixDeclHeadParser = do
       lhs <- declTypeParamParser
       op <- opParser
       rhs <- declTypeParamParser
-      pure (InfixBinderHead lhs op rhs [])
+      pure (DeclHead op [lhs, rhs] Infix)
 
     parenthesizedInfixDeclHeadParser = do
       (lhs, op, rhs) <- parens ((,,) <$> declTypeParamParser <*> opParser <*> declTypeParamParser)
       tailParams <- many declTypeParamParser
-      pure (InfixBinderHead lhs op rhs tailParams)
+      pure (DeclHead op (lhs : rhs : tailParams) Infix)
 
     parenthesizedPrefixDeclHeadParser = do
       (name, params) <- parens ((,) <$> constructorUnqualifiedNameParser <*> some declTypeParamParser)
       tailParams <- many declTypeParamParser
-      pure (PrefixBinderHead name (params <> tailParams))
+      pure (DeclHead name (params <> tailParams) Prefix)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeDeclHeadParser'.
-typeDeclHeadParser :: P (BinderHead UnqualifiedName)
+typeDeclHeadParser :: P DeclHead
 typeDeclHeadParser = declHeadParserWith typeSynonymOperatorParser
   where
     typeSynonymOperatorParser = symbolic <|> backtickIdentifier
@@ -629,7 +798,7 @@ typeDeclHeadParser = declHeadParserWith typeSynonymOperatorParser
       pure op
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.classHeadParser'.
-classHeadParser :: P (BinderHead UnqualifiedName)
+classHeadParser :: P DeclHead
 classHeadParser = declHeadParserWith (nameToUnqualified <$> typeFamilyOperatorParser)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.declTypeParamParser'.
@@ -650,7 +819,7 @@ invisibleDeclTypeParamParser = withSpan $ do
           _ -> Nothing
     plain = do
       ident <- name
-      pure (\span' -> TyVarBinder span' ident Nothing TyVarBSpecified TyVarBInvisible)
+      pure (\span' -> TyVarBinder span' ident Nothing False True)
     kinded = do
       expectedTok TkSpecialLParen
       delimited $ do
@@ -658,7 +827,7 @@ invisibleDeclTypeParamParser = withSpan $ do
         expectedTok TkReservedDoubleColon
         kind <- typeParser
         expectedTok TkSpecialRParen
-        pure (\span' -> TyVarBinder span' ident (Just kind) TyVarBSpecified TyVarBInvisible)
+        pure (\span' -> TyVarBinder span' ident (Just kind) False True)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.explicitForallBinderParser'.
 explicitForallBinderParser :: P TyVarBinder
@@ -666,7 +835,7 @@ explicitForallBinderParser = withSpan (plain <|> kinded)
   where
     plain = do
       ident <- typeParamBinderNameParser
-      pure (\span' -> TyVarBinder span' ident Nothing TyVarBSpecified TyVarBVisible)
+      pure (\span' -> TyVarBinder span' ident Nothing False False)
     kinded = do
       expectedTok TkSpecialLParen
       delimited $ do
@@ -674,7 +843,7 @@ explicitForallBinderParser = withSpan (plain <|> kinded)
         expectedTok TkReservedDoubleColon
         kind <- typeParser
         expectedTok TkSpecialRParen
-        pure (\span' -> TyVarBinder span' ident (Just kind) TyVarBSpecified TyVarBVisible)
+        pure (\span' -> TyVarBinder span' ident (Just kind) False False)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.explicitForallParser'.
 explicitForallParser :: P [TyVarBinder]
@@ -697,38 +866,45 @@ typeParamBinderNameParser =
 -------------------------------------------------------------------------------
 -- Classes and instances
 
+-- | The declarations of a class or instance body, without the pragmas that
+-- GHC's lexer makes comments.
+bodyDecls :: [PDecl] -> [LHsDecl GhcPs]
+bodyDecls items = groupBinds [decl | PDecl decl <- items]
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.classDeclParser'.
-classDeclParser :: P Decl
-classDeclParser = withSpanAnn DeclSourceSpan $ do
+classDeclParser :: P PDecl
+classDeclParser = declAt $ do
   expectedTok TkKeywordClass
-  (context, classHead) <- declHeadWithOptionalContext classHeadParser
+  (context, DeclHead name params fixity) <- declHeadWithOptionalContext classHeadParser
   classFundeps <- try classFundepsParser <|> pure []
   items <- whereClauseItemsParser classDeclItemParser <|> pure []
   pure $
-    DeclClass
+    TyClD noExtField $
       ClassDecl
-        { classDeclContext = context,
-          classDeclHead = classHead,
-          classDeclFundeps = classFundeps,
-          classDeclItems = items
+        { tcdCExt = (noAnn, EpNoLayout),
+          tcdModifiers = [],
+          tcdCtxt = hsContext <$> context,
+          tcdLName = lTcUName name,
+          tcdTyVars = qTyVars params,
+          tcdFixity = fixity,
+          tcdFDs = classFundeps,
+          tcdDecls = bodyDecls items
         }
 
-classFundepsParser :: P [FunctionalDependency]
+classFundepsParser :: P [LHsFunDep GhcPs]
 classFundepsParser = do
   expectedTok TkReservedPipe
   classFundepParser `sepBy1` expectedTok TkSpecialComma
 
-classFundepParser :: P FunctionalDependency
-classFundepParser = withSpan $ do
+classFundepParser :: P (LHsFunDep GhcPs)
+classFundepParser = withSpanAnn atSpan $ do
   determinedBy <- many lowerIdentifierParser
   expectedTok TkReservedRightArrow
   determines <- many lowerIdentifierParser
-  pure $ \span' ->
-    FunctionalDependency
-      { functionalDependencySourceSpan = span',
-        functionalDependencyDeterminers = determinedBy,
-        functionalDependencyDetermined = determines
-      }
+  pure (FunDep noAnn (map lTyVarName determinedBy) (map lTyVarName determines))
+
+lTyVarName :: Text -> LocatedN RdrName
+lTyVarName = lA . tyVarRdrName
 
 lowerIdentifierParser :: P Text
 lowerIdentifierParser =
@@ -746,101 +922,109 @@ whereClauseItemsParser itemParser = do
   bracedSemiSep BlockStrict itemParser <|> plainSemiSep1 itemParser <|> pure []
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.classDeclItemParser'.
-classDeclItemParser :: P ClassDeclItem
+classDeclItemParser :: P PDecl
 classDeclItemParser = do
   pending <- pendingPragmas
   case pending of
-    _ : _ -> uncurry ClassItemSourceSpan . fmap ClassItemPragma <$> pragmaWithSpanParser
+    _ : _ -> pragmaDeclParser
     [] -> classDeclOrdinaryItemParser
 
-classDeclOrdinaryItemParser :: P ClassDeclItem
+classDeclOrdinaryItemParser :: P PDecl
 classDeclOrdinaryItemParser = do
   (tokKind, nextTokKind) <- lookAhead peekTwoTokenKinds
   typeSigPrefix <- startsWithTypeSig
   case tokKind of
-    TkKeywordInfix -> fixityItemParser ClassItemSourceSpan ClassItemFixity
-    TkKeywordInfixl -> fixityItemParser ClassItemSourceSpan ClassItemFixity
-    TkKeywordInfixr -> fixityItemParser ClassItemSourceSpan ClassItemFixity
+    TkKeywordInfix -> fixityItemParser
+    TkKeywordInfixl -> fixityItemParser
+    TkKeywordInfixr -> fixityItemParser
     TkKeywordData -> classDataFamilyDeclParser
     TkKeywordDefault -> classDefaultSigItemParser
     TkKeywordType
       | nextTokKind == TkKeywordInstance -> classDefaultTypeInstParser True
       | otherwise -> try classTypeFamilyDeclParser <|> classDefaultTypeInstParser False
     _
-      | typeSigPrefix -> typeSigItemParser ClassItemSourceSpan ClassItemTypeSig
-      | otherwise -> valueItemParser ClassItemSourceSpan ClassItemDefault
+      | typeSigPrefix -> typeSigItemParser
+      | otherwise -> valueItemParser
 
-classDefaultSigItemParser :: P ClassDeclItem
-classDefaultSigItemParser = withSpanAnn ClassItemSourceSpan $ do
+classDefaultSigItemParser :: P PDecl
+classDefaultSigItemParser = declAt $ do
   expectedTok TkKeywordDefault
   name <- binderNameParser
   expectedTok TkReservedDoubleColon
-  ClassItemDefaultSig name <$> typeSignatureParser
+  ty <- typeSignatureParser
+  pure (SigD noExtField (ClassOpSig noAnn True [lUName name] (toSigType ty)))
 
 -- | The overlap pragma and the warning pragma after @instance@.
-overlapAndWarningPragmas :: P ([Pragma], Maybe Pragma)
-overlapAndWarningPragmas = do
-  (overlap, warning) <- takeTwoPragmas overlapPragma warningPragma
-  pure (maybeToList overlap, warning)
+overlapAndWarningPragmas :: P (Maybe (LocatedA (OverlapMode GhcPs)), Maybe Pragma)
+overlapAndWarningPragmas = takeTwoPragmas overlapPragma warningPragma
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.instanceOverlapPragmaParser'.
-overlapPragma :: Pragma -> Maybe Pragma
+overlapPragma :: Pragma -> Maybe (LocatedA (OverlapMode GhcPs))
 overlapPragma p =
   case pragmaType p of
-    PragmaInstanceOverlap _ -> Just p
+    PragmaInstanceOverlap overlap ->
+      Just . lA . ($ (NoSourceText, noAnn)) $
+        case overlap of
+          S.Overlapping -> Overlapping
+          S.Overlappable -> Overlappable
+          S.Overlaps -> Overlaps
+          S.Incoherent -> Incoherent
     _ -> Nothing
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.instanceDeclParser'.
-instanceDeclParser :: P Decl
-instanceDeclParser = withSpanAnn DeclSourceSpan $ do
+instanceDeclParser :: P PDecl
+instanceDeclParser = declAt $ do
   expectedTok TkKeywordInstance
-  (overlapPragmas, warningText) <- overlapAndWarningPragmas
+  (overlap, warning) <- overlapAndWarningPragmas
   forallBinders <- optional explicitForallParser
   (context, instanceHead) <- declHeadWithOptionalContext typeInfixParser
   items <- whereClauseItemsParser instanceDeclItemParser <|> pure []
+  when (isJust warning) (unsupported "instance warning pragma")
   pure $
-    DeclInstance
-      InstanceDecl
-        { instanceDeclPragmas = overlapPragmas,
-          instanceDeclWarning = warningText,
-          instanceDeclForall = fromMaybe [] forallBinders,
-          instanceDeclContext = fromMaybe [] context,
-          instanceDeclHead = instanceHead,
-          instanceDeclItems = items
+    InstD noExtField . ClsInstD noExtField $
+      ClsInstDecl
+        { cid_ext = (Nothing, noAnn),
+          cid_modifiers = [],
+          cid_poly_ty = instanceSigType (fromMaybe [] forallBinders) (fromMaybe [] context) instanceHead,
+          cid_decls = bodyDecls items,
+          cid_overlap_mode = overlap
         }
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.instanceDeclItemParser'.
-instanceDeclItemParser :: P InstanceDeclItem
+instanceDeclItemParser :: P PDecl
 instanceDeclItemParser = do
   pending <- pendingPragmas
   case pending of
-    _ : _ -> uncurry InstanceItemSourceSpan . fmap InstanceItemPragma <$> pragmaWithSpanParser
+    _ : _ -> pragmaDeclParser
     [] -> do
       tok <- peekToken
       typeSigPrefix <- startsWithTypeSig
       case lexTokenKind tok of
-        TkKeywordInfix -> fixityItemParser InstanceItemSourceSpan InstanceItemFixity
-        TkKeywordInfixl -> fixityItemParser InstanceItemSourceSpan InstanceItemFixity
-        TkKeywordInfixr -> fixityItemParser InstanceItemSourceSpan InstanceItemFixity
+        TkKeywordInfix -> fixityItemParser
+        TkKeywordInfixl -> fixityItemParser
+        TkKeywordInfixr -> fixityItemParser
         TkKeywordData -> instanceDataFamilyInstParser False
         TkKeywordNewtype -> instanceDataFamilyInstParser True
         TkKeywordType -> instanceTypeFamilyInstParser
         _
-          | typeSigPrefix -> typeSigItemParser InstanceItemSourceSpan InstanceItemTypeSig
-          | otherwise -> valueItemParser InstanceItemSourceSpan InstanceItemBind
+          | typeSigPrefix -> typeSigItemParser
+          | otherwise -> valueItemParser
 
-fixityItemParser :: (SourceSpan -> a -> a) -> (FixityAssoc -> Maybe IEEntityNamespace -> Maybe Int -> [UnqualifiedName] -> a) -> P a
-fixityItemParser ann ctor = withSpanAnn ann $ do
+fixityItemParser :: P PDecl
+fixityItemParser = declAt $ do
   (assoc, prec, mNamespace, ops) <- fixityDeclPartsParser
-  pure (ctor assoc mNamespace prec ops)
+  pure (SigD noExtField (FixSig noAnn (fixitySig assoc mNamespace prec ops)))
 
-typeSigItemParser :: (SourceSpan -> a -> a) -> ([UnqualifiedName] -> Type -> a) -> P a
-typeSigItemParser ann ctor = withSpanAnn ann $ uncurry ctor <$> typedSignaturePrefixParser typeSignatureParser
+-- | A method signature of a class or instance body.
+typeSigItemParser :: P PDecl
+typeSigItemParser = declAt $ do
+  (names, ty) <- typedSignaturePrefixParser typeSignatureParser
+  pure (SigD noExtField (ClassOpSig noAnn False (map lUName names) (toSigType ty)))
 
-valueItemParser :: (SourceSpan -> a -> a) -> (ValueDecl -> a) -> P a
-valueItemParser ann ctor = withSpan $ do
-  (headForm, name, pats) <- functionHeadParser
-  (\rhs !span' -> let !value = functionBindValue span' headForm name pats rhs in ann span' $! ctor value) <$> equationRhsParser
+valueItemParser :: P PDecl
+valueItemParser = withSpan $ do
+  (fixity, name, pats) <- functionHeadParser
+  (\rhs !span' -> PDecl (atSpan span' (ValD noExtField (functionBind span' fixity name pats rhs)))) <$> equationRhsParser
 
 -------------------------------------------------------------------------------
 -- Names
@@ -872,16 +1056,19 @@ constructorNameParser =
 -- RULES pragmas
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.rulesDeclParser'.
-rulesDeclParser :: P Decl
-rulesDeclParser = withSpanAnn DeclSourceSpan $ do
+rulesDeclParser :: P PDecl
+rulesDeclParser = declAt $ do
   expectedTok (TkPragmaOpen "RULES")
   rules <- semiSep ruleDeclParser
   expectedTok TkPragmaClose
-  pure (DeclRules rules)
+  pure (RuleD noExtField (HsRules (noAnn, NoSourceText) rules))
+
+-- | A binder of a rule: its name and its type.
+data RuleBinder = RuleBinder !SrcSpan !UnqualifiedName !(Maybe LType)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.ruleDeclParser'.
-ruleDeclParser :: P RuleDecl
-ruleDeclParser = withSpan $ do
+ruleDeclParser :: P (LRuleDecl GhcPs)
+ruleDeclParser = withSpanAnn atSpan $ do
   name <- stringTextParser
   activation <- optional ruleActivationParser
   binders <- ruleForallParser <|> pure []
@@ -894,25 +1081,38 @@ ruleDeclParser = withSpan $ do
   lhs <- exprParser
   expectedTok TkReservedEquals
   rhs <- exprParser
-  pure $ \span' ->
-    RuleDecl
-      { ruleSourceSpan = span',
-        ruleName = name,
-        ruleActivation = activation,
-        ruleTypeBinders = typeBinders,
-        ruleBinders = termBinders,
-        ruleLhs = lhs,
-        ruleRhs = rhs
+  pure
+    HsRule
+      { rd_ext = (noAnn, NoSourceText),
+        rd_name = lA (textHText name),
+        rd_act = fromMaybe AlwaysActive activation,
+        rd_bndrs =
+          RuleBndrs
+            { rb_ext = noAnn,
+              rb_tyvs =
+                case typeBinders of
+                  [] -> Nothing
+                  _ -> Just (map (toTyVarBndr ()) typeBinders),
+              rb_tmvs = map ruleBndr termBinders
+            },
+        rd_lhs = lhs,
+        rd_rhs = rhs
       }
+  where
+    ruleBndr (RuleBinder sp binder mTy) =
+      atSpan sp $
+        case mTy of
+          Nothing -> RuleBndr noAnn (lUName binder)
+          Just ty -> RuleBndrSig noAnn (lUName binder) (HsPS noAnn ty)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.ruleActivationParser'.
-ruleActivationParser :: P RuleActivation
+ruleActivationParser :: P ActivationGhc
 ruleActivationParser = do
   expectedTok TkSpecialLBracket
   delimited $ do
     activation <-
-      (ruleTildeParser *> (RuleActiveBefore <$> rulePhaseParser <|> pure RuleNeverActive))
-        <|> (RuleActiveAfter <$> rulePhaseParser)
+      (ruleTildeParser *> (ActiveBefore <$> rulePhaseParser <|> pure NeverActive))
+        <|> (ActiveAfter <$> rulePhaseParser)
     expectedTok TkSpecialRBracket
     pure activation
   where
@@ -958,126 +1158,142 @@ ruleForallParser = do
           _ -> Nothing
 
 ruleBinderToTyVarBinder :: RuleBinder -> TyVarBinder
-ruleBinderToTyVarBinder binder =
-  TyVarBinder
-    { tyVarBinderSourceSpan = ruleBinderSourceSpan binder,
-      tyVarBinderName = unqualifiedNameText (ruleBinderName binder),
-      tyVarBinderKind = ruleBinderType binder,
-      tyVarBinderSpecificity = TyVarBSpecified,
-      tyVarBinderVisibility = TyVarBVisible
-    }
+ruleBinderToTyVarBinder (RuleBinder sp name mTy) =
+  TyVarBinder sp (unqualifiedNameText name) mTy False False
 
 -------------------------------------------------------------------------------
 -- Foreign declarations
 
+data ForeignDirection = ForeignImportDir | ForeignExportDir
+
 -- | 'GHC.Parser.Aihc.Internal.Decl.foreignDeclParser'.
-foreignDeclParser :: P Decl
-foreignDeclParser = withSpanAnn DeclSourceSpan $ do
+foreignDeclParser :: P PDecl
+foreignDeclParser = declAt $ do
   expectedTok TkKeywordForeign
   direction <-
-    (ForeignImport <$ expectedTok TkKeywordImport)
-      <|> (ForeignExport <$ varIdTok "export")
-  callConv <-
-    (CCall <$ varIdTok "ccall")
-      <|> (StdCall <$ varIdTok "stdcall")
-      <|> (CApi <$ varIdTok "capi")
-      <|> (CPrim <$ varIdTok "prim")
-      <|> (JavaScript <$ varIdTok "javascript")
+    (ForeignImportDir <$ expectedTok TkKeywordImport)
+      <|> (ForeignExportDir <$ varIdTok "export")
+  cc <-
+    (CCallConv <$ varIdTok "ccall")
+      <|> (StdCallConv <$ varIdTok "stdcall")
+      <|> (CApiConv <$ varIdTok "capi")
+      <|> (PrimCallConv <$ varIdTok "prim")
+      <|> (JavaScriptCallConv <$ varIdTok "javascript")
   safety <-
     case direction of
-      ForeignImport ->
+      ForeignImportDir ->
         optional
-          ( (Safe <$ varIdTok "safe")
-              <|> (Unsafe <$ varIdTok "unsafe")
-              <|> (Interruptible <$ varIdTok "interruptible")
+          ( (PlaySafe <$ varIdTok "safe")
+              <|> (PlayRisky <$ varIdTok "unsafe")
+              <|> (PlayInterruptible <$ varIdTok "interruptible")
           )
-      ForeignExport -> pure Nothing
-  entity <- optional (foreignEntityFromString <$> stringTextParser)
+      ForeignExportDir -> pure Nothing
+  entity <- optional stringTextParser
   name <- binderNameParser
   expectedTok TkReservedDoubleColon
   ty <- typeSignatureParser
-  pure $
-    DeclForeign
-      ForeignDecl
-        { foreignDirection = direction,
-          foreignCallConv = callConv,
-          foreignSafety = safety,
-          foreignEntity = fromMaybe ForeignEntityOmitted entity,
-          foreignName = name,
-          foreignType = ty
-        }
+  let lname = lUName name
+      sig = toSigType ty
+  pure . ForD noExtField $
+    case direction of
+      ForeignImportDir ->
+        let (header, importSpec) = foreignImportSpec entity
+         in ForeignImport (noAnn, noAnn, noAnn) [] lname sig (CImport (lA NoSourceText) (lA cc) (lA (fromMaybe PlaySafe safety)) header importSpec)
+      ForeignExportDir ->
+        -- GHC uses the entity string as it is, or the name if the string
+        -- is empty or missing (see 'GHC.Parser.PostProcess.mkExport').
+        let label' =
+              case entity of
+                Just text | not (T.null text) -> text
+                _ -> unqualifiedNameText name
+         in ForeignExport (noAnn, noAnn, noAnn) [] lname sig (CExport (lA NoSourceText) (lA (CExportStatic (textHText label') cc)))
 
-foreignEntityFromString :: Text -> ForeignEntitySpec
-foreignEntityFromString txt
-  | txt == "dynamic" = ForeignEntityDynamic
-  | txt == "wrapper" = ForeignEntityWrapper
-  | txt == "static" = ForeignEntityStatic Nothing
-  | Just rest <- T.stripPrefix "static " txt = ForeignEntityStatic (Just rest)
-  | txt == "&" = ForeignEntityAddress Nothing
-  | Just rest <- T.stripPrefix "&" txt = ForeignEntityAddress (Just rest)
-  | otherwise = ForeignEntityNamed txt
+-- | The entity string of a foreign import, as aihc-parser reads it.
+foreignImportSpec :: Maybe Text -> (Maybe (Header GhcPs), CImportSpec GhcPs)
+foreignImportSpec mEntity =
+  case mEntity of
+    Nothing -> (Nothing, CFunction (staticTarget ""))
+    Just txt
+      | txt == "dynamic" -> (Nothing, CFunction (DynamicTarget noExtField))
+      | txt == "wrapper" -> (Nothing, CWrapper)
+      | txt == "static" -> (Nothing, CFunction (staticTarget "static"))
+      | Just rest <- T.stripPrefix "static " txt -> (Nothing, CFunction (staticTarget rest))
+      | txt == "&" -> (Nothing, CLabel (textHText "&"))
+      | Just rest <- T.stripPrefix "&" txt -> (Nothing, CLabel (textHText rest))
+      | otherwise ->
+          case T.words txt of
+            [headerName, symbol]
+              | ".h" `T.isSuffixOf` headerName ->
+                  (Just (Header NoSourceText (textHText headerName)), CFunction (staticTarget symbol))
+            _ -> (Nothing, CFunction (staticTarget txt))
+  where
+    staticTarget name = StaticTarget NoSourceText (textHText name) ForeignFunction
 
 -------------------------------------------------------------------------------
 -- Type synonyms, kind signatures and role annotations
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeDeclarationParser'.
-typeDeclarationParser :: P Decl
-typeDeclarationParser = withSpanAnn DeclSourceSpan $ do
+typeDeclarationParser :: P PDecl
+typeDeclarationParser = declAt $ do
   expectedTok TkKeywordType
-  typeHead <- typeDeclHeadParser
+  DeclHead name params fixity <- typeDeclHeadParser
   nextTok <- anySingle
   case lexTokenKind nextTok of
     TkReservedDoubleColon
-      | null (binderHeadParams typeHead) ->
-          DeclStandaloneKindSig (binderHeadName typeHead) <$> typeParser
+      | null params ->
+          KindSigD noExtField . StandaloneKindSig noAnn (lTcUName name) . toSigType <$> typeParser
     TkReservedEquals -> do
       body <- typeParser
-      pure (DeclTypeSyn TypeSynDecl {typeSynHead = typeHead, typeSynBody = body})
+      pure (TyClD noExtField (SynDecl noAnn (lTcUName name) (qTyVars params) fixity body))
     _ -> failHere
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.roleAnnotationDeclParser'.
-roleAnnotationDeclParser :: P Decl
-roleAnnotationDeclParser = withSpanAnn DeclSourceSpan $ do
+roleAnnotationDeclParser :: P PDecl
+roleAnnotationDeclParser = declAt $ do
   expectedTok TkKeywordType
   varIdTok "role"
   typeName <- constructorUnqualifiedNameParser <|> parens constructorOperatorUnqualifiedNameParser
   roles <- many roleParser
-  pure (DeclRoleAnnotation RoleAnnotation {roleAnnotationName = typeName, roleAnnotationRoles = roles})
+  pure (RoleAnnotD noExtField (RoleAnnotDecl noAnn (lTcUName typeName) roles))
   where
     roleParser =
-      (RoleNominal <$ varIdTok "nominal")
-        <|> (RoleRepresentational <$ varIdTok "representational")
-        <|> (RolePhantom <$ varIdTok "phantom")
-        <|> (RoleInfer <$ expectedTok TkKeywordUnderscore)
+      withSpanAnn atSpan $
+        (Just Hs.Nominal <$ varIdTok "nominal")
+          <|> (Just Hs.Representational <$ varIdTok "representational")
+          <|> (Just Hs.Phantom <$ varIdTok "phantom")
+          <|> (Nothing <$ expectedTok TkKeywordUnderscore)
 
 -------------------------------------------------------------------------------
 -- Type data
 
--- | 'GHC.Parser.Aihc.Internal.Decl.typeDataDeclParser'.
-typeDataDeclParser :: P Decl
-typeDataDeclParser = withSpanAnn DeclSourceSpan $ do
+-- | 'GHC.Parser.Aihc.Internal.Decl.typeDataDeclParser'. The constructors of
+-- a @type data@ declaration are in 'tcClsName' (see
+-- 'GHC.Parser.PostProcess.checkNewOrData').
+typeDataDeclParser :: P PDecl
+typeDataDeclParser = declAt $ do
   expectedTok TkKeywordType
   expectedTok TkKeywordData
-  typeHead <- typeDeclHeadParser
+  DeclHead name params fixity <- typeDeclHeadParser
   inlineKind <- optionalTokThen TkReservedDoubleColon typeParser
   constructors <- whereClauseItemsParser gadtTypeDataConDeclParser <|> traditionalStyle
   pure $
-    DeclTypeData
-      DataDecl
-        { dataDeclCTypePragma = Nothing,
-          dataDeclHead = typeHead,
-          dataDeclContext = [],
-          dataDeclKind = inlineKind,
-          dataDeclConstructors = constructors,
-          dataDeclDeriving = []
-        }
+    TyClD noExtField $
+      DataDecl noExtField [] (lTcUName name) (qTyVars params) fixity $
+        hsDataDefn [] inlineKind (DataTypeCons True (map typeDataCon constructors)) []
   where
     traditionalStyle =
       fromMaybe [] <$> optionalTokThen TkReservedEquals (typeDataConDeclParser `sepBy1` expectedTok TkReservedPipe)
+    typeDataCon (L l con) =
+      L l $
+        case con of
+          ConDeclGADT {con_names = names} -> con {con_names = fmap (fmap promote) names}
+          ConDeclH98 {con_name = conName} -> con {con_name = fmap promote conName}
+          XConDecl {} -> con
+    promote name = fromMaybe name (promoteRdrName name)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeDataConDeclParser'.
-typeDataConDeclParser :: P DataConDecl
-typeDataConDeclParser = label "constructor" $ withSpanAnn DataConSourceSpan $ do
+typeDataConDeclParser :: P (LConDecl GhcPs)
+typeDataConDeclParser = label "constructor" $ withSpanAnn atSpan $ do
   (forallVars, context) <- dataConQualifiersParser
   try (prefixParser forallVars context) <|> infixParser forallVars context
   where
@@ -1086,44 +1302,42 @@ typeDataConDeclParser = label "constructor" $ withSpanAnn DataConSourceSpan $ do
       args <- many typeDataConArgParser
       followed <- optional (try (lookAhead constructorOperatorParser))
       guardP (isNothing followed)
-      pure (PrefixCon forallVars context conName args)
+      pure (h98 forallVars context (lUName conName) (PrefixCon noExtField (map conField args)))
     infixParser forallVars context = do
       lhs <- typeDataConArgParser
       op <- constructorOperatorUnqualifiedNameParser <|> backtickConstructor
-      InfixCon forallVars context lhs op <$> typeDataConArgParser
+      rhs <- typeDataConArgParser
+      pure (h98 forallVars context (lUName op) (InfixCon noExtField (conField lhs) (conField rhs)))
     backtickConstructor = do
       expectedTok TkSpecialBacktick
       name <- constructorUnqualifiedNameParser
       expectedTok TkSpecialBacktick
       pure name
 
-typeDataConArgParser :: P BangType
-typeDataConArgParser = withSpanAnn plainBangType typeAtomParser
+typeDataConArgParser :: P BangTy
+typeDataConArgParser = plainBangType <$> typeAtomParser
 
-plainBangType :: SourceSpan -> Type -> BangType
-plainBangType span' = BangType span' [] False False
+plainBangType :: LType -> BangTy
+plainBangType = BangTy NoSrcUnpack NoSrcStrict
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.gadtTypeDataConDeclParser'.
-gadtTypeDataConDeclParser :: P DataConDecl
-gadtTypeDataConDeclParser = withSpanAnn DataConSourceSpan $ do
+gadtTypeDataConDeclParser :: P (LConDecl GhcPs)
+gadtTypeDataConDeclParser = withSpanAnn atSpan $ do
   names <- gadtConNameParser `sepBy1` expectedTok TkSpecialComma
   expectedTok TkReservedDoubleColon
   forallBinders <- many forallTelescopeParser
   context <- contextPrefixDispatchList
-  GadtCon forallBinders context names <$> bodyParser
+  gadtConDecl forallBinders context names <$> bodyParser
   where
     bodyParser = do
-      firstTy <- spanned
-      rest <- many ((,) <$> arrowKindParser <*> spanned)
+      firstTy <- typeAppParser
+      rest <- many ((,) <$> arrowKindParser <*> typeAppParser)
       case rest of
-        [] -> pure (GadtPrefixBody [] (snd firstTy))
+        [] -> pure (GadtPrefixBody [] firstTy)
         _ ->
           let allTys = firstTy : map snd rest
               arrowKinds = map fst rest
-              argTys = init allTys
-              resultTy = snd (last allTys)
-           in pure (GadtPrefixBody (zip (map (uncurry plainBangType) argTys) arrowKinds) resultTy)
-    spanned = withSpanAnn (,) typeAppParser
+           in pure (GadtPrefixBody (zip (map plainBangType (init allTys)) arrowKinds) (last allTys))
 
 gadtConNameParser :: P UnqualifiedName
 gadtConNameParser =
@@ -1134,78 +1348,49 @@ gadtConNameParser =
 -- Type families
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyDeclParser'.
-typeFamilyDeclParser :: P Decl
+typeFamilyDeclParser :: P PDecl
 typeFamilyDeclParser =
-  withSpanAnn DeclSourceSpan $
-    DeclTypeFamilyDecl <$> typeFamilyDeclBodyParser True
+  declAt (TyClD noExtField . FamDecl noExtField <$> typeFamilyDeclBodyParser TopLevel True)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyDeclBodyParser'. The argument is
 -- 'True' if the @family@ keyword is required.
-typeFamilyDeclBodyParser :: Bool -> P TypeFamilyDecl
-typeFamilyDeclBodyParser familyRequired = do
+typeFamilyDeclBodyParser :: TopLevelFlag -> Bool -> P (FamilyDecl GhcPs)
+typeFamilyDeclBodyParser topLevel familyRequired = do
   expectedTok TkKeywordType
   explicitFamilyKeyword <-
     if familyRequired
       then True <$ varIdTok "family"
       else optionalTok (TkVarId "family")
-  (headForm, headType, params) <- typeFamilyHeadParser
-  resultSig <- typeFamilyResultSigParser explicitFamilyKeyword
+  DeclHead name params fixity <- declHeadParserWith (nameToUnqualified <$> typeFamilyOperatorParser)
+  (resultSig, injectivity) <- typeFamilyResultSigParser explicitFamilyKeyword
   equations <-
     if familyRequired
       then optional (try (whereClauseItemsParser typeFamilyEqParser))
       else pure Nothing
-  pure
-    TypeFamilyDecl
-      { typeFamilyDeclHeadForm = headForm,
-        typeFamilyDeclExplicitFamilyKeyword = explicitFamilyKeyword,
-        typeFamilyDeclHead = headType,
-        typeFamilyDeclParams = params,
-        typeFamilyDeclResultSig = resultSig,
-        typeFamilyDeclEquations = equations
-      }
-
--- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyHeadParser'.
-typeFamilyHeadParser :: P (TypeHeadForm, Type, [TyVarBinder])
-typeFamilyHeadParser = withSpan $ do
-  binderHead <- declHeadParserWith (nameToUnqualified <$> typeFamilyOperatorParser)
-  pure (`binderHeadToTypeFamilyHead` binderHead)
-
-binderHeadToTypeFamilyHead :: SourceSpan -> BinderHead UnqualifiedName -> (TypeHeadForm, Type, [TyVarBinder])
-binderHeadToTypeFamilyHead span' binderHead =
-  case binderHead of
-    PrefixBinderHead name params ->
-      ( TypeHeadPrefix,
-        TSourceSpan span' (TCon (qualifyName Nothing name) Unpromoted),
-        params
-      )
-    InfixBinderHead lhs op rhs tailParams ->
-      ( TypeHeadInfix,
-        TSourceSpan span' (TInfix (binderTypeVar lhs) (qualifyName Nothing op) Unpromoted (binderTypeVar rhs)),
-        [lhs, rhs] <> tailParams
-      )
-  where
-    binderTypeVar binder = TVar (UnqualifiedName NameVarId (tyVarBinderName binder) (tyVarBinderSourceSpan binder))
+  let info = maybe (OpenTypeFamily noExtField) (ClosedTypeFamily noAnn . Just) equations
+  pure (FamilyDecl noAnn info topLevel (lTcUName name) (qTyVars params) fixity (lA resultSig) injectivity)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyResultSigParser'.
-typeFamilyResultSigParser :: Bool -> P (Maybe TypeFamilyResultSig)
+typeFamilyResultSigParser :: Bool -> P (FamilyResultSig GhcPs, Maybe (LInjectivityAnn GhcPs))
 typeFamilyResultSigParser explicitFamily =
-  optional (kindSigParser <|> namedSigParser)
+  fromMaybe (NoSig noExtField, Nothing) <$> optional (kindSigParser <|> namedSigParser)
   where
-    kindSigParser = TypeFamilyKindSig <$> (expectedTok TkReservedDoubleColon *> typeParser)
+    kindSigParser = (\kind -> (KindSig noExtField kind, Nothing)) <$> (expectedTok TkReservedDoubleColon *> typeParser)
     namedSigParser = do
       expectedTok TkReservedEquals
       result <- namedResultBinderParser
       mInjectivity <- optional typeFamilyInjectivityParser
+      let sig = TyVarSig noExtField (toTyVarBndr () result)
       case mInjectivity of
-        Just injectivity -> pure (TypeFamilyInjectiveSig result injectivity)
+        Just injectivity -> pure (sig, Just injectivity)
         Nothing
-          | explicitFamily -> pure (TypeFamilyTyVarSig result)
+          | explicitFamily -> pure (sig, Nothing)
           | otherwise -> failHere
     namedResultBinderParser =
       withSpan $
         ( do
             ident <- lowerIdentifierParser
-            pure (\span' -> TyVarBinder span' ident Nothing TyVarBSpecified TyVarBVisible)
+            pure (\span' -> TyVarBinder span' ident Nothing False False)
         )
           <|> ( do
                   expectedTok TkSpecialLParen
@@ -1214,124 +1399,175 @@ typeFamilyResultSigParser explicitFamily =
                     expectedTok TkReservedDoubleColon
                     kind <- typeParser
                     expectedTok TkSpecialRParen
-                    pure (\span' -> TyVarBinder span' ident (Just kind) TyVarBSpecified TyVarBVisible)
+                    pure (\span' -> TyVarBinder span' ident (Just kind) False False)
               )
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyInjectivityParser'.
-typeFamilyInjectivityParser :: P TypeFamilyInjectivity
-typeFamilyInjectivityParser = withSpan $ do
+typeFamilyInjectivityParser :: P (LInjectivityAnn GhcPs)
+typeFamilyInjectivityParser = withSpanAnn atSpan $ do
   expectedTok TkReservedPipe
   result <- lowerIdentifierParser
   expectedTok TkReservedRightArrow
   determined <- some lowerIdentifierParser
-  pure $ \span' ->
-    TypeFamilyInjectivity
-      { typeFamilyInjectivitySourceSpan = span',
-        typeFamilyInjectivityResult = result,
-        typeFamilyInjectivityDetermined = determined
-      }
+  pure (InjectivityAnn noAnn (lTyVarName result) (map lTyVarName determined))
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyEqParser'.
-typeFamilyEqParser :: P TypeFamilyEq
-typeFamilyEqParser = withSpan $ do
+typeFamilyEqParser :: P (LTyFamInstEqn GhcPs)
+typeFamilyEqParser = withSpanAnn atSpan $ do
   forallBinders <- explicitForallParser <|> pure []
   (headForm, lhs) <- typeFamilyLhsParser
   expectedTok TkReservedEquals
   rhs <- typeParser
-  pure $ \span' ->
-    TypeFamilyEq
-      { typeFamilyEqSourceSpan = span',
-        typeFamilyEqForall = forallBinders,
-        typeFamilyEqHeadForm = headForm,
-        typeFamilyEqLhs = lhs,
-        typeFamilyEqRhs = rhs
-      }
+  tyFamInstEqn forallBinders headForm lhs rhs
+
+-- | The equation of a type family instance.
+tyFamInstEqn :: [TyVarBinder] -> LexicalFixity -> LType -> LType -> P (TyFamInstEqn GhcPs)
+tyFamInstEqn forallBinders headForm lhs rhs = do
+  (name, args, fixity) <- familyLhsParts headForm lhs
+  pure (FamEqn ([], [], noAnn) name (outerFamBndrs forallBinders) (map (HsValArg noExtField) args) fixity rhs)
+
+outerFamBndrs :: [TyVarBinder] -> HsOuterFamEqnTyVarBndrs GhcPs
+outerFamBndrs binders =
+  case binders of
+    [] -> HsOuterImplicit noExtField
+    _ -> HsOuterExplicit noAnn (map (toTyVarBndr ()) binders)
+
+-- | The name, the arguments and the fixity of the left-hand side of a type
+-- or data family instance. The prefix form takes the spine of type
+-- applications through parentheses.
+familyLhsParts :: LexicalFixity -> LType -> P (LocatedN RdrName, [LType], LexicalFixity)
+familyLhsParts form lhs =
+  case form of
+    Infix
+      | L _ (HsOpTy _ left (L _ (HsTyVar _ _ (L l op))) right) <- peelTypeHead lhs ->
+          pure (L l (tcRdrName op), [left, right], Infix)
+    _ -> do
+      let (fun, args) = typeAppSpine lhs []
+      name <- typeHeadName fun
+      pure (name, args, Prefix)
+  where
+    typeAppSpine ty args =
+      case unLoc ty of
+        HsAppTy _ fun arg -> typeAppSpine fun (arg : args)
+        HsParTy _ inner -> typeAppSpine inner args
+        _ -> (ty, args)
+
+-- | The name of a type family at the head of an equation.
+typeHeadName :: LType -> P (LocatedN RdrName)
+typeHeadName ty =
+  case peelTypeHead ty of
+    L _ (HsTyVar _ _ (L l name))
+      | isTypeVariable name || isExactOrOrig name -> unsupported "type family head"
+      | otherwise -> pure (L l (tcRdrName name))
+    L _ (HsOpTy _ _ (L _ (HsTyVar _ _ (L l op))) _) -> pure (L l (tcRdrName op))
+    _ -> unsupported "type family head"
+  where
+    isTypeVariable name = isRdrTyVar name && not (isQual name)
+    isExactOrOrig name =
+      case name of
+        Exact {} -> True
+        Orig {} -> True
+        _ -> False
+
+-- | Without parentheses.
+peelTypeHead :: LType -> LType
+peelTypeHead (L _ (HsParTy _ inner)) = peelTypeHead inner
+peelTypeHead ty = ty
+
+-- | The name of a type constructor in 'tcClsName', as GHC's parser gives the
+-- name of a type family in an equation.
+tcRdrName :: RdrName -> RdrName
+tcRdrName name =
+  case name of
+    Unqual occ -> Unqual (tcOcc occ)
+    Qual m occ -> Qual m (tcOcc occ)
+    _ -> name
+  where
+    tcOcc occ
+      | isTcClsNameSpace (occNameSpace occ) = occ
+      | otherwise = mkOccNameFS tcClsName (occNameFS occ)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyLhsParser'.
-typeFamilyLhsParser :: P (TypeHeadForm, Type)
+typeFamilyLhsParser :: P (LexicalFixity, LType)
 typeFamilyLhsParser = do
   lhs <- typeAppParser
   hasInfixTail <- optional (lookAhead typeInfixOperatorParser)
   case hasInfixTail of
     Just _ -> do
       rest <- many ((,) <$> typeInfixOperatorParser <*> typeAppParser)
-      pure (TypeHeadInfix, foldInfixR buildInfixType lhs rest)
-    Nothing -> pure (TypeHeadPrefix, lhs)
-  where
-    buildInfixType left ((op, promoted), right) = TInfix left op promoted right
+      pure (Infix, foldInfixR infixType lhs rest)
+    Nothing -> pure (Prefix, lhs)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataFamilyDeclParser'.
-dataFamilyDeclParser :: P Decl
-dataFamilyDeclParser = withSpanAnn DeclSourceSpan $ do
+dataFamilyDeclParser :: P PDecl
+dataFamilyDeclParser = declAt $ do
   expectedTok TkKeywordData
   varIdTok "family"
-  head' <- typeDeclHeadParser
+  TyClD noExtField . FamDecl noExtField <$> dataFamilyDeclBody TopLevel
+
+-- | The head and the kind of a data family.
+dataFamilyDeclBody :: TopLevelFlag -> P (FamilyDecl GhcPs)
+dataFamilyDeclBody topLevel = do
+  DeclHead name params fixity <- typeDeclHeadParser
   kind <- optionalTokThen TkReservedDoubleColon typeParser
-  pure (DeclDataFamilyDecl DataFamilyDecl {dataFamilyDeclHead = head', dataFamilyDeclKind = kind})
+  pure (FamilyDecl noAnn (DataFamily noExtField) topLevel (lTcUName name) (qTyVars params) fixity (lA (maybe (NoSig noExtField) (KindSig noExtField) kind)) Nothing)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.typeFamilyInstParser'.
-typeFamilyInstParser :: P Decl
-typeFamilyInstParser = withSpanAnn DeclSourceSpan $ do
+typeFamilyInstParser :: P PDecl
+typeFamilyInstParser = declAt $ do
   expectedTok TkKeywordType
   expectedTok TkKeywordInstance
-  DeclTypeFamilyInst <$> typeFamilyInstBodyParser
+  InstD noExtField . TyFamInstD noExtField <$> typeFamilyInstBodyParser
 
-typeFamilyInstBodyParser :: P TypeFamilyInst
+typeFamilyInstBodyParser :: P (TyFamInstDecl GhcPs)
 typeFamilyInstBodyParser = do
   forallBinders <- explicitForallParser <|> pure []
   (headForm, lhs) <- typeFamilyLhsParser
   expectedTok TkReservedEquals
   rhs <- typeParser
-  pure
-    TypeFamilyInst
-      { typeFamilyInstForall = forallBinders,
-        typeFamilyInstHeadForm = headForm,
-        typeFamilyInstLhs = lhs,
-        typeFamilyInstRhs = rhs
-      }
+  TyFamInstDecl (noAnn, noAnn) <$> tyFamInstEqn forallBinders headForm lhs rhs
+
+-- | A data family instance. GHC's parser takes the fixity from the head
+-- after the parentheses.
+dataFamInstDecl :: Bool -> [TyVarBinder] -> LType -> Maybe LType -> [LConDecl GhcPs] -> HsDeriving GhcPs -> P (DataFamInstDecl GhcPs)
+dataFamInstDecl isNewtype forallBinders head' kind constructors derivingClauses = do
+  let form =
+        case peelTypeHead head' of
+          L _ HsOpTy {} -> Infix
+          _ -> Prefix
+  (name, args, fixity) <- familyLhsParts form head'
+  let cons
+        | isNewtype, con : _ <- constructors = NewTypeCon con
+        | otherwise = DataTypeCons False constructors
+  pure $
+    DataFamInstDecl $
+      FamEqn ([], [], noAnn) name (outerFamBndrs forallBinders) (map (HsValArg noExtField) args) fixity $
+        hsDataDefn [] kind cons derivingClauses
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.dataFamilyInstParser'.
-dataFamilyInstParser :: P Decl
-dataFamilyInstParser = withSpanAnn DeclSourceSpan $ do
+dataFamilyInstParser :: P PDecl
+dataFamilyInstParser = declAt $ do
   expectedTok TkKeywordData
   expectedTok TkKeywordInstance
   forallBinders <- explicitForallParser <|> pure []
   (_, head') <- typeFamilyLhsParser
   kind <- optionalTokThen TkReservedDoubleColon typeParser
   (constructors, derivingClauses) <- gadtDataDeclParser <|> traditionalDataDeclParser
-  pure $
-    DeclDataFamilyInst
-      DataFamilyInst
-        { dataFamilyInstIsNewtype = False,
-          dataFamilyInstForall = forallBinders,
-          dataFamilyInstHead = head',
-          dataFamilyInstKind = kind,
-          dataFamilyInstConstructors = constructors,
-          dataFamilyInstDeriving = derivingClauses
-        }
+  InstD noExtField . DataFamInstD noExtField <$> dataFamInstDecl False forallBinders head' kind constructors derivingClauses
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.newtypeFamilyInstParser'.
-newtypeFamilyInstParser :: P Decl
-newtypeFamilyInstParser = withSpanAnn DeclSourceSpan $ do
+newtypeFamilyInstParser :: P PDecl
+newtypeFamilyInstParser = declAt $ do
   expectedTok TkKeywordNewtype
   expectedTok TkKeywordInstance
   forallBinders <- explicitForallParser <|> pure []
   (_, head') <- typeFamilyLhsParser
   kind <- optionalTokThen TkReservedDoubleColon typeParser
   (constructor, derivingClauses) <- newtypeFamilyInstBodyParser
-  pure $
-    DeclDataFamilyInst
-      DataFamilyInst
-        { dataFamilyInstIsNewtype = True,
-          dataFamilyInstForall = forallBinders,
-          dataFamilyInstHead = head',
-          dataFamilyInstKind = kind,
-          dataFamilyInstConstructors = [constructor],
-          dataFamilyInstDeriving = derivingClauses
-        }
+  InstD noExtField . DataFamInstD noExtField <$> dataFamInstDecl True forallBinders head' kind [constructor] derivingClauses
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.newtypeFamilyInstBodyParser'.
-newtypeFamilyInstBodyParser :: P (DataConDecl, [DerivingClause])
+newtypeFamilyInstBodyParser :: P (LConDecl GhcPs, HsDeriving GhcPs)
 newtypeFamilyInstBodyParser = gadtStyle <|> traditionalStyle
   where
     traditionalStyle = do
@@ -1348,39 +1584,36 @@ newtypeFamilyInstBodyParser = gadtStyle <|> traditionalStyle
         _ -> failHere
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.classTypeFamilyDeclParser'.
-classTypeFamilyDeclParser :: P ClassDeclItem
+classTypeFamilyDeclParser :: P PDecl
 classTypeFamilyDeclParser =
-  withSpanAnn ClassItemSourceSpan $
-    ClassItemTypeFamilyDecl <$> typeFamilyDeclBodyParser False
+  declAt (TyClD noExtField . FamDecl noExtField <$> typeFamilyDeclBodyParser NotTopLevel False)
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.classDataFamilyDeclParser'.
-classDataFamilyDeclParser :: P ClassDeclItem
-classDataFamilyDeclParser = withSpanAnn ClassItemSourceSpan $ do
+classDataFamilyDeclParser :: P PDecl
+classDataFamilyDeclParser = declAt $ do
   expectedTok TkKeywordData
-  head' <- typeDeclHeadParser
-  kind <- optionalTokThen TkReservedDoubleColon typeParser
-  pure (ClassItemDataFamilyDecl DataFamilyDecl {dataFamilyDeclHead = head', dataFamilyDeclKind = kind})
+  TyClD noExtField . FamDecl noExtField <$> dataFamilyDeclBody NotTopLevel
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.classDefaultTypeInstParser''. The argument
 -- is 'True' if the @instance@ keyword is required.
-classDefaultTypeInstParser :: Bool -> P ClassDeclItem
-classDefaultTypeInstParser requireInstance = withSpanAnn ClassItemSourceSpan $ do
+classDefaultTypeInstParser :: Bool -> P PDecl
+classDefaultTypeInstParser requireInstance = declAt $ do
   expectedTok TkKeywordType
   when requireInstance (expectedTok TkKeywordInstance)
-  ClassItemDefaultTypeInst <$> typeFamilyInstBodyParser
+  InstD noExtField . TyFamInstD noExtField <$> typeFamilyInstBodyParser
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.instanceTypeFamilyInstParser'.
-instanceTypeFamilyInstParser :: P InstanceDeclItem
-instanceTypeFamilyInstParser = withSpanAnn InstanceItemSourceSpan $ do
+instanceTypeFamilyInstParser :: P PDecl
+instanceTypeFamilyInstParser = declAt $ do
   expectedTok TkKeywordType
   _ <- optionalTok TkKeywordInstance
-  InstanceItemTypeFamilyInst <$> typeFamilyInstBodyParser
+  InstD noExtField . TyFamInstD noExtField <$> typeFamilyInstBodyParser
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.instanceDataFamilyInstParser' and
 -- 'GHC.Parser.Aihc.Internal.Decl.instanceNewtypeFamilyInstParser'. The argument
 -- is 'True' for @newtype@.
-instanceDataFamilyInstParser :: Bool -> P InstanceDeclItem
-instanceDataFamilyInstParser isNewtype = withSpanAnn InstanceItemSourceSpan $ do
+instanceDataFamilyInstParser :: Bool -> P PDecl
+instanceDataFamilyInstParser isNewtype = declAt $ do
   expectedTok (if isNewtype then TkKeywordNewtype else TkKeywordData)
   _ <- optionalTok TkKeywordInstance
   (_, head') <- typeFamilyLhsParser
@@ -1389,96 +1622,90 @@ instanceDataFamilyInstParser isNewtype = withSpanAnn InstanceItemSourceSpan $ do
     if isNewtype
       then (\(c, d) -> ([c], d)) <$> newtypeFamilyInstBodyParser
       else gadtDataDeclParser <|> traditionalDataDeclParser
-  pure $
-    InstanceItemDataFamilyInst
-      DataFamilyInst
-        { dataFamilyInstIsNewtype = isNewtype,
-          dataFamilyInstForall = [],
-          dataFamilyInstHead = head',
-          dataFamilyInstKind = kind,
-          dataFamilyInstConstructors = constructors,
-          dataFamilyInstDeriving = derivingClauses
-        }
+  InstD noExtField . DataFamInstD noExtField <$> dataFamInstDecl isNewtype [] head' kind constructors derivingClauses
 
 -------------------------------------------------------------------------------
 -- Pattern synonyms
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.patternSynonymParser'.
-patternSynonymParser :: P Decl
+patternSynonymParser :: P PDecl
 patternSynonymParser = try patternSynonymSigDeclParser <|> patternSynonymDeclParser
 
-patternSynonymSigDeclParser :: P Decl
-patternSynonymSigDeclParser = withSpanAnn DeclSourceSpan $ do
+patternSynonymSigDeclParser :: P PDecl
+patternSynonymSigDeclParser = declAt $ do
   expectedTok TkKeywordPattern
   names <- patSynNameParser `sepBy1` expectedTok TkSpecialComma
   expectedTok TkReservedDoubleColon
-  DeclPatSynSig names <$> typeSignatureParser
+  ty <- typeSignatureParser
+  pure (SigD noExtField (PatSynSig noAnn (map lUName names) (toSigType ty)))
 
 patSynNameParser :: P UnqualifiedName
 patSynNameParser =
   constructorUnqualifiedNameParser
     <|> (nameToUnqualified <$> parens constructorOperatorParser)
 
-patternSynonymDeclParser :: P Decl
-patternSynonymDeclParser = withSpanAnn DeclSourceSpan $ do
+-- | A variable of a pattern synonym's left-hand side.
+patSynVar :: Text -> LIdP GhcPs
+patSynVar = lA . mkRdrUnqual . mkVarOccFS . textFS
+
+patternSynonymDeclParser :: P PDecl
+patternSynonymDeclParser = declAt $ do
   expectedTok TkKeywordPattern
   (name, args) <- try infixLhs <|> recordOrPrefixLhs
-  (dir, pat) <- dirAndPat
-  pure (DeclPatSyn PatSynDecl {patSynDeclName = name, patSynDeclArgs = args, patSynDeclPat = pat, patSynDeclDir = dir})
+  (dir, pat) <- dirAndPat name
+  pure (ValD noExtField (PatSynBind noExtField (PSB noAnn (lUName name) args pat dir)))
   where
     infixLhs = do
       lhs <- lowerIdentifierParser
       op <- constructorOperatorParser
       rhs <- lowerIdentifierParser
-      pure (nameToUnqualified op, PatSynInfixArgs lhs rhs)
+      pure (nameToUnqualified op, InfixCon noExtField (patSynVar lhs) (patSynVar rhs))
     recordOrPrefixLhs = do
       name <- patSynNameParser
       mFields <- optional recordFields
       case mFields of
-        Just fields -> pure (name, PatSynRecordArgs fields)
+        Just fields ->
+          pure (name, RecCon noAnn [RecordPatSynField (fieldOcc (nameFromVar field)) (patSynVar field) | field <- fields])
         Nothing -> do
           args <- many lowerIdentifierParser
-          pure (name, PatSynPrefixArgs args)
+          pure (name, PrefixCon noExtField (map patSynVar args))
+    nameFromVar field = Name Nothing NameVarId field noSrcSpan
     recordFields = do
       expectedTok TkSpecialLBrace
       braced (lowerIdentifierParser `sepEndBy` expectedTok TkSpecialComma <* expectedTok TkSpecialRBrace)
-    dirAndPat =
+    dirAndPat name =
       ( do
           expectedTok TkReservedEquals
           pat <- patternParser
-          pure (PatSynBidirectional, pat)
+          pure (ImplicitBidirectional, pat)
       )
         <|> ( do
                 expectedTok TkReservedLeftArrow
                 pat <- patternParser
-                mMatches <- optional (whereClauseItemsParser patSynWhereMatch)
+                mMatches <- optional (whereClauseItemsParser (patSynWhereMatch name))
                 case mMatches of
-                  Nothing -> pure (PatSynUnidirectional, pat)
-                  Just matches -> pure (PatSynExplicitBidirectional matches, pat)
+                  Nothing -> pure (Unidirectional, pat)
+                  Just matches -> pure (ExplicitBidirectional (matchGroup matches), pat)
             )
 
--- | 'GHC.Parser.Aihc.Internal.Decl.patSynWhereMatch'.
-patSynWhereMatch :: P Match
-patSynWhereMatch = withSpan $ do
-  (headForm, pats) <- try infixHead <|> try parenthesizedInfixHead <|> prefixHead
+-- | 'GHC.Parser.Aihc.Internal.Decl.patSynWhereMatch'. The equations of an
+-- explicitly bidirectional pattern synonym are matches of the pattern
+-- synonym's name (see 'GHC.Parser.PostProcess.mkPatSynMatchGroup').
+patSynWhereMatch :: UnqualifiedName -> P (LMatch GhcPs (LHsExpr GhcPs))
+patSynWhereMatch name = withSpanAnn atSpan $ do
+  (fixity, pats) <- try infixHead <|> try parenthesizedInfixHead <|> prefixHead
   rhs <- equationRhsParser
-  pure $ \span' ->
-    Match
-      { matchSourceSpan = span',
-        matchHeadForm = headForm,
-        matchPats = pats,
-        matchRhs = rhs
-      }
+  pure (Match noExtField (FunRhs (lUName name) fixity NoSrcStrict noAnn) (lA pats) rhs)
   where
     prefixHead = do
       _ <- patSynNameParser
       pats <- many apatParser
-      pure (MatchHeadPrefix, pats)
+      pure (Prefix, pats)
     infixHead = do
       lhsPat <- lpatParser
       _ <- constructorInfixOperatorNameParser
       rhsPat <- lpatParser
-      pure (MatchHeadInfix, [lhsPat, rhsPat])
+      pure (Infix, [lhsPat, rhsPat])
     parenthesizedInfixHead = do
       expectedTok TkSpecialLParen
       (lhsPat, rhsPat) <- delimited $ do
@@ -1488,7 +1715,7 @@ patSynWhereMatch = withSpan $ do
         expectedTok TkSpecialRParen
         pure (lhsPat, rhsPat)
       tailPats <- many apatParser
-      pure (MatchHeadInfix, [lhsPat, rhsPat] <> tailPats)
+      pure (Infix, [lhsPat, rhsPat] <> tailPats)
 
 -- | 'GHC.Parser.Aihc.Internal.Common.constructorInfixOperatorNameParser'.
 constructorInfixOperatorNameParser :: P UnqualifiedName

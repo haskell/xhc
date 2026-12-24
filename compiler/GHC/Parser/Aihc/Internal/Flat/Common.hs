@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Common.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Common.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -15,6 +15,7 @@ module GHC.Parser.Aihc.Internal.Flat.Common
     mkNameAt,
     mkUnqualifiedNameAt,
     nameToUnqualified,
+    tokenSpan,
     foldInfixR,
     parens,
     sepBy1,
@@ -27,20 +28,31 @@ module GHC.Parser.Aihc.Internal.Flat.Common
     hiddenPragma,
     warningPragmaParser,
     warningPragma,
-    pragmaDeclParser,
     pragmaWithSpanParser,
+    pragmaDeclParser,
+    pragmaDecl,
     fixityDeclParser,
     fixityDeclPartsParser,
+    fixitySig,
     varIdTok,
     thAnyEnabled,
   )
 where
 
-import GHC.Parser.Aihc.Internal.Flat.Monad
-import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, lexTokenKind, lexTokenSpan)
-import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
-import GHC.Parser.Aihc.Syntax
 import Data.Text (Text)
+import GHC.Builtin.WiredIn.Types (unrestrictedFunTyConName)
+import GHC.Hs
+import GHC.LanguageExtensions qualified as LangExt
+import GHC.Parser.Aihc.Build
+import GHC.Parser.Aihc.Internal.Flat.Monad
+import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, lexTokenKind, lexTokenSrcSpan)
+import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
+import GHC.Parser.Aihc.Syntax (Extension (..), IEEntityNamespace (..), Pragma (..), PragmaType (..))
+import GHC.Parser.PostProcess (mkInlinePragma, mkOpaquePragma)
+import GHC.Types.Name.Reader (getRdrName)
+import GHC.Types.SourceText (SourceText (..))
+import GHC.Types.SrcLoc (SrcSpan)
+import Language.Haskell.Syntax.Basic qualified as Hs
 
 -- | 'GHC.Parser.Aihc.Internal.Common.identifierName'.
 identifierName :: Token -> Maybe Name
@@ -66,13 +78,15 @@ withIdentifierName tok notIdentifier found =
 {-# INLINE withIdentifierName #-}
 
 mkNameAt :: Token -> Maybe Text -> NameType -> Text -> Name
-mkNameAt tok qualifier ty txt = Name qualifier ty txt $! lexTokenSpan tok
+mkNameAt tok qualifier ty txt = Name qualifier ty txt $! lexTokenSrcSpan tok
 
 mkUnqualifiedNameAt :: Token -> NameType -> Text -> UnqualifiedName
-mkUnqualifiedNameAt tok ty txt = UnqualifiedName ty txt $! lexTokenSpan tok
+mkUnqualifiedNameAt tok ty txt = UnqualifiedName ty txt $! lexTokenSrcSpan tok
 
-nameToUnqualified :: Name -> UnqualifiedName
-nameToUnqualified name = UnqualifiedName (nameType name) (nameText name) (nameSourceSpan name)
+-- | The span of a token.
+tokenSpan :: Token -> SrcSpan
+tokenSpan = lexTokenSrcSpan
+{-# INLINE tokenSpan #-}
 
 foldInfixR :: (a -> (op, a) -> a) -> a -> [(op, a)] -> a
 foldInfixR _ lhs [] = lhs
@@ -178,28 +192,68 @@ warningPragma p =
 
 -- | 'GHC.Parser.Aihc.Internal.Common.pragmaWithSpanParser': take the first
 -- pending pragma, with the span of its token.
-pragmaWithSpanParser :: P (SourceSpan, Pragma)
+pragmaWithSpanParser :: P (SrcSpan, Pragma)
 pragmaWithSpanParser = takePragmaWithSpan Just >>= maybe failHere pure
 
--- | 'GHC.Parser.Aihc.Internal.Decl.pragmaDeclParser'.
-pragmaDeclParser :: P Decl
-pragmaDeclParser = do
-  (pragmaSpan, pragma) <- pragmaWithSpanParser
-  pure (DeclSourceSpan pragmaSpan (DeclPragma pragma))
+-- | 'GHC.Parser.Aihc.Internal.Common.pragmaDeclParser': a pragma in a list of
+-- declarations. GHC's lexer makes a pragma that it does not know a comment;
+-- it reads an inlining pragma as a signature (see @sigdecl@ in
+-- "GHC.Parser"). Any other pragma is unsupported syntax.
+pragmaDeclParser :: P PDecl
+pragmaDeclParser = pragmaWithSpanParser >>= uncurry pragmaDecl
+
+-- | A pragma in a list of declarations, at its span. See 'pragmaDeclParser'.
+pragmaDecl :: SrcSpan -> Pragma -> P PDecl
+pragmaDecl pragmaSpan pragma =
+  case ghcPragma (pragmaRawText pragma) of
+    Nothing -> pure PDeclDropped
+    Just (keyword, rest)
+      | Just spec <- lookup keyword inlineKeywords ->
+          case pragmaActivation rest of
+            Nothing -> unsupported "inline pragma activation"
+            Just (activation, target) ->
+              inlineSig pragmaSpan True target (mkInlinePragma NoSourceText spec activation)
+      | keyword == "opaque" -> inlineSig pragmaSpan False rest (mkOpaquePragma NoSourceText)
+      | otherwise -> unsupported "pragma"
+  where
+    inlineSig sp allowCon target prag = do
+      magicHash <- ghcExtensionOn LangExt.MagicHash
+      case pragmaTarget magicHash allowCon target of
+        Just name -> pure (PDecl (atSpan sp (SigD noExtField (InlineSig noAnn name prag))))
+        Nothing -> unsupported "inline pragma target"
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.fixityDeclParser'.
-fixityDeclParser :: P Decl
-fixityDeclParser = withSpanAnn DeclSourceSpan $ do
+fixityDeclParser :: P (LSig GhcPs)
+fixityDeclParser = withSpanAnn atSpan $ do
   (parsedAssoc, prec, mNamespace, ops) <- fixityDeclPartsParser
-  pure (DeclFixity parsedAssoc mNamespace prec ops)
+  pure (FixSig noAnn (fixitySig parsedAssoc mNamespace prec ops))
+
+-- | A fixity signature. GHC's parser reads the operators in their term-level
+-- name spaces, whatever the namespace keyword, and @->@ as the exact name of
+-- the function type constructor (see @op@ in "GHC.Parser"). The parser reads
+-- no @pattern@ namespace here.
+fixitySig :: Hs.FixityDirection -> Maybe IEEntityNamespace -> Maybe Int -> [OperatorName] -> FixitySig GhcPs
+fixitySig direction namespace prec ops =
+  FixitySig noExtField namespaceSpec (map fixityOp ops) (Hs.Fixity (maybe 9 fromIntegral prec) direction)
+  where
+    fixityOp op
+      | unqualifiedNameType op == NameVarSym,
+        unqualifiedNameText op == "->" =
+          atSpan (unqualifiedNameSourceSpan op) (getRdrName unrestrictedFunTyConName)
+      | otherwise = lUName op
+    namespaceSpec =
+      case namespace of
+        Just IEEntityNamespaceType -> TypeNamespaceSpecifier noAnn
+        Just IEEntityNamespaceData -> DataNamespaceSpecifier noAnn
+        _ -> NoNamespaceSpecifier noExtField
 
 -- | 'GHC.Parser.Aihc.Internal.Decl.fixityDeclPartsParser'.
-fixityDeclPartsParser :: P (FixityAssoc, Maybe Int, Maybe IEEntityNamespace, [UnqualifiedName])
+fixityDeclPartsParser :: P (Hs.FixityDirection, Maybe Int, Maybe IEEntityNamespace, [UnqualifiedName])
 fixityDeclPartsParser = do
   assoc <-
-    (Infix <$ expectedTok TkKeywordInfix)
-      <|> (InfixL <$ expectedTok TkKeywordInfixl)
-      <|> (InfixR <$ expectedTok TkKeywordInfixr)
+    (Hs.InfixN <$ expectedTok TkKeywordInfix)
+      <|> (Hs.InfixL <$ expectedTok TkKeywordInfixl)
+      <|> (Hs.InfixR <$ expectedTok TkKeywordInfixr)
   prec <- optional precedence
   mNamespace <-
     optional

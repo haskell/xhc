@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Pattern.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Pattern.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -8,8 +8,8 @@
 -- Description : Patterns for the flat parser
 --
 -- This module is a port of "GHC.Parser.Aihc.Internal.Pattern". Each parser has
--- the name of the megaparsec parser that it copies, and it makes the same
--- AST with the same spans.
+-- the name of the megaparsec parser that it copies. xhc's copy builds GHC's
+-- patterns.
 module GHC.Parser.Aihc.Internal.Flat.Pattern
   ( patternParser,
     caseAltPatternParser,
@@ -22,33 +22,236 @@ module GHC.Parser.Aihc.Internal.Flat.Pattern
     operatorUnqualifiedNameParser,
     isConLikeName,
     lpatParser,
+    tokenLiteralExpr,
+    literalPat,
   )
 where
 
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.Text (Text)
+import GHC.Builtin.WiredIn.Types (consDataCon, nilDataCon, tupleDataCon)
+import GHC.Hs
+import GHC.Parser.Aihc.Build
 import GHC.Parser.Aihc.Internal.Flat.Common
 import {-# SOURCE #-} GHC.Parser.Aihc.Internal.Flat.Expr (atomExprParser, exprParser)
 import GHC.Parser.Aihc.Internal.Flat.Monad
-import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, lexTokenKind, lexTokenSpan, lexTokenText)
-import GHC.Parser.Aihc.Internal.Flat.Type (tyVarNameParser, typeParser)
-import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..), checkPatternWith)
-import GHC.Parser.Aihc.Syntax
+import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, lexTokenKind, lexTokenText)
+import GHC.Parser.Aihc.Internal.Flat.Type (typeParser)
+import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
+import GHC.Parser.Aihc.Syntax (Extension (..), NumericType (..))
+import GHC.Types.Name.Occurrence (isVarOcc, occNameFS)
+import GHC.Types.SourceText (SourceText (..))
+import GHC.Types.Name.Reader (RdrName, getRdrName, isExact, isQual, isRdrDataCon, isUnqual, rdrNameOcc)
+import GHC.Types.SrcLoc (GenLocated (..), unLoc)
+import GHC.Utils.Lexeme (isLexVarId)
+
+type LPatPs = LPat GhcPs
+
+type LExprPs = LHsExpr GhcPs
+
+-------------------------------------------------------------------------------
+-- Expressions as patterns
+
+-- | The result of 'checkPatternExpr'. A failure wins over unsupported syntax,
+-- as in aihc-parser, whose @checkPattern@ fails for the whole expression and
+-- whose conversion rejects the unsupported syntax only in a pattern.
+data Check a
+  = CheckFail
+  | CheckUnsupported !Text
+  | CheckOk a
+
+instance Functor Check where
+  fmap f check =
+    case check of
+      CheckOk a -> CheckOk (f a)
+      CheckFail -> CheckFail
+      CheckUnsupported what -> CheckUnsupported what
+
+instance Applicative Check where
+  pure = CheckOk
+  CheckOk f <*> CheckOk a = CheckOk (f a)
+  CheckFail <*> _ = CheckFail
+  _ <*> CheckFail = CheckFail
+  CheckUnsupported what <*> _ = CheckUnsupported what
+  _ <*> CheckUnsupported what = CheckUnsupported what
 
 -- | 'GHC.Parser.Aihc.Internal.CheckPattern.checkPattern': convert an expression
 -- to a pattern, or fail without consuming a token.
-checkPattern :: Expr -> P Pattern
+checkPattern :: LExprPs -> P LPatPs
 checkPattern expr = do
   nPlusK <- isExtensionEnabled NPlusKPatterns
-  either (const failHere) pure (checkPatternWith nPlusK expr)
+  case checkPatternExpr nPlusK expr of
+    CheckOk pat -> pure pat
+    CheckFail -> failHere
+    CheckUnsupported what -> unsupported what
+
+-- | 'GHC.Parser.Aihc.Internal.CheckPattern.checkPatternWith' on the
+-- expressions that this parser builds, with the conversion of the pattern
+-- that aihc-parser's function gives. The 'Bool' is 'True' when NPlusKPatterns
+-- is on.
+checkPatternExpr :: Bool -> LExprPs -> Check LPatPs
+checkPatternExpr nPlusK (L l expr) =
+  case expr of
+    HsHole {} -> ok (WildPat noExtField)
+    HsVar _ name@(L _ rdr)
+      | isRdrDataCon rdr -> ok (ConPat noExtField name (PrefixCon noExtField []))
+      | isQual rdr -> CheckFail
+      | otherwise -> ok (VarPat noExtField name)
+    HsEmbTy _ (HsWC _ ty) -> ok (EmbTyPat noAnn (HsTP noExtField ty))
+    HsPar _ inner -> L l . ParPat parAnn <$> check inner
+    -- @e -> p@: see the view pattern of 'GHC.Parser.Aihc.Internal.Flat.Expr'.
+    HsFunArr _ _ view inner -> L l . ViewPat noAnn view <$> check inner
+    ExplicitTuple _ args boxity -> (\pats -> L l (TuplePat noAnn pats boxity)) <$> traverse tupleElem args
+    ExplicitList _ elems -> L l . ListPat noAnn <$> traverse check elems
+    ExplicitSum _ alt arity inner -> (\pat -> L l (SumPat noAnn pat alt arity)) <$> check inner
+    OpApp _ lhs (L _ (HsVar _ op@(L _ opName))) rhs
+      | isRdrDataCon opName ->
+          (\lp rp -> L l (ConPat noExtField op (InfixCon noExtField lp rp))) <$> check lhs <*> check rhs
+      | nPlusK,
+        Just pat <- nPlusKPattern lhs opName rhs ->
+          ok pat
+    ExprWithTySig _ inner sig -> (\pat -> L l (SigPat noAnn pat (HsPS noAnn (sigWcTypeType sig)))) <$> check inner
+    NegApp _ inner _ -> L l <$> negLitPattern inner
+    HsApp {} -> appPattern [] False (L l expr)
+    HsAppType {} -> appPattern [] False (L l expr)
+    RecordCon _ con@(L _ conName) (HsRecFields _ fields dotdot)
+      | isExact conName,
+        conName /= consRdrName ->
+          CheckFail
+      | otherwise ->
+          (\pats -> L l (ConPat noExtField con (RecCon noAnn (HsRecFields noAnn pats dotdot)))) <$> traverse recordField fields
+    HsOverLit {} -> ok (literalPat expr)
+    HsLit {} -> ok (literalPat expr)
+    HsUntypedSplice _ splice -> ok (SplicePat noExtField splice)
+    _ -> CheckFail
+  where
+    ok pat = CheckOk (L l pat)
+    check = checkPatternExpr nPlusK
+    tupleElem arg =
+      case arg of
+        Present _ e -> check e
+        Missing _ -> CheckFail
+    -- A punned field has the placeholder of GHC's parser. aihc-parser
+    -- checks the field name as a variable, which cannot be qualified.
+    recordField (L fl (HsFieldBind ann lhs rhs pun))
+      | pun =
+          if isQual (unLoc (foLabel (unLoc lhs)))
+            then CheckFail
+            else CheckOk (L fl (HsFieldBind ann lhs (lA (VarPat noExtField (lA punRdrName))) pun))
+      | otherwise = (\pat -> L fl (HsFieldBind ann lhs pat pun)) <$> check rhs
+    -- An application of a constructor. aihc-parser keeps type arguments of a
+    -- constructor, which its conversion does not support, except those of a
+    -- tuple constructor such as @(,)@, which it drops.
+    appPattern args hasTypeArgs (L _ e) =
+      case e of
+        HsApp _ fun arg -> appPattern (arg : args) hasTypeArgs fun
+        HsAppType _ fun _ -> appPattern args True fun
+        HsVar _ con@(L _ conName)
+          | isRdrDataCon conName,
+            not (isUnitOrNil conName) ->
+              let builtin = isExact conName && conName /= consRdrName
+                  build pats = L l (ConPat noExtField con (PrefixCon noExtField pats))
+               in case traverse check args of
+                    CheckOk pats
+                      | hasTypeArgs && not builtin -> CheckUnsupported "constructor pattern with type arguments"
+                      | otherwise -> CheckOk (build pats)
+                    CheckFail -> CheckFail
+                    CheckUnsupported what -> CheckUnsupported what
+        -- aihc-parser fails for a function that is not a constructor.
+        _ -> CheckFail
+
+-- | The type of a signature, as the parser read it.
+sigWcTypeType :: LHsSigWcType GhcPs -> LHsType GhcPs
+sigWcTypeType (HsWC _ (L l (HsSig _ outer body))) =
+  case outer of
+    HsOuterImplicit {} -> body
+    HsOuterExplicit _ binders -> L l (HsForAllTy noExtField (HsForAllInvis noAnn binders) body)
+
+consRdrName :: RdrName
+consRdrName = getRdrName consDataCon
+
+-- | @[]@ and @()@ are no constructors that a pattern applies: aihc-parser
+-- reads them as an empty list and an empty tuple.
+isUnitOrNil :: RdrName -> Bool
+isUnitOrNil con =
+  con == getRdrName nilDataCon
+    || con == getRdrName (tupleDataCon Boxed 0)
+    || con == getRdrName (tupleDataCon Unboxed 0)
+
+-- | @-1@ in a pattern. aihc-parser's conversion gives a negative literal
+-- with an 'NPat', and the plain literal for a primitive one.
+negLitPattern :: LExprPs -> Check (Pat GhcPs)
+negLitPattern (L _ expr) =
+  case expr of
+    HsOverLit _ lit -> CheckOk (NPat noAnn (lA lit) (Just noSyntaxExpr) noSyntaxExpr)
+    HsLit _ lit | isNumericPrimLit lit -> CheckOk (LitPat noExtField lit)
+    _ -> CheckFail
+
+isNumericPrimLit :: HsLit GhcPs -> Bool
+isNumericPrimLit lit =
+  case lit of
+    HsIntPrim {} -> True
+    HsWordPrim {} -> True
+    HsInt8Prim {} -> True
+    HsInt16Prim {} -> True
+    HsInt32Prim {} -> True
+    HsInt64Prim {} -> True
+    HsWord8Prim {} -> True
+    HsWord16Prim {} -> True
+    HsWord32Prim {} -> True
+    HsWord64Prim {} -> True
+    HsFloatPrim {} -> True
+    HsDoublePrim {} -> True
+    _ -> False
+
+-- | @n+1@: an unqualified @+@, an unqualified variable and an integer
+-- literal.
+nPlusKPattern :: LExprPs -> RdrName -> LExprPs -> Maybe (Pat GhcPs)
+nPlusKPattern lhs op rhs
+  | isUnqual op,
+    occNameFS (rdrNameOcc op) == "+",
+    L _ (HsVar _ var@(L _ varName)) <- lhs,
+    isUnqual varName,
+    isVarOcc (rdrNameOcc varName),
+    isLexVarId (occNameFS (rdrNameOcc varName)),
+    L _ (HsOverLit _ lit@(OverLit _ HsIntegral {})) <- rhs =
+      Just (NPlusKPat noAnn var (lA lit) lit noSyntaxExpr noSyntaxExpr)
+  | otherwise = Nothing
+
+-- | The pattern of a literal expression.
+literalPat :: HsExpr GhcPs -> Pat GhcPs
+literalPat expr =
+  case expr of
+    HsOverLit _ lit -> NPat noAnn (lA lit) Nothing noSyntaxExpr
+    HsLit _ lit -> LitPat noExtField lit
+    _ -> WildPat noExtField
+
+-- | The literal of a token, as an expression.
+tokenLiteralExpr :: Token -> Maybe (HsExpr GhcPs)
+tokenLiteralExpr tok =
+  case lexTokenKind tok of
+    TkInteger i nt -> Just (integerExpr i nt (lexTokenText tok))
+    TkFloat x ft -> Just (floatExpr x ft (lexTokenText tok))
+    TkChar x -> Just (HsLit noExtField (HsChar NoSourceText x))
+    TkCharHash x _ -> Just (HsLit noExtField (HsCharPrim NoSourceText x))
+    TkString x -> Just (HsLit noExtField (stringLit x))
+    TkStringHash x _ -> Just (HsLit noExtField (stringPrimLit x))
+    _ -> Nothing
+
+-------------------------------------------------------------------------------
+-- Patterns
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.patternParser'.
-patternParser :: P Pattern
+patternParser :: P LPatPs
 patternParser = do
   pat <- nPlusKOrPatParser
   mType <- optionalTokThen TkReservedDoubleColon typeParser
-  pure (maybe pat (PTypeSig pat) mType)
+  pure $ case mType of
+    Nothing -> pat
+    Just ty -> joinSpans pat ty (SigPat noAnn pat (HsPS noAnn ty))
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.caseAltPatternParser'.
-caseAltPatternParser :: P Pattern
+caseAltPatternParser :: P LPatPs
 caseAltPatternParser = do
   orPatterns <- isExtensionEnabled OrPatterns
   if orPatterns
@@ -56,7 +259,7 @@ caseAltPatternParser = do
     else nPlusKOrPatParser
   where
     orPattern _ (pat, []) = pat
-    orPattern sp (first, alts) = PSourceSpan sp (POr (first : alts))
+    orPattern sp (first, alts) = atSpan sp (OrPat noExtField (first :| alts))
 
 -- | The @;@ between two alternatives of an or-pattern. It can be a virtual
 -- token: see 'CtxBracket'.
@@ -64,7 +267,7 @@ orPatternSemicolon :: P ()
 orPatternSemicolon = layoutSemicolon >>= guardP
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.nPlusKOrPatParser'.
-nPlusKOrPatParser :: P Pattern
+nPlusKOrPatParser :: P LPatPs
 nPlusKOrPatParser = do
   enabled <- isExtensionEnabled NPlusKPatterns
   isNPlusK <- if enabled then startsNPlusKPattern else pure False
@@ -86,25 +289,29 @@ startsNPlusKPattern = do
           _ -> False
       Nothing -> False
 
-nPlusKPatternParser :: P Pattern
-nPlusKPatternParser = withSpanAnn PSourceSpan $ do
+nPlusKPatternParser :: P LPatPs
+nPlusKPatternParser = withSpanAnn atSpan $ do
   name <-
     tokenSatisfy $ \tok ->
       case lexTokenKind tok of
         TkVarId ident -> Just $! mkUnqualifiedNameAt tok NameVarId ident
         _ -> Nothing
   expectedTok (TkVarSym "+")
-  PNPlusK name <$> intLiteralParser
+  lit <- tokenSatisfy $ \tok ->
+    case lexTokenKind tok of
+      TkInteger i _ -> Just (atSpan (tokenSpan tok) (mkHsIntegral (integralLit i (lexTokenText tok))))
+      _ -> Nothing
+  pure (NPlusKPat noAnn (lUName name) lit (unLoc lit) noSyntaxExpr noSyntaxExpr)
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.patParser'.
-patParser :: P Pattern
+patParser :: P LPatPs
 patParser = do
   lhs <- lpatParser
   rest <- many ((,) <$> conOperatorParser <*> lpatParser)
   pure (foldl buildInfixPattern lhs rest)
 
-buildInfixPattern :: Pattern -> (Name, Pattern) -> Pattern
-buildInfixPattern lhs (op, rhs) = PInfix lhs op rhs
+buildInfixPattern :: LPatPs -> (Name, LPatPs) -> LPatPs
+buildInfixPattern lhs (op, rhs) = joinSpans lhs rhs (ConPat noExtField (lName op) (InfixCon noExtField lhs rhs))
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.conOperatorParser'.
 conOperatorParser :: P Name
@@ -131,28 +338,32 @@ constructorNameParser =
       TkQConId modName ident -> Just $! mkNameAt tok (Just modName) NameConId ident
       _ -> Nothing
 
--- | 'GHC.Parser.Aihc.Internal.Pattern.lpatParser'.
-lpatParser :: P Pattern
+-- | 'GHC.Parser.Aihc.Internal.Pattern.lpatParser'. A constructor takes the
+-- arguments after it.
+lpatParser :: P LPatPs
 lpatParser =
   negativeLiteralPatternParser <||> do
     first <- apatParser
-    if isPatternAppHead first
-      then foldl buildPatternApp first <$> many apatParser
-      else pure first
+    case first of
+      L _ (ConPat x con (PrefixCon y []))
+        | isPatternAppHead (unLoc con) -> do
+            args <- many apatParser
+            pure $ case args of
+              [] -> first
+              _ -> joinSpans first (last args) (ConPat x con (PrefixCon y args))
+      _ -> pure first
 
-buildPatternApp :: Pattern -> Pattern -> Pattern
-buildPatternApp lhs rhs =
-  case peelPatternSourceSpan lhs of
-    PCon name typeArgs args -> PCon name typeArgs (args <> [rhs])
-    PBuiltinCon con typeArgs args -> PBuiltinCon con typeArgs (args <> [rhs])
-    _ -> lhs
+-- | Whether a constructor of an atomic pattern takes arguments: not @()@ or
+-- @[]@, which aihc-parser reads as an empty tuple and an empty list.
+isPatternAppHead :: RdrName -> Bool
+isPatternAppHead con = not (isUnitOrNil con)
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.apatParser'.
 --
 -- The parser peeks at the token one time. Only an identifier or an open
 -- parenthesis can start an as-pattern, thus the parser tries the
 -- as-pattern parser only for these tokens.
-apatParser :: P Pattern
+apatParser :: P LPatPs
 apatParser =
   do
     tok <- peekTokenOf "pattern"
@@ -180,20 +391,20 @@ hasReservedAt offset = do
     _ -> False
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.asApatParser'.
-asApatParser :: P Pattern
-asApatParser = withSpanAnn PSourceSpan $ do
+asApatParser :: P LPatPs
+asApatParser = withSpanAnn atSpan $ do
   name <- try (binderNameParser <* expectedTok TkReservedAt)
-  PAs name <$> apatParser
+  AsPat noAnn (lUName name) <$> apatParser
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.nonAsApatParser'.
 --
 -- The caller peeked at the token.
-nonAsApatParserWithToken :: Token -> P Pattern
+nonAsApatParserWithToken :: Token -> P LPatPs
 nonAsApatParserWithToken tok =
   case lexTokenKind tok of
     TkPrefixBang -> strictPatternParser
     TkPrefixTilde -> irrefutablePatternParser
-    TkKeywordUnderscore -> let !r = PSourceSpan (lexTokenSpan tok) PWildcard in r <$ takePeeked tok
+    TkKeywordUnderscore -> let !r = atSpan (tokenSpan tok) (WildPat noExtField) in r <$ takePeeked tok
     TkInteger {} -> literalPattern
     TkFloat {} -> literalPattern
     TkChar {} -> literalPattern
@@ -212,7 +423,8 @@ nonAsApatParserWithToken tok =
     TkTypeApp -> do
       typeAbstractionsEnabled <- isExtensionEnabled TypeAbstractions
       if typeAbstractionsEnabled then typeBinderPatternParser else varOrConPattern
-    TkQuasiQuote quoter body -> let !r = PSourceSpan (lexTokenSpan tok) (PQuasiQuote quoter body) in r <$ takePeeked tok
+    TkQuasiQuote quoter body ->
+      let !r = atSpan (tokenSpan tok) (SplicePat noExtField (quasiQuoteSplice quoter body)) in r <$ takePeeked tok
     TkTHSplice -> do
       thAny <- thAnyEnabled
       if thAny then thSplicePatternParser else varOrConPattern
@@ -220,103 +432,60 @@ nonAsApatParserWithToken tok =
   where
     varOrConPattern = varOrConPatternWithToken tok
     literalPattern =
-      case literalFromToken tok of
-        Just lit ->
-          let ann = lexTokenSpan tok
-           in let !r = PSourceSpan ann (PLit (LitSourceSpan ann lit)) in r <$ takePeeked tok
+      case tokenLiteralExpr tok of
+        Just lit -> let !r = atSpan (tokenSpan tok) (literalPat lit) in r <$ takePeeked tok
         Nothing -> failHere
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.explicitTypePatternParser'.
-explicitTypePatternParser :: P Pattern
-explicitTypePatternParser = withSpanAnn PSourceSpan $ do
+explicitTypePatternParser :: P LPatPs
+explicitTypePatternParser = withSpanAnn atSpan $ do
   expectedTok TkKeywordType
-  PTypeSyntax TypeSyntaxExplicitNamespace <$> typeParser
+  EmbTyPat noAnn . HsTP noExtField <$> typeParser
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.thSplicePatternParser'.
-thSplicePatternParser :: P Pattern
-thSplicePatternParser = withSpanAnn PSourceSpan $ do
+thSplicePatternParser :: P LPatPs
+thSplicePatternParser = withSpanAnn atSpan $ do
   expectedTok TkTHSplice
   tok <- peekToken
   case lexTokenKind tok of
     TkKeywordType -> failHere
-    _ -> PSplice <$> atomExprParser
+    _ -> SplicePat noExtField . HsUntypedSpliceExpr noAnn <$> atomExprParser
 
--- | 'GHC.Parser.Aihc.Internal.Pattern.typeBinderPatternParser'.
-typeBinderPatternParser :: P Pattern
-typeBinderPatternParser = withSpanAnn PSourceSpan $ do
-  expectedTok TkTypeApp
-  PTypeBinder <$> visibleTypeBinderCoreParser
+-- | 'GHC.Parser.Aihc.Internal.Pattern.typeBinderPatternParser'. xhc does not
+-- build these yet.
+typeBinderPatternParser :: P LPatPs
+typeBinderPatternParser = unsupported "type binder pattern"
 
--- | 'GHC.Parser.Aihc.Internal.Pattern.visibleTypeBinderCoreParser'.
-visibleTypeBinderCoreParser :: P TyVarBinder
-visibleTypeBinderCoreParser =
-  withSpan $
-    ( do
-        ident <- tyVarNameParser
-        pure (\span' -> TyVarBinder span' ident Nothing TyVarBSpecified TyVarBInvisible)
-    )
-      <|> ( do
-              expectedTok TkSpecialLParen
-              delimited $ do
-                ident <- tyVarNameParser
-                expectedTok TkReservedDoubleColon
-                kind <- typeParser
-                expectedTok TkSpecialRParen
-                pure (\span' -> TyVarBinder span' ident (Just kind) TyVarBSpecified TyVarBInvisible)
-          )
-
-strictPatternParser :: P Pattern
-strictPatternParser = withSpanAnn PSourceSpan $ do
+strictPatternParser :: P LPatPs
+strictPatternParser = withSpanAnn atSpan $ do
   expectedTok TkPrefixBang
-  PStrict <$> apatParser
+  BangPat noAnn <$> apatParser
 
-irrefutablePatternParser :: P Pattern
-irrefutablePatternParser = withSpanAnn PSourceSpan $ do
+irrefutablePatternParser :: P LPatPs
+irrefutablePatternParser = withSpanAnn atSpan $ do
   expectedTok TkPrefixTilde
-  PIrrefutable <$> apatParser
+  LazyPat noAnn <$> apatParser
 
-negativeLiteralPatternParser :: P Pattern
-negativeLiteralPatternParser = try $ withSpanAnn PSourceSpan $ do
+-- | A negative literal. aihc-parser's conversion gives the plain literal for
+-- a primitive one.
+negativeLiteralPatternParser :: P LPatPs
+negativeLiteralPatternParser = try $ withSpanAnn atSpan $ do
   expectedTok (TkVarSym "-")
-  PNegLit <$> numericLiteralParser
-
-numericLiteralParser :: P Literal
-numericLiteralParser = intLiteralParser <|> floatLiteralParser
-
-tokenLiteralParser :: (Token -> Maybe Literal) -> P Literal
-tokenLiteralParser matchToken =
   tokenSatisfy $ \tok ->
-    LitSourceSpan (lexTokenSpan tok) <$> matchToken tok
-
-literalFromToken :: Token -> Maybe Literal
-literalFromToken tok =
-  case lexTokenKind tok of
-    TkInteger i nt -> Just (LitInt i nt (lexTokenText tok))
-    TkFloat x ft -> Just (LitFloat x ft (lexTokenText tok))
-    TkChar x -> Just (LitChar x (lexTokenText tok))
-    TkCharHash x txt -> Just (LitCharHash x txt)
-    TkString x -> Just (LitString x (lexTokenText tok))
-    TkStringHash x txt -> Just (LitStringHash x txt)
-    _ -> Nothing
-
-intLiteralParser :: P Literal
-intLiteralParser =
-  tokenLiteralParser $ \tok ->
     case lexTokenKind tok of
-      TkInteger i nt -> Just (LitInt i nt (lexTokenText tok))
+      TkInteger {} -> negLit <$> tokenLiteralExpr tok
+      TkFloat {} -> negLit <$> tokenLiteralExpr tok
       _ -> Nothing
-
-floatLiteralParser :: P Literal
-floatLiteralParser =
-  tokenLiteralParser $ \tok ->
-    case lexTokenKind tok of
-      TkFloat x ft -> Just (LitFloat x ft (lexTokenText tok))
-      _ -> Nothing
+  where
+    negLit expr =
+      case expr of
+        HsOverLit _ lit -> NPat noAnn (lA lit) (Just noSyntaxExpr) noSyntaxExpr
+        _ -> literalPat expr
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.varOrConPatternParser'.
 --
 -- The caller peeked at the token.
-varOrConPatternWithToken :: Token -> P Pattern
+varOrConPatternWithToken :: Token -> P LPatPs
 varOrConPatternWithToken tok = do
   start <- tokIndex
   name <- withIdentifierName tok (failExpecting "pattern") pure
@@ -326,52 +495,56 @@ varOrConPatternWithToken tok = do
   case next of
     Just TkSpecialLBrace
       | isConLikeName name -> do
-          (fields, hasWildcard) <- recordPatternBracesParser
+          fields <- recordPatternBracesParser
           recordSpan <- spanFrom start
-          pure (PSourceSpan recordSpan (PRecord name fields hasWildcard))
+          pure (atSpan recordSpan (ConPat noExtField (lName name) fields))
     _ ->
       pure $
-        PSourceSpan ann $
+        atSpan ann $
           if isConLikeName name
-            then PCon name [] []
-            else PVar (nameToUnqualified name)
+            then ConPat noExtField (lName name) (PrefixCon noExtField [])
+            else VarPat noExtField (lName name)
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.recordPatternFieldListParser' in
 -- braces.
-recordPatternBracesParser :: P ([RecordField Pattern], Bool)
+recordPatternBracesParser :: P (HsConPatDetails GhcPs)
 recordPatternBracesParser = do
   expectedTok TkSpecialLBrace
   braced $ do
-    out <- recordFieldsWithWildcardsParser (sepEndBy recordFieldPatternParser (expectedTok TkSpecialComma))
+    (fields, hasWildcard) <- recordFieldsWithWildcardsParser (sepEndBy recordFieldPatternParser (expectedTok TkSpecialComma))
     expectedTok TkSpecialRBrace
-    pure out
+    pure (RecCon noAnn (HsRecFields noAnn fields (recordDotDot fields hasWildcard)))
 
--- | 'GHC.Parser.Aihc.Internal.Pattern.recordFieldPatternParser'.
-recordFieldPatternParser :: P (RecordField Pattern)
+-- | 'GHC.Parser.Aihc.Internal.Pattern.recordFieldPatternParser'. A punned
+-- field has the placeholder of GHC's parser.
+recordFieldPatternParser :: P (LHsRecField GhcPs LPatPs)
 recordFieldPatternParser = do
   field <- recordFieldNameParser
   hasEquals <- optionalTok TkReservedEquals
   if hasEquals
     then do
       pat <- subpatternWithBareViewParser
-      pure (RecordField field pat False)
-    else pure (RecordField field (PVar (nameToUnqualified field)) True)
+      pure (lA (HsFieldBind (Just noAnn) (lA (fieldOcc field)) pat False))
+    else pure (lA (HsFieldBind (Just noAnn) (lA (fieldOcc field)) (lA (VarPat noExtField (lA punRdrName))) True))
 
--- | 'GHC.Parser.Aihc.Internal.Pattern.listPatternParser'.
-listPatternParser :: P Pattern
-listPatternParser = withSpanAnn PSourceSpan $ do
+-- | 'GHC.Parser.Aihc.Internal.Pattern.listPatternParser'. GHC's parser makes
+-- @[]@ the constructor.
+listPatternParser :: P LPatPs
+listPatternParser = withSpanAnn atSpan $ do
   expectedTok TkSpecialLBracket
   delimited $ do
     elems <- sepBy subpatternWithBareViewParser (expectedTok TkSpecialComma)
     expectedTok TkSpecialRBracket
-    pure (PList elems)
+    pure $ case elems of
+      [] -> ConPat noExtField (lA (getRdrName nilDataCon)) (PrefixCon noExtField [])
+      _ -> ListPat noAnn elems
 
 sepBy :: P a -> P sep -> P [a]
 sepBy p sep = ((:) <$> p <*> many (sep *> p)) <|> pure []
 {-# INLINE sepBy #-}
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.subpatternWithBareViewParser'.
-subpatternWithBareViewParser :: P Pattern
+subpatternWithBareViewParser :: P LPatPs
 subpatternWithBareViewParser = do
   mResult <- optional . try $ do
     expr <- exprParser
@@ -395,25 +568,26 @@ subpatternWithBareViewParser = do
   case mResult of
     Just (Left expr) -> do
       expectedTok TkReservedRightArrow
-      PView expr <$> subpatternWithBareViewParser
+      pat <- subpatternWithBareViewParser
+      pure (joinSpans expr pat (ViewPat noAnn expr pat))
     Just (Right pat) -> pure pat
     Nothing -> patternParser
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.parenOrTuplePatternParser', for boxed
 -- parentheses. 'unboxedParenPatternParser' is for unboxed parentheses.
-parenOrTuplePatternParser :: P Pattern
-parenOrTuplePatternParser = withSpanAnn PSourceSpan $ do
+parenOrTuplePatternParser :: P LPatPs
+parenOrTuplePatternParser = withSpanAnn relocate $ do
   expectedTok TkSpecialLParen
   content <- delimited $ do
     next <- peekTokenKind
     case next of
       Just TkSpecialRParen -> do
         expectedTok TkSpecialRParen
-        pure (Right (PTuple Boxed []))
+        pure (Right (conPat (getRdrName (tupleDataCon Boxed 0))))
       Just TkSpecialComma -> do
         commas <- some (expectedTok TkSpecialComma)
         expectedTok TkSpecialRParen
-        pure (Right (PBuiltinCon (BuiltinTuple Boxed (length commas + 1)) [] []))
+        pure (Right (conPat (getRdrName (tupleDataCon Boxed (length commas + 1)))))
       _ -> do
         mView <- viewPatternParser
         maybe tupleOrParenPatternParser (pure . Right) mView
@@ -426,21 +600,21 @@ parenOrTuplePatternParser = withSpanAnn PSourceSpan $ do
       next <- peekTokenKind
       case next of
         Just TkSpecialLBrace -> do
-          (fields, hasWildcard) <- recordPatternBracesParser
-          pure (PRecord con fields hasWildcard)
+          fields <- recordPatternBracesParser
+          pure (lA (ConPat noExtField con fields))
         _ -> pure inner
   where
+    conPat con = lA (ConPat noExtField (lA con) (PrefixCon noExtField []))
+
+    -- A bare operator, as in @(+)@ or @(:+)@, is a variable or a
+    -- constructor without parentheses.
     parenOrSymConParser isBareOperator inner =
-      case peelPatternSourceSpan inner of
-        PVar name
-          | isBareOperator,
-            unqualifiedNameType name == NameVarSym ->
-              Right inner
-        PCon con [] []
-          | isBareOperator,
-            nameType con == NameConSym ->
-              Left (con, inner)
-        _ -> Right (PParen inner)
+      case inner of
+        L _ VarPat {}
+          | isBareOperator -> Right inner
+        L _ (ConPat _ con (PrefixCon _ []))
+          | isBareOperator -> Left (con, inner)
+        _ -> Right (lA (ParPat parAnn inner))
 
     -- Most patterns in parentheses are not view patterns. Without this
     -- check, the parser would parse each pattern as an expression first.
@@ -453,7 +627,7 @@ parenOrTuplePatternParser = withSpanAnn PSourceSpan $ do
       expectedTok TkReservedRightArrow
       inner <- subpatternWithBareViewParser
       expectedTok TkSpecialRParen
-      pure (PParen (PView expr inner))
+      pure (lA (ParPat parAnn (joinSpans expr inner (ViewPat noAnn expr inner))))
 
     tupleOrParenPatternParser = do
       (isBareOp, first) <- parenPatElementParser
@@ -463,12 +637,12 @@ parenOrTuplePatternParser = withSpanAnn PSourceSpan $ do
           (_, second) <- parenPatElementParser
           more <- many (expectedTok TkSpecialComma *> (snd <$> parenPatElementParser))
           expectedTok TkSpecialRParen
-          pure (Right (PTuple Boxed (first : second : more)))
+          pure (Right (lA (TuplePat noAnn (first : second : more) Boxed)))
         else do
           orAlts <- orPatternAltsParser
           expectedTok TkSpecialRParen
           case orAlts of
-            _ : _ -> pure (Right (PParen (POr (first : orAlts))))
+            _ : _ -> pure (Right (lA (ParPat parAnn (joinSpans first (last orAlts) (OrPat noExtField (first :| orAlts))))))
             [] -> pure (parenOrSymConParser isBareOp first)
 
     orPatternAltsParser = do
@@ -479,19 +653,19 @@ parenOrTuplePatternParser = withSpanAnn PSourceSpan $ do
 
 -- | 'GHC.Parser.Aihc.Internal.Pattern.parenOrTuplePatternParser' for @(#@: an
 -- unboxed tuple or an unboxed sum.
-unboxedParenPatternParser :: P Pattern
-unboxedParenPatternParser = withSpanAnn PSourceSpan $ do
+unboxedParenPatternParser :: P LPatPs
+unboxedParenPatternParser = withSpanAnn atSpan $ do
   expectedTok TkSpecialUnboxedLParen
   delimited $ do
     next <- peekTokenKind
     case next of
       Just TkSpecialUnboxedRParen -> do
         expectedTok TkSpecialUnboxedRParen
-        pure (PTuple Unboxed [])
+        pure (ConPat noExtField (lA (getRdrName (tupleDataCon Unboxed 0))) (PrefixCon noExtField []))
       Just TkSpecialComma -> do
         commas <- some (expectedTok TkSpecialComma)
         expectedTok TkSpecialUnboxedRParen
-        pure (PBuiltinCon (BuiltinTuple Unboxed (length commas + 1)) [] [])
+        pure (ConPat noExtField (lA (getRdrName (tupleDataCon Unboxed (length commas + 1)))) (PrefixCon noExtField []))
       Just TkReservedPipe -> do
         expectedTok TkReservedPipe
         leadingBars <- many (expectedTok TkReservedPipe)
@@ -499,7 +673,7 @@ unboxedParenPatternParser = withSpanAnn PSourceSpan $ do
         (_, inner) <- parenPatElementParser
         trailingBars <- many (expectedTok TkReservedPipe)
         expectedTok TkSpecialUnboxedRParen
-        pure (PUnboxedSum altIdx (altIdx + 1 + length trailingBars) inner)
+        pure (SumPat noAnn inner (altIdx + 1) (altIdx + 1 + length trailingBars))
       _ -> do
         (_, first) <- parenPatElementParser
         hasComma <- optionalTok TkSpecialComma
@@ -508,22 +682,22 @@ unboxedParenPatternParser = withSpanAnn PSourceSpan $ do
             (_, second) <- parenPatElementParser
             more <- many (expectedTok TkSpecialComma *> (snd <$> parenPatElementParser))
             expectedTok TkSpecialUnboxedRParen
-            pure (PTuple Unboxed (first : second : more))
+            pure (TuplePat noAnn (first : second : more) Unboxed)
           else do
             hasPipe <- optionalTok TkReservedPipe
             if hasPipe
               then do
                 trailingBars <- many (expectedTok TkReservedPipe)
                 expectedTok TkSpecialUnboxedRParen
-                pure (PUnboxedSum 0 (2 + length trailingBars) first)
+                pure (SumPat noAnn first 1 (2 + length trailingBars))
               else do
                 expectedTok TkSpecialUnboxedRParen
-                pure (PTuple Unboxed [first])
+                pure (TuplePat noAnn [first] Unboxed)
 
 -- | The element parser of
 -- 'GHC.Parser.Aihc.Internal.Pattern.parenOrTuplePatternParser'. The 'Bool' is
 -- 'True' if the element is a bare operator, as in @(+)@.
-parenPatElementParser :: P (Bool, Pattern)
+parenPatElementParser :: P (Bool, LPatPs)
 parenPatElementParser = do
   tok <- peekToken
   case lexTokenKind tok of
@@ -552,13 +726,15 @@ parenPatElementParser = do
 
     operatorPatternParser =
       tokenSatisfy $ \tok ->
-        let ann = lexTokenSpan tok
+        let ann = tokenSpan tok
+            var name = Just (atSpan ann (VarPat noExtField (lUName name)))
+            con name = Just (atSpan ann (ConPat noExtField (lName name) (PrefixCon noExtField [])))
          in case lexTokenKind tok of
-              TkVarSym op -> Just (PSourceSpan ann (PVar (mkUnqualifiedNameAt tok NameVarSym op)))
-              TkConSym op -> Just (PSourceSpan ann (PCon (mkNameAt tok Nothing NameConSym op) [] []))
-              TkQConSym modName op -> Just (PSourceSpan ann (PCon (mkNameAt tok (Just modName) NameConSym op) [] []))
-              TkReservedColon -> Just (PSourceSpan ann (PCon (mkNameAt tok Nothing NameConSym ":") [] []))
-              TkReservedAt -> Just (PSourceSpan ann (PVar (mkUnqualifiedNameAt tok NameVarSym "@")))
+              TkVarSym op -> var (mkUnqualifiedNameAt tok NameVarSym op)
+              TkConSym op -> con (mkNameAt tok Nothing NameConSym op)
+              TkQConSym modName op -> con (mkNameAt tok (Just modName) NameConSym op)
+              TkReservedColon -> con (mkNameAt tok Nothing NameConSym ":")
+              TkReservedAt -> var (mkUnqualifiedNameAt tok NameVarSym "@")
               _ -> Nothing
 
 -- | 'GHC.Parser.Aihc.Internal.Common.startsWithAsPattern'.
@@ -571,14 +747,6 @@ startsWithAsPattern = do
       found <- optional . try . lookAhead $ binderNameParser *> expectedTok TkReservedAt
       pure (found == Just ())
     else pure False
-
-isPatternAppHead :: Pattern -> Bool
-isPatternAppHead pat =
-  case peelPatternSourceSpan pat of
-    PCon {} -> True
-    PBuiltinCon {} -> True
-    PVar name -> isConLikeNameType (unqualifiedNameType name)
-    _ -> False
 
 -------------------------------------------------------------------------------
 -- Copies of pure helpers and small parsers from
@@ -615,13 +783,3 @@ operatorUnqualifiedNameParser =
       TkReservedColon -> Just $! mkUnqualifiedNameAt tok NameConSym ":"
       TkReservedAt -> Just $! mkUnqualifiedNameAt tok NameVarSym "@"
       _ -> Nothing
-
-isConLikeName :: Name -> Bool
-isConLikeName = isConLikeNameType . nameType
-
-isConLikeNameType :: NameType -> Bool
-isConLikeNameType ty =
-  case ty of
-    NameConId -> True
-    NameConSym -> True
-    _ -> False

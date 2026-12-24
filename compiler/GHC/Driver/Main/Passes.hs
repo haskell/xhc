@@ -115,6 +115,7 @@ import GHC.CoreToStg    ( coreToStg )
 import GHC.Parser.Errors.Types
 import GHC.Parser
 import GHC.Parser.Lexer as Lexer
+import GHC.Driver.AihcParser (aihcParseModule, aihcCompareModule)
 
 import GHC.Tc.Module
 import GHC.Tc.Utils.Monad
@@ -229,10 +230,30 @@ hscParse' mod_summary
                  = parseSignature
                  | otherwise = parseModule
 
-    case unP parseMod (initParserState (initParserOpts dflags) buf loc) of
-        PFailed pst -> do
-            handleWarningsThrowErrors (getPsMessages pst)
-        POk pst rdr_module -> do
+    -- -fparser=aihc: try the experimental aihc-parser front end first.
+    -- See GHC.Driver.AihcParser.
+    aihc_result <-
+      if parserImpl dflags == ParserAihc && HsigFile /= ms_hsc_src mod_summary
+        then liftIO $ aihcParseModule logger dflags src_filename buf
+        else pure (Left "")
+
+    case aihc_result of
+      Right (rdr_module, aihc_srcs) ->
+        finishParse logger dflags rdr_module aihc_srcs (emptyMessages, emptyMessages)
+      Left reason -> do
+        unless (null reason) $ liftIO $ debugTraceMsg logger 2 $
+          text "aihc-parser: using GHC's parser for" <+> ppr (ms_mod mod_summary)
+            <> colon <+> text reason
+        case unP parseMod (initParserState (initParserOpts dflags) buf loc) of
+          PFailed pst -> do
+              handleWarningsThrowErrors (getPsMessages pst)
+          POk pst rdr_module -> do
+              when (parserImpl dflags == ParserCompare && HsigFile /= ms_hsc_src mod_summary) $
+                liftIO $ aihcCompareModule logger dflags (ms_mod mod_summary) src_filename buf rdr_module
+              finishParse logger dflags rdr_module (srcfiles pst) (getPsMessages pst)
+  where
+   finishParse logger dflags rdr_module parser_srcs parser_msgs = do
+            let src_filename  = ms_hspp_file mod_summary
             liftIO $ putDumpFileMaybe logger Opt_D_dump_parsed "Parser"
                         FormatHaskell (ppr rdr_module)
             liftIO $ putDumpFileMaybe logger Opt_D_dump_parsed_ast "Parser AST"
@@ -259,7 +280,7 @@ hscParse' mod_summary
                             $ map FilePath.normalise
                             $ filter (not . isPrefixOf "<")
                             $ map unpackFS
-                            $ srcfiles pst
+                            $ parser_srcs
                 srcs1 = case ml_hs_file (ms_location mod_summary) of
                           Just f  -> filter (/= FilePath.normalise f) srcs0
                           Nothing -> srcs0
@@ -280,7 +301,7 @@ hscParse' mod_summary
             hsc_env <- getHscEnv
             (ParsedResult transformed (PsMessages warns errs)) <-
               withPlugins (hsc_plugins hsc_env) applyPluginAction
-                (ParsedResult { parsedResultModule = res, parsedResultMessages = (uncurry PsMessages $ getPsMessages pst) })
+                (ParsedResult { parsedResultModule = res, parsedResultMessages = (uncurry PsMessages parser_msgs) })
 
             sec <- getSourceErrorContext
             logDiagnostics (GhcPsMessage <$> warns)

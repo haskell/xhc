@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Tokens.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Tokens.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE BangPatterns #-}
 
 -- |
@@ -36,6 +36,14 @@ module GHC.Parser.Aihc.Internal.Flat.Tokens
     spanBetween,
     emptySpanBefore,
     emptySpanAfter,
+    srcSpanAt,
+    srcSpanBetween,
+    emptySrcSpanBefore,
+    emptySrcSpanAfter,
+    lexTokenSrcSpan,
+    textFS,
+    textHText,
+    textShortByteString,
     textAt,
     atLineStartAt,
     LayoutClass,
@@ -72,6 +80,15 @@ import Data.Text.Internal (Text (..))
 import Data.Word (Word64)
 import GHC.Arr (Array)
 import GHC.Arr qualified as Arr
+import Data.Array.Byte (ByteArray (..))
+import Data.ByteString.Short qualified as SBS
+import Data.ByteString.Short.Internal (ShortByteString (SBS))
+import Data.Text qualified as T
+import Data.Text.Array qualified as TA
+import GHC.Data.FastString (FastString, mkFastString, mkFastStringShortByteString)
+import GHC.Data.Strict qualified as Strict
+import GHC.Types.SrcLoc (BufPos (..), BufSpan (..), SrcSpan (..), mkRealSrcLoc, mkRealSrcSpan, noSrcSpan)
+import Language.Haskell.Syntax.Text (HText, packHText, shortByteStringToHText)
 
 -- | The tokens of an input. The last token is 'TkEOF'.
 data Tokens = Tokens
@@ -84,6 +101,9 @@ data Tokens = Tokens
     -- | The source names. The flags word of a token holds an index into
     -- this array.
     tokensNames :: !(Array Int Text),
+    -- | xhc: the source names as GHC's 'FastString's, in the same order as
+    -- 'tokensNames'. The spans of GHC's syntax tree use them.
+    tokensNameFS :: !(Array Int FastString),
     -- | The input. The byte offsets of the tokens are relative to its start.
     tokensInput :: !Text
   }
@@ -150,6 +170,89 @@ emptySpanAfter toks i =
       endOff = wordAt toks i 2 .&. 0xffffffff
    in PackedSourceSpan (nameAt toks i) end end ((endOff `shiftL` 32) .|. endOff)
 {-# INLINE emptySpanAfter #-}
+
+-------------------------------------------------------------------------------
+-- xhc: GHC's spans
+
+nameFSAt :: Tokens -> Int -> FastString
+nameFSAt toks i = Arr.unsafeAt (tokensNameFS toks) (fromIntegral (wordAt toks i 3 `shiftR` 4))
+{-# INLINE nameFSAt #-}
+
+-- | GHC's span of a token.
+srcSpanAt :: Tokens -> Int -> SrcSpan
+srcSpanAt toks i = srcSpanBetween toks i i
+{-# INLINE srcSpanAt #-}
+
+-- | GHC's span from the start of the token at the first index to the end of
+-- the token at the second index. Lines and columns count from 1, the end
+-- column is exclusive, and the offsets are UTF-8 byte offsets, as in GHC.
+srcSpanBetween :: Tokens -> Int -> Int -> SrcSpan
+srcSpanBetween toks i j =
+  packedSrcSpan
+    (nameFSAt toks i)
+    (wordAt toks i 0)
+    (wordAt toks j 1)
+    (wordAt toks i 2 `shiftR` 32)
+    (wordAt toks j 2 .&. 0xffffffff)
+{-# INLINE srcSpanBetween #-}
+
+emptySrcSpanBefore :: Tokens -> Int -> SrcSpan
+emptySrcSpanBefore toks i =
+  let start = wordAt toks i 0
+      startOff = wordAt toks i 2 `shiftR` 32
+   in packedSrcSpan (nameFSAt toks i) start start startOff startOff
+{-# INLINE emptySrcSpanBefore #-}
+
+emptySrcSpanAfter :: Tokens -> Int -> SrcSpan
+emptySrcSpanAfter toks i =
+  let end = wordAt toks i 1
+      endOff = wordAt toks i 2 .&. 0xffffffff
+   in packedSrcSpan (nameFSAt toks i) end end endOff endOff
+{-# INLINE emptySrcSpanAfter #-}
+
+-- | A span from packed positions: the line in the high half and the column
+-- in the low half of a word.
+packedSrcSpan :: FastString -> Word64 -> Word64 -> Word64 -> Word64 -> SrcSpan
+packedSrcSpan file start end startOff endOff
+  | l1 <= 0 = noSrcSpan
+  | otherwise =
+      RealSrcSpan
+        (mkRealSrcSpan (mkRealSrcLoc file l1 c1) (mkRealSrcLoc file l2 c2))
+        (Strict.Just (BufSpan (BufPos (fromIntegral startOff)) (BufPos (fromIntegral endOff))))
+  where
+    l1 = fromIntegral (start `shiftR` 32) :: Int
+    c1 = fromIntegral (start .&. 0xffffffff)
+    l2 = fromIntegral (end `shiftR` 32)
+    c2 = fromIntegral (end .&. 0xffffffff)
+{-# NOINLINE packedSrcSpan #-}
+
+-- | The UTF-8 bytes of a text, in a copy of their own.
+textShortByteString :: Text -> ShortByteString
+textShortByteString (Text arr off len) =
+  case TA.run (TA.new len >>= \marr -> TA.copyI len marr 0 arr off >> pure marr) of
+    ByteArray ba -> SBS ba
+
+-- | A text as GHC's 'FastString'. GHC keeps text in Modified UTF-8, which
+-- writes NUL as two bytes, thus a text with NUL takes the slow path.
+textFS :: Text -> FastString
+textFS t
+  | SBS.elem 0 bytes = mkFastString (T.unpack t)
+  | otherwise = mkFastStringShortByteString bytes
+  where
+    bytes = textShortByteString t
+
+-- | A text as GHC's 'HText'. See 'textFS' for NUL.
+textHText :: Text -> HText
+textHText t
+  | SBS.elem 0 bytes = packHText (T.unpack t)
+  | otherwise = shortByteStringToHText bytes
+  where
+    bytes = textShortByteString t
+
+-- | GHC's span of a token.
+lexTokenSrcSpan :: Token -> SrcSpan
+lexTokenSrcSpan (Token toks i) = srcSpanAt toks i
+{-# INLINE lexTokenSrcSpan #-}
 
 textAt :: Tokens -> Int -> Text
 textAt toks i =

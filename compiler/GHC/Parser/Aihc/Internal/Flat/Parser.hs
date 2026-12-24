@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Parser.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Parser.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE UnboxedTuples #-}
@@ -22,6 +22,7 @@ module GHC.Parser.Aihc.Internal.Flat.Parser
   ( Parser,
     Outcome (..),
     Expected (..),
+    isFatal,
     runParser,
     ask,
     local,
@@ -58,6 +59,18 @@ data Expected
     ExpectedEither Expected Expected
   | -- | The syntax that the parser was in. See 'region'.
     ExpectedIn Text Expected
+  | -- | xhc: the input uses syntax that the parser cannot give to GHC yet.
+    -- The text says what. Such a failure is final: no alternative, recovery
+    -- or label handles it, and the driver uses GHC's parser instead.
+    ExpectedFatal Text
+
+-- | Whether a failure is final. See 'ExpectedFatal'.
+isFatal :: Expected -> Bool
+isFatal e =
+  case e of
+    ExpectedFatal _ -> True
+    _ -> False
+{-# INLINE isFatal #-}
 
 -- | The result of a parser. It is a value with the next index and the next
 -- state, or a failure.
@@ -235,10 +248,12 @@ alternative merge (Parser p) (Parser q) = Parser $ \ !env i s ->
   case p env i s of
     OK# a i' s' -> OK# a i' s'
     Failed# j far e
+      | isFatal e -> Failed# j far e
       | isTrue# (j ==# i) ->
           case q env i s of
             OK# a i' s' -> OK# a i' s'
             Failed# j' far' e'
+              | isFatal e' -> Failed# j' far' e'
               | isTrue# (far ># far') -> Failed# j' far e
               | isTrue# (far ==# far') -> case merge e e' of !both -> Failed# j' far both
               | otherwise -> Failed# j' far' e'
@@ -261,7 +276,9 @@ tryUnless :: Parser r Bool -> Parser r a -> Parser r a
 tryUnless (Parser commit) (Parser p) = Parser $ \ !env i s ->
   case p env i s of
     OK# a i' s' -> OK# a i' s'
-    Failed# j far e ->
+    Failed# j far e
+      | isFatal e -> Failed# j far e
+      | otherwise ->
       case commit env i s of
         OK# True _ _ -> Failed# j far e
         _ -> Failed# i far e
@@ -295,7 +312,9 @@ recover :: Parser r a -> (Int -> Int -> Expected -> Parser r a) -> Parser r a
 recover (Parser p) handler = Parser $ \ !env i s ->
   case p env i s of
     OK# a i' s' -> OK# a i' s'
-    Failed# j far e -> case handler (I# j) (I# far) e of Parser q -> q env i s
+    Failed# j far e
+      | isFatal e -> Failed# j far e
+      | otherwise -> case handler (I# j) (I# far) e of Parser q -> q env i s
 {-# INLINE recover #-}
 
 -- | Give a name to the syntax that a parser reads. If the parser fails at its
@@ -305,6 +324,7 @@ label name (Parser p) = Parser $ \ !env i s ->
   case p env i s of
     OK# a i' s' -> OK# a i' s'
     Failed# j far e
+      | isFatal e -> Failed# j far e
       | isTrue# (far ==# i) -> Failed# j far (Expected name)
       | otherwise -> Failed# j far e
 {-# INLINE label #-}
@@ -315,5 +335,7 @@ region :: Text -> Parser r a -> Parser r a
 region context (Parser p) = Parser $ \ !env i s ->
   case p env i s of
     OK# a i' s' -> OK# a i' s'
-    Failed# j far e -> Failed# j far (ExpectedIn context e)
+    Failed# j far e
+      | isFatal e -> Failed# j far e
+      | otherwise -> Failed# j far (ExpectedIn context e)
 {-# INLINE region #-}

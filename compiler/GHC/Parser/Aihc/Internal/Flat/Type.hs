@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Type.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Type.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -9,8 +9,7 @@
 --
 -- This module is a port of "GHC.Parser.Aihc.Internal.Type" and of the context
 -- parsers of "GHC.Parser.Aihc.Internal.Common". Each parser has the name of
--- the megaparsec parser that it copies, and it makes the same AST with the
--- same spans.
+-- the megaparsec parser that it copies. xhc's copy builds GHC's types.
 --
 -- The megaparsec parser has two parser families: one for types and one for
 -- type signatures. The two families differ only in the context parser, thus
@@ -26,85 +25,100 @@ module GHC.Parser.Aihc.Internal.Flat.Type
     ContextMode (..),
     contextItemsParserWith,
     typeInfixOperatorParser,
+    infixType,
     tyVarNameParser,
+    isWildcardType,
   )
 where
 
-import GHC.Parser.Aihc.Internal.Flat.Common
-import {-# SOURCE #-} GHC.Parser.Aihc.Internal.Flat.Expr (exprParser)
-import GHC.Parser.Aihc.Internal.Flat.Monad
-import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, lexTokenKind, lexTokenSpan, lexTokenText)
-import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
-import GHC.Parser.Aihc.Syntax
 import Data.Char (isLower)
 import Data.Maybe (maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Builtin.WiredIn.Types (consDataCon, tupleDataCon, unrestrictedFunTyConName)
+import GHC.Hs hiding (UnicodeSyntax)
+import GHC.LanguageExtensions qualified as LangExt
+import GHC.Parser.Aihc.Build
+import GHC.Parser.Aihc.Internal.Flat.Common
+import {-# SOURCE #-} GHC.Parser.Aihc.Internal.Flat.Expr (exprParser)
+import GHC.Parser.Aihc.Internal.Flat.Monad
+import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, lexTokenKind)
+import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
+import GHC.Parser.Aihc.Syntax (Extension (..))
+import GHC.Types.Name.Occurrence (tvName)
+import GHC.Types.Name.Reader (getRdrName)
+import GHC.Types.SourceText (SourceText (..))
+import GHC.Types.SrcLoc (GenLocated (..), unLoc)
+
+type LType = LHsType GhcPs
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeParser'.
-typeParser :: P Type
+typeParser :: P LType
 typeParser =
   forallTypeParser <||> contextOrKindSigTypeParser
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeSignatureParser'.
-typeSignatureParser :: P Type
+typeSignatureParser :: P LType
 typeSignatureParser =
   forallSignatureTypeParser <||> contextOrFunSignatureTypeParser
 
 -- | 'GHC.Parser.Aihc.Internal.Type.kindSigTypeParser'.
-kindSigTypeParser :: P Type
+kindSigTypeParser :: P LType
 kindSigTypeParser = do
   base <- typeFunParser
   mKind <- optionalTokThen TkReservedDoubleColon typeSignatureParser
-  pure (maybe base (TKindSig base) mKind)
+  pure $ case mKind of
+    Nothing -> base
+    Just kind -> joinSpans base kind (HsKindSig noAnn base kind)
 
 -- | 'GHC.Parser.Aihc.Internal.Type.forallSignatureTypeParser'.
-forallSignatureTypeParser :: P Type
-forallSignatureTypeParser = withSpanAnn TSourceSpan $ do
+forallSignatureTypeParser :: P LType
+forallSignatureTypeParser = withSpanAnn atSpan $ do
   telescope <- forallTelescopeParser
   attachForallBody telescope <$> typeSignatureParser
 
 -- | 'GHC.Parser.Aihc.Internal.Type.contextOrFunSignatureTypeParser'.
-contextOrFunSignatureTypeParser :: P Type
+contextOrFunSignatureTypeParser :: P LType
 contextOrFunSignatureTypeParser = do
   isContextType <- startsWithContextType
   if isContextType then contextSignatureTypeParser else typeFunParser
 
 -- | 'GHC.Parser.Aihc.Internal.Type.contextSignatureTypeParser'.
-contextSignatureTypeParser :: P Type
-contextSignatureTypeParser = do
+contextSignatureTypeParser :: P LType
+contextSignatureTypeParser = withSpanAnn atSpan $ do
   constraints <- contextItemsParserWith ContextSignature
   expectedTok TkReservedDoubleArrow
-  TContext constraints <$> typeSignatureParser
+  HsQualTy noExtField (hsContext constraints) <$> typeSignatureParser
 
 -- | 'GHC.Parser.Aihc.Internal.Type.contextOrKindSigTypeParser'.
-contextOrKindSigTypeParser :: P Type
+contextOrKindSigTypeParser :: P LType
 contextOrKindSigTypeParser = do
   isContextType <- startsWithContextType
   if isContextType then contextTypeParser else kindSigTypeParser
 
 -- | 'GHC.Parser.Aihc.Internal.Type.forallTypeParser'.
-forallTypeParser :: P Type
-forallTypeParser = withSpanAnn TSourceSpan $ do
+forallTypeParser :: P LType
+forallTypeParser = withSpanAnn atSpan $ do
   telescope <- forallTelescopeParser
   attachForallBody telescope <$> typeParser
 
-attachForallBody :: ForallTelescope -> Type -> Type
+-- | A @forall@ around a type. A kind signature at the end is a signature of
+-- the whole quantified type.
+attachForallBody :: Telescope -> LType -> HsType GhcPs
 attachForallBody telescope body =
   case body of
-    TSourceSpan ann (TKindSig ty kind) -> TSourceSpan ann (TKindSig (TForall telescope ty) kind)
-    TKindSig ty kind -> TKindSig (TForall telescope ty) kind
-    _ -> TForall telescope body
+    L l (HsKindSig x ty kind) -> HsKindSig x (L l (HsForAllTy noExtField (forallTele telescope) ty)) kind
+    _ -> HsForAllTy noExtField (forallTele telescope) body
 
 -- | 'GHC.Parser.Aihc.Internal.Type.forallTelescopeParser'.
-forallTelescopeParser :: P ForallTelescope
+forallTelescopeParser :: P Telescope
 forallTelescopeParser = do
   expectedTok TkKeywordForall
   binders <- some forallBinderParser
-  visibility <-
-    (ForallInvisible <$ expectedTok (TkVarSym "."))
-      <|> (ForallVisible <$ expectedTok TkReservedRightArrow)
-  pure (ForallTelescope visibility binders)
+  visible <-
+    (False <$ expectedTok (TkVarSym "."))
+      <|> (True <$ expectedTok TkReservedRightArrow)
+  pure (Telescope visible binders)
 
 -- | 'GHC.Parser.Aihc.Internal.Type.forallBinderParser'.
 forallBinderParser :: P TyVarBinder
@@ -119,7 +133,7 @@ forallBinderParser =
         ident <- tyVarNameParser
         mKind <- optionalTokThen TkReservedDoubleColon typeParser
         expectedTok TkSpecialRBrace
-        pure (\span' -> TyVarBinder span' ident mKind TyVarBInferred TyVarBVisible)
+        pure (\span' -> TyVarBinder span' ident mKind True False)
     specifiedKindedBinder = do
       expectedTok TkSpecialLParen
       delimited $ do
@@ -127,10 +141,10 @@ forallBinderParser =
         expectedTok TkReservedDoubleColon
         kind <- typeParser
         expectedTok TkSpecialRParen
-        pure (\span' -> TyVarBinder span' ident (Just kind) TyVarBSpecified TyVarBVisible)
+        pure (\span' -> TyVarBinder span' ident (Just kind) False False)
     plainBinder = do
       ident <- tyVarNameParser
-      pure (\span' -> TyVarBinder span' ident Nothing TyVarBSpecified TyVarBVisible)
+      pure (\span' -> TyVarBinder span' ident Nothing False False)
 
 -- | 'GHC.Parser.Aihc.Internal.Common.tyVarNameParser'.
 tyVarNameParser :: P Text
@@ -142,28 +156,30 @@ tyVarNameParser =
       TkKeywordUnderscore -> Just "_"
       _ -> Nothing
 
--- | 'GHC.Parser.Aihc.Internal.Type.contextTypeParser'.
-contextTypeParser :: P Type
-contextTypeParser = do
+-- | 'GHC.Parser.Aihc.Internal.Type.contextTypeParser'. A kind signature at the
+-- end is a signature of the whole qualified type.
+contextTypeParser :: P LType
+contextTypeParser = withSpanAnn atSpan $ do
   constraints <- contextItemsParserWith ContextPlain
   expectedTok TkReservedDoubleArrow
   rhs <- typeParser
   pure $
     case rhs of
-      TSourceSpan ann (TKindSig ty kind) -> TSourceSpan ann (TKindSig (TContext constraints ty) kind)
-      TKindSig ty kind -> TKindSig (TContext constraints ty) kind
-      _ -> TContext constraints rhs
+      L l (HsKindSig x ty kind) -> HsKindSig x (L l (HsQualTy noExtField (hsContext constraints) ty)) kind
+      _ -> HsQualTy noExtField (hsContext constraints) rhs
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeFunParser'. It is also
 -- 'GHC.Parser.Aihc.Internal.Type.typeFunSignatureParser': the two parsers are
 -- the same.
-typeFunParser :: P Type
+typeFunParser :: P LType
 typeFunParser = do
   lhs <- typeInfixParser
   mArrow <- optional arrowKindParser
   case mArrow of
     Nothing -> pure lhs
-    Just arrowKind -> TFun arrowKind lhs <$> typeSignatureParser
+    Just arrowKind -> do
+      rhs <- typeSignatureParser
+      pure (joinSpans lhs rhs (HsFunTy noExtField (multAnn arrowKind) lhs rhs))
 
 -- | 'GHC.Parser.Aihc.Internal.Type.arrowKindParser'.
 arrowKindParser :: P ArrowKind
@@ -184,23 +200,28 @@ multiplicityAnnotatedArrowParser = do
   mult <- typeAtomParser
   expectedTok TkReservedRightArrow
   pure $
-    case peelTypeSourceSpan mult of
-      TTypeLit (TypeLitInteger 1 _) -> ArrowLinear
+    case unLoc mult of
+      HsTyLit _ (HsNatural _ (IL _ _ 1)) -> ArrowLinear
       _ -> ArrowExplicit mult
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeInfixParser'. It is also
 -- 'GHC.Parser.Aihc.Internal.Type.typeSignatureInfixParser'.
-typeInfixParser :: P Type
+typeInfixParser :: P LType
 typeInfixParser = do
   lhs <- typeAppParser
   rest <- many ((,) <$> typeInfixOperatorParser <*> (typeAppParser >>= rejectBareTypeImplicitParam))
-  pure (foldInfixR buildInfixType lhs rest)
+  pure (foldInfixR infixType lhs rest)
 
-buildInfixType :: Type -> ((Name, TypePromotion), Type) -> Type
-buildInfixType lhs ((op, promoted), rhs) = TInfix lhs op promoted rhs
+-- | An infix type. GHC's parser makes the operator an 'HsTyVar' at the span
+-- of its name (see @tyop@ in "GHC.Parser").
+infixType :: LType -> ((Name, PromotionFlag), LType) -> LType
+infixType lhs ((op, promotion), rhs) =
+  joinSpans lhs rhs (HsOpTy noExtField lhs operator rhs)
+  where
+    operator = atSpan (nameSourceSpan op) (HsTyVar noAnn promotion (lTypeName promotion op))
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeInfixOperatorParser'.
-typeInfixOperatorParser :: P (Name, TypePromotion)
+typeInfixOperatorParser :: P (Name, PromotionFlag)
 typeInfixOperatorParser =
   try promotedInfixOperatorParser
     <|> try backtickTypeOperatorParser
@@ -209,37 +230,37 @@ typeInfixOperatorParser =
     unpromotedInfixOperatorParser =
       tokenSatisfy $ \tok ->
         case lexTokenKind tok of
-          TkReservedColon -> Just (mkNameAt tok Nothing NameConSym ":", Unpromoted)
+          TkReservedColon -> Just (mkNameAt tok Nothing NameConSym ":", NotPromoted)
           TkVarSym op
             | op /= "." && op /= "!" && op /= "'" ->
-                Just (mkNameAt tok Nothing NameVarSym op, Unpromoted)
-          TkConSym op -> Just (mkNameAt tok Nothing NameConSym op, Unpromoted)
-          TkQVarSym modName op -> Just (mkNameAt tok (Just modName) NameVarSym op, Unpromoted)
-          TkQConSym modName op -> Just (mkNameAt tok (Just modName) NameConSym op, Unpromoted)
+                Just (mkNameAt tok Nothing NameVarSym op, NotPromoted)
+          TkConSym op -> Just (mkNameAt tok Nothing NameConSym op, NotPromoted)
+          TkQVarSym modName op -> Just (mkNameAt tok (Just modName) NameVarSym op, NotPromoted)
+          TkQConSym modName op -> Just (mkNameAt tok (Just modName) NameConSym op, NotPromoted)
           _ -> Nothing
 
     backtickTypeOperatorParser = do
       expectedTok TkSpecialBacktick
       op <- tokenSatisfy identifierName
       expectedTok TkSpecialBacktick
-      pure (op, Unpromoted)
+      pure (op, NotPromoted)
 
     promotedInfixOperatorParser = do
       expectedTok (TkVarSym "'") <|> expectedTok TkTHQuoteTick
       tokenSatisfy $ \tok ->
         case lexTokenKind tok of
-          TkReservedColon -> Just (mkNameAt tok Nothing NameConSym ":", Promoted)
+          TkReservedColon -> Just (mkNameAt tok Nothing NameConSym ":", IsPromoted)
           TkVarSym sym
             | sym /= "." && sym /= "!" ->
-                Just (mkNameAt tok Nothing NameVarSym sym, Promoted)
-          TkConSym sym -> Just (mkNameAt tok Nothing NameConSym sym, Promoted)
-          TkQVarSym modQual sym -> Just (mkNameAt tok (Just modQual) NameVarSym sym, Promoted)
-          TkQConSym modQual sym -> Just (mkNameAt tok (Just modQual) NameConSym sym, Promoted)
+                Just (mkNameAt tok Nothing NameVarSym sym, IsPromoted)
+          TkConSym sym -> Just (mkNameAt tok Nothing NameConSym sym, IsPromoted)
+          TkQVarSym modQual sym -> Just (mkNameAt tok (Just modQual) NameVarSym sym, IsPromoted)
+          TkQConSym modQual sym -> Just (mkNameAt tok (Just modQual) NameConSym sym, IsPromoted)
           _ -> Nothing
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeAppParser'. It is also
 -- 'GHC.Parser.Aihc.Internal.Type.typeSignatureAppParser'.
-typeAppParser :: P Type
+typeAppParser :: P LType
 typeAppParser = do
   first <- typeAtomParser
   rest <- many typeAppArgParser
@@ -248,83 +269,120 @@ typeAppParser = do
 -- | The parser peeks at the token one time. A type application token
 -- cannot start a type atom, thus the parser does not try the atom parser
 -- after a failed type application.
-typeAppArgParser :: P (Either Type Type)
+typeAppArgParser :: P (Either LType LType)
 typeAppArgParser = do
   tok <- peekTokenOf "type"
   case lexTokenKind tok of
     TkTypeApp -> Left <$> try invisibleTypeAppParser
     _ -> Right <$> (typeAtomParserWithToken tok >>= rejectBareTypeImplicitParam)
 
-invisibleTypeAppParser :: P Type
+invisibleTypeAppParser :: P LType
 invisibleTypeAppParser = do
   expectedTok TkTypeApp
   typeAtomParser >>= rejectBareTypeImplicitParam
 
-applyTypeAppArg :: Type -> Either Type Type -> Type
-applyTypeAppArg fn (Left ty) = TTypeApp fn ty
-applyTypeAppArg fn (Right ty) = TApp fn ty
+-- | An argument of a type application. GHC keeps the parentheses of @*@ as an
+-- invisible argument: @f \@*@ has the argument @(*)@, while @*@ elsewhere is
+-- an 'HsStarTy' under StarIsType.
+applyTypeAppArg :: LType -> Either LType LType -> LType
+applyTypeAppArg fn (Left ty) = joinSpans fn ty (HsAppKindTy noAnn fn kindArg)
+  where
+    kindArg =
+      case ty of
+        L l HsStarTy {} -> L l (HsParTy parAnn ty)
+        _ -> ty
+applyTypeAppArg fn (Right ty) = joinSpans fn ty (HsAppTy noExtField fn ty)
 
 -- | 'GHC.Parser.Aihc.Internal.Type.rejectBareTypeImplicitParam'.
-rejectBareTypeImplicitParam :: Type -> P Type
+rejectBareTypeImplicitParam :: LType -> P LType
 rejectBareTypeImplicitParam ty =
-  case peelTypeSourceSpan ty of
-    TImplicitParam {} -> failHere
+  case unLoc ty of
+    HsIParamTy {} -> failHere
     _ -> pure ty
+
+isWildcardType :: LType -> Bool
+isWildcardType ty =
+  case unLoc ty of
+    HsWildCardTy {} -> True
+    _ -> False
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeAtomParserByToken'.
 --
 -- 'GHC.Parser.Aihc.Internal.Type.typeAtomParserAlternatives' can accept no
 -- implicit parameter token. Thus this parser fails for such a token if the
 -- extension is off.
-typeAtomParser :: P Type
+typeAtomParser :: P LType
 typeAtomParser = peekTokenOf "type" >>= typeAtomParserWithToken
 
 -- | 'typeAtomParser' for a token that the caller peeked at.
-typeAtomParserWithToken :: Token -> P Type
-typeAtomParserWithToken tok =
+typeAtomParserWithToken :: Token -> P LType
+typeAtomParserWithToken = typeAtomWith NotPromoted
+{-# INLINE typeAtomParserWithToken #-}
+
+-- | A type atom, which is promoted with 'IsPromoted': the atom after the
+-- quote of 'promotedTypeParser'. aihc-parser parses the atom and then marks
+-- it promoted; the atoms that cannot be promoted fail after they are parsed.
+typeAtomWith :: PromotionFlag -> Token -> P LType
+typeAtomWith promotion tok =
   case lexTokenKind tok of
-    TkInteger n _ -> typeLit (TypeLitInteger n (lexTokenText tok))
-    TkString str -> typeLit (TypeLitSymbol str (lexTokenText tok))
-    TkChar c -> typeLit (TypeLitChar c (lexTokenText tok))
-    TkQuasiQuote quoter body -> spanned (TQuasiQuote quoter body)
+    TkInteger n _ -> plain (spanned (HsTyLit noExtField (HsNatural noExtField (IL NoSourceText False n))))
+    TkString str -> plain (spanned (HsTyLit noExtField (HsString NoSourceText (textHText str))))
+    TkChar c -> plain (spanned (HsTyLit noExtField (HsChar NoSourceText c)))
+    TkQuasiQuote quoter body -> plain (spanned (HsSpliceTy noExtField (quasiQuoteSplice quoter body)))
     TkTHSplice -> do
       thAny <- thAnyEnabled
-      if thAny then thSpliceTypeParser else failExpecting "type"
+      if thAny then plain thSpliceTypeParser else failExpecting "type"
     TkImplicitParam {} -> do
       ipEnabled <- isExtensionEnabled ImplicitParams
-      if ipEnabled then typeImplicitParamParser else failExpecting "type"
-    TkSpecialLBracket -> typeListParser
-    TkSpecialLParen -> try typeParenOperatorParser <|> typeParenOrTupleParser
-    TkSpecialUnboxedLParen -> typeParenOrTupleParser
-    TkKeywordUnderscore -> spanned TWildcard
-    TkVarId {} -> typeIdentifierWithToken tok
-    TkConId {} -> typeIdentifierWithToken tok
-    TkQVarId {} -> typeIdentifierWithToken tok
-    TkQConId {} -> typeIdentifierWithToken tok
-    _ -> try promotedTypeParser <||> typeStarParser <||> typeIdentifierWithToken tok
+      if ipEnabled then plain typeImplicitParamParser else failExpecting "type"
+    TkSpecialLBracket -> typeListParser promotion
+    TkSpecialLParen -> try (typeParenOperatorParser promotion) <|> typeParenOrTupleParser promotion
+    TkSpecialUnboxedLParen -> typeParenOrTupleParser promotion
+    TkKeywordUnderscore -> plain (spanned wildcardTy)
+    TkVarId {} -> typeIdentifierWithToken promotion tok
+    TkConId {} -> typeIdentifierWithToken promotion tok
+    TkQVarId {} -> typeIdentifierWithToken promotion tok
+    TkQConId {} -> typeIdentifierWithToken promotion tok
+    _ ->
+      case promotion of
+        NotPromoted -> try promotedTypeParser <||> typeStarParser <||> typeIdentifierWithToken promotion tok
+        IsPromoted ->
+          try promotedTypeParser
+            <||> (typeStarParser *> failHere)
+            <||> typeIdentifierWithToken promotion tok
   where
-    spanned ty = let !r = TSourceSpan (lexTokenSpan tok) ty in r <$ takePeeked tok
-    typeLit lit = spanned (TTypeLit lit)
+    spanned ty = let !r = atSpan (tokenSpan tok) ty in r <$ takePeeked tok
+    plain = notPromotable promotion
+
+-- | An atom that cannot be promoted fails after its tokens in a promoted
+-- atom.
+notPromotable :: PromotionFlag -> P a -> P a
+notPromotable promotion parser =
+  case promotion of
+    NotPromoted -> parser
+    IsPromoted -> parser <* failHere
+{-# INLINE notPromotable #-}
 
 -- | 'GHC.Parser.Aihc.Internal.Type.thSpliceTypeParser'.
-thSpliceTypeParser :: P Type
-thSpliceTypeParser = withSpanAnn TSourceSpan $ do
+thSpliceTypeParser :: P LType
+thSpliceTypeParser = withSpanAnn atSpan $ do
   expectedTok TkTHSplice
-  TSplice <$> (parenSpliceBody <|> bareSpliceBody)
+  body <- parenSpliceBody <|> bareSpliceBody
+  pure (HsSpliceTy noExtField (HsUntypedSpliceExpr noAnn body))
   where
-    parenSpliceBody = withSpanAnn ESourceSpan (EParen <$> parens exprParser)
+    parenSpliceBody = withSpanAnn atSpan (HsPar parAnn <$> parens exprParser)
     bareSpliceBody =
       tokenSatisfy $ \tok ->
         case identifierName tok of
-          Just name -> Just (ESourceSpan (nameSourceSpan name) (EVar name))
+          Just name -> Just (atSpan (nameSourceSpan name) (HsVar noExtField (lName name)))
           Nothing -> Nothing
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeImplicitParamParser'.
-typeImplicitParamParser :: P Type
-typeImplicitParamParser = withSpanAnn TSourceSpan $ do
+typeImplicitParamParser :: P LType
+typeImplicitParamParser = withSpanAnn atSpan $ do
   name <- implicitParamNameParser
   expectedTok TkReservedDoubleColon
-  TImplicitParam name <$> typeSignatureParser
+  HsIParamTy noAnn (lA (ipName name)) <$> typeSignatureParser
 
 implicitParamNameParser :: P Text
 implicitParamNameParser =
@@ -334,15 +392,14 @@ implicitParamNameParser =
       _ -> Nothing
 
 -- | 'GHC.Parser.Aihc.Internal.Type.promotedTypeParser'.
-promotedTypeParser :: P Type
-promotedTypeParser = withSpanAnn TSourceSpan $ do
+promotedTypeParser :: P LType
+promotedTypeParser = withSpanAnn relocate $ do
   expectedTok (TkVarSym "'") <|> expectedTok TkTHQuoteTick
-  ty <- typeAtomParser
-  maybe failHere pure (markTypePromoted ty)
+  peekTokenOf "type" >>= typeAtomWith IsPromoted
 
 -- | 'GHC.Parser.Aihc.Internal.Type.typeParenOperatorParser'.
-typeParenOperatorParser :: P Type
-typeParenOperatorParser = withSpanAnn TSourceSpan $ do
+typeParenOperatorParser :: PromotionFlag -> P LType
+typeParenOperatorParser promotion = withSpanAnn atSpan $ do
   expectedTok TkSpecialLParen
   starIsType <- isExtensionEnabled StarIsType
   unicodeSyntax <- isExtensionEnabled UnicodeSyntax
@@ -358,33 +415,35 @@ typeParenOperatorParser = withSpanAnn TSourceSpan $ do
         _ -> Nothing
     expectedTok TkSpecialRParen
     pure op
-  pure $
-    case (nameQualifier op, nameType op, nameText op) of
-      (Nothing, NameVarSym, "->") -> TBuiltinCon BuiltinArrow Unpromoted
-      (Nothing, NameConSym, ":") -> TBuiltinCon BuiltinCons Unpromoted
-      _ -> TCon op Unpromoted
+  case (nameQualifier op, nameType op, nameText op) of
+    (Nothing, NameVarSym, "->") ->
+      notPromotable promotion (pure (HsTyVar noAnn NotPromoted (lA (getRdrName unrestrictedFunTyConName))))
+    (Nothing, NameConSym, ":") -> pure (HsTyVar noAnn promotion (lA (getRdrName consDataCon)))
+    _ -> pure (HsTyVar noAnn promotion (lTypeName promotion op))
 
-typeIdentifierWithToken :: Token -> P Type
-typeIdentifierWithToken tok =
+typeIdentifierWithToken :: PromotionFlag -> Token -> P LType
+typeIdentifierWithToken promotion tok =
   case lexTokenKind tok of
     TkVarId ident
       | Just (c, _) <- T.uncons ident,
         isLower c || c == '_' ->
-          let !name = mkUnqualifiedNameAt tok NameVarId ident
-           in spanned (unqualifiedNameSourceSpan name) (TVar name)
-    _ -> withIdentifierName tok (failExpecting "type") $ \name -> spanned (nameSourceSpan name) (TCon name Unpromoted)
+          let !name = mkNameAt tok Nothing NameVarId ident
+           in notPromotable promotion (spanned (nameSourceSpan name) (HsTyVar noAnn NotPromoted (lNameIn tvName name)))
+    _ ->
+      withIdentifierName tok (failExpecting "type") $ \name ->
+        spanned (nameSourceSpan name) (HsTyVar noAnn promotion (lTypeName promotion name))
   where
-    spanned nameSpan ty = let !r = TSourceSpan nameSpan ty in r <$ takePeeked tok
+    spanned nameSpan ty = let !r = atSpan nameSpan ty in r <$ takePeeked tok
 
-typeStarParser :: P Type
+typeStarParser :: P LType
 typeStarParser = do
   starIsType <- isExtensionEnabled StarIsType
   unicodeSyntax <- isExtensionEnabled UnicodeSyntax
   if starIsType
     then tokenSatisfy $ \tok ->
       case lexTokenKind tok of
-        TkVarSym sym | isStarTypeSymbol starIsType unicodeSyntax sym -> Just (TSourceSpan (lexTokenSpan tok) (TStar (lexTokenText tok)))
-        TkConSym sym | isStarTypeSymbol starIsType unicodeSyntax sym -> Just (TSourceSpan (lexTokenSpan tok) (TStar (lexTokenText tok)))
+        TkVarSym sym | isStarTypeSymbol starIsType unicodeSyntax sym -> Just (atSpan (tokenSpan tok) (HsStarTy noAnn))
+        TkConSym sym | isStarTypeSymbol starIsType unicodeSyntax sym -> Just (atSpan (tokenSpan tok) (HsStarTy noAnn))
         _ -> Nothing
     else failHere
 
@@ -392,23 +451,41 @@ isStarTypeSymbol :: Bool -> Bool -> Text -> Bool
 isStarTypeSymbol starIsType unicodeSyntax sym =
   starIsType && (sym == "*" || (unicodeSyntax && sym == "★"))
 
--- | 'GHC.Parser.Aihc.Internal.Type.typeListParser'.
-typeListParser :: P Type
-typeListParser = withSpanAnn TSourceSpan $ do
+-- | 'GHC.Parser.Aihc.Internal.Type.typeListParser'. GHC's parser reads @[]@
+-- and @[t]@ depending on ListTuplePuns (see @atype@ in "GHC.Parser", and
+-- 'GHC.Parser.PostProcess.mkListSyntaxTy0' and
+-- 'GHC.Parser.PostProcess.mkListSyntaxTy1').
+typeListParser :: PromotionFlag -> P LType
+typeListParser promotion = withSpanAnn atSpan $ do
   expectedTok TkSpecialLBracket
   delimited $ do
     closedImmediately <- optionalTok TkSpecialRBracket
     if closedImmediately
-      then pure (TBuiltinCon BuiltinList Unpromoted)
+      then case promotion of
+        IsPromoted -> pure (HsExplicitListTy (noAnn, noAnn, noAnn) IsPromoted [])
+        NotPromoted -> do
+          puns <- ghcExtensionOn LangExt.ListTuplePuns
+          pure $
+            if puns
+              then HsTyVar noAnn NotPromoted (lA listTyRdrName)
+              else HsExplicitListTy (noAnn, noAnn, noAnn) NotPromoted []
       else do
         elems <- typeParser `sepBy1` expectedTok TkSpecialComma
         expectedTok TkSpecialRBracket
-        pure (TList Unpromoted elems)
+        case promotion of
+          IsPromoted -> pure (HsExplicitListTy (noAnn, noAnn, noAnn) IsPromoted (map stripParTy elems))
+          NotPromoted -> do
+            puns <- ghcExtensionOn LangExt.ListTuplePuns
+            pure $ case elems of
+              [elemTy] | puns -> HsListTy noAnn elemTy
+              _ -> HsExplicitListTy (noAnn, noAnn, noAnn) NotPromoted elems
 
--- | 'GHC.Parser.Aihc.Internal.Type.typeParenOrTupleParser'.
-typeParenOrTupleParser :: P Type
-typeParenOrTupleParser = withSpanAnn TSourceSpan $ do
-  (tupleFlavor, closeTok) <- tokenSatisfy $ \tok ->
+-- | 'GHC.Parser.Aihc.Internal.Type.typeParenOrTupleParser'. GHC's parser reads
+-- @(a, b)@ depending on ListTuplePuns (see
+-- 'GHC.Parser.PostProcess.mkTupleSyntaxTy').
+typeParenOrTupleParser :: PromotionFlag -> P LType
+typeParenOrTupleParser promotion = withSpanAnn atSpan $ do
+  (tupleBoxity, closeTok) <- tokenSatisfy $ \tok ->
     case lexTokenKind tok of
       TkSpecialLParen -> Just (Boxed, TkSpecialRParen)
       TkSpecialUnboxedLParen -> Just (Unboxed, TkSpecialUnboxedRParen)
@@ -416,23 +493,27 @@ typeParenOrTupleParser = withSpanAnn TSourceSpan $ do
   delimited $ do
     closedImmediately <- optionalTok closeTok
     if closedImmediately
-      then pure (TTuple tupleFlavor Unpromoted [])
-      else try (tupleConstructorParser tupleFlavor closeTok) <|> parenthesizedTypeOrTupleParser tupleFlavor closeTok
+      then tupleType tupleBoxity []
+      else try (tupleConstructorParser tupleBoxity closeTok) <|> parenthesizedTypeOrTupleParser tupleBoxity closeTok
   where
-    tupleConstructorParser tupleFlavor closeTok = do
+    tupleConstructorParser tupleBoxity closeTok = do
       expectedTok TkSpecialComma
       moreCommas <- many (expectedTok TkSpecialComma)
       expectedTok closeTok
       let arity = 2 + length moreCommas
-      pure (TBuiltinCon (BuiltinTuple tupleFlavor arity) Unpromoted)
+      case promotion of
+        IsPromoted -> pure (HsTyVar noAnn IsPromoted (lA (getRdrName (tupleDataCon tupleBoxity arity))))
+        NotPromoted -> do
+          puns <- ghcExtensionOn LangExt.ListTuplePuns
+          pure (HsTyVar noAnn NotPromoted (lA (builtinTupleTyName puns tupleBoxity arity)))
 
-    parenthesizedTypeOrTupleParser tupleFlavor closeTok = do
+    parenthesizedTypeOrTupleParser tupleBoxity closeTok = do
       first <- typeParser
-      mKind <- if tupleFlavor == Boxed then optionalTokThen TkReservedDoubleColon typeParser else pure Nothing
+      mKind <- if tupleBoxity == Boxed then optionalTokThen TkReservedDoubleColon typeParser else pure Nothing
       case mKind of
         Just kind -> do
           expectedTok closeTok
-          pure (TParen (TKindSig first kind))
+          notPromotable promotion (pure (HsParTy parAnn (joinSpans first kind (HsKindSig noAnn first kind))))
         Nothing -> do
           hasComma <- optionalTok TkSpecialComma
           if hasComma
@@ -440,33 +521,31 @@ typeParenOrTupleParser = withSpanAnn TSourceSpan $ do
               second <- typeParser
               more <- many (expectedTok TkSpecialComma *> typeParser)
               expectedTok closeTok
-              pure (TTuple tupleFlavor Unpromoted (first : second : more))
+              tupleType tupleBoxity (first : second : more)
             else do
-              hasPipe <- if tupleFlavor == Unboxed then optionalTok TkReservedPipe else pure False
+              hasPipe <- if tupleBoxity == Unboxed then optionalTok TkReservedPipe else pure False
               if hasPipe
                 then do
                   rest <- typeParser `sepBy1` expectedTok TkReservedPipe
                   expectedTok closeTok
-                  pure (TUnboxedSum (first : rest))
+                  notPromotable promotion (pure (HsSumTy noAnn (first : rest)))
                 else do
                   expectedTok closeTok
-                  case tupleFlavor of
-                    Boxed -> pure (TParen first)
-                    Unboxed -> pure (TTuple Unboxed Unpromoted [first])
+                  case tupleBoxity of
+                    Boxed -> notPromotable promotion (pure (HsParTy parAnn first))
+                    Unboxed -> tupleType Unboxed [first]
 
-markTypePromoted :: Type -> Maybe Type
-markTypePromoted ty =
-  case ty of
-    TSourceSpan ann sub
-      | Just inner <- markTypePromoted sub ->
-          Just (TSourceSpan ann inner)
-    TCon name _ -> Just (TCon name Promoted)
-    TBuiltinCon BuiltinArrow _ -> Nothing
-    TBuiltinCon con _ -> Just (TBuiltinCon con Promoted)
-    TList _ elems -> Just (TList Promoted elems)
-    TTuple tupleFlavor _ elems -> Just (TTuple tupleFlavor Promoted elems)
-    TTypeApp fn arg -> TTypeApp <$> markTypePromoted fn <*> pure arg
-    _ -> Nothing
+    tupleType tupleBoxity elems =
+      case promotion of
+        IsPromoted -> pure (HsExplicitTupleTy noAnn IsPromoted (map stripParTy elems))
+        NotPromoted
+          | tupleBoxity == Boxed -> do
+              puns <- ghcExtensionOn LangExt.ListTuplePuns
+              pure $
+                if puns
+                  then HsTupleTy noAnn HsBoxedOrConstraintTuple elems
+                  else HsExplicitTupleTy noAnn NotPromoted elems
+          | otherwise -> pure (HsTupleTy noAnn HsUnboxedTuple elems)
 
 -------------------------------------------------------------------------------
 -- Contexts
@@ -552,7 +631,7 @@ data ContextMode
     ContextPlain
 
 -- | The parser of a whole context item.
-contextItemTypeParser :: ContextMode -> P Type
+contextItemTypeParser :: ContextMode -> P LType
 contextItemTypeParser mode =
   case mode of
     ContextSignature -> typeSignatureParser
@@ -560,7 +639,7 @@ contextItemTypeParser mode =
 {-# INLINE contextItemTypeParser #-}
 
 -- | The parser of an atom of a context item.
-contextAtomParser :: ContextMode -> P Type
+contextAtomParser :: ContextMode -> P LType
 contextAtomParser mode =
   case mode of
     ContextSignature -> typeAtomParser >>= rejectBareTypeImplicitParam
@@ -573,7 +652,7 @@ contextAtomParser mode =
 -- arguments, keeps the calls of these parsers known calls. An unknown call
 -- of a parser makes partial applications in the generic apply code of the
 -- runtime.
-contextItemsParserWith :: ContextMode -> P [Type]
+contextItemsParserWith :: ContextMode -> P [LType]
 contextItemsParserWith mode =
   try parenthesizedContextItemsParser <|> fmap pure (contextItemParserWith mode)
   where
@@ -582,12 +661,11 @@ contextItemsParserWith mode =
       guardNotFollowedBy constraintInfixOpStart
       case items of
         [] -> failHere
-        [item] -> pure [TParen item]
         _ -> pure items
 
     annotateSingleItem sp items =
       case items of
-        [item] -> [TSourceSpan sp item]
+        [item] -> [atSpan sp (HsParTy parAnn item)]
         _ -> items
 
     listContextItemParser =
@@ -637,38 +715,38 @@ guardNotFollowedBy test = do
   guardP (not (maybe False test next))
 
 -- | 'GHC.Parser.Aihc.Internal.Common.contextItemParserWith'.
-contextItemParserWith :: ContextMode -> P Type
+contextItemParserWith :: ContextMode -> P LType
 contextItemParserWith mode =
-  withSpanAnn TSourceSpan $
+  withSpanAnn relocate $
     try parenthesizedContextItemParser <|> try kindSigContextItemParser <|> bareContextItemParser
   where
     bareContextItemParser =
       implicitParamItem
-        <|> (TWildcard <$ expectedTok TkKeywordUnderscore)
+        <|> withSpanAnn atSpan (wildcardTy <$ expectedTok TkKeywordUnderscore)
         <|> constraintTypeParser
 
-    implicitParamItem = do
+    implicitParamItem = withSpanAnn atSpan $ do
       name <- implicitParamNameParser
       expectedTok TkReservedDoubleColon
-      TImplicitParam name <$> contextItemTypeParser mode
+      HsIParamTy noAnn (lA (ipName name)) <$> contextItemTypeParser mode
 
-    parenthesizedContextItemParser = do
+    parenthesizedContextItemParser = withSpanAnn atSpan $ do
       item <- parens (contextItemParserWith mode)
       followed <- optional (try (lookAhead constraintTypeInfixOperatorParser))
       guardP (null followed)
-      pure (TParen item)
+      pure (HsParTy parAnn item)
 
-    kindSigContextItemParser = do
+    kindSigContextItemParser = withSpanAnn atSpan $ do
       found <- hasKindSignatureAtTopLevel
       guardP found
       ty <- constraintTypeAppParser
       expectedTok TkReservedDoubleColon
-      TKindSig ty <$> kindTypeParser
+      HsKindSig noAnn ty <$> kindTypeParser
 
     constraintTypeParser = do
       first <- constraintTypeAppParser
       rest <- many ((,) <$> constraintTypeInfixOperatorParser <*> constraintTypeAppParser)
-      pure (foldInfixR buildInfixType first rest)
+      pure (foldInfixR infixType first rest)
 
     constraintTypeAppParser = do
       first <- contextAtomParser mode
@@ -682,9 +760,11 @@ contextItemParserWith mode =
     kindTypeParser = do
       first <- constraintTypeAppParser
       rest <- many ((,) <$> constraintTypeInfixOperatorParser <*> constraintTypeAppParser)
-      let baseType = foldInfixR buildInfixType first rest
+      let baseType = foldInfixR infixType first rest
       mRhs <- optionalTokThen TkReservedRightArrow kindTypeParser
-      pure (maybe baseType (TFun ArrowUnrestricted baseType) mRhs)
+      pure $ case mRhs of
+        Nothing -> baseType
+        Just rhs -> joinSpans baseType rhs (HsFunTy noExtField (multAnn ArrowUnrestricted) baseType rhs)
 
     constraintTypeInfixOperatorParser =
       try promotedConsParser <|> try backtickConstraintOperatorParser <|> unpromotedInfixOperatorParser
@@ -697,21 +777,21 @@ contextItemParserWith mode =
           TkConId name -> Just $! mkNameAt tok Nothing NameConId name
           _ -> Nothing
       expectedTok TkSpecialBacktick
-      pure (op, Unpromoted)
+      pure (op, NotPromoted)
 
     unpromotedInfixOperatorParser =
       tokenSatisfy $ \tok ->
         case lexTokenKind tok of
           TkVarSym op
             | op /= "." && op /= "!" ->
-                Just (mkNameAt tok Nothing NameVarSym op, Unpromoted)
-          TkConSym op -> Just (mkNameAt tok Nothing NameConSym op, Unpromoted)
-          TkQVarSym modName op -> Just (mkNameAt tok (Just modName) NameVarSym op, Unpromoted)
-          TkQConSym modName op -> Just (mkNameAt tok (Just modName) NameConSym op, Unpromoted)
+                Just (mkNameAt tok Nothing NameVarSym op, NotPromoted)
+          TkConSym op -> Just (mkNameAt tok Nothing NameConSym op, NotPromoted)
+          TkQVarSym modName op -> Just (mkNameAt tok (Just modName) NameVarSym op, NotPromoted)
+          TkQConSym modName op -> Just (mkNameAt tok (Just modName) NameConSym op, NotPromoted)
           _ -> Nothing
 
     promotedConsParser =
-      withSpanAnn (\span' () -> (Name Nothing NameConSym ":" span', Promoted)) $
+      withSpanAnn (\span' () -> (Name Nothing NameConSym ":" span', IsPromoted)) $
         expectedTok (TkVarSym "'") *> expectedTok TkReservedColon
 
 -- | The scan of 'contextItemParserWith' for a @::@ at the bracket depth

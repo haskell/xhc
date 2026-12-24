@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Lexer.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Lexer.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE MultiWayIf #-}
@@ -39,7 +39,7 @@ module GHC.Parser.Aihc.Internal.Flat.Lexer
   )
 where
 
-import GHC.Parser.Aihc.Internal.Flat.Tokens (Tokens (..), flagsWord, packPositions, wordsPerToken)
+import GHC.Parser.Aihc.Internal.Flat.Tokens (Tokens (..), flagsWord, packPositions, textFS, wordsPerToken)
 import GHC.Parser.Aihc.Internal.Testing
   ( LexToken (..),
     LexTokenKind (..),
@@ -140,6 +140,7 @@ lexFlatTokensWith importsOnly sourceName exts input@(Text arr off0 len0) = runST
         tokensKinds = frozenKinds,
         tokensWords = frozenWords,
         tokensNames = listArray (0, nameCount - 1) (reverse names),
+        tokensNameFS = listArray (0, nameCount - 1) (map textFS (reverse names)),
         tokensInput = input
       }
   where

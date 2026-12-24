@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Module.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Module.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -16,26 +16,35 @@
 -- This parser continues at the next top-level item.
 module GHC.Parser.Aihc.Internal.Flat.Module
   ( moduleParser,
-    moduleImportsParser,
   )
 where
 
-import GHC.Parser.Aihc.Internal.Flat.Common
-import GHC.Parser.Aihc.Internal.Flat.Decl (declParser)
-import GHC.Parser.Aihc.Internal.Flat.Monad
-import GHC.Parser.Aihc.Internal.Flat.Pattern (identifierUnqualifiedNameParser, operatorUnqualifiedNameParser)
-import GHC.Parser.Aihc.Internal.Flat.Tokens (lexTokenKind, lexTokenSpan)
-import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..), opensModuleBlock)
-import GHC.Parser.Aihc.Syntax
 import Control.Monad (when)
 import Data.Char (isUpper)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Hs
+import GHC.Parser.Aihc.Build
+import GHC.Parser.Aihc.Internal.Flat.Common
+import GHC.Parser.Aihc.Internal.Flat.Decl (declParser)
+import GHC.Parser.Aihc.Internal.Flat.Monad
+import GHC.Parser.Aihc.Internal.Flat.Pattern (identifierUnqualifiedNameParser, operatorUnqualifiedNameParser)
+import GHC.Parser.Aihc.Internal.Flat.Tokens (lexTokenKind, lexTokenSrcSpan)
+import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..), opensModuleBlock)
+import GHC.Parser.Aihc.Syntax (Extension (..), IEEntityNamespace (..), Pragma (..), PragmaType (..))
+import GHC.Types.Name.Occurrence (isVarNameSpace, tcClsName, varName)
+import GHC.Types.Name.Reader (RdrName, rdrNameSpace)
+import GHC.Types.PkgQual (RawPkgQual (..))
+import GHC.Types.SourceText (SourceText (..))
+import GHC.Types.SrcLoc (SrcSpan)
+import GHC.Types.UnresolvedImport (ImportDeclOrigin (..))
 
 -- | 'GHC.Parser.Aihc.Internal.Module.moduleParser', with the errors in source
 -- order. The module has the imports and the declarations that the parser could
--- read. An error in the module header stops the parser.
+-- read. An error in the module header stops the parser. For a module
+-- without a header, the result leaves 'hsmodName' empty, as GHC's parser
+-- does.
 --
 -- The megaparsec parser puts the pragmas before the first token aside.
 -- It takes each LANGUAGE pragma of them. With a module header, the
@@ -51,12 +60,11 @@ import Data.Text qualified as T
 -- The first token can also be a @;@, as in @{-# FOO #-}; f = 1@. The module
 -- then has no header, and its block opens at the @;@. A @;@ keeps the
 -- pragmas.
-moduleParser :: P ([ParseFailure], Module)
+moduleParser :: P ([ParseFailure], HsModule GhcPs)
 moduleParser = do
   start <- tokIndex
   prelude <- leadingPragmas
-  let languagePragmas = [names | (_, PragmaLanguage names) <- map (fmap pragmaType) prelude]
-      otherPragmas = [(sp, p) | (sp, p) <- prelude, not (isLanguagePragma p)]
+  let otherPragmas = [(sp, p) | (sp, p) <- prelude, not (isLanguagePragma p)]
   env <- askEnv
   let first = start + length prelude
       firstTok = tokenAt env first
@@ -66,41 +74,34 @@ moduleParser = do
         isJust mHeader
           || lexTokenKind firstTok == TkSpecialLBrace
           || lexTokenKind (tokenAt env (firstItemIndex env first)) == TkKeywordImport
-      prefixDecls =
-        if droppedPragmas
-          then []
-          else [DeclSourceSpan sp (DeclPragma p) | (sp, p) <- otherPragmas]
-      startSpan
-        -- A virtual @{@ has the span of the token before it.
-        | isJust mHeader || first == start || lexTokenKind firstTok == TkSpecialLBrace = lexTokenSpan firstTok
-        | otherwise = lexTokenSpan (tokenAt env (first - 1))
-  (errs, (imports, decls), explicitClose) <- moduleBlock $ do
+  prefixDecls <-
+    if droppedPragmas
+      then pure []
+      else traverse (uncurry pragmaDecl) otherPragmas
+  (errs, (imports, decls), _explicitClose) <- moduleBlock $ do
     (importErrs, imports) <- recoverLeadingItems [] importDeclParser
     (allErrs, decls) <- recoverItems importErrs declParser
     pure (allErrs, (imports, decls))
-  endSpan <-
-    case explicitClose of
-      Just closeSpan -> pure closeSpan
-      Nothing -> do
-        let eofIndex = envCount env - 1
-        pure $
-          if eofIndex > 0
-            then lexTokenSpan (tokenAt env (eofIndex - 1))
-            else lexTokenSpan (tokenAt env eofIndex)
-  -- These two fields of 'Module' are lazy. Calculate them here, so that the
-  -- module holds no thunk.
-  let !moduleSpan = mergeSourceSpans startSpan endSpan
-      !allDecls = prefixDecls <> decls
-  pure
-    ( errs,
-      Module
-        { moduleSourceSpan = moduleSpan,
-          moduleHead = mHeader,
-          moduleLanguagePragmas = concat languagePragmas,
-          moduleImports = imports,
-          moduleDecls = allDecls
-        }
-    )
+  hsDecls <- either unsupported pure (ghcDecls (prefixDecls <> decls))
+  let (name, exports) =
+        case mHeader of
+          Nothing -> (Nothing, Nothing)
+          Just (nameSpan, modName, exportList) -> (Just (atSpan nameSpan (hsModName modName)), exportList)
+      !hsmod =
+        HsModule
+          { hsmodExt =
+              XModulePs
+                { hsmodAnn = noAnn,
+                  hsmodLayout = EpNoLayout,
+                  hsmodDeprecMessage = Nothing,
+                  hsmodHaddockModHeader = Nothing
+                },
+            hsmodName = name,
+            hsmodExports = exports,
+            hsmodImports = imports,
+            hsmodDecls = groupBinds hsDecls
+          }
+  pure (errs, hsmod)
   where
     isLanguagePragma p =
       case pragmaType p of
@@ -115,24 +116,9 @@ moduleParser = do
         TkPragma _ -> firstItemIndex env (j + 1)
         _ -> j
 
--- | The module header and the imports of a module. The parser stops at the
--- first item of the module body that is not an import. It does not parse
--- the declarations, thus it does not find errors in them.
---
--- For a module that the megaparsec parser parses without errors, the result
--- is the same as 'moduleHead' and 'moduleImports' of 'moduleParser'.
-moduleImportsParser :: P (Maybe ModuleHead, [ImportDecl])
-moduleImportsParser = do
-  start <- tokIndex
-  prelude <- leadingPragmas
-  skipToIndex (start + length prelude)
-  mHeader <- optionalModuleHeader
-  imports <- moduleBlockStart (declLikeItems importDeclParser)
-  pure (mHeader, imports)
-
 -- | The pragma tokens at the index that do not open the block of the module,
 -- with their spans.
-leadingPragmas :: P [(SourceSpan, Pragma)]
+leadingPragmas :: P [(SrcSpan, Pragma)]
 leadingPragmas = do
   i <- tokIndex
   env <- askEnv
@@ -140,47 +126,30 @@ leadingPragmas = do
         | j < envCount env,
           TkPragma p <- lexTokenKind (tokenAt env j),
           not (opensModuleBlock p) =
-            (lexTokenSpan (tokenAt env j), p) : go (j + 1)
+            (lexTokenSrcSpan (tokenAt env j), p) : go (j + 1)
         | otherwise = []
   pure (go i)
-
--- | 'GHC.Parser.Aihc.Internal.Module.recoverDeclLike' without the recovery:
--- items with zero or more semicolons before and after each item.
-{-# INLINE declLikeItems #-}
-declLikeItems :: P a -> P [a]
-declLikeItems item = go []
-  where
-    go acc = do
-      skipSemicolons
-      next <- optional item
-      case next of
-        Nothing -> pure (reverse acc)
-        Just parsed -> go (parsed : acc)
 
 -- | The module header, if the next token starts one. The parser usually steps
 -- over a pragma token. But no header can come after a pragma that opens the
 -- block of the module.
-optionalModuleHeader :: P (Maybe ModuleHead)
+optionalModuleHeader :: P (Maybe (SrcSpan, Text, Maybe [LIE GhcPs]))
 optionalModuleHeader =
   peekRawTokenKind >>= \case
     Just (TkPragma _) -> pure Nothing
     _ -> optional moduleHeaderParser
 
--- | 'GHC.Parser.Aihc.Internal.Import.moduleHeaderParser'.
-moduleHeaderParser :: P ModuleHead
+-- | 'GHC.Parser.Aihc.Internal.Import.moduleHeaderParser': the span of the
+-- header, the name of the module and the exports.
+moduleHeaderParser :: P (SrcSpan, Text, Maybe [LIE GhcPs])
 moduleHeaderParser = label "module header" $ withSpan $ do
   expectedTok TkKeywordModule
   name <- moduleNameParser
   mWarning <- optional warningPragmaParser
   exports <- optional exportSpecListParser
   expectedTok TkKeywordWhere
-  pure $ \span' ->
-    ModuleHead
-      { moduleHeadSourceSpan = span',
-        moduleHeadName = name,
-        moduleHeadWarningPragma = mWarning,
-        moduleHeadExports = exports
-      }
+  when (isJust mWarning) (unsupported "module warning pragma")
+  pure (\span' -> (span', name, exports))
 
 -- | 'GHC.Parser.Aihc.Internal.Common.moduleNameParser'.
 moduleNameParser :: P Text
@@ -205,40 +174,115 @@ isModuleName name =
 identifierNameParser :: P Name
 identifierNameParser = label "name" $ tokenSatisfy identifierName
 
-exportSpecListParser :: P [ExportSpec]
+exportSpecListParser :: P [LIE GhcPs]
 exportSpecListParser = parens (exportSpecParser `sepEndBy` expectedTok TkSpecialComma)
 
-exportSpecParser :: P ExportSpec
+exportSpecParser :: P (LIE GhcPs)
 exportSpecParser = label "export item" $
-  withSpanAnn ExportSourceSpan $
-    withPragma warningPragma $ \mWarning ->
-      exportModuleParser mWarning <||> exportNameParser mWarning
+  withSpanAnn atSpan $
+    withPragma warningPragma $ \mWarning -> do
+      ie <- exportModuleParser <||> exportNameParser
+      when (isJust mWarning) (unsupported "export warning pragma")
+      pure ie
 
-exportModuleParser :: Maybe Pragma -> P ExportSpec
-exportModuleParser mWarning = do
+exportModuleParser :: P (IE GhcPs)
+exportModuleParser = do
   expectedTok TkKeywordModule
-  ExportModule mWarning <$> moduleNameParser
+  modName <- withSpanAnn atSpan (hsModName <$> moduleNameParser)
+  pure (IEModuleContents (Nothing, noAnn) modName)
 
-exportNameParser :: Maybe Pragma -> P ExportSpec
-exportNameParser mWarning = do
+exportNameParser :: P (IE GhcPs)
+exportNameParser = do
   namespace <- optional exportImportNamespaceParser
   name <- identifierNameParser <|> parens operatorNameParser
   members <- optional membersParser
+  entity namespace name members
+
+-- | An entity of an import or export list.
+entity :: Maybe IEEntityNamespace -> Name -> Maybe MembersResult -> P (IE GhcPs)
+entity namespace name members =
+  case members of
+    Just MembersAll -> thingAll namespace name
+    Just (MembersList names) -> thingWith namespace name NoIEWildcard names
+    Just (MembersListAll wildcardIndex names) -> thingWith namespace name (IEWildcard wildcardIndex) names
+    Nothing -> thingAbs namespace name
+
+-- | An entity without a list of subordinate names. GHC's parser makes it an
+-- 'IEVar' if it has the @pattern@ keyword or its name is in a variable name
+-- space, and an 'IEThingAbs' otherwise (see @export@ and
+-- 'GHC.Parser.PostProcess.mkModuleImpExp').
+thingAbs :: Maybe IEEntityNamespace -> Name -> P (IE GhcPs)
+thingAbs ns name = do
+  rdr <- ieRdrName ns name
+  let wrapped = wrappedName ns name rdr
   pure $
-    case members of
-      Just MembersAll -> ExportAll mWarning namespace name
-      Just (MembersList names) -> ExportWith mWarning namespace name names
-      Just (MembersListAll wildcardIndex names) -> ExportWithAll mWarning namespace name wildcardIndex names
-      Nothing
-        | namespace == Just IEEntityNamespaceType || isTypeName name ->
-            ExportAbs mWarning namespace name
-        | otherwise ->
-            ExportVar mWarning namespace name
+    case ns of
+      Just IEEntityNamespacePattern -> IEVar Nothing wrapped Nothing
+      _
+        | isVarNameSpace (rdrNameSpace rdr) -> IEVar Nothing wrapped Nothing
+        | otherwise -> IEThingAbs Nothing wrapped Nothing
+
+thingAll :: Maybe IEEntityNamespace -> Name -> P (IE GhcPs)
+thingAll ns name = do
+  wrapped <- thingName ns name
+  pure (IEThingAll (IEThingAllExt Nothing noAnn noAnn noAnn) (NoNamespaceSpecifier noExtField) wrapped Nothing)
+
+thingWith :: Maybe IEEntityNamespace -> Name -> IEWildcard -> [LIEWrappedName GhcPs] -> P (IE GhcPs)
+thingWith ns name wildcard members = do
+  wrapped <- thingName ns name
+  pure (IEThingWith (Nothing, noAnn) wrapped wildcard members Nothing)
+
+-- | The name of an entity with a list of subordinate names. GHC's parser
+-- rejects one in a variable name space (see
+-- 'GHC.Parser.PostProcess.mkModuleImpExp').
+thingName :: Maybe IEEntityNamespace -> Name -> P (LIEWrappedName GhcPs)
+thingName ns name = do
+  rdr <- ieRdrName ns name
+  case ns of
+    Just IEEntityNamespacePattern -> unsupported "pattern synonym with a subordinate list"
+    _
+      | isVarNameSpace (rdrNameSpace rdr) -> unsupported "variable with a subordinate list"
+      | otherwise -> pure (wrappedName ns name rdr)
+
+wrappedName :: Maybe IEEntityNamespace -> Name -> RdrName -> LIEWrappedName GhcPs
+wrappedName ns name rdr =
+  atSpan (nameSourceSpan name) $
+    case ns of
+      Nothing -> IEName noExtField located
+      Just IEEntityNamespaceType -> IEType noAnn located
+      Just IEEntityNamespacePattern -> IEPattern noAnn located
+      Just IEEntityNamespaceData -> IEData noAnn located
+  where
+    located = atSpan (nameSourceSpan name) rdr
+
+-- | The reader name of an entity in an import or export list. Without a
+-- keyword, GHC's parser reads a variable or variable operator in 'varName'
+-- and a constructor or constructor operator in 'tcClsName' (@qcname@, and
+-- Note [Type constructors in export list] in "GHC.Parser"). With @type@ the
+-- name is in 'tcClsName' ('GHC.Parser.PostProcess.mkTypeImpExp'). With
+-- @data@ or @pattern@ it is in its term-level name space (@qvarcon@ and
+-- @qcon@).
+ieRdrName :: Maybe IEEntityNamespace -> Name -> P RdrName
+ieRdrName ns name =
+  case ns of
+    Nothing -> pure (rdrNameIn (plainNameSpace (nameType name)) name)
+    Just IEEntityNamespaceType
+      | isConsName name -> unsupported "type (:) in an import or export list"
+      | otherwise -> pure (rdrNameIn tcClsName name)
+    Just IEEntityNamespaceData -> pure (toRdrName name)
+    Just IEEntityNamespacePattern -> pure (toRdrName name)
+  where
+    plainNameSpace nameType' =
+      case nameType' of
+        NameVarId -> varName
+        NameVarSym -> varName
+        NameConId -> tcClsName
+        NameConSym -> tcClsName
 
 data MembersResult
   = MembersAll
-  | MembersList [IEBundledMember]
-  | MembersListAll Int [IEBundledMember]
+  | MembersList [LIEWrappedName GhcPs]
+  | MembersListAll Int [LIEWrappedName GhcPs]
 
 -- | 'GHC.Parser.Aihc.Internal.Import.membersParser'.
 membersParser :: P MembersResult
@@ -271,10 +315,12 @@ membersParser =
           trailingMembers <- memberNameParser `sepBy` expectedTok TkSpecialComma
           pure (MembersListAll (length members) (members <> trailingMembers))
 
+    -- A subordinate name, with @type@ or @data@ before it.
     memberNameParser = do
       namespace <- optional bundledNamespaceParser
       name <- identifierNameParser <|> parens operatorNameParser
-      pure (IEBundledMember namespace name)
+      rdr <- ieRdrName namespace name
+      pure (wrappedName namespace name rdr)
 
 -- | 'Text.Megaparsec.sepBy'.
 sepBy :: P a -> P sep -> P [a]
@@ -287,12 +333,12 @@ isTypeName name =
     Nothing -> False
 
 -- | 'GHC.Parser.Aihc.Internal.Import.importDeclParser'.
-importDeclParser :: P ImportDecl
+importDeclParser :: P (LImportDecl GhcPs)
 importDeclParser = withSpan $ do
   expectedTok TkKeywordImport
   importedSafe <- optionalTok (TkVarId "safe")
   importedSource <- takePragma $ \p -> case pragmaType p of
-    PragmaSource {} -> Just p
+    PragmaSource {} -> Just ()
     _ -> Nothing
   preQualified <- optionalTok (TkVarId "qualified")
   importedLevel <- optional importLevelParser
@@ -305,53 +351,49 @@ importDeclParser = withSpan $ do
   importAlias <- optionalTokThen (TkVarId "as") moduleNameParser
   importSpec <- optional importSpecParser
   pure $ \span' ->
-    ImportDecl
-      { importDeclSourceSpan = span',
-        importDeclLevel = importedLevel,
-        importDeclPackage = importedPackage,
-        importDeclSourcePragma = importedSource,
-        importDeclSafe = importedSafe,
-        importDeclQualified = preQualified || postQualified,
-        importDeclQualifiedPost = postQualified,
-        importDeclModule = importedModule,
-        importDeclAs = importAlias,
-        importDeclSpec = importSpec
-      }
+    atSpan span' $
+      ImportDecl
+        { ideclExt =
+            XImportDeclPass
+              { ideclAnn = noAnn,
+                ideclSourceText = NoSourceText,
+                ideclOrigin = UserWrittenImport
+              },
+          ideclName = atSpan span' (hsModName importedModule),
+          ideclPkgQual = maybe NoRawPkgQual (RawPkgQual NoSourceText . textFS) importedPackage,
+          ideclSource = if isJust importedSource then IsBoot else NotBoot,
+          ideclLevelSpec = maybe NotLevelled LevelStylePre importedLevel,
+          ideclSafe = importedSafe,
+          ideclQualified =
+            if postQualified
+              then QualifiedPost
+              else if preQualified then QualifiedPre else NotQualified,
+          ideclAs = atSpan span' . hsModName <$> importAlias,
+          ideclImportList = importSpec
+        }
 
-importLevelParser :: P ImportLevel
+importLevelParser :: P ImportDeclLevel
 importLevelParser =
-  (ImportLevelQuote <$ varIdTok "quote")
-    <|> (ImportLevelSplice <$ varIdTok "splice")
+  (ImportDeclQuote <$ varIdTok "quote")
+    <|> (ImportDeclSplice <$ varIdTok "splice")
 
-importSpecParser :: P ImportSpec
-importSpecParser = withSpan $ do
+importSpecParser :: P (ImportListInterpretation, [LIE GhcPs])
+importSpecParser = do
   isHiding <- optionalTok (TkVarId "hiding")
   items <- parens (importItemParser `sepEndBy` expectedTok TkSpecialComma)
-  pure $ \span' ->
-    ImportSpec
-      { importSpecSourceSpan = span',
-        importSpecHiding = isHiding,
-        importSpecItems = items
-      }
+  pure (if isHiding then EverythingBut else Exactly, items)
 
-importItemParser :: P ImportItem
+importItemParser :: P (LIE GhcPs)
 importItemParser = label "import item" $
-  withSpanAnn ImportSourceSpan $ do
+  withSpanAnn atSpan $ do
     namespace <- optional exportImportNamespaceParser
-    itemName <- identifierUnqualifiedNameParser <|> parens operatorUnqualifiedNameParser
+    itemName <- qualifyName Nothing <$> (identifierUnqualifiedNameParser <|> parens operatorUnqualifiedNameParser)
     let shouldTryMembers =
           case namespace of
             Just _ -> True
-            Nothing -> isTypeName (qualifyName Nothing itemName)
+            Nothing -> isTypeName itemName
     members <- if shouldTryMembers then optional membersParser else pure Nothing
-    pure $
-      case members of
-        Just MembersAll -> ImportItemAll namespace itemName
-        Just (MembersList names) -> ImportItemWith namespace itemName names
-        Just (MembersListAll wildcardIndex names) -> ImportItemAllWith namespace itemName wildcardIndex names
-        Nothing
-          | namespace == Just IEEntityNamespaceType || isTypeName (qualifyName Nothing itemName) -> ImportItemAbs namespace itemName
-          | otherwise -> ImportItemVar namespace itemName
+    entity namespace itemName members
 
 exportImportNamespaceParser :: P IEEntityNamespace
 exportImportNamespaceParser =
@@ -365,7 +407,8 @@ exportImportNamespaceParser =
         then IEEntityNamespacePattern <$ expectedTok TkKeywordPattern
         else failHere
 
-bundledNamespaceParser :: P IEBundledNamespace
+-- | The keyword before a subordinate name, as the namespace of an entity.
+bundledNamespaceParser :: P IEEntityNamespace
 bundledNamespaceParser =
-  (IEBundledNamespaceType <$ expectedTok TkKeywordType)
-    <|> (IEBundledNamespaceData <$ expectedTok TkKeywordData)
+  (IEEntityNamespaceType <$ expectedTok TkKeywordType)
+    <|> (IEEntityNamespaceData <$ expectedTok TkKeywordData)

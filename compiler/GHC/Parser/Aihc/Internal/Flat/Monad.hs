@@ -1,6 +1,6 @@
 {-# LANGUAGE GHC2021, ImplicitPrelude #-}
--- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Monad.hs) by utils/vendor-aihc-parser.sh.
--- Do not edit: change aihc-parser and run the script again.
+-- Vendored from aihc-parser 1d4e4eedbd7a8838efe2141a592fd91cc0e3eb54 (src-flat/Aihc/Parser/Internal/Flat/Monad.hs) by utils/vendor-aihc-parser.sh,
+-- and patched for xhc to build GHC's syntax tree (see "GHC.Parser.Aihc.Build").
 {-# LANGUAGE OverloadedStrings #-}
 
 -- |
@@ -89,7 +89,11 @@ module GHC.Parser.Aihc.Internal.Flat.Monad
     LayoutCtx (..),
     BlockKind (..),
     runP,
+    RunFailure (..),
     ParseFailure,
+    unsupported,
+    ghcExtensionOn,
+    ghcExtensions,
     tokIndex,
     tokenAt,
     failHere,
@@ -154,7 +158,9 @@ where
 
 import GHC.Parser.Aihc.Internal.Flat.Parser (Expected (..), label, lookAhead, region, try, tryUnless, (<|>), (<||>))
 import GHC.Parser.Aihc.Internal.Flat.Parser qualified as P
-import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, Tokens, atLineStartAt, classCloser, classPragma, classThenElse, classWhereIn, emptySpanAfter, emptySpanBefore, kindAt, layoutClassAt, lexTokenKind, lexTokenSpan, spanAt, spanBetween, startColAt, textAt, tokenCount, tokenIndex)
+import GHC.Parser.Aihc.Internal.Flat.Tokens (Token, Tokens, atLineStartAt, classCloser, classPragma, classThenElse, classWhereIn, emptySrcSpanAfter, emptySrcSpanBefore, kindAt, layoutClassAt, lexTokenKind, lexTokenSpan, spanAt, srcSpanAt, srcSpanBetween, startColAt, textAt, tokenCount, tokenIndex)
+import GHC.LanguageExtensions qualified as LangExt
+import GHC.Types.SrcLoc (SrcSpan)
 import GHC.Parser.Aihc.Internal.Flat.Tokens qualified as Tokens
 import GHC.Parser.Aihc.Internal.Testing (LexTokenKind (..))
 import GHC.Parser.Aihc.Syntax
@@ -177,7 +183,10 @@ data Env = Env
     envCount :: !Int,
     envExtensions :: !ExtensionSet,
     -- | The layout contexts. The innermost context is first.
-    envLayout :: ![LayoutCtx]
+    envLayout :: ![LayoutCtx],
+    -- | xhc: whether a GHC language extension is on. A few constructs of
+    -- GHC's syntax tree depend on extensions that aihc-parser does not know.
+    envGhcExt :: !(LangExt.Extension -> Bool)
   }
 
 -- | A layout context.
@@ -214,11 +223,12 @@ data BlockKind
 type P = P.Parser Env
 
 -- | Run a parser over an array of tokens. The last token must be 'TkEOF'.
-runP :: P a -> ExtensionSet -> Tokens -> Either ParseFailure a
-runP parser extensions tokens =
+runP :: P a -> ExtensionSet -> (LangExt.Extension -> Bool) -> Tokens -> Either RunFailure a
+runP parser extensions ghcExts tokens =
   case P.runParser parser env noGrant of
     P.Parsed value -> Right value
-    P.Failed i expected -> Left (unexpectedToken tokens i expected)
+    P.Failed _ (ExpectedFatal what) -> Left (RunUnsupported what)
+    P.Failed i expected -> Left (RunSyntaxError (unexpectedToken tokens i expected))
   where
     count = tokenCount tokens
     env =
@@ -226,8 +236,36 @@ runP parser extensions tokens =
         { envTokens = tokens,
           envCount = count,
           envExtensions = extensions,
-          envLayout = []
+          envLayout = [],
+          envGhcExt = ghcExts
         }
+
+-- | Why 'runP' gave no result.
+data RunFailure
+  = -- | An error in the input.
+    RunSyntaxError ParseFailure
+  | -- | xhc: syntax that the parser cannot give to GHC yet. See 'unsupported'.
+    RunUnsupported Text
+
+-- | xhc: fail because GHC's syntax tree for the input cannot be built yet.
+-- The failure is final ('ExpectedFatal'): the driver then parses the module
+-- with GHC's parser. The text says what is not supported.
+unsupported :: Text -> P a
+unsupported what = do
+  i <- tokIndex
+  P.failAt i (ExpectedFatal what)
+
+-- | xhc: whether a GHC language extension is on.
+ghcExtensionOn :: LangExt.Extension -> P Bool
+ghcExtensionOn ext = do
+  env <- P.ask
+  pure $! envGhcExt env ext
+{-# INLINE ghcExtensionOn #-}
+
+-- | xhc: the predicate of 'ghcExtensionOn'.
+ghcExtensions :: P (LangExt.Extension -> Bool)
+ghcExtensions = envGhcExt <$> P.ask
+{-# INLINE ghcExtensions #-}
 
 -- | An error in the input: the source span and the message.
 type ParseFailure = (SourceSpan, Text)
@@ -273,6 +311,7 @@ withExpected message expected =
         Expected name -> [(reverse contexts, name)]
         ExpectedEither e1 e2 -> go contexts e1 <> go contexts e2
         ExpectedIn context e1 -> go (context : contexts) e1
+        ExpectedFatal what -> [(reverse contexts, what)]
     sharedPrefix lists =
       case lists of
         [] -> []
@@ -330,11 +369,6 @@ tokenAt env = Tokens.tokenAt (envTokens env)
 kindAtIndex :: Env -> Int -> LexTokenKind
 kindAtIndex env = kindAt (envTokens env)
 {-# INLINE kindAtIndex #-}
-
--- | The span of the token at an index.
-spanAtIndex :: Env -> Int -> SourceSpan
-spanAtIndex env = spanAt (envTokens env)
-{-# INLINE spanAtIndex #-}
 
 -- | The start column of the token at an index.
 colAtIndex :: Env -> Int -> Int
@@ -457,7 +491,7 @@ takePragma :: (Pragma -> Maybe a) -> P (Maybe a)
 takePragma f = fmap snd <$> takePragmaWithSpan f
 
 -- | 'takePragma', and the span of the pragma token.
-takePragmaWithSpan :: (Pragma -> Maybe a) -> P (Maybe (SourceSpan, a))
+takePragmaWithSpan :: (Pragma -> Maybe a) -> P (Maybe (SrcSpan, a))
 takePragmaWithSpan f = do
   i0 <- tokIndex
   env0 <- P.ask
@@ -486,7 +520,7 @@ withPragma f parser = do
 {-# INLINE withPragma #-}
 
 -- | The slow path of 'takePragmaWithSpan': a pragma token is pending.
-takePendingPragma :: (Pragma -> Maybe a) -> P (Maybe (SourceSpan, a))
+takePendingPragma :: (Pragma -> Maybe a) -> P (Maybe (SrcSpan, a))
 takePendingPragma f = do
   pragmas <- pendingPragmaIndices
   case firstPragma f pragmas of
@@ -494,7 +528,7 @@ takePendingPragma f = do
     Just (j, result) -> do
       env <- P.ask
       skipPendingPragma j
-      pure (Just (spanAtIndex env j, result))
+      pure (Just (srcSpanAt (envTokens env) j, result))
 
 -- | Take the first pending pragma that the first function accepts, and the
 -- first pending pragma that the second function accepts. The two pragmas can
@@ -884,7 +918,7 @@ eofTok = expectedTok TkEOF
 -- span rules are the same as those of the megaparsec parser: a parser that
 -- consumed no token gets the zero-width span at the start of the next
 -- token.
-withSpanAnn :: (SourceSpan -> a -> b) -> P a -> P b
+withSpanAnn :: (SrcSpan -> a -> b) -> P a -> P b
 withSpanAnn f parser = do
   start <- tokIndex
   out <- parser
@@ -893,13 +927,13 @@ withSpanAnn f parser = do
   pure (f (consumedSpan env start end) out)
 {-# INLINE withSpanAnn #-}
 
-withSpan :: P (SourceSpan -> a) -> P a
+withSpan :: P (SrcSpan -> a) -> P a
 withSpan = withSpanAnn (\parserSpan out -> out parserSpan)
 {-# INLINE withSpan #-}
 
 -- | The span of the tokens from the token index @start@ to the current
 -- index.
-spanFrom :: Int -> P SourceSpan
+spanFrom :: Int -> P SrcSpan
 spanFrom start = do
   end <- spanEnd
   env <- P.ask
@@ -925,13 +959,13 @@ spanEnd = do
 -- A span also does not start at a @;@ token after a pragma token. When the
 -- parser takes such a @;@ token, the next index stays before the pragma (see
 -- the section on pragmas).
-consumedSpan :: Env -> Int -> Int -> SourceSpan
+consumedSpan :: Env -> Int -> Int -> SrcSpan
 consumedSpan env start0 end0
   | start < envCount env =
       if end > start
-        then spanBetween (envTokens env) start (end - 1)
-        else emptySpanBefore (envTokens env) start
-  | otherwise = emptySpanAfter (envTokens env) (envCount env - 1)
+        then srcSpanBetween (envTokens env) start (end - 1)
+        else emptySrcSpanBefore (envTokens env) start
+  | otherwise = emptySrcSpanAfter (envTokens env) (envCount env - 1)
   where
     start
       | start0 < envCount env && isPragmaAt env start0 = skipAfterPragma env (start0 + 1)

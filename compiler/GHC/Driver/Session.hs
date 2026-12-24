@@ -46,6 +46,7 @@ module GHC.Driver.Session (
         FlagSpec(..),
         HasDynFlags(..), ContainsDynFlags(..),
         RtsOptsEnabled(..),
+        ParserImpl(..),
         GhcMode(..), isOneShot,
         GhcLink(..), isNoLink,
         PackageFlag(..), PackageArg(..), ModRenaming(..),
@@ -1463,6 +1464,13 @@ dynamic_flags_deps = [
       (NoArg (upd (\d -> d { useColor = Always })))
   , make_ord_flag defFlag "fdiagnostics-color=never"
       (NoArg (upd (\d -> d { useColor = Never })))
+
+  , make_ord_flag defFlag "fparser=ghc"
+      (NoArg (upd (\d -> d { parserImpl = ParserGhc })))
+  , make_ord_flag defFlag "fparser=aihc"
+      (NoArg (upd (\d -> d { parserImpl = ParserAihc })))
+  , make_ord_flag defFlag "fparser=compare"
+      (NoArg (upd (\d -> d { parserImpl = ParserCompare })))
 
   , make_ord_flag defFlag "fprint-error-index-links=auto"
       (NoArg (upd (\d -> d { useErrorLinks = Auto })))
